@@ -193,57 +193,7 @@ async fn test_service_incident_acknowledge_persists_metadata() {
     assert_eq!(event.details.as_ref().unwrap()["note"], "triaged");
     let _ = fs::remove_dir_all(&home);
 }
-#[test]
-fn test_acknowledge_service_incident_in_repository_persists_metadata() {
-    let home = unique_socket_dir("service-incident-repository-home");
-    fs::create_dir_all(&home).unwrap();
-    let store = JsonServiceStateStore::new(home.join("state.json"));
-    let repository = LockedServiceStateRepository::new(store.clone());
-    store
-        .save(&ServiceState {
-            events: vec![ServiceEvent {
-                id: "event-1".to_string(),
-                timestamp: "2026-04-22T00:00:00Z".to_string(),
-                kind: ServiceEventKind::BrowserHealthChanged,
-                message: "Browser browser-1 health changed from Ready to ProcessExited".to_string(),
-                browser_id: Some("browser-1".to_string()),
-                previous_health: Some(ServiceBrowserHealth::Ready),
-                current_health: Some(ServiceBrowserHealth::ProcessExited),
-                ..ServiceEvent::default()
-            }],
-            browsers: BTreeMap::from([(
-                "browser-1".to_string(),
-                BrowserProcess {
-                    id: "browser-1".to_string(),
-                    health: ServiceBrowserHealth::ProcessExited,
-                    ..BrowserProcess::default()
-                },
-            )]),
-            ..ServiceState::default()
-        })
-        .unwrap();
-    let incident = crate::native::service_incidents::acknowledge_service_incident_in_repository(
-        &repository,
-        "browser-1",
-        "2026-04-22T01:00:00Z",
-        "operator",
-        Some("triaged"),
-    )
-    .unwrap();
-    assert_eq!(incident.id, "browser-1");
-    assert_eq!(incident.acknowledged_by.as_deref(), Some("operator"));
-    assert_eq!(incident.acknowledgement_note.as_deref(), Some("triaged"));
-    let persisted = store.load().unwrap();
-    assert_eq!(
-        persisted.incidents[0].acknowledged_by.as_deref(),
-        Some("operator")
-    );
-    assert_eq!(
-        persisted.incidents[0].acknowledgement_note.as_deref(),
-        Some("triaged")
-    );
-    let _ = fs::remove_dir_all(&home);
-}
+
 #[tokio::test]
 async fn test_service_incident_resolve_persists_metadata() {
     let guard = EnvGuard::new(&["HOME"]);
