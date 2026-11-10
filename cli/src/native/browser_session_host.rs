@@ -3434,75 +3434,107 @@ mod tests {
         use super::super::service_store::{
             JsonServiceStateStore, LockedServiceStateRepository, ServiceStateRepository,
         };
-        for observation in [
-            Ok("https://example.test/original".into()),
-            Err("synthetic_original_target_changed".into()),
-        ] {
-            let directory = TempDirectory::new();
-            let (request, state, catalog) =
-                super::super::retained_owner_admission::tests::fixture();
-            let persistence = BrowserSessionSqliteStore::launch_custody_fixture(
-                rusqlite::Connection::open_in_memory().unwrap(),
-                true,
-            )
-            .unwrap();
-            persistence.save_session_state(&state).unwrap();
-            persistence.save_profile_catalog(&catalog).unwrap();
-            let (runtime, trace) = retained_owner_admission_worker_fixture(
-                state.browsers[&request.browser_id].clone(),
-                state.tabs[&request.tab_id].clone(),
-                observation.clone(),
-            );
-            let mut host: DefaultBrowserSessionHost = BrowserSessionHost {
-                persistence,
-                effects: RuntimeSessionEffects::Local(BrowserSessionEffectAdapter::new(runtime)),
-                catalog,
-                state: state.clone(),
-                persisted_state: state.clone(),
-                manager_config: BrowserSessionManagerConfig {
-                    session_idle_timeout_ms: 300000,
-                    remote_view_desktops: vec![],
-                },
-                exact_url_history_maximum_bytes: 1024,
-                native_use_cursor: 0,
-                retained_broker_runtime: None,
-            };
-            let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
-                directory.0.join("service.json"),
-            ));
-            let result = host.admit_retained_service(
-                &request,
-                &repository,
-                &directory.0.join("admissions"),
-                |_, _| Ok(()),
-                || 1000000,
-            );
-            match &observation {
-                Ok(url) => {
-                    assert_eq!(result.unwrap()["state"], "ADMITTED_AT_RECORDED_TIME");
-                    let published = repository.load_snapshot().unwrap();
-                    assert_eq!(
-                        published.tabs[&request.tab_id].url.as_deref(),
-                        Some(url.as_str())
-                    );
-                    let response = super::super::browser_navigation::managed_observation::service_browsers_response(
-                        &published, Some(&host.state), 1000000,
-                    );
-                    assert_eq!(response["browsers"][0]["tabHandles"][0]["valid"], true);
-                }
-                Err(error) => {
-                    assert_eq!(result.unwrap_err(), *error);
-                    assert!(repository.load_snapshot().unwrap().browsers.is_empty());
-                    assert_eq!(host.persistence.load_session_state().unwrap(), state);
-                    let readback = super::super::retained_owner_admission::inspect(
-                        &directory.0.join("admissions"),
-                        &request.admission_id,
+        for remote in [false, true] {
+            for observation in [
+                Ok("https://example.test/original".into()),
+                Err("synthetic_original_target_changed".into()),
+                Err("browser_session_owned_url_observation_unsupported".into()),
+            ] {
+                let directory = TempDirectory::new();
+                let (request, state, catalog) =
+                    super::super::retained_owner_admission::tests::fixture();
+                let persistence = BrowserSessionSqliteStore::launch_custody_fixture(
+                    rusqlite::Connection::open_in_memory().unwrap(),
+                    true,
+                )
+                .unwrap();
+                persistence.save_session_state(&state).unwrap();
+                persistence.save_profile_catalog(&catalog).unwrap();
+                let (runtime, trace) = retained_owner_admission_worker_fixture(
+                    state.browsers[&request.browser_id].clone(),
+                    state.tabs[&request.tab_id].clone(),
+                    observation.clone(),
+                );
+                let local = BrowserSessionEffectAdapter::new(runtime);
+                let effects = if remote {
+                    let store = BrowserSessionSqliteStore::launch_custody_fixture(
+                        rusqlite::Connection::open_in_memory().unwrap(),
+                        true,
                     )
                     .unwrap();
-                    assert_eq!(readback["state"], "FAILED_OR_HELD");
+                    let adapter = agent_browser_service_model::RemoteViewApplicationAdapter::new(
+                        "synthetic".into(),
+                        super::super::remote_view_application_http::RemoteViewApplicationHttp::new(
+                            "http://127.0.0.1:1",
+                            std::time::Duration::from_secs(1),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    RuntimeSessionEffects::Remote(Box::new(
+                        agent_browser_service_model::RemoteViewSessionEffects::new(
+                            local,
+                            adapter,
+                            store,
+                            vec![],
+                            || "synthetic-intent".into(),
+                        )
+                        .unwrap(),
+                    ))
+                } else {
+                    RuntimeSessionEffects::Local(local)
+                };
+                let mut host: DefaultBrowserSessionHost = BrowserSessionHost {
+                    persistence,
+                    effects,
+                    catalog,
+                    state: state.clone(),
+                    persisted_state: state.clone(),
+                    manager_config: BrowserSessionManagerConfig {
+                        session_idle_timeout_ms: 300000,
+                        remote_view_desktops: vec![],
+                    },
+                    exact_url_history_maximum_bytes: 1024,
+                    native_use_cursor: 0,
+                    retained_broker_runtime: None,
+                };
+                let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
+                    directory.0.join("service.json"),
+                ));
+                let result = host.admit_retained_service(
+                    &request,
+                    &repository,
+                    &directory.0.join("admissions"),
+                    |_, _| Ok(()),
+                    || 1000000,
+                );
+                match &observation {
+                    Ok(url) => {
+                        assert_eq!(result.unwrap()["state"], "ADMITTED_AT_RECORDED_TIME");
+                        let published = repository.load_snapshot().unwrap();
+                        assert_eq!(
+                            published.tabs[&request.tab_id].url.as_deref(),
+                            Some(url.as_str())
+                        );
+                        let response = super::super::browser_navigation::managed_observation::service_browsers_response(
+                        &published, Some(&host.state), 1000000,
+                    );
+                        assert_eq!(response["browsers"][0]["tabHandles"][0]["valid"], true);
+                    }
+                    Err(error) => {
+                        assert_eq!(result.unwrap_err(), *error);
+                        assert!(repository.load_snapshot().unwrap().browsers.is_empty());
+                        assert_eq!(host.persistence.load_session_state().unwrap(), state);
+                        let readback = super::super::retained_owner_admission::inspect(
+                            &directory.0.join("admissions"),
+                            &request.admission_id,
+                        )
+                        .unwrap();
+                        assert_eq!(readback["state"], "FAILED_OR_HELD");
+                    }
                 }
+                assert_eq!(*trace.lock().unwrap(), ["baseline", "is_live", "owned_url"]);
             }
-            assert_eq!(*trace.lock().unwrap(), ["baseline", "is_live", "owned_url"]);
         }
     }
 

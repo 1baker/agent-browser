@@ -718,46 +718,6 @@ impl ManagedBrowserCommandEffects for RuntimeSessionEffects {
 mod tests {
     use super::*;
     #[test]
-    fn retained_owner_admission_production_wrapper_preserves_remote_unsupported() {
-        let (request, state, _) = super::super::retained_owner_admission::tests::fixture();
-        let (runtime, trace) =
-            super::super::browser_session_runtime::retained_owner_admission_worker_fixture(
-                state.browsers[&request.browser_id].clone(),
-                state.tabs[&request.tab_id].clone(),
-                Ok("https://example.test/original".into()),
-            );
-        let store = BrowserSessionSqliteStore::launch_custody_fixture(
-            rusqlite::Connection::open_in_memory().unwrap(),
-            true,
-        )
-        .unwrap();
-        let adapter = RemoteViewApplicationAdapter::new(
-            "synthetic".into(),
-            RemoteViewApplicationHttp::new("http://127.0.0.1:1", Duration::from_secs(1)).unwrap(),
-        )
-        .unwrap();
-        let remote = RemoteViewSessionEffects::new(
-            BrowserSessionEffectAdapter::new(runtime),
-            adapter,
-            store,
-            vec![],
-            || "synthetic-intent".into(),
-        )
-        .unwrap();
-        let mut effects = RuntimeSessionEffects::Remote(Box::new(remote));
-        assert_eq!(
-            effects
-                .observe_owned_target_url(
-                    &state.browsers[&request.browser_id],
-                    &state.tabs[&request.tab_id],
-                )
-                .unwrap_err(),
-            "browser_session_owned_url_observation_unsupported"
-        );
-        assert!(trace.lock().unwrap().is_empty());
-    }
-
-    #[test]
     fn browser_session_runtime_configuration_performs_no_provider_request() {
         assert!(runtime_context(None, None, None, None).unwrap().is_none());
         let origin = Some("http://127.0.0.1:1".into());
