@@ -1,6 +1,22 @@
 schema_version: 1
 work_item_tracking: required
 lanes:
+  - id: AU81-GB
+    product_lane: PL-PLATFORM
+    objective: Restore the guarded native broker required for the original local AuraCall exchange
+    plan: docs/dev/local-native-broker-compat-20261109.md
+    branch: platform/auracall-native-broker-compat-20261109
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#81]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: []
+    overlaps: []
+    reconciled_overlaps: ["Claude owns inventory, native identity/name projection and model DTO; Root owns private broker dispatch, cached runtime adapter and guarded protocol. Incumbent dirty Source and existing issuer/home/capture bodies remain untouched."]
+    validation_status: Protocol implementation in progress; no runtime or exchange acceptance
+    updated_at: 2026-11-09
+
   - id: P263
     product_lane: PL-BUGFIX
     objective: Requalify installed existing-profile original-file retrieval through public MCP

@@ -1,0 +1,41 @@
+# Local native guarded-broker compatibility
+
+Product lane: PL-PLATFORM
+State: OPEN
+Work item: 1baker/work-tracker#81, AB-LOCAL-GUARDED-BROKER-20261109
+Branch: platform/auracall-native-broker-compat-20261109
+Target: platform/ask-matt-dev-workflow-20261021
+Base: 028471e8ede78af9d3ea0ae9f15f65e0af589750
+
+The selected native attach implementation returns direct-CDP data. AuraCall's
+guarded consumer requires a six-field opaque attachment, broker-issued task
+authority and native command/events/detach. Socket routing and a valid handle
+alone cannot complete the original exchange.
+
+Implement the existing guarded protocol through the current cached retained
+runtime. The older committed implementation at c78f7515 provides Source
+reference, not a replacement runtime or permission to copy its actions file.
+The separate Claude producer claim owns inventory, model and logical-name
+projection. Those files and the incumbent dirty checkout remain untouched.
+
+## Required result
+
+- Decode the actual existing consumer frames and compare all six binding fields.
+- Obtain current native owner/profile/process/session/target evidence from the
+  recognized retained creator and reader; caller JSON supplies no authority.
+- Use existing native admission plus consumed, exact task authority before each
+  command. Preserve currentness checks, uncertain outcomes and no replay.
+- Keep command/event/detach state bound to the original cached client and
+  generation. Expose no endpoint and never launch, discover or migrate a target.
+- Route private broker controls without ordinary-session automatic acquisition,
+  tab creation or a second controller. Keep ordinary operation unchanged.
+- Test the production-used dispatcher and public synthetic transport mechanics;
+  run relevant native checks and exact-head native/Claude review before merge.
+
+## Implementation progress
+
+The closed protocol decoder and exact binding checks are being implemented
+first. This data-only layer is not an authority issuer or an operational broker.
+Retained dispatch, genuine admission, confirmation, command execution, event
+isolation and detach remain required before this branch is ready for review.
+No runtime install, browser operation or provider Send is selected here.
