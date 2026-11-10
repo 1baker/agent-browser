@@ -128,9 +128,55 @@ pub(crate) fn local_owner_session_name(
     })
 }
 
+/// The Service owner session for `formal` must exist under that ID, hold an
+/// active lease whose deadline has not passed, own `browser_id`, and agree on
+/// the profile. A missing or unparseable deadline field is treated strictly:
+/// absent is allowed (no deadline), unparseable refuses.
+fn service_owner_is_current(
+    service_state: &ServiceState,
+    formal: &str,
+    browser_id: &str,
+    profile_id: &str,
+    now_ms: u64,
+) -> bool {
+    let Some(owner) = service_state
+        .sessions
+        .get(formal)
+        .filter(|owner| owner.id == formal)
+    else {
+        return false;
+    };
+    if owner.lease.is_inactive()
+        || !owner.browser_ids.iter().any(|id| id == browser_id)
+        || owner
+            .profile_id
+            .as_deref()
+            .is_some_and(|profile| profile != profile_id)
+    {
+        return false;
+    }
+    match owner.expires_at.as_deref() {
+        None => true,
+        Some(expires_at) => {
+            let Ok(deadline) = chrono::DateTime::parse_from_rfc3339(expires_at) else {
+                return false;
+            };
+            let Some(now) = i64::try_from(now_ms)
+                .ok()
+                .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+            else {
+                return false;
+            };
+            // Same rule as Service lease expiry: due when deadline <= now.
+            deadline > now
+        }
+    }
+}
+
 /// The logical name for one formal handle, or `None` when any part of the
-/// handle, its Service browser or the native tab disagrees with the join.
+/// handle, its Service browser and owner, or the native tab disagrees.
 fn qualified_logical_name(
+    service_state: &ServiceState,
     service_browser: &BrowserProcess,
     handle: &ServiceTabHandle,
     snapshot: &BrowserSessionState,
@@ -165,7 +211,14 @@ fn qualified_logical_name(
             .active_session_ids
             .iter()
             .any(|id| id == formal);
-    (formal_fields_agree && same_tuple).then_some(joined.logical_name)
+    let owner_current = service_owner_is_current(
+        service_state,
+        formal,
+        &joined.browser_id,
+        &joined.profile_id,
+        now_ms,
+    );
+    (formal_fields_agree && same_tuple && owner_current).then_some(joined.logical_name)
 }
 
 /// Build the `GET /api/service/browsers` body. Every stored field is
@@ -188,7 +241,7 @@ pub(crate) fn service_browsers_response(
             if let Some(handles) = value.get_mut("tabHandles").and_then(Value::as_array_mut) {
                 for (handle, rendered) in browser.tab_handles.iter().zip(handles.iter_mut()) {
                     if let (Some(name), Some(object)) = (
-                        qualified_logical_name(browser, handle, snapshot, now_ms),
+                        qualified_logical_name(service_state, browser, handle, snapshot, now_ms),
                         rendered.as_object_mut(),
                     ) {
                         object.insert(LOGICAL_SESSION_NAME_FIELD.to_owned(), json!(name));
@@ -223,8 +276,8 @@ pub(crate) fn unix_now_ms() -> u64 {
 mod tests {
     use super::*;
     use agent_browser_service_model::{
-        ManagedBrowserInstance, ManagedBrowserSession, ManagedBrowserTab,
-        ServiceTabHandleTraceFilter,
+        BrowserSession, LeaseState, ManagedBrowserInstance, ManagedBrowserSession,
+        ManagedBrowserTab, ServiceTabHandleTraceFilter,
     };
 
     const NOW: u64 = 1_000_000;
@@ -308,8 +361,24 @@ mod tests {
         }
     }
 
+    // NOW is 1_000_000 ms after the epoch, i.e. 1970-01-01T00:16:40Z.
+    const OWNER_FUTURE: &str = "1970-01-01T00:17:40Z";
+    const OWNER_PAST: &str = "1970-01-01T00:16:40Z";
+
+    fn owner_session(id: &str) -> BrowserSession {
+        BrowserSession {
+            id: id.into(),
+            lease: LeaseState::Shared,
+            profile_id: Some("profile-1".into()),
+            browser_ids: vec!["browser-1".into()],
+            expires_at: Some(OWNER_FUTURE.into()),
+            ..BrowserSession::default()
+        }
+    }
+
     fn service_state() -> ServiceState {
         let mut state = ServiceState::default();
+        state.sessions.insert(FORMAL.into(), owner_session(FORMAL));
         state.browsers.insert(
             "browser-1".into(),
             BrowserProcess {
@@ -536,6 +605,55 @@ mod tests {
             .unwrap()
             .active_session_ids
             .clear();
+        assert_eq!(logical_names(&state, &native), vec![Value::Null]);
+    }
+
+    #[test]
+    fn local_owner_projection_requires_current_service_owner() {
+        let native = snapshot();
+        // Positive: current Shared owner with a future deadline, and an owner
+        // without any deadline.
+        assert_eq!(
+            logical_names(&service_state(), &native),
+            vec![json!(LOGICAL)]
+        );
+        let mut state = service_state();
+        state.sessions.get_mut(FORMAL).unwrap().expires_at = None;
+        assert_eq!(logical_names(&state, &native), vec![json!(LOGICAL)]);
+        // Elapsed Service deadline while the cached handle is still valid and
+        // the native session is still unexpired.
+        let mut state = service_state();
+        state.sessions.get_mut(FORMAL).unwrap().expires_at = Some(OWNER_PAST.into());
+        assert!(state.browsers["browser-1"].tab_handles[0].valid);
+        assert!(native.sessions[FORMAL].expires_at_ms > NOW);
+        let before = serde_json::to_vec(&state).unwrap();
+        assert_eq!(logical_names(&state, &native), vec![Value::Null]);
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        assert_eq!(state.sessions[FORMAL].lease, LeaseState::Shared);
+        // Retained expired or released lease state.
+        for lease in [LeaseState::Expired, LeaseState::Released] {
+            let mut state = service_state();
+            state.sessions.get_mut(FORMAL).unwrap().lease = lease;
+            assert_eq!(logical_names(&state, &native), vec![Value::Null]);
+        }
+        // Unparseable deadline refuses.
+        let mut state = service_state();
+        state.sessions.get_mut(FORMAL).unwrap().expires_at = Some("tomorrow".into());
+        assert_eq!(logical_names(&state, &native), vec![Value::Null]);
+        // Missing, rekeyed or mismatched owner data.
+        let mut state = service_state();
+        state.sessions.clear();
+        assert_eq!(logical_names(&state, &native), vec![Value::Null]);
+        let mut state = service_state();
+        state
+            .sessions
+            .insert(FORMAL.into(), owner_session("session-other"));
+        assert_eq!(logical_names(&state, &native), vec![Value::Null]);
+        let mut state = service_state();
+        state.sessions.get_mut(FORMAL).unwrap().browser_ids = vec!["browser-2".into()];
+        assert_eq!(logical_names(&state, &native), vec![Value::Null]);
+        let mut state = service_state();
+        state.sessions.get_mut(FORMAL).unwrap().profile_id = Some("profile-2".into());
         assert_eq!(logical_names(&state, &native), vec![Value::Null]);
     }
 
