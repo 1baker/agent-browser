@@ -592,6 +592,17 @@ pub(crate) fn validate_guarded_service_tab_handle(
     )
 }
 
+pub(crate) fn guarded_service_tab_current_url(
+    command: &Value,
+    selection: &crate::native::guarded_broker::retained::Selection,
+) -> Result<String, String> {
+    let (_, current) = guarded_service_tab_snapshot(command, selection)?;
+    current
+        .url
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| "broker_retained_url_unavailable".into())
+}
+
 /// Passive reads retain the existing controller's exact live child connection.
 /// They cannot reconnect it or turn a revoked/disconnected child into authority.
 pub(crate) fn observe_guarded_service_tab_handle(

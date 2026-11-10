@@ -16,6 +16,14 @@ Creation context is retained once. Later polling or Share does not replace it. C
 
 ## MCP task workflow
 
+For an explicitly selected owner-controlled bootstrap, service action `url` with
+`params.retainedCacheOnly=true` can prepare the existing logical lane's original
+worker cache using its current formal `serviceTabHandle`. It verifies native
+child policy and the recorded live endpoint without launch, recovery, tab
+acquisition, focus or navigation. It supplies no owner-transfer or registered
+identity authority. Preserve any failed/unknown preparation hold; do not retry it
+through an ordinary `url` or another lane.
+
 Use `browser_open` with `{ "profile": "editorial", "profileMode": "persistent", "taskKey": "editing", "url": "https://example.com" }`. It creates or reuses the profile and returns `data.taskId`, `profileId`, `browserId`, `tabId`, and `url` in the MCP text payload. Pass `taskId` to subsequent page actions. Replay the same `taskKey` to return its current page and preserve edits without navigating again; use distinct keys for independent tasks. End only your task with `browser_close({ "taskId": "<returned-task-id>" })`.
 
 Use `profileMode: "existing"` to require an existing profile. Use `profileMode: "disposable"` without `profile` for temporary work. Profile creation, session selection, replay, and scoped closure happen inside the workflow operation.

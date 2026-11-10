@@ -159,7 +159,7 @@ impl Selection {
         Ok(())
     }
 
-    fn observe_profile_process(&self) -> Result<ObservedProcessIdentity, String> {
+    pub(crate) fn observe_profile_process(&self) -> Result<ObservedProcessIdentity, String> {
         #[cfg(test)]
         if let Some(process) = &self.fixture_profile_process {
             return Ok(process.clone());
@@ -273,57 +273,80 @@ impl CachedClient {
         self.require_cached(state)?;
         let mut command = command.clone();
         command["runtimeProfile"] = serde_json::json!(self.selection.profile_id());
-        let command = &command;
-        let action = command["action"].as_str().ok_or("broker_action_missing")?;
-        if !matches!(action, "task_authority_issue" | "confirm" | "deny")
-            && (command["requiresCdpFree"] == true || command["cdpAttachmentAllowed"] != true)
-        {
-            return Err("broker_cdp_policy_refused".into());
-        }
-        let drain = crate::runtime_adoption::runtime_admission_drain_path()?;
-        crate::runtime_adoption::require_runtime_admission(&drain, action, command)?;
-        if let Some(error) =
-            crate::native::actions::active_manual_seeding_cdp_blocker(command, state)
-        {
-            return Err(error);
-        }
-        if let Some(policy) = state.policy.as_mut() {
-            policy.reload()?;
-            match policy.check(action) {
-                crate::native::policy::PolicyResult::Allow => {}
-                crate::native::policy::PolicyResult::Deny(reason) => return Err(reason),
-                crate::native::policy::PolicyResult::RequiresConfirmation
-                    if action == "task_authority_issue" => {}
-                crate::native::policy::PolicyResult::RequiresConfirmation => {
-                    return Err("broker_action_requires_separate_confirmation".into())
-                }
-            }
-        }
-        if action != "task_authority_issue"
-            && state
-                .confirm_actions
-                .as_ref()
-                .is_some_and(|policy| policy.requires_confirmation(action))
-        {
-            return Err("broker_action_requires_separate_confirmation".into());
-        }
-        if let Some(filter) = state.domain_filter.blocking_read().as_ref() {
-            filter.check_url(current_url)?;
-            if action == "navigate" {
-                filter.check_url(
-                    command["url"]
-                        .as_str()
-                        .ok_or("broker_navigation_url_missing")?,
-                )?;
-            }
-        }
+        check_selection_policy(state, &command, current_url)?;
         self.require_cached(state)?;
         crate::native::action_runtime::runtime::validate_guarded_service_tab_handle(
-            command,
+            &command,
             &self.selection,
         )?;
         self.require_cached(state)
     }
+}
+
+/// The same native policy applies before a cache-only connection exists.
+/// Selection and lane configuration are Source-created, never JSON approval.
+pub(crate) fn admit_selection(
+    state: &mut DaemonState,
+    selection: &Selection,
+    command: &Value,
+    current_url: &str,
+) -> Result<(), String> {
+    let mut command = command.clone();
+    command["runtimeProfile"] = serde_json::json!(selection.profile_id());
+    check_selection_policy(state, &command, current_url)?;
+    crate::native::action_runtime::runtime::validate_guarded_service_tab_handle(
+        &command, selection,
+    )?;
+    Ok(())
+}
+
+fn check_selection_policy(
+    state: &mut DaemonState,
+    command: &Value,
+    current_url: &str,
+) -> Result<(), String> {
+    let action = command["action"].as_str().ok_or("broker_action_missing")?;
+    if !matches!(action, "task_authority_issue" | "confirm" | "deny")
+        && (command["requiresCdpFree"] == true || command["cdpAttachmentAllowed"] != true)
+    {
+        return Err("broker_cdp_policy_refused".into());
+    }
+    let drain = crate::runtime_adoption::runtime_admission_drain_path()?;
+    crate::runtime_adoption::require_runtime_admission(&drain, action, command)?;
+    if let Some(error) = crate::native::actions::active_manual_seeding_cdp_blocker(command, state) {
+        return Err(error);
+    }
+    if let Some(policy) = state.policy.as_mut() {
+        policy.reload()?;
+        match policy.check(action) {
+            crate::native::policy::PolicyResult::Allow => {}
+            crate::native::policy::PolicyResult::Deny(reason) => return Err(reason),
+            crate::native::policy::PolicyResult::RequiresConfirmation
+                if action == "task_authority_issue" => {}
+            crate::native::policy::PolicyResult::RequiresConfirmation => {
+                return Err("broker_action_requires_separate_confirmation".into())
+            }
+        }
+    }
+    if action != "task_authority_issue"
+        && state
+            .confirm_actions
+            .as_ref()
+            .is_some_and(|policy| policy.requires_confirmation(action))
+    {
+        return Err("broker_action_requires_separate_confirmation".into());
+    }
+    if let Some(filter) = state.domain_filter.blocking_read().as_ref() {
+        filter.check_url(current_url)?;
+        if action == "navigate" {
+            filter.check_url(
+                command["url"]
+                    .as_str()
+                    .ok_or("broker_navigation_url_missing")?,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

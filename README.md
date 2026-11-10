@@ -23,6 +23,14 @@ Close only the task's session. Closing one session must preserve its peers; the 
 
 ## Service integration reference
 
+Owner-controlled cache preparation uses service action `url` with
+`params.retainedCacheOnly=true`, an existing logical lane, and its unchanged formal
+`serviceTabHandle`. The restriction verifies current native child custody and the
+recorded live endpoint before populating the original worker cache. It cannot
+launch, recover, create or acquire tabs, focus, or navigate. A failed or uncertain
+worker attempt holds that cache against replay. Existing-owner release remains a
+separate admission; JSON identity labels cannot grant registered authority.
+
 ### MCP browser tasks
 
 If the client cannot call `browser_open`, configure its MCP integration with

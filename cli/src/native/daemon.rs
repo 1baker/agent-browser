@@ -441,6 +441,9 @@ pub(crate) struct RetainedBrokerLane {
 }
 
 impl RetainedBrokerLane {
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        self.name == other.name && Arc::ptr_eq(&self.generation, &other.generation)
+    }
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -480,6 +483,60 @@ pub(crate) fn retained_broker_lane_for_fixture(
     .expect("disposable lane")
     .retained_broker_lane(name)
     .expect("retained fixture lane")
+}
+
+/// Disposable real router and authenticated socket handler. This replaces no
+/// admission, worker, ownership, policy or response-delivery implementation.
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Clone)]
+pub(crate) struct RetainedBrokerSocketFixture {
+    router: RuntimeHostRouter,
+    name: String,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl RetainedBrokerSocketFixture {
+    pub(crate) fn new(
+        socket_dir: PathBuf,
+        name: &str,
+        shared: super::browser_session_host::SharedBrowserSessionHost,
+    ) -> Self {
+        let mut router = RuntimeHostRouter::new(
+            socket_dir,
+            name,
+            None,
+            None,
+            None,
+            RuntimeHostWorkerOptions {
+                service_reconcile_interval_ms: None,
+                service_job_timeout_ms: None,
+                service_monitor_interval_ms: None,
+            },
+        )
+        .expect("disposable socket router");
+        router.browser_sessions = shared;
+        Self {
+            router,
+            name: name.into(),
+        }
+    }
+    pub(crate) fn lane(&self) -> RetainedBrokerLane {
+        self.router
+            .retained_broker_lane(&self.name)
+            .expect("existing socket lane")
+    }
+    pub(crate) async fn serve(&self, stream: tokio::net::UnixStream) {
+        handle_connection(
+            stream,
+            self.router.clone(),
+            &self.name,
+            None,
+            None,
+            Arc::new(Notify::new()),
+            Arc::new("public-synthetic-cache-auth".into()),
+        )
+        .await;
+    }
 }
 
 #[derive(Clone)]
@@ -1277,6 +1334,39 @@ async fn handle_connection<S>(
                     .get("action")
                     .and_then(|value| value.as_str())
                     .map(str::to_owned);
+                if super::guarded_broker::owner_cache::selected(&cmd) {
+                    super::service_request_provenance::attribute_native_session(
+                        &mut cmd,
+                        &lane_session,
+                    );
+                    let preparation = super::guarded_broker::owner_cache::handle_for_connection(
+                        router.browser_sessions.clone(),
+                        router.retained_broker_lane(&lane_session),
+                        lane_config,
+                        cmd,
+                    );
+                    tokio::pin!(preparation);
+                    let reply = tokio::select! {
+                        biased;
+                        _ = async {
+                            if !*disconnect_rx.borrow() { let _ = disconnect_rx.changed().await; }
+                        } => break 'connection,
+                        reply = &mut preparation => reply,
+                    };
+                    let mut serialized = serialize_daemon_response(reply.response.clone()).await;
+                    serialized.push('\n');
+                    let written = tokio::select! {
+                        biased;
+                        _ = async {
+                            if !*disconnect_rx.borrow() { let _ = disconnect_rx.changed().await; }
+                        } => false,
+                        result = writer.write_all(serialized.as_bytes()) => result.is_ok(),
+                    };
+                    if !written || reply.delivered().is_err() {
+                        break 'connection;
+                    }
+                    continue;
+                }
                 if let Some(response) = router
                     .guarded_broker
                     .handle(

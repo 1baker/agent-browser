@@ -1,6 +1,22 @@
 schema_version: 1
 work_item_tracking: required
 lanes:
+  - id: AU81-CO
+    product_lane: PL-PLATFORM
+    objective: Prepare the original retained managed cache through a restrictive read-only owner route
+    plan: docs/dev/plans/0264-2026-11-10-retained-cache-only-prepare.md
+    branch: platform/auracall-cache-only-prepare-20261110
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#81]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: [AU81-GB]
+    overlaps: [AU81-GB]
+    reconciled_overlaps: ["Root owns this selected successor Source slice at frozen 3622f714; original PR4 branch stays unchanged. Producer, consumer, Auth and incumbent dirty sources are excluded."]
+    validation_status: Corrective 44 native-broker and 13 daemon tests, fmt and production workspace Clippy pass; earlier unchanged 37 normalization cases retained; independent receiving and actual owner/runtime admission remain separate
+    updated_at: 2026-11-10
+
   - id: AU81-GB
     product_lane: PL-PLATFORM
     objective: Restore the guarded native broker required for the original local AuraCall exchange

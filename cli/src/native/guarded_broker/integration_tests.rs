@@ -279,9 +279,7 @@ fn assert_completed_ledger(issued: &Value, command_id: &str) {
     assert_eq!(ledger["stepReceipts"][0]["outcome"]["state"], "completed");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_broker_controller_integrated_retained_issue_command_and_detach() {
-    let root = TempRoot::new();
+fn fixture_environment(root: &TempRoot) -> crate::test_utils::EnvGuard<'static> {
     let variables = [
         "HOME",
         "AGENT_BROWSER_HOME",
@@ -329,6 +327,13 @@ async fn native_broker_controller_integrated_retained_issue_command_and_detach()
         root.0.join("supervisor").to_str().unwrap(),
     );
     env.set("AGENT_BROWSER_RUNTIME_HOST", "1");
+    env
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_broker_controller_integrated_retained_issue_command_and_detach() {
+    let root = TempRoot::new();
+    let _env = fixture_environment(&root);
 
     let packets = Arc::new(Mutex::new(Vec::<Value>::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -567,4 +572,790 @@ async fn native_broker_controller_integrated_retained_issue_command_and_detach()
     drop(client);
     server.abort();
     let _ = server.await;
+}
+
+fn normalized_cache_request(handle: &Value) -> Value {
+    use crate::native::service_request::{
+        normalize_service_request, ServiceRequestFallbackPrincipal, ServiceRequestNormalization,
+        ServiceRequestPrincipalSource,
+    };
+    let request = selected(
+        json!({"action":"url", "params":{"retainedCacheOnly":true}}),
+        handle,
+    );
+    normalize_service_request(ServiceRequestNormalization {
+        request: &request,
+        service_state: None,
+        authenticated_principal: None,
+        fallback_principal: Some(ServiceRequestFallbackPrincipal {
+            source: ServiceRequestPrincipalSource::LocalProcess,
+            principal: "public-local-fixture",
+        }),
+        request_id: "cache-only-fixture",
+        effective_session: Some(LANE),
+    })
+    .unwrap()
+    .command
+}
+
+/// Source ownership, Service/native child policy, endpoint verification, cache
+/// publication and dispatcher refusal are real. Only physical profile binding
+/// and the browser's CDP replies are explicitly synthetic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_broker_cache_only_normalized_prepare_reuses_original_worker() {
+    let root = TempRoot::new();
+    let _env = fixture_environment(&root);
+    let packets = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let observed = packets.clone();
+    let accepts = connections.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            accepts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let observed = observed.clone();
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let command: Value = serde_json::from_str(&text).unwrap();
+                    observed.lock().unwrap().push(command.clone());
+                    let result = match command["method"].as_str().unwrap() {
+                        "SystemInfo.getProcessInfo" => {
+                            json!({"processInfo":[{"type":"browser","id":std::process::id()}]})
+                        }
+                        "Target.getTargets" => {
+                            json!({"targetInfos":[{"targetId":TARGET,"type":"page","url":URL,"title":"Synthetic","attached":true}]})
+                        }
+                        "Target.getTargetInfo" => {
+                            json!({"targetInfo":{"targetId":TARGET,"type":"page","url":URL,"title":"Synthetic","attached":true}})
+                        }
+                        "Target.attachToTarget" => json!({"sessionId":PAGE_SESSION}),
+                        _ => json!({}),
+                    };
+                    if ws
+                        .send(Message::Text(
+                            json!({"id":command["id"],"result":result}).to_string(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let handle = populate_authoritative_stores(root.0.join("profile").to_str().unwrap(), &endpoint);
+    let host = load_default_browser_session_host().unwrap();
+    let gateway = host.retained_runtime_for_fixture();
+    let crate::process_identity::ProcessObservation::Observed(process) =
+        crate::process_identity::observe_process(std::process::id())
+    else {
+        panic!("kernel identity")
+    };
+    gateway
+        .register_prepare_fixture_process(BROWSER.into(), process)
+        .unwrap();
+    let shared = Arc::new(Mutex::new(Some(host)));
+    let lane = crate::native::daemon::retained_broker_lane_for_fixture(root.0.clone(), LANE);
+    let command = normalized_cache_request(&handle);
+    let store = BrowserSessionSqliteStore::default_sqlite().unwrap();
+    let original_managed = store.load_session_state().unwrap();
+    assert_eq!(command["retainedCacheOnly"], true);
+    assert!(gateway
+        .capture(
+            super::retained::Selection::from_state(
+                &BrowserSessionSqliteStore::default_sqlite()
+                    .unwrap()
+                    .load_session_state()
+                    .unwrap(),
+                &BrowserSessionSqliteStore::default_sqlite()
+                    .unwrap()
+                    .load_profile_catalog()
+                    .unwrap()
+                    .catalog,
+                LANE,
+                &command,
+                u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap()
+            )
+            .unwrap()
+        )
+        .is_err());
+
+    for (field, value) in [
+        ("retainedCacheOnly", json!(false)),
+        ("retainedCacheOnly", json!("true")),
+        ("targetId", json!("foreign")),
+        ("tabId", json!("foreign")),
+        ("ownerSessionId", json!("foreign")),
+        ("leaseId", json!("foreign")),
+        ("sessionName", json!("foreign")),
+        ("cdpAttachmentAllowed", json!(false)),
+        ("servicePrincipalId", json!("foreign-registered")),
+    ] {
+        let mut refused = command.clone();
+        refused[field] = value;
+        if field == "servicePrincipalId" {
+            // A JSON principal cannot raise assurance or change the actor.
+            refused["serviceName"] = json!("foreign-service");
+        }
+        let result =
+            super::owner_cache::handle(shared.clone(), Some(lane.clone()), None, refused).await;
+        assert_eq!(result["success"], false, "{field}: {result}");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+    let absent = super::owner_cache::handle(shared.clone(), None, None, command.clone()).await;
+    assert_eq!(absent["success"], false);
+    let mut changed = lane.current_config().unwrap().clone();
+    changed.allowed_domains = Some("foreign.test".into());
+    assert_eq!(
+        super::owner_cache::handle(
+            shared.clone(),
+            Some(lane.clone()),
+            Some(changed),
+            command.clone()
+        )
+        .await["success"],
+        false
+    );
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let mut duplicate = original_managed.clone();
+    let mut other = duplicate.sessions[SESSION].clone();
+    other.id = "foreign-formal-owner".into();
+    duplicate.sessions.insert(other.id.clone(), other);
+    store.save_session_state(&duplicate).unwrap();
+    assert_eq!(
+        super::owner_cache::handle(shared.clone(), Some(lane.clone()), None, command.clone()).await
+            ["success"],
+        false
+    );
+    let mut expired = original_managed.clone();
+    expired.sessions.get_mut(SESSION).unwrap().expires_at_ms = 1;
+    store.save_session_state(&expired).unwrap();
+    assert_eq!(
+        super::owner_cache::handle(shared.clone(), Some(lane.clone()), None, command.clone()).await
+            ["success"],
+        false
+    );
+    store.save_session_state(&original_managed).unwrap();
+    let repository = LockedServiceStateRepository::default_json().unwrap();
+    repository
+        .mutate(|snapshot| {
+            snapshot.sessions.get_mut(SESSION).unwrap().expires_at =
+                Some("1970-01-01T00:00:00Z".into());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        super::owner_cache::handle(shared.clone(), Some(lane.clone()), None, command.clone()).await
+            ["success"],
+        false
+    );
+    repository
+        .mutate(|snapshot| {
+            snapshot.sessions.get_mut(SESSION).unwrap().expires_at = None;
+            let child = snapshot
+                .tabs
+                .get_mut(TAB)
+                .unwrap()
+                .profile_access
+                .as_mut()
+                .unwrap();
+            child.connection_state = ProfileConnectionState::Active;
+            child.connection_instance_id =
+                Some(crate::native::service_connection_lifetime::new_connection_id());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        super::owner_cache::handle(shared.clone(), Some(lane.clone()), None, command.clone()).await
+            ["success"],
+        false
+    );
+    repository
+        .mutate(|snapshot| {
+            let child = snapshot
+                .tabs
+                .get_mut(TAB)
+                .unwrap()
+                .profile_access
+                .as_mut()
+                .unwrap();
+            child.connection_state = ProfileConnectionState::Disconnected;
+            child.connection_instance_id = None;
+            Ok(())
+        })
+        .unwrap();
+    let policy = root.0.join("deny-url.json");
+    std::fs::write(&policy, r#"{"deny":["url"]}"#).unwrap();
+    _env.set("AGENT_BROWSER_ACTION_POLICY", policy.to_str().unwrap());
+    assert_eq!(
+        super::owner_cache::handle(shared.clone(), Some(lane.clone()), None, command.clone()).await
+            ["success"],
+        false
+    );
+    _env.remove("AGENT_BROWSER_ACTION_POLICY");
+    _env.set("AGENT_BROWSER_ALLOWED_DOMAINS", "foreign.test");
+    assert_eq!(
+        super::owner_cache::handle(shared.clone(), Some(lane.clone()), None, command.clone()).await
+            ["success"],
+        false
+    );
+    _env.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
+    _env.set("AGENT_BROWSER_CONFIRM_ACTIONS", "url");
+    assert_eq!(
+        super::owner_cache::handle(shared.clone(), Some(lane.clone()), None, command.clone()).await
+            ["success"],
+        false
+    );
+    _env.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    for _ in 0..2 {
+        let result = super::owner_cache::handle(
+            shared.clone(),
+            Some(lane.clone()),
+            Some(lane.current_config().unwrap().clone()),
+            command.clone(),
+        )
+        .await;
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(result["data"]["serviceTabHandle"], handle);
+        assert_eq!(result["data"]["url"], URL);
+    }
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let (_, first) = crate::native::browser_session_host::capture_shared_guarded_client(
+        shared.clone(),
+        LANE.into(),
+        command.clone(),
+    )
+    .await
+    .unwrap();
+    let (_, second) = crate::native::browser_session_host::capture_shared_guarded_client(
+        shared.clone(),
+        LANE.into(),
+        command.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(Arc::ptr_eq(first.client(), second.client()));
+    _env.set("AGENT_BROWSER_ALLOWED_DOMAINS", "foreign.test");
+    assert_eq!(
+        super::owner_cache::handle(shared.clone(), Some(lane.clone()), None, command.clone()).await
+            ["success"],
+        false
+    );
+    _env.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
+    let (_, after_preflight_refusal) =
+        crate::native::browser_session_host::capture_shared_guarded_client(
+            shared.clone(),
+            LANE.into(),
+            command.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(first.client(), after_preflight_refusal.client()),
+        "known refusal before entering worker preserves the ready original cache"
+    );
+    drop(after_preflight_refusal);
+    // The production broker consumes this newly prepared cache, rather than
+    // a fixture-preinstalled manager, through genuine ordered admission.
+    let controller = Controller::new();
+    let issued = issue_and_confirm(
+        &controller,
+        &shared,
+        &lane,
+        &handle,
+        "stage-cache-attach",
+        "broker_attach",
+    )
+    .await;
+    let mut attach = selected(
+        json!({"id":"cache-attach","action":"cdp_attach","url":URL,
+        "params":{"brokerTransport":true,"expectedUrl":URL}}),
+        &handle,
+    );
+    for (key, value) in task_context(&issued).as_object().unwrap() {
+        attach[key] = value.clone();
+    }
+    let attached = controller
+        .handle(shared.clone(), LANE, Some(lane.clone()), &attach)
+        .await
+        .unwrap();
+    assert_eq!(attached["success"], true, "{attached}");
+    assert_eq!(attached["data"]["serviceTabHandle"], handle);
+    assert_completed_ledger(&issued, "cache-attach");
+    let detach = json!({"id":"cache-detach","action":"__broker_transport","brokerRequest":{
+        "operation":"detach","requestId":"cache-detach","binding":attached["data"]["binding"]}});
+    let detached = controller
+        .handle(shared.clone(), LANE, Some(lane.clone()), &detach)
+        .await
+        .unwrap();
+    assert_eq!(detached["success"], true, "{detached}");
+    assert_eq!(detached["data"]["browserPreserved"], true);
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop(controller);
+    let snapshot = LockedServiceStateRepository::default_json()
+        .unwrap()
+        .load_snapshot()
+        .unwrap();
+    assert_eq!(
+        snapshot.tabs[TAB]
+            .profile_access
+            .as_ref()
+            .unwrap()
+            .connection_state,
+        ProfileConnectionState::Disconnected
+    );
+    let methods: Vec<String> = packets
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| p["method"].as_str().unwrap().into())
+        .collect();
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|m| m.as_str() == "SystemInfo.getProcessInfo")
+            .count(),
+        1
+    );
+    for forbidden in [
+        "Target.createTarget",
+        "Target.activateTarget",
+        "Page.navigate",
+        "Browser.close",
+        "Browser.setWindowBounds",
+        "Input.insertText",
+    ] {
+        assert!(
+            !methods.iter().any(|method| method == forbidden),
+            "{forbidden}: {methods:?}"
+        );
+    }
+    let mut state = store.load_session_state().unwrap();
+    assert_eq!(
+        state, original_managed,
+        "preparation cannot renew or rewrite managed ownership"
+    );
+    let original_expiry = state.sessions[SESSION].expires_at_ms;
+    assert!(original_expiry > u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap());
+    state.sessions.get_mut(SESSION).unwrap().expires_at_ms = 1;
+    store.save_session_state(&state).unwrap();
+    assert_eq!(
+        super::owner_cache::handle(shared.clone(), Some(lane), None, command).await["success"],
+        false
+    );
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop(first);
+    drop(second);
+    drop(gateway);
+    drop(shared);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_broker_cache_only_failed_and_unknown_prepare_never_reconnect() {
+    for (delayed_reply, cancelled) in [(false, false), (true, false), (false, true)] {
+        let root = TempRoot::new();
+        let _env = fixture_environment(&root);
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let accepts = connections.clone();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server_entered = entered.clone();
+        let server_release = release.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let entered = server_entered.clone();
+                let release = server_release.clone();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let command: Value = serde_json::from_str(&text).unwrap();
+                        let result = match command["method"].as_str().unwrap() {
+                            "SystemInfo.getProcessInfo" => {
+                                if cancelled {
+                                    entered.notify_one();
+                                    release.notified().await;
+                                }
+                                if delayed_reply {
+                                    tokio::time::sleep(std::time::Duration::from_millis(5500))
+                                        .await;
+                                }
+                                json!({"processInfo":[{"type":"browser","id":std::process::id()}]})
+                            }
+                            "Target.getTargets" if delayed_reply || cancelled => {
+                                json!({"targetInfos":[{"targetId":TARGET,"type":"page","url":URL,"title":"Synthetic","attached":true}]})
+                            }
+                            "Target.getTargets" => json!({"targetInfos":[]}),
+                            "Target.attachToTarget" => json!({"sessionId":PAGE_SESSION}),
+                            _ => json!({}),
+                        };
+                        if ws
+                            .send(Message::Text(
+                                json!({"id":command["id"],"result":result}).to_string(),
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let handle =
+            populate_authoritative_stores(root.0.join("profile").to_str().unwrap(), &endpoint);
+        let host = load_default_browser_session_host().unwrap();
+        let gateway = host.retained_runtime_for_fixture();
+        let crate::process_identity::ProcessObservation::Observed(process) =
+            crate::process_identity::observe_process(std::process::id())
+        else {
+            panic!("kernel identity")
+        };
+        gateway
+            .register_prepare_fixture_process(BROWSER.into(), process)
+            .unwrap();
+        let shared = Arc::new(Mutex::new(Some(host)));
+        let lane = crate::native::daemon::retained_broker_lane_for_fixture(root.0.clone(), LANE);
+        let command = normalized_cache_request(&handle);
+        let failed = if cancelled {
+            let request_shared = shared.clone();
+            let request_lane = lane.clone();
+            let request_command = command.clone();
+            let receiving = tokio::spawn(async move {
+                super::owner_cache::handle(
+                    request_shared,
+                    Some(request_lane),
+                    None,
+                    request_command,
+                )
+                .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+                .await
+                .unwrap();
+            receiving.abort();
+            assert!(receiving.await.unwrap_err().is_cancelled());
+            release.notify_one();
+            None
+        } else {
+            Some(
+                super::owner_cache::handle(
+                    shared.clone(),
+                    Some(lane.clone()),
+                    None,
+                    command.clone(),
+                )
+                .await,
+            )
+        };
+        if let Some(failed) = &failed {
+            assert_eq!(failed["success"], false, "{failed}");
+        }
+        if delayed_reply {
+            let failed = failed.as_ref().unwrap();
+            assert_eq!(failed["error"], "broker_retained_worker_unavailable");
+            let snapshot = LockedServiceStateRepository::default_json()
+                .unwrap()
+                .load_snapshot()
+                .unwrap();
+            assert_eq!(
+                snapshot.tabs[TAB]
+                    .profile_access
+                    .as_ref()
+                    .unwrap()
+                    .connection_state,
+                ProfileConnectionState::Active,
+                "unknown I/O cannot publish a native custody release"
+            );
+        } else if !cancelled {
+            let failed = failed.as_ref().unwrap();
+            assert_eq!(failed["error"], "broker_retained_page_session_missing");
+        }
+        // Queue behind the real late I/O, then prove even its eventual partial
+        // cache cannot become a guarded attachment or trigger another connect.
+        let capture = crate::native::browser_session_host::capture_shared_guarded_client(
+            shared.clone(),
+            LANE.into(),
+            command.clone(),
+        )
+        .await;
+        assert!(
+            matches!(capture,Err(ref error) if error=="retained_cache_prepare_pending_or_held")
+        );
+        let retried = super::owner_cache::handle(shared.clone(), Some(lane), None, command).await;
+        assert_eq!(retried["success"], false, "{retried}");
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no automatic retry after failure/unknown"
+        );
+        drop(gateway);
+        drop(shared);
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_broker_cache_only_socket_delivery_fences_cache_publication() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    // EOF during preparation, failed response write without caller EOF, then
+    // successful response delivery. All enter the authenticated socket handler.
+    for mode in ["eof", "write-failed", "delivered"] {
+        let root = TempRoot::new();
+        let _env = fixture_environment(&root);
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let accepts = connections.clone();
+        let server_entered = entered.clone();
+        let server_release = release.clone();
+        let cdp_server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let entered = server_entered.clone();
+                let release = server_release.clone();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let command: Value = serde_json::from_str(&text).unwrap();
+                        let result = match command["method"].as_str().unwrap() {
+                            "SystemInfo.getProcessInfo" => {
+                                entered.notify_one();
+                                release.notified().await;
+                                json!({"processInfo":[{"type":"browser","id":std::process::id()}]})
+                            }
+                            "Target.getTargets" => {
+                                json!({"targetInfos":[{"targetId":TARGET,"type":"page","url":URL,"title":"Synthetic","attached":true}]})
+                            }
+                            "Target.getTargetInfo" => {
+                                json!({"targetInfo":{"targetId":TARGET,"type":"page","url":URL,"title":"Synthetic","attached":true}})
+                            }
+                            "Target.attachToTarget" => json!({"sessionId":PAGE_SESSION}),
+                            _ => json!({}),
+                        };
+                        if ws
+                            .send(Message::Text(
+                                json!({"id":command["id"],"result":result}).to_string(),
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let handle =
+            populate_authoritative_stores(root.0.join("profile").to_str().unwrap(), &endpoint);
+        let host = load_default_browser_session_host().unwrap();
+        let gateway = host.retained_runtime_for_fixture();
+        let crate::process_identity::ProcessObservation::Observed(process) =
+            crate::process_identity::observe_process(std::process::id())
+        else {
+            panic!("kernel identity")
+        };
+        gateway
+            .register_prepare_fixture_process(BROWSER.into(), process)
+            .unwrap();
+        let shared = Arc::new(Mutex::new(Some(host)));
+        let fixture = crate::native::daemon::RetainedBrokerSocketFixture::new(
+            root.0.clone(),
+            LANE,
+            shared.clone(),
+        );
+        let mut command = normalized_cache_request(&handle);
+        command["_agentBrowserAuthToken"] = json!("public-synthetic-cache-auth");
+        let command = crate::runtime_host::attach_lane(command, LANE);
+        let (client_std, server_std) = std::os::unix::net::UnixStream::pair().unwrap();
+        client_std.set_nonblocking(true).unwrap();
+        server_std.set_nonblocking(true).unwrap();
+        let mut shutdown_peer = Some(client_std.try_clone().unwrap());
+        let mut client = Some(tokio::net::UnixStream::from_std(client_std).unwrap());
+        let stream = tokio::net::UnixStream::from_std(server_std).unwrap();
+        let server_fixture = fixture.clone();
+        let mut socket_task = tokio::spawn(async move { server_fixture.serve(stream).await });
+        client
+            .as_mut()
+            .unwrap()
+            .write_all(format!("{command}\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        let mut early_eof = true;
+        let delivered = if mode == "eof" {
+            drop(client.take());
+            drop(shutdown_peer.take());
+            early_eof =
+                match tokio::time::timeout(std::time::Duration::from_millis(300), &mut socket_task)
+                    .await
+                {
+                    Ok(result) => {
+                        result.unwrap();
+                        true
+                    }
+                    Err(_) => false,
+                };
+            release.notify_one();
+            if !early_eof {
+                tokio::time::timeout(std::time::Duration::from_secs(3), &mut socket_task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            None
+        } else {
+            if mode == "write-failed" {
+                shutdown_peer
+                    .as_ref()
+                    .unwrap()
+                    .shutdown(std::net::Shutdown::Read)
+                    .unwrap();
+            }
+            release.notify_one();
+            let response = if mode == "delivered" {
+                let mut reader = tokio::io::BufReader::new(client.take().unwrap());
+                let mut line = String::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    reader.read_line(&mut line),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                client = Some(reader.into_inner());
+                Some(serde_json::from_str::<Value>(&line).unwrap())
+            } else {
+                None
+            };
+            if mode == "write-failed" {
+                // Keep the caller's write side open: only response delivery
+                // fails, so EOF cancellation cannot mask this control.
+                tokio::time::timeout(std::time::Duration::from_secs(3), &mut socket_task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(client.take());
+                drop(shutdown_peer.take());
+            }
+            response
+        };
+        let capture = crate::native::browser_session_host::capture_shared_guarded_client(
+            shared.clone(),
+            LANE.into(),
+            command.clone(),
+        )
+        .await;
+        let held =
+            matches!(capture,Err(ref error) if error=="retained_cache_prepare_pending_or_held");
+        assert_eq!(
+            held,
+            mode != "delivered",
+            "socket {mode}: cache publication must follow successful caller delivery"
+        );
+        assert!(
+            early_eof,
+            "socket EOF must cancel preparation before endpoint release"
+        );
+        if let Some(response) = delivered {
+            assert_eq!(response["success"], true, "{response}");
+        }
+        if mode == "delivered" {
+            let original = capture.as_ref().unwrap().1.clone();
+            let controller = Controller::new();
+            let lane = fixture.lane();
+            let issued = issue_and_confirm(
+                &controller,
+                &shared,
+                &lane,
+                &handle,
+                "socket-stage-attach",
+                "broker_attach",
+            )
+            .await;
+            let mut attach = selected(
+                json!({"id":"socket-attach","action":"cdp_attach","url":URL,
+                "params":{"brokerTransport":true,"expectedUrl":URL}}),
+                &handle,
+            );
+            for (key, value) in task_context(&issued).as_object().unwrap() {
+                attach[key] = value.clone();
+            }
+            let attached = controller
+                .handle(shared.clone(), LANE, Some(lane.clone()), &attach)
+                .await
+                .unwrap();
+            assert_eq!(attached["success"], true, "{attached}");
+            assert_completed_ledger(&issued, "socket-attach");
+            let (_, current) = crate::native::browser_session_host::capture_shared_guarded_client(
+                shared.clone(),
+                LANE.into(),
+                attach,
+            )
+            .await
+            .unwrap();
+            assert!(Arc::ptr_eq(original.client(), current.client()));
+            let detach = json!({"id":"socket-detach","action":"__broker_transport","brokerRequest":{
+                "operation":"detach","requestId":"socket-detach","binding":attached["data"]["binding"]}});
+            assert_eq!(
+                controller
+                    .handle(shared.clone(), LANE, Some(lane), &detach)
+                    .await
+                    .unwrap()["success"],
+                true
+            );
+            drop(controller);
+            drop(current);
+            drop(original);
+            drop(client.take());
+            drop(shutdown_peer.take());
+            tokio::time::timeout(std::time::Duration::from_secs(3), &mut socket_task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        if mode != "delivered" {
+            let (mut retry_client, retry_server) = tokio::net::UnixStream::pair().unwrap();
+            let retry_fixture = fixture.clone();
+            let retry_task = tokio::spawn(async move { retry_fixture.serve(retry_server).await });
+            retry_client
+                .write_all(format!("{command}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut retry_reader = tokio::io::BufReader::new(retry_client);
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                retry_reader.read_line(&mut line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap()["success"],
+                false
+            );
+            drop(retry_reader);
+            retry_task.await.unwrap();
+        }
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(capture);
+        drop(fixture);
+        drop(gateway);
+        drop(shared);
+        cdp_server.abort();
+    }
 }
