@@ -1,0 +1,384 @@
+use super::*;
+use agent_browser_service_model::{
+    ProfileAccessMode, ProfileAccessPolicyState, ServiceProfileAccessPolicy,
+};
+
+pub(crate) fn fixture() -> (Request, BrowserSessionState, BrowserProfileCatalog) {
+    let request = Request::parse(json!({
+        "schemaVersion":REQUEST_SCHEMA,"admissionId":"synthetic-admission-001",
+        "sessionName":"synthetic-owner","sessionId":"session:synthetic-owner:fixture:1",
+        "browserId":"browser:fixture:1","profileId":"fixture","tabId":"target:SYNTHETIC","targetId":"SYNTHETIC",
+        "expectedPid":4242,"expectedStartToken":"synthetic-start","expectedExecutableSha256":"a".repeat(64),
+        "expiresAtMs":1300000,"minimumRemainingMs":120000,
+        "serviceName":"chatgpt","agentName":"AuraCall","taskName":"Synthetic original roundtrip"
+    })).unwrap();
+    let mut native = BrowserSessionState::default();
+    native.sessions.insert(
+        request.session_id.clone(),
+        ManagedBrowserSession {
+            id: request.session_id.clone(),
+            name: request.session_name.clone(),
+            profile_id: request.profile_id.clone(),
+            browser_id: request.browser_id.clone(),
+            created_at_ms: 1,
+            last_activity_at_ms: 2,
+            expires_at_ms: 3,
+            current_tab_id: Some(request.tab_id.clone()),
+        },
+    );
+    native.browsers.insert(
+        request.browser_id.clone(),
+        ManagedBrowserInstance {
+            id: request.browser_id.clone(),
+            profile_id: request.profile_id.clone(),
+            pid: 4242,
+            cdp_endpoint: "http://127.0.0.1:9422".into(),
+            desktop: None,
+            active_session_ids: vec![request.session_id.clone()],
+        },
+    );
+    native.tabs.insert(
+        request.tab_id.clone(),
+        ManagedBrowserTab {
+            id: request.tab_id.clone(),
+            target_id: request.target_id.clone(),
+            browser_id: request.browser_id.clone(),
+            session_id: request.session_id.clone(),
+            created_at_ms: 1,
+            last_activity_at_ms: 2,
+        },
+    );
+    let mut catalog = BrowserProfileCatalog::default();
+    catalog.profiles.insert(
+        request.profile_id.clone(),
+        BrowserProfileCatalogEntry {
+            id: request.profile_id.clone(),
+            name: "Existing synthetic profile".into(),
+            user_data_dir: "/synthetic/profile".into(),
+            kind: agent_browser_service_model::BrowserProfileKind::Disposable,
+        },
+    );
+    (request, native, catalog)
+}
+
+#[test]
+fn retained_owner_admission_actual_http_projection_has_no_handle_until_explicit_publication() {
+    let (request, mut native, catalog) = fixture();
+    let mut state = ServiceState::default();
+    let before = super::super::browser_navigation::managed_observation::service_browsers_response(
+        &state,
+        Some(&native),
+        1000000,
+    );
+    assert_eq!(before["count"], 0);
+    let selected = select(&native, &catalog, &request).unwrap();
+    request.check_lifetime(1000000, 300000).unwrap();
+    let result = publish(
+        &mut state,
+        &selected,
+        &request,
+        "https://example.test/original",
+        1000000,
+    )
+    .unwrap();
+    native
+        .sessions
+        .get_mut(&request.session_id)
+        .unwrap()
+        .expires_at_ms = request.expires_at_ms;
+    let after = super::super::browser_navigation::managed_observation::service_browsers_response(
+        &state,
+        Some(&native),
+        1000000,
+    );
+    assert_eq!(after["count"], 1);
+    let handle = &after["browsers"][0]["tabHandles"][0];
+    assert_eq!(handle["valid"], true);
+    assert_eq!(handle["sessionName"], request.session_id);
+    assert_eq!(handle["logicalSessionName"], request.session_name);
+    assert_eq!(handle["profileId"], request.profile_id);
+    assert_eq!(handle["targetId"], request.target_id);
+    assert_eq!(result["serviceTabHandle"], *handle);
+    let child = state.tabs[&request.tab_id].profile_access.as_ref().unwrap();
+    assert_eq!(
+        child.identity_assurance,
+        ProfileIdentityAssurance::SelfDeclared
+    );
+    assert_eq!(child.connection_state, ProfileConnectionState::Disconnected);
+    assert!(child.permissions.contains(&ProfilePermission::TabObserve));
+    assert!(child
+        .permissions
+        .contains(&ProfilePermission::TabControlOwn));
+    assert!(!child
+        .permissions
+        .contains(&ProfilePermission::LifecycleManage));
+    assert!(!child.permissions.contains(&ProfilePermission::PolicyWrite));
+    assert_eq!(
+        state.sessions[&request.session_id].cleanup,
+        SessionCleanupPolicy::Detach
+    );
+}
+
+#[test]
+fn retained_owner_admission_closed_request_cannot_confer_grant_or_assurance() {
+    let (request, _, _) = fixture();
+    for key in [
+        "valid",
+        "profileAccess",
+        "identityAssurance",
+        "policy",
+        "taskAuthority",
+        "activityAtMs",
+    ] {
+        let mut value = serde_json::to_value(&request).unwrap();
+        value[key] = json!(true);
+        assert!(Request::parse(value).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn retained_owner_admission_finite_horizon_never_exceeds_actual_policy() {
+    let (mut request, _, _) = fixture();
+    assert!(request.check_lifetime(1000000, 300000).is_ok());
+    assert!(request.check_lifetime(1300001, 300000).is_err());
+    assert!(request.check_lifetime(1000000, 299999).is_err());
+    request.minimum_remaining_ms = 300001;
+    assert!(request.check_lifetime(1000000, 300000).is_err());
+    request.expires_at_ms = 10000000;
+    request.minimum_remaining_ms = 9000000;
+    assert!(request.check_lifetime(1000000, 300000).is_err());
+}
+
+#[test]
+fn retained_owner_admission_requires_exact_native_tuple_and_unique_owner() {
+    let (request, native, catalog) = fixture();
+    let mut changed = native.clone();
+    changed.tabs.get_mut(&request.tab_id).unwrap().target_id = "OTHER".into();
+    assert!(select(&changed, &catalog, &request).is_err());
+    let mut changed = native.clone();
+    changed.browsers.get_mut(&request.browser_id).unwrap().pid += 1;
+    assert!(select(&changed, &catalog, &request).is_err());
+    let mut changed = native.clone();
+    let mut peer = changed.sessions[&request.session_id].clone();
+    peer.id = "other".into();
+    changed.sessions.insert(peer.id.clone(), peer);
+    assert!(select(&changed, &catalog, &request).is_err());
+    let mut changed = native.clone();
+    changed.tabs.get_mut(&request.tab_id).unwrap().session_id = "foreign".into();
+    assert!(select(&changed, &catalog, &request).is_err());
+}
+
+#[test]
+fn retained_owner_admission_existing_profile_policy_is_not_elevated_by_local_labels() {
+    let (request, native, catalog) = fixture();
+    let selected = select(&native, &catalog, &request).unwrap();
+    for mode in [ProfileAccessMode::Restricted, ProfileAccessMode::Exclusive] {
+        let mut state = ServiceState::default();
+        let mut policy = ServiceProfileAccessPolicy::shared_local_default(&request.profile_id);
+        policy.mode = mode;
+        state.profiles.insert(
+            request.profile_id.clone(),
+            BrowserProfile {
+                id: request.profile_id.clone(),
+                user_data_dir: Some(selected.profile.user_data_dir.clone()),
+                access_policy: Some(policy),
+                ..BrowserProfile::default()
+            },
+        );
+        let before = state.clone();
+        assert!(preflight(&state, &selected, &request).is_err());
+        assert_eq!(state, before);
+    }
+    let mut state = ServiceState::default();
+    let mut policy = ServiceProfileAccessPolicy::shared_local_default(&request.profile_id);
+    policy.state = ProfileAccessPolicyState::Draining;
+    state.profiles.insert(
+        request.profile_id.clone(),
+        BrowserProfile {
+            id: request.profile_id.clone(),
+            user_data_dir: Some(selected.profile.user_data_dir.clone()),
+            access_policy: Some(policy),
+            ..BrowserProfile::default()
+        },
+    );
+    assert!(preflight(&state, &selected, &request).is_err());
+}
+
+#[test]
+fn retained_owner_admission_conflicts_preserve_existing_state() {
+    let (request, native, catalog) = fixture();
+    let selected = select(&native, &catalog, &request).unwrap();
+    let mut state = ServiceState::default();
+    state.tabs.insert(
+        request.tab_id.clone(),
+        BrowserTab {
+            id: request.tab_id.clone(),
+            browser_id: "foreign".into(),
+            ..BrowserTab::default()
+        },
+    );
+    let before = state.clone();
+    assert!(publish(
+        &mut state,
+        &selected,
+        &request,
+        "https://example.test",
+        1000000
+    )
+    .is_err());
+    assert_eq!(state, before);
+}
+
+#[test]
+fn retained_owner_admission_cannot_bypass_policy_through_an_alias_profile() {
+    let (request, native, catalog) = fixture();
+    let selected = select(&native, &catalog, &request).unwrap();
+    let mut state = ServiceState::default();
+    state.profiles.insert(
+        "restricted-alias".into(),
+        BrowserProfile {
+            id: "restricted-alias".into(),
+            user_data_dir: Some(selected.profile.user_data_dir.clone()),
+            ..BrowserProfile::default()
+        },
+    );
+    assert!(preflight(&state, &selected, &request)
+        .unwrap_err()
+        .contains("existing_profile_owner_conflict"));
+    let mut catalog = catalog;
+    let mut alias = selected.profile.clone();
+    alias.id = "other".into();
+    catalog.profiles.insert(alias.id.clone(), alias);
+    assert!(select(&native, &catalog, &request).is_err());
+}
+
+#[test]
+fn retained_owner_admission_child_rejects_task_label_changes_instead_of_loosening_authority() {
+    use agent_browser_service_model::{evaluate_profile_child_access, ProfileChildAccessRequest};
+    let (request, native, catalog) = fixture();
+    let selected = select(&native, &catalog, &request).unwrap();
+    let mut state = ServiceState::default();
+    publish(
+        &mut state,
+        &selected,
+        &request,
+        "https://example.test/original",
+        1000000,
+    )
+    .unwrap();
+    let policy = state.profiles[&request.profile_id]
+        .access_policy
+        .as_ref()
+        .unwrap();
+    let child = state.tabs[&request.tab_id].profile_access.as_ref().unwrap();
+    let changed = super::super::service_request_provenance::stable_self_declared_subject(
+        Some(&request.service_name),
+        Some(&request.agent_name),
+        Some("different-run-task"),
+    )
+    .unwrap();
+    let denial = evaluate_profile_child_access(ProfileChildAccessRequest {
+        child,
+        current_policy: policy,
+        subject_id: Some(&changed),
+        assurance: ProfileIdentityAssurance::SelfDeclared,
+        connection_instance_id: "current-source-connection",
+        permission: ProfilePermission::TabObserve,
+        reconnect: true,
+    });
+    assert!(!denial.allowed);
+    assert_eq!(denial.reason, "subject_mismatch");
+}
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let p =
+            std::env::temp_dir().join(format!("retained-owner-admission-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&p).unwrap();
+        Self(p)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn retained_owner_admission_missing_native_store_does_not_bootstrap_a_profile_or_directory() {
+    let temp = Temp::new();
+    let guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_TEST_ALLOW_LIVE_HOME"]);
+    guard.set("HOME", temp.0.to_str().unwrap());
+    guard.set("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1");
+    let (request, _, _) = fixture();
+    let path =
+        super::super::browser_session_store::BrowserSessionSqliteStore::default_sqlite_path()
+            .unwrap();
+    assert!(!path.parent().unwrap().exists());
+    assert!(require_existing_owner(&request).is_err());
+    assert!(!path.parent().unwrap().exists());
+}
+
+#[test]
+fn retained_owner_admission_claim_and_resource_are_once_and_inspect_is_historical() {
+    let temp = Temp::new();
+    let root = temp.0.join("journal");
+    let (request, _, _) = fixture();
+    let claim = Claim::create(&root, &request).unwrap();
+    let pending = inspect(&root, &request.admission_id).unwrap();
+    assert_eq!(pending["state"], "PENDING_OR_UNCERTAIN");
+    assert_eq!(pending["freshAuthority"], false);
+    assert!(pending.get("request").is_none());
+    assert!(Claim::create(&root, &request).is_err());
+    let mut second = request.clone();
+    second.admission_id = "different-request".into();
+    assert!(Claim::create(&root, &second).is_err());
+    claim
+        .finish(&Ok(
+            json!({"admissionId":request.admission_id,"original":"receipt"}),
+        ))
+        .unwrap();
+    assert!(claim.finish(&Ok(json!({"replayed":true}))).is_err());
+    let readback = inspect(&root, &request.admission_id).unwrap();
+    assert_eq!(readback["result"]["original"], "receipt");
+    assert_eq!(readback["historicalReadback"], true);
+    assert_eq!(readback["freshAuthority"], false);
+}
+
+#[test]
+fn retained_owner_admission_readback_refuses_a_foreign_terminal_receipt() {
+    let temp = Temp::new();
+    let root = temp.0.join("journal");
+    let (request, _, _) = fixture();
+    let claim = Claim::create(&root, &request).unwrap();
+    assert!(claim.finish(&Ok(json!({"admissionId":"foreign"}))).is_err());
+    claim
+        .finish(&Ok(json!({"admissionId":request.admission_id})))
+        .unwrap();
+    let terminal = root.join(format!("{}.terminal.json", request.admission_id));
+    let mut value: Value = serde_json::from_slice(&fs::read(&terminal).unwrap()).unwrap();
+    value["requestSha256"] = json!("wrong");
+    fs::write(&terminal, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(inspect(&root, &request.admission_id)
+        .unwrap_err()
+        .contains("correlation_mismatch"));
+}
+
+#[cfg(unix)]
+#[test]
+fn retained_owner_admission_private_file_rejects_public_permissions_and_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temp::new();
+    let path = temp.0.join("request.json");
+    let (request, _, _) = fixture();
+    fs::write(&path, serde_json::to_vec(&request).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(read_request(&path).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(read_request(&path).is_ok());
+    let link = temp.0.join("link.json");
+    std::os::unix::fs::symlink(path, &link).unwrap();
+    assert!(read_request(&link).is_err());
+    assert!(inspect(&temp.0, "../escape").is_err());
+}

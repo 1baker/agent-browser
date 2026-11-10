@@ -111,6 +111,13 @@ pub(crate) trait BrowserRuntimeDriver {
         Err("browser_session_idle_effect_readback_unavailable".into())
     }
     fn browser_is_live(&mut self, browser: &ManagedBrowserInstance) -> Result<bool, String>;
+    fn observe_owned_target_url(
+        &mut self,
+        _browser: &ManagedBrowserInstance,
+        _tab: &ManagedBrowserTab,
+    ) -> Result<String, String> {
+        Err("browser_session_owned_url_observation_unsupported".into())
+    }
     fn launch_browser(
         &mut self,
         profile: &BrowserProfileCatalogEntry,
@@ -230,6 +237,13 @@ impl<D: RemoteViewBrowserProcessEffects> RemoteViewBrowserProcessEffects
 }
 
 impl<D: BrowserRuntimeDriver> BrowserSessionEffects for BrowserSessionEffectAdapter<D> {
+    fn observe_owned_target_url(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+        tab: &ManagedBrowserTab,
+    ) -> Result<String, String> {
+        self.runtime.observe_owned_target_url(browser, tab)
+    }
     fn acquire_session_initial_tab(
         &mut self,
         browser: &ManagedBrowserInstance,
@@ -478,6 +492,11 @@ fn create_private_directory(path: &Path) -> Result<(), String> {
 }
 
 enum BrowserRuntimeCommand {
+    ObserveOwnedTargetUrl {
+        browser: ManagedBrowserInstance,
+        tab: ManagedBrowserTab,
+        reply: mpsc::Sender<Result<String, String>>,
+    },
     PrepareRetainedCache {
         selection: Box<super::guarded_broker::retained::Selection>,
         lane: super::daemon::RetainedBrokerLane,
@@ -874,6 +893,21 @@ impl RemoteViewBrowserProcessEffects for BrowserManagerRuntime {
 }
 
 impl BrowserRuntimeDriver for BrowserManagerRuntime {
+    fn observe_owned_target_url(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+        tab: &ManagedBrowserTab,
+    ) -> Result<String, String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            receiver,
+            BrowserRuntimeCommand::ObserveOwnedTargetUrl {
+                browser: browser.clone(),
+                tab: tab.clone(),
+                reply,
+            },
+        )
+    }
     fn acquire_session_initial_tab(
         &mut self,
         browser: &ManagedBrowserInstance,
@@ -1216,6 +1250,58 @@ fn run_browser_worker(
     let mut fixture_profile_processes = HashMap::new();
     while let Ok(command) = receiver.recv() {
         match command {
+            BrowserRuntimeCommand::ObserveOwnedTargetUrl {
+                browser,
+                tab,
+                reply,
+            } => {
+                let result = runtime.block_on(async {
+                    if cache_preparations.contains_key(&browser.id) {
+                        return Err(
+                            "retained_admission_existing_cache_attempt_inspect_original".into()
+                        );
+                    }
+                    let state = browsers
+                        .get_mut(&browser.id)
+                        .ok_or("retained_admission_original_cache_missing")?;
+                    let manager = state
+                        .browser
+                        .as_mut()
+                        .ok_or("retained_admission_original_cache_missing")?;
+                    if !state.browser_session_manager_owned
+                        || tab.browser_id != browser.id
+                        || manager.browser_pid().is_some_and(|pid| pid != browser.pid)
+                        || manager.get_cdp_url() != browser.cdp_endpoint
+                    {
+                        return Err("retained_admission_original_cache_changed".into());
+                    }
+                    let observed = manager
+                        .client
+                        .send_command(
+                            "Target.getTargetInfo",
+                            Some(serde_json::json!({"targetId":tab.target_id})),
+                            None,
+                        )
+                        .await?;
+                    let info = &observed["targetInfo"];
+                    if info["targetId"] != tab.target_id || info["type"] != "page" {
+                        return Err("retained_admission_original_target_changed".into());
+                    }
+                    let url = info["url"]
+                        .as_str()
+                        .filter(|url| !url.is_empty())
+                        .map(str::to_owned)
+                        .ok_or("retained_admission_original_url_unavailable")?;
+                    // Prepare only this existing owned page session on the
+                    // original client; never activate it or clear its marker.
+                    attach_owned_target_if_missing(manager, &tab.target_id).await?;
+                    if manager.page_session_for_target(&tab.target_id).is_none() {
+                        return Err("retained_admission_original_page_session_missing".into());
+                    }
+                    Ok(url)
+                });
+                let _ = reply.send(result);
+            }
             #[cfg(test)]
             BrowserRuntimeCommand::RegisterPrepareFixtureProcess {
                 browser_id,

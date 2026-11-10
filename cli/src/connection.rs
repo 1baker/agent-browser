@@ -1326,7 +1326,7 @@ fn is_command_response_read_timeout(error: &str) -> bool {
             || error.contains("Resource temporarily unavailable"))
 }
 
-fn send_command_once(cmd: &Value, session: &str) -> Result<Response, String> {
+pub(crate) fn send_command_once(cmd: &Value, session: &str) -> Result<Response, String> {
     let mut stream = connect(session)?;
 
     stream.set_read_timeout(Some(Duration::from_secs(300))).ok();

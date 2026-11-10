@@ -2520,6 +2520,65 @@ fn main() {
     }
     apply_browser_session_manager_route(&mut cmd, &flags);
 
+    // Owner admission never starts/reconnects a daemon or enters the legacy
+    // close/force/retry paths. An uncertain response is original-readback only.
+    if matches!(
+        cmd["action"].as_str(),
+        Some("browser_session_admit_service" | "retained_owner_admission_inspect")
+    ) {
+        let result = if cmd["action"] == "retained_owner_admission_inspect" {
+            native::retained_owner_admission::default_receipt_root().and_then(|root| {
+                native::retained_owner_admission::inspect(
+                    &root,
+                    cmd["admissionId"].as_str().unwrap_or(""),
+                )
+            })
+        } else if !daemon_ready(&flags.session) {
+            Err("retained_admission_existing_daemon_not_ready".into())
+        } else {
+            // Commit an actual original-name lane through the normal native
+            // constructor, without ensure_daemon or a preliminary client.
+            // Preserve CLI policy restrictions and keep background work off.
+            connection::register_runtime_lane_config(
+                &flags.session,
+                runtime_host::RuntimeLaneConfig {
+                    runtime_profile: cmd["request"]["profileId"].as_str().map(str::to_owned),
+                    session_name: Some(flags.session.clone()),
+                    allowed_domains: flags
+                        .allowed_domains
+                        .as_ref()
+                        .map(|domains| domains.join(",")),
+                    action_policy: flags.action_policy.clone(),
+                    confirm_actions: flags.confirm_actions.clone(),
+                    no_auto_dialog: flags.no_auto_dialog,
+                    engine: flags.engine.clone(),
+                    service_reconcile_interval_ms: Some(0),
+                    service_monitor_interval_ms: Some(0),
+                    ..runtime_host::RuntimeLaneConfig::default()
+                },
+            );
+            connection::send_command_once(&cmd, &flags.session).and_then(|response| {
+                if response.success {
+                    response
+                        .data
+                        .ok_or_else(|| "retained_admission_result_missing".into())
+                } else {
+                    Err(response
+                        .error
+                        .unwrap_or_else(|| "retained_admission_failed".into()))
+                }
+            })
+        };
+        match result {
+            Ok(data) => print_json_value(json!({"success":true,"data":data})),
+            Err(error) => {
+                print_json_error(&error);
+                exit(1);
+            }
+        }
+        return;
+    }
+
     // Handle --password-stdin for auth save
     if cmd.get("action").and_then(|v| v.as_str()) == Some("auth_save") {
         if cmd.get("password").is_some() {

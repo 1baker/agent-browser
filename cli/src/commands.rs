@@ -4048,6 +4048,26 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
                 }))
             }
             Some("access-plan") => parse_service_access_plan(id, &rest, flags),
+            Some("owner-admission") => {
+                if rest.len() != 3 || !matches!(rest[1], "admit" | "inspect") {
+                    return Err(ParseError::InvalidValue {
+                        message: "Expected owner-admission admit <private-request.json> or inspect <admission-id>".into(),
+                        usage: "service owner-admission <admit private-request.json|inspect admission-id>",
+                    });
+                }
+                if rest[1] == "inspect" {
+                    return Ok(json!({"id":id,"action":"retained_owner_admission_inspect","admissionId":rest[2]}));
+                }
+                let request = crate::native::retained_owner_admission::read_request(std::path::Path::new(rest[2]))
+                    .map_err(|message| ParseError::InvalidValue { message, usage: "service owner-admission admit <private-request.json>" })?;
+                if request.session_name != flags.session {
+                    return Err(ParseError::InvalidValue {
+                        message: "Owner admission requires --session to equal the exact retained logical session".into(),
+                        usage: "--session <existing-name> service owner-admission admit <private-request.json>",
+                    });
+                }
+                Ok(json!({"id":id,"action":"browser_session_admit_service","sessionName":request.session_name,"request":request}))
+            }
             Some("browser-capability") => match rest.get(1).copied() {
                 Some("preflight") => parse_service_browser_capability_preflight(id, &rest, flags),
                 Some("guide") => parse_service_browser_capability_guide(id, &rest, flags),
