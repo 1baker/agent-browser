@@ -622,6 +622,57 @@ pub(crate) struct BrowserManagerRuntime {
     idle_retirement_after_check: Option<fn(&ManagedBrowserInstance) -> Result<(), String>>,
 }
 
+/// Substitute only worker replies while keeping the production runtime driver,
+/// effect adapter and wrapper in the host's provider-free admission regression.
+#[cfg(test)]
+pub(crate) fn retained_owner_admission_worker_fixture(
+    expected_browser: ManagedBrowserInstance,
+    expected_tab: ManagedBrowserTab,
+    observation: Result<String, String>,
+) -> (
+    BrowserManagerRuntime,
+    std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+) {
+    let (commands, receiver) = mpsc::channel();
+    let trace = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = trace.clone();
+    let worker = thread::spawn(move || {
+        while let Ok(command) = receiver.recv() {
+            match command {
+                BrowserRuntimeCommand::OperationBaseline { reply, .. } => {
+                    recorded.lock().unwrap().push("baseline");
+                    reply.send(Ok(())).unwrap();
+                }
+                BrowserRuntimeCommand::IsLive { browser, reply } => {
+                    assert_eq!(browser, expected_browser);
+                    recorded.lock().unwrap().push("is_live");
+                    reply.send(Ok(true)).unwrap();
+                }
+                BrowserRuntimeCommand::ObserveOwnedTargetUrl {
+                    browser,
+                    tab,
+                    reply,
+                } => {
+                    assert_eq!(browser, expected_browser);
+                    assert_eq!(tab, expected_tab);
+                    recorded.lock().unwrap().push("owned_url");
+                    reply.send(observation.clone()).unwrap();
+                }
+                BrowserRuntimeCommand::Shutdown => break,
+                _ => panic!("unexpected admission worker command"),
+            }
+        }
+    });
+    (
+        BrowserManagerRuntime {
+            commands,
+            worker: Some(worker),
+            idle_retirement_after_check: None,
+        },
+        trace,
+    )
+}
+
 /// A Source-created handle to the original worker, never a new runtime or
 /// browser. Short cache checks are independent of long broker CDP awaits.
 #[derive(Clone)]
