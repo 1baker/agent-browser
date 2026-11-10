@@ -5,6 +5,7 @@ mod events;
 #[cfg(all(test, target_os = "linux"))]
 mod integration_tests;
 mod ledger;
+pub(crate) mod owner_cache;
 mod policy;
 pub(crate) mod protocol;
 mod requests;

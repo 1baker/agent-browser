@@ -37,6 +37,20 @@ existing tooling/selector gates passing; browser/runtime behavior is unchanged.
 
 ## Current execution
 
+### 2026-11-10 retained cache-only preparation Source
+
+[P264](docs/dev/plans/0264-2026-11-10-retained-cache-only-prepare.md), #81,
+adds `params.retainedCacheOnly=true` to the existing owner-controlled `url`
+route. The existing Source lane and genuine logical/formal owner tuple must
+pass native custody, policy and currentness before the original verified
+worker cache is prepared. Failed/unknown worker attempts remain held; valid
+repeat preparation reuses the same endpoint connection. Public disposable
+fixtures exercise normalized input, refusal before connect, real cache creation,
+native authority/attach/ledger/detach and cancellation/late-result fencing.
+Physical browser replies and profile association are explicitly synthetic.
+Independent receiving, old-holder preserving release, installation and actual
+browser/provider acceptance remain separate; no runtime action was performed.
+
 ### 2026-10-19 stale session host repair
 
 [P249](docs/dev/plans/0249-2026-10-19-stale-session-host.md), #320, repairs valid

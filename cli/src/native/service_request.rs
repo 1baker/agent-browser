@@ -827,6 +827,10 @@ pub(crate) fn normalize_service_request(
         }
     }
 
+    if super::guarded_broker::owner_cache::selected(&command) {
+        super::guarded_broker::owner_cache::validate(&command)
+            .map_err(|message| issue(ServiceRequestIssueKind::InvalidRequest, message))?;
+    }
     validate_native_task_context(&command)?;
 
     if action == "remote_view_open" {
@@ -2718,6 +2722,39 @@ mod tests {
             request_id: "test-normalizer-request",
             effective_session: Some("test-normalizer"),
         })
+    }
+
+    #[test]
+    fn native_broker_cache_only_request_restricts_normalized_http_and_mcp() {
+        let request = json!({"action":"url", "cdpAttachmentAllowed":true,
+            "serviceTabHandle":test_tab_handle(true), "params":{"retainedCacheOnly":true}});
+        let accepted = normalize(request.clone()).unwrap();
+        assert_eq!(accepted.command["retainedCacheOnly"], true);
+        assert!(accepted.trace.get("retainedCacheOnly").is_none());
+        for value in [json!(false), json!(null), json!("true"), json!(1)] {
+            let mut invalid = request.clone();
+            invalid["params"]["retainedCacheOnly"] = value;
+            let body = invalid.to_string();
+            assert!(normalize(invalid.clone()).is_err());
+            assert!(crate::native::stream::service_request_adapter_fixture(&body).is_err());
+            assert!(crate::mcp::service_request_adapter_fixture(&invalid).is_err());
+        }
+        for (field, value) in [
+            ("action", json!("navigate")),
+            ("url", json!("https://foreign.test/")),
+            (
+                "params",
+                json!({"retainedCacheOnly":true,"params":{"retainedCacheOnly":true}}),
+            ),
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = value;
+            assert!(normalize(invalid).is_err());
+        }
+        assert!(
+            normalize(json!({"action":"url"})).is_ok(),
+            "ordinary url stays unchanged"
+        );
     }
 
     #[test]

@@ -138,6 +138,10 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
+        "retainedCacheOnly": {
+          "const": true,
+          "description": "Restricts url to preparing the original managed worker cache from an existing Source lane, current formal/logical service handle, native child policy and verified live recorded endpoint. Refuses launch, recovery, tab creation/acquisition, focus, navigation, changed lane configuration and uncertain prior preparation. Does not supply owner transfer or registered identity authority."
+        },
         "operatorClose": {
           "type": "boolean",
           "description": "Explicit authenticated dashboard tab_close mode. Requires one targetId, managed browserId, current tab_close_any permission and server-issued exact-owner authority. Ordinary agent tab_close requests omit this field."

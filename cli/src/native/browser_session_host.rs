@@ -31,6 +31,45 @@ pub(crate) type DefaultBrowserSessionHost = BrowserSessionHost<
 pub(crate) type SharedBrowserSessionHost =
     std::sync::Arc<std::sync::Mutex<Option<DefaultBrowserSessionHost>>>;
 
+/// Load metadata and its original worker only; this route never runs ordinary
+/// command selection, recovery, activity renewal or tab acquisition.
+pub(crate) fn select_shared_cache_owner(
+    shared: &SharedBrowserSessionHost,
+    lane: &str,
+    command: &serde_json::Value,
+    previous: Option<&super::guarded_broker::retained::Selection>,
+) -> Result<
+    (
+        super::browser_session_runtime::RetainedBrokerRuntime,
+        super::guarded_broker::retained::Selection,
+    ),
+    String,
+> {
+    let mut shared = shared
+        .lock()
+        .map_err(|_| "browser_session_host_lock_poisoned")?;
+    if shared.is_none() {
+        *shared = Some(load_default_browser_session_host()?);
+    }
+    let host = shared.as_mut().ok_or("broker_retained_host_missing")?;
+    host.refresh_before_ordinary_command()?;
+    let selection = super::guarded_broker::retained::Selection::from_state(
+        &host.state,
+        &host.catalog,
+        lane,
+        command,
+        current_unix_ms(),
+    )?;
+    if let Some(previous) = previous {
+        previous.require_current(&selection)?;
+    }
+    let runtime = host
+        .retained_broker_runtime
+        .clone()
+        .ok_or("broker_retained_runtime_missing")?;
+    Ok((runtime, selection))
+}
+
 /// Source-owned retained cache acquisition only. Missing hosts refuse; they
 /// are never loaded, migrated, launched or recovered by this private route.
 pub(crate) async fn capture_shared_guarded_client(

@@ -441,6 +441,9 @@ pub(crate) struct RetainedBrokerLane {
 }
 
 impl RetainedBrokerLane {
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        self.name == other.name && Arc::ptr_eq(&self.generation, &other.generation)
+    }
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -1277,6 +1280,25 @@ async fn handle_connection<S>(
                     .get("action")
                     .and_then(|value| value.as_str())
                     .map(str::to_owned);
+                if super::guarded_broker::owner_cache::selected(&cmd) {
+                    super::service_request_provenance::attribute_native_session(
+                        &mut cmd,
+                        &lane_session,
+                    );
+                    let response = super::guarded_broker::owner_cache::handle(
+                        router.browser_sessions.clone(),
+                        router.retained_broker_lane(&lane_session),
+                        lane_config,
+                        cmd,
+                    )
+                    .await;
+                    let mut serialized = serialize_daemon_response(response).await;
+                    serialized.push('\n');
+                    if writer.write_all(serialized.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 if let Some(response) = router
                     .guarded_broker
                     .handle(
