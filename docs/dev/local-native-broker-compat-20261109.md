@@ -37,9 +37,16 @@ projection. Those files and the incumbent dirty checkout remain untouched.
 The closed protocol decoder, exact binding checks and attachment-local replay
 accounting pass nine focused provider-free cases. The accounting preserves
 consumed commands after known or unknown outcomes, lets passive reads proceed
-while a command waits, and holds cleanup when effects are uncertain. A real
-public regression caught growing cleanup history; the corrected final run
+while a command waits, and holds cleanup when effects are uncertain. A focused
+regression caught growing cleanup history; the corrected final run
 passes all nine cases. Repeated runs add no unique coverage.
+
+The existing HTTP/MCP normalizer now forwards the three native task-context
+fields as command data only. Its schema and field-role ledger stay paired.
+The exact attach request failed on the predecessor's unknown-field guard;
+the corrected focused cases and all 36 normalizer cases pass. Existing attach
+policy and stale-handle refusals remain in force. This closes a Source seam,
+not native issuer admission.
 
 These modules are data/accounting layers, not an authority issuer or an
 operational broker. Retained dispatch, genuine admission, confirmation, command
