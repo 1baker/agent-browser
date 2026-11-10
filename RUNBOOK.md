@@ -51,6 +51,14 @@ Physical browser replies and profile association are explicitly synthetic.
 Independent receiving, old-holder preserving release, installation and actual
 browser/provider acceptance remain separate; no runtime action was performed.
 
+Receiving found that the first Source commit's direct-helper cancellation test
+did not cover authenticated caller EOF. Its frozen `f76e7fff` production path
+failed an actual AF_UNIX barrier regression. The correction wires the existing
+disconnect signal through daemon preparation and retains a private pending reply
+until successful response delivery. Socket EOF and a failed response write hold
+the cache; a delivered response permits native attach on the same cached client.
+This is the same P264/#81 Source claim and PR5 followup, without runtime action.
+
 ### 2026-10-19 stale session host repair
 
 [P249](docs/dev/plans/0249-2026-10-19-stale-session-host.md), #320, repairs valid

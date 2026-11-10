@@ -14,7 +14,7 @@ lanes:
     dependencies: [AU81-GB]
     overlaps: [AU81-GB]
     reconciled_overlaps: ["Root owns this selected successor Source slice at frozen 3622f714; original PR4 branch stays unchanged. Producer, consumer, Auth and incumbent dirty sources are excluded."]
-    validation_status: 43 native-broker and 37 normalization tests, fmt and production workspace Clippy pass; independent receiving and actual owner/runtime admission remain separate
+    validation_status: Corrective 44 native-broker and 13 daemon tests, fmt and production workspace Clippy pass; earlier unchanged 37 normalization cases retained; independent receiving and actual owner/runtime admission remain separate
     updated_at: 2026-11-10
 
   - id: AU81-GB

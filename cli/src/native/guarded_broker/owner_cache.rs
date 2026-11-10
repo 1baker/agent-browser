@@ -103,6 +103,21 @@ impl Drop for Attempt {
     }
 }
 
+/// Successful preparation remains private until the authenticated transport
+/// writes its response. EOF, failed delivery or a dropped future holds it.
+pub(crate) struct PreparedReply {
+    pub(crate) response: Value,
+    attempt: Option<Attempt>,
+}
+impl PreparedReply {
+    pub(crate) fn delivered(self) -> Result<(), String> {
+        if let Some(attempt) = &self.attempt {
+            attempt.0.publish()?;
+        }
+        Ok(())
+    }
+}
+
 struct TemporaryConnection {
     id: String,
     release_on_drop: bool,
@@ -171,12 +186,12 @@ pub(crate) fn validate(command: &Value) -> Result<(), String> {
 
 /// The daemon dispatches every presence of the selector here. A refusal is a
 /// terminal response, never an invitation to ordinary lane/browser fallback.
-pub(crate) async fn handle(
+pub(crate) async fn handle_for_connection(
     shared: SharedBrowserSessionHost,
     lane: Option<RetainedBrokerLane>,
     supplied_config: Option<crate::runtime_host::RuntimeLaneConfig>,
     command: Value,
-) -> Value {
+) -> PreparedReply {
     let id = command["id"].clone();
     let result = match lane {
         Some(lane) => match lane.current_config() {
@@ -192,8 +207,31 @@ pub(crate) async fn handle(
         None => Err("retained_cache_only_requires_existing_lane".into()),
     };
     match result {
-        Ok(data) => json!({"id":id,"success":true,"data":data}),
-        Err(error) => json!({"id":id,"success":false,"error":error}),
+        Ok((data, attempt)) => PreparedReply {
+            response: json!({"id":id,"success":true,"data":data}),
+            attempt: Some(attempt),
+        },
+        Err(error) => PreparedReply {
+            response: json!({"id":id,"success":false,"error":error}),
+            attempt: None,
+        },
+    }
+}
+
+/// Direct component fixtures model a completed delivery explicitly. Production
+/// uses the authenticated daemon writer and its actual disconnect signal.
+#[cfg(test)]
+pub(crate) async fn handle(
+    shared: SharedBrowserSessionHost,
+    lane: Option<RetainedBrokerLane>,
+    supplied_config: Option<crate::runtime_host::RuntimeLaneConfig>,
+    command: Value,
+) -> Value {
+    let reply = handle_for_connection(shared, lane, supplied_config, command).await;
+    let response = reply.response.clone();
+    match reply.delivered() {
+        Ok(()) => response,
+        Err(error) => json!({"id":response["id"],"success":false,"error":error}),
     }
 }
 
@@ -234,11 +272,11 @@ pub(crate) fn admit(
     admit_selection(&mut policy, selection, command, url)
 }
 
-pub(crate) async fn prepare(
+async fn prepare(
     shared: SharedBrowserSessionHost,
     lane: RetainedBrokerLane,
     mut command: Value,
-) -> Result<Value, String> {
+) -> Result<(Value, Attempt), String> {
     validate(&command)?;
     lane.current_config()?;
     let attempt = Attempt(Preparation::new());
@@ -310,10 +348,7 @@ pub(crate) async fn prepare(
     .await
     .map_err(|_| "retained_cache_prepare_join_failed")?;
     match result {
-        Ok(data) => {
-            attempt.0.publish()?;
-            Ok(data)
-        }
+        Ok(data) => Ok((data, attempt)),
         Err(error) => Err(error),
     }
 }

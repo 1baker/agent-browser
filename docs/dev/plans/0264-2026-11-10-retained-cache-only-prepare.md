@@ -18,7 +18,10 @@ verified recorded-browser attachment. It never enters ordinary recovery.
 Private preparation state binds the original selection, lane generation and
 cached client. Failed/unknown worker attempts hold that cache; repeat success
 reuses it without connecting again. Known preflight refusals preserve an already
-ready cache. The local route derives self-declared native identity; caller JSON
+ready cache. The authenticated socket's existing EOF signal cancels an in-flight
+preparation. A private reply retains the pending marker until its response write
+completes, so failed delivery cannot publish the cache. The local route derives
+self-declared native identity; caller JSON
 cannot grant registered authority. Independent receiving, installation and
 old-owner preservation remain separate operations.
 
@@ -65,6 +68,19 @@ merged into the existing platform integration branch at `10e5c04c`; this followu
 keeps its original `3622f714` base and targets that integration branch without
 fetch, reset, merge or rebase.
 
+Receiving correction retains immutable `f76e7fff`. A real authenticated AF_UNIX
+regression was RED on that commit's production bodies: EOF during the endpoint
+barrier left the late cache usable. Before that run, only a `cfg(test)` real-router
+fixture and the new socket test were added. The saved RED is
+`/tmp/agent-browser-cache-only-socket-red-f76-20261110.log` (SHA-256
+`de33bd4747a84751bcabdff57700fe557e681316472e26fe2b8bb0f72576547f`).
+The correction passes EOF to the existing private cancellation fence and defers
+READY publication until a successful socket write. The socket regression also
+isolates response-write failure with the caller's write side still open, then
+proves a delivered response supports genuine native attach/ledger/detach on the
+same cached client without a second endpoint connection. Prior helper-abort
+evidence remains component evidence; it never covered caller EOF on its own.
+
 ## Worker assignments
 
 Root native Source is the sole writer for host/runtime/daemon, an owner-cache
@@ -81,8 +97,8 @@ browser, credential, old-holder or provider assignment is made here.
 | Missing/stale/expired/ambiguous/policy denial before connect | Production handler over normalized params; zero fixture endpoint accepts for selector, owner, child, inherited policy/domain/confirmation, missing lane and changed-config refusals | PASS |
 | Original verified cache creation and repeat reuse | Real verified-endpoint creator with synthetic physical binding; one loopback connection, identical cached client; production authority issue/confirm/attach/ledger/detach | PASS |
 | Zero launch/recovery/focus/tab acquisition/navigation | Restricted Source path; loopback frames refuse create/activate/navigate/close/window/input methods; no real browser launched | PASS, SOURCE/FIXTURE ONLY |
-| Failure/unknown retention and no silent retry | Empty target inventory, real receive timeout, and cancellation at an actual endpoint-exchange barrier; late cache capture and retries refused | PASS |
-| Source gates | 43 native-broker tests; 37 normalization tests; formatting check; production workspace Clippy with warnings denied; diff hygiene | PASS |
+| Failure/unknown retention and no silent retry | Empty target inventory, real receive timeout, direct cancellation and authenticated socket EOF/write failure at an endpoint barrier; late cache capture and retries refused | PASS |
+| Source gates | Corrective 44 native-broker tests and 13 daemon tests; formatting check; production workspace Clippy with warnings denied; diff hygiene | PASS |
 | Independent receiving | Standards/Spec and requested peer review by lead | PENDING |
 | Old-holder release and actual adoption | External owner/operator admission | NOT RUN |
 
@@ -93,6 +109,13 @@ profile/process association and browser protocol replies; authoritative
 disposable stores, native child rules, private endpoint connection, original
 worker, policy, publication, Controller and durable ordered attach ledger are
 production implementations. No actual owner, target or provider was qualified.
+
+Corrective final runs supersede the native count above: `native_broker` 44 passed
+in 18.13 seconds and `native::daemon::tests::` 13 passed in 12.54 seconds. The
+authenticated socket regression passed in 0.31 seconds. Formatting, production
+workspace Clippy (16.70 seconds, warnings denied) and diff hygiene pass. The
+unchanged normalization suite's earlier 37-case evidence is retained, not rerun.
+Independent Standards/Spec receiving of this correction remains pending.
 
 Close this Source plan only when the scoped implementation and Source evidence
 are complete. Report the precise remaining receiving/runtime gates separately.

@@ -1103,3 +1103,259 @@ async fn native_broker_cache_only_failed_and_unknown_prepare_never_reconnect() {
         server.abort();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_broker_cache_only_socket_delivery_fences_cache_publication() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    // EOF during preparation, failed response write without caller EOF, then
+    // successful response delivery. All enter the authenticated socket handler.
+    for mode in ["eof", "write-failed", "delivered"] {
+        let root = TempRoot::new();
+        let _env = fixture_environment(&root);
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let accepts = connections.clone();
+        let server_entered = entered.clone();
+        let server_release = release.clone();
+        let cdp_server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let entered = server_entered.clone();
+                let release = server_release.clone();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let command: Value = serde_json::from_str(&text).unwrap();
+                        let result = match command["method"].as_str().unwrap() {
+                            "SystemInfo.getProcessInfo" => {
+                                entered.notify_one();
+                                release.notified().await;
+                                json!({"processInfo":[{"type":"browser","id":std::process::id()}]})
+                            }
+                            "Target.getTargets" => {
+                                json!({"targetInfos":[{"targetId":TARGET,"type":"page","url":URL,"title":"Synthetic","attached":true}]})
+                            }
+                            "Target.getTargetInfo" => {
+                                json!({"targetInfo":{"targetId":TARGET,"type":"page","url":URL,"title":"Synthetic","attached":true}})
+                            }
+                            "Target.attachToTarget" => json!({"sessionId":PAGE_SESSION}),
+                            _ => json!({}),
+                        };
+                        if ws
+                            .send(Message::Text(
+                                json!({"id":command["id"],"result":result}).to_string(),
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let handle =
+            populate_authoritative_stores(root.0.join("profile").to_str().unwrap(), &endpoint);
+        let host = load_default_browser_session_host().unwrap();
+        let gateway = host.retained_runtime_for_fixture();
+        let crate::process_identity::ProcessObservation::Observed(process) =
+            crate::process_identity::observe_process(std::process::id())
+        else {
+            panic!("kernel identity")
+        };
+        gateway
+            .register_prepare_fixture_process(BROWSER.into(), process)
+            .unwrap();
+        let shared = Arc::new(Mutex::new(Some(host)));
+        let fixture = crate::native::daemon::RetainedBrokerSocketFixture::new(
+            root.0.clone(),
+            LANE,
+            shared.clone(),
+        );
+        let mut command = normalized_cache_request(&handle);
+        command["_agentBrowserAuthToken"] = json!("public-synthetic-cache-auth");
+        let command = crate::runtime_host::attach_lane(command, LANE);
+        let (client_std, server_std) = std::os::unix::net::UnixStream::pair().unwrap();
+        client_std.set_nonblocking(true).unwrap();
+        server_std.set_nonblocking(true).unwrap();
+        let mut shutdown_peer = Some(client_std.try_clone().unwrap());
+        let mut client = Some(tokio::net::UnixStream::from_std(client_std).unwrap());
+        let stream = tokio::net::UnixStream::from_std(server_std).unwrap();
+        let server_fixture = fixture.clone();
+        let mut socket_task = tokio::spawn(async move { server_fixture.serve(stream).await });
+        client
+            .as_mut()
+            .unwrap()
+            .write_all(format!("{command}\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        let mut early_eof = true;
+        let delivered = if mode == "eof" {
+            drop(client.take());
+            drop(shutdown_peer.take());
+            early_eof =
+                match tokio::time::timeout(std::time::Duration::from_millis(300), &mut socket_task)
+                    .await
+                {
+                    Ok(result) => {
+                        result.unwrap();
+                        true
+                    }
+                    Err(_) => false,
+                };
+            release.notify_one();
+            if !early_eof {
+                tokio::time::timeout(std::time::Duration::from_secs(3), &mut socket_task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            None
+        } else {
+            if mode == "write-failed" {
+                shutdown_peer
+                    .as_ref()
+                    .unwrap()
+                    .shutdown(std::net::Shutdown::Read)
+                    .unwrap();
+            }
+            release.notify_one();
+            let response = if mode == "delivered" {
+                let mut reader = tokio::io::BufReader::new(client.take().unwrap());
+                let mut line = String::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    reader.read_line(&mut line),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                client = Some(reader.into_inner());
+                Some(serde_json::from_str::<Value>(&line).unwrap())
+            } else {
+                None
+            };
+            if mode == "write-failed" {
+                // Keep the caller's write side open: only response delivery
+                // fails, so EOF cancellation cannot mask this control.
+                tokio::time::timeout(std::time::Duration::from_secs(3), &mut socket_task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(client.take());
+                drop(shutdown_peer.take());
+            }
+            response
+        };
+        let capture = crate::native::browser_session_host::capture_shared_guarded_client(
+            shared.clone(),
+            LANE.into(),
+            command.clone(),
+        )
+        .await;
+        let held =
+            matches!(capture,Err(ref error) if error=="retained_cache_prepare_pending_or_held");
+        assert_eq!(
+            held,
+            mode != "delivered",
+            "socket {mode}: cache publication must follow successful caller delivery"
+        );
+        assert!(
+            early_eof,
+            "socket EOF must cancel preparation before endpoint release"
+        );
+        if let Some(response) = delivered {
+            assert_eq!(response["success"], true, "{response}");
+        }
+        if mode == "delivered" {
+            let original = capture.as_ref().unwrap().1.clone();
+            let controller = Controller::new();
+            let lane = fixture.lane();
+            let issued = issue_and_confirm(
+                &controller,
+                &shared,
+                &lane,
+                &handle,
+                "socket-stage-attach",
+                "broker_attach",
+            )
+            .await;
+            let mut attach = selected(
+                json!({"id":"socket-attach","action":"cdp_attach","url":URL,
+                "params":{"brokerTransport":true,"expectedUrl":URL}}),
+                &handle,
+            );
+            for (key, value) in task_context(&issued).as_object().unwrap() {
+                attach[key] = value.clone();
+            }
+            let attached = controller
+                .handle(shared.clone(), LANE, Some(lane.clone()), &attach)
+                .await
+                .unwrap();
+            assert_eq!(attached["success"], true, "{attached}");
+            assert_completed_ledger(&issued, "socket-attach");
+            let (_, current) = crate::native::browser_session_host::capture_shared_guarded_client(
+                shared.clone(),
+                LANE.into(),
+                attach,
+            )
+            .await
+            .unwrap();
+            assert!(Arc::ptr_eq(original.client(), current.client()));
+            let detach = json!({"id":"socket-detach","action":"__broker_transport","brokerRequest":{
+                "operation":"detach","requestId":"socket-detach","binding":attached["data"]["binding"]}});
+            assert_eq!(
+                controller
+                    .handle(shared.clone(), LANE, Some(lane), &detach)
+                    .await
+                    .unwrap()["success"],
+                true
+            );
+            drop(controller);
+            drop(current);
+            drop(original);
+            drop(client.take());
+            drop(shutdown_peer.take());
+            tokio::time::timeout(std::time::Duration::from_secs(3), &mut socket_task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        if mode != "delivered" {
+            let (mut retry_client, retry_server) = tokio::net::UnixStream::pair().unwrap();
+            let retry_fixture = fixture.clone();
+            let retry_task = tokio::spawn(async move { retry_fixture.serve(retry_server).await });
+            retry_client
+                .write_all(format!("{command}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut retry_reader = tokio::io::BufReader::new(retry_client);
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                retry_reader.read_line(&mut line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap()["success"],
+                false
+            );
+            drop(retry_reader);
+            retry_task.await.unwrap();
+        }
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(capture);
+        drop(fixture);
+        drop(gateway);
+        drop(shared);
+        cdp_server.abort();
+    }
+}
