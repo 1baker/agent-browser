@@ -41,6 +41,34 @@ struct Native {
     admitted: std::sync::atomic::AtomicBool,
 }
 
+/// Controls issued after attach borrow its genuine parent connection. A new
+/// controller would conflict with active profile custody even for one subject.
+enum ControlNative {
+    Attached(Arc<Attachment>),
+    Temporary(Box<Native>),
+}
+
+impl std::ops::Deref for ControlNative {
+    type Target = Native;
+
+    fn deref(&self) -> &Native {
+        match self {
+            Self::Attached(attachment) => &attachment.native,
+            Self::Temporary(native) => native,
+        }
+    }
+}
+
+impl Drop for ControlNative {
+    fn drop(&mut self) {
+        if let Self::Attached(attachment) = self {
+            if let Ok(mut requests) = attachment.requests.lock() {
+                requests.finish_control();
+            }
+        }
+    }
+}
+
 impl Drop for Native {
     fn drop(&mut self) {
         // Only this Source-created controller lifetime is released. This never
@@ -231,6 +259,64 @@ impl Controller {
         }
     }
 
+    async fn control_native(
+        &self,
+        shared: SharedBrowserSessionHost,
+        lane: crate::native::daemon::RetainedBrokerLane,
+        command: &Value,
+    ) -> Result<ControlNative, String> {
+        lane.current_config()?;
+        let candidates: Vec<_> = self
+            .attachments
+            .lock()
+            .map_err(|_| "broker_registry_poisoned")?
+            .values()
+            .filter(|attachment| attachment.native.lane.name() == lane.name())
+            .cloned()
+            .collect();
+        let mut active = None;
+        for attachment in candidates {
+            if attachment
+                .requests
+                .lock()
+                .map_err(|_| "broker_request_accounting_poisoned")?
+                .is_detached()
+            {
+                continue;
+            }
+            if active.replace(attachment).is_some() {
+                return Err("broker_control_attachment_ambiguous".into());
+            }
+        }
+        let Some(attachment) = active else {
+            return Ok(ControlNative::Temporary(Box::new(
+                Native::capture(shared, lane, command).await?,
+            )));
+        };
+        if !Arc::ptr_eq(&shared, &attachment.native.shared) {
+            return Err("broker_control_attachment_mismatch".into());
+        }
+        attachment
+            .requests
+            .lock()
+            .map_err(|_| "broker_request_accounting_poisoned")?
+            .begin_control()
+            .map_err(str::to_owned)?;
+        let control = ControlNative::Attached(attachment);
+        // Re-read genuine managed tables using the incoming selectors as data,
+        // then compare with the attachment's retained selection and client.
+        browser_session_host::check_shared_guarded_client(
+            shared,
+            control.runtime.clone(),
+            control.client.clone(),
+            command.clone(),
+        )
+        .await?;
+        control.current().await?;
+        lane.current_config()?;
+        Ok(control)
+    }
+
     /// Called only after native socket authentication and lane extraction.
     /// No ordinary managed-session router or lane constructor is involved.
     pub(crate) async fn handle(
@@ -280,10 +366,8 @@ impl Controller {
                 return Err("broker_authority_caller_labels_mismatch".into());
             }
         }
-        let native = Native::capture(shared, lane, command).await?;
-        native
-            .admit(&native.command, native.client.observed_url())
-            .await?;
+        let native = self.control_native(shared, lane, command).await?;
+        native.admit(command, native.client.observed_url()).await?;
         let url = native.url().await?;
         let id = command["id"]
             .as_str()
@@ -324,7 +408,7 @@ impl Controller {
         lane: crate::native::daemon::RetainedBrokerLane,
         command: &Value,
     ) -> Result<Value, String> {
-        let mut native = Native::capture(shared, lane, command).await?;
+        let mut native = self.control_native(shared, lane, command).await?;
         let session_id = native.client.selection().session_id().to_owned();
         let pending = {
             let _ledger = self.ledger.lock()?;
@@ -348,7 +432,11 @@ impl Controller {
                 stored["identityAssurance"] = json!("self-declared");
             }
         }
-        native.command = stored.clone();
+        // Only an unattached temporary parent derives its principal from the
+        // authenticated stored command. An active attachment keeps its own.
+        if let ControlNative::Temporary(temporary) = &mut native {
+            temporary.command = stored.clone();
+        }
         native.admit(&stored, native.client.observed_url()).await?;
         let url = native.url().await?;
         let decided_by = serde_json::from_value(command["decidedBy"].clone())
@@ -550,21 +638,9 @@ impl Controller {
         } else {
             Some(attachment.command.lock().await)
         };
-        let action = method_action(method, params)?;
-        let mut command = attachment.native.command.clone();
-        command["id"] = json!(id);
-        command["action"] = json!(action);
-        for (key, value) in serde_json::to_value(context)
-            .map_err(|_| "broker_context_encoding_failed")?
-            .as_object()
-            .ok_or("broker_context_invalid")?
-        {
-            command[key] = value.clone();
-        }
-        if action == "navigate" {
-            command["url"] = params["url"].clone();
-        }
         let before = async {
+            let (command, action) =
+                transport_command(&attachment.native.command, id, method, params, context)?;
             attachment.native.current().await?;
             let url = attachment.native.url().await?;
             attachment.native.admit(&command, &url).await?;
@@ -576,13 +652,13 @@ impl Controller {
                 &attachment.native.context(&self.root, &url),
                 true,
             )? {
-                authority::TaskAuthorityDecision::Admitted(_) => Ok(url),
+                authority::TaskAuthorityDecision::Admitted(_) => Ok((command, url)),
                 _ => Err("broker_command_authority_not_admitted".into()),
             }
         }
         .await;
-        let url = match before {
-            Ok(url) => url,
+        let (command, url) = match before {
+            Ok(prepared) => prepared,
             Err(error) => {
                 attachment
                     .requests
@@ -637,6 +713,42 @@ impl Controller {
         finalized?;
         Ok(json!({"result":value}))
     }
+}
+
+fn transport_command(
+    original: &Value,
+    id: &str,
+    method: &str,
+    params: &Value,
+    context: &protocol::TaskContext,
+) -> Result<(Value, &'static str), String> {
+    let action = method_action(method, params)?;
+    let mut command = original.clone();
+    let fields = command.as_object_mut().ok_or("broker_command_invalid")?;
+    // Current URL remains genuine native context. The attach request's URL,
+    // nested params and task proof are not selectors for a later command.
+    for field in [
+        "url",
+        "params",
+        "taskAuthority",
+        "taskStepId",
+        "taskEvidenceBytes",
+    ] {
+        fields.remove(field);
+    }
+    command["id"] = json!(id);
+    command["action"] = json!(action);
+    for (key, value) in serde_json::to_value(context)
+        .map_err(|_| "broker_context_encoding_failed")?
+        .as_object()
+        .ok_or("broker_context_invalid")?
+    {
+        command[key] = value.clone();
+    }
+    if action == "navigate" {
+        command["url"] = params["url"].clone();
+    }
+    Ok((command, action))
 }
 
 fn method_action(method: &str, params: &Value) -> Result<&'static str, String> {
@@ -740,5 +852,48 @@ mod tests {
         ] {
             assert!(method_action(method, &json!({})).is_err(), "{method}");
         }
+    }
+
+    #[test]
+    fn native_broker_command_selector_comes_only_from_the_new_operation() {
+        let original = json!({
+            "action":"cdp_attach", "url":"https://example.test/original",
+            "params":{"brokerTransport":true,"url":"https://example.test/original"},
+            "connectionInstanceId":"retained-parent", "serviceTabHandle":{"owner":"formal"},
+            "taskAuthority":{"old":true}, "taskStepId":"attach", "taskEvidenceBytes":17
+        });
+        let context = protocol::TaskContext {
+            task_authority: json!({"fresh":true}),
+            task_step_id: "diagnostics".into(),
+            task_evidence_bytes: 19,
+            task_name: "current-task".into(),
+            service_name: "service".into(),
+            agent_name: "agent".into(),
+        };
+        let (diagnostics, action) =
+            transport_command(&original, "enable", "Runtime.enable", &json!({}), &context).unwrap();
+        assert_eq!(action, "diagnostics");
+        assert!(diagnostics.get("url").is_none());
+        assert!(diagnostics.get("params").is_none());
+        assert_eq!(diagnostics["connectionInstanceId"], "retained-parent");
+        assert_eq!(
+            diagnostics["serviceTabHandle"],
+            original["serviceTabHandle"]
+        );
+        assert_eq!(diagnostics["taskAuthority"], context.task_authority);
+        let (navigation, action) = transport_command(
+            &original,
+            "navigate",
+            "Page.navigate",
+            &json!({"url":"https://example.test/selected"}),
+            &context,
+        )
+        .unwrap();
+        assert_eq!(action, "navigate");
+        assert_eq!(navigation["url"], "https://example.test/selected");
+        assert!(
+            transport_command(&original, "close", "Browser.close", &json!({}), &context).is_err()
+        );
+        assert_eq!(original["url"], "https://example.test/original");
     }
 }

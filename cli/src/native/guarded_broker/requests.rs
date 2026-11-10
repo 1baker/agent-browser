@@ -12,6 +12,7 @@ pub(super) struct Requests {
     passive_order: VecDeque<String>,
     in_flight: BTreeSet<String>,
     uncertain: BTreeSet<String>,
+    control_active: bool,
     detached: bool,
 }
 
@@ -26,6 +27,7 @@ impl Requests {
             passive_order: VecDeque::new(),
             in_flight: BTreeSet::new(),
             uncertain: BTreeSet::new(),
+            control_active: false,
             detached: false,
         }
     }
@@ -37,7 +39,7 @@ impl Requests {
             return Err("broker_request_not_replayable");
         }
         if matches!(request, Request::Detach { .. }) {
-            if !self.in_flight.is_empty() || !self.uncertain.is_empty() {
+            if self.control_active || !self.in_flight.is_empty() || !self.uncertain.is_empty() {
                 return Err("broker_detach_effects_unsettled");
             }
             // Cleanup remains possible after the command ceiling. Repeated
@@ -82,6 +84,27 @@ impl Requests {
         }
         // The durable reservation survives success, refusal and unknown.
         Ok(())
+    }
+
+    pub(super) fn is_detached(&self) -> bool {
+        self.detached
+    }
+
+    /// A fresh authority may unblock an outstanding command's dialog, but it
+    /// cannot revive an uncertain attachment or race its final detachment.
+    pub(super) fn begin_control(&mut self) -> Result<(), &'static str> {
+        if self.detached || !self.uncertain.is_empty() {
+            return Err("broker_control_attachment_not_current");
+        }
+        if self.control_active {
+            return Err("broker_control_already_pending");
+        }
+        self.control_active = true;
+        Ok(())
+    }
+
+    pub(super) fn finish_control(&mut self) {
+        self.control_active = false;
     }
 }
 
@@ -191,5 +214,38 @@ mod tests {
             })
             .is_err());
         requests.reserve(&command("original")).unwrap();
+    }
+
+    #[test]
+    fn native_broker_requests_control_can_unblock_a_command_but_fences_detachment() {
+        let mut requests = Requests::new(binding());
+        requests.reserve(&command("evaluation")).unwrap();
+        requests.begin_control().unwrap();
+        assert_eq!(
+            requests.begin_control(),
+            Err("broker_control_already_pending")
+        );
+        requests.finish("evaluation", true).unwrap();
+        assert_eq!(
+            requests.reserve(&detach("cleanup")),
+            Err("broker_detach_effects_unsettled")
+        );
+        requests.finish_control();
+        requests.reserve(&detach("cleanup")).unwrap();
+        assert!(requests.is_detached());
+        assert!(requests.begin_control().is_err());
+    }
+
+    #[test]
+    fn native_broker_requests_unknown_command_cannot_gain_fresh_control() {
+        let mut requests = Requests::new(binding());
+        requests.reserve(&command("original")).unwrap();
+        requests.finish("original", false).unwrap();
+        assert_eq!(
+            requests.begin_control(),
+            Err("broker_control_attachment_not_current")
+        );
+        assert!(requests.reserve(&detach("cleanup")).is_err());
+        assert!(requests.reserve(&command("original")).is_err());
     }
 }

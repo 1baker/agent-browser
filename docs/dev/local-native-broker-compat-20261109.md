@@ -74,3 +74,23 @@ coverage. These are not a genuine retained-browser chain. Production-used
 positive synthetic transport integration, final workspace checks and independent
 native/Claude review remain open before merge/install. The native implementation
 is still WIP; no browser operation or provider Send has occurred.
+
+## Integration review corrections
+
+The additive producer projection is merged from reviewed PR3 (`a297503e`).
+Native review of the dispatcher found three first-exchange defects: fresh
+authority created a competing custody connection, command admission inherited
+the attach URL, and a known unsupported method left request accounting pending.
+The correction borrows the attachment's original private controller for fresh
+authority, rechecks the incoming selectors against genuine current owner tables,
+and fences detach while that control is pending. Unknown command outcomes still
+refuse new control. A later command builds its own URL selector; only navigation
+sets one. Mapping/encoding refusals finish known no-dispatch accounting while
+retaining the consumed request ID.
+
+The correction's initial component run passes 39 cases; these do not establish
+the positive dispatcher chain. The positive attach/fresh-authority/command and
+cleanup integration fixture and final exact-head reviews remain required.
+The process retains at most 32 attachment records, including completed records;
+reclaiming completed capacity is deferred under the critical-path priority rule.
+No loaded runtime, browser or provider operation has been changed.

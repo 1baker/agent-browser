@@ -156,7 +156,7 @@ impl Selection {
                 )?
                 .filter(|identity| identity.pid == self.browser.pid)
                 .ok_or(INVALID)?;
-            return Ok(identity);
+            Ok(identity)
         }
         #[cfg(not(target_os = "linux"))]
         Err("broker_retained_profile_observer_unsupported".into())
