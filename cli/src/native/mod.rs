@@ -99,6 +99,7 @@ pub(crate) mod desktop_prompt_perception;
 pub mod diff;
 #[allow(dead_code)]
 pub mod element;
+pub(crate) mod guarded_broker;
 #[allow(dead_code)]
 pub mod inspect_server;
 #[allow(dead_code)]

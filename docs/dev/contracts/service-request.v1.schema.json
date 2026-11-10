@@ -197,6 +197,21 @@
       "type": "boolean",
       "description": "Planner marker copied from an access-plan serviceRequest. False means the current service request surface must not queue a CDP-backed launch."
     },
+    "taskAuthority": {
+      "type": "object",
+      "description": "Broker-issued task envelope, command-only and at most 65536 serialized UTF-8 bytes. Requires taskStepId and taskEvidenceBytes; the native issuer independently authenticates and consumes it before effects. Never trace metadata or routing authority."
+    },
+    "taskStepId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Exact consumed plan step. Nonblank, no NUL; requires the other native task context members."
+    },
+    "taskEvidenceBytes": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Positive evidence reservation consumed by the genuine native task authority, never a permission grant."
+    },
     "serviceTabHandle": {
       "$ref": "service-tab-record.v1.schema.json#/$defs/serviceTabHandle",
       "description": "Lease-backed service tab handle returned by requestServiceTab and required by cdp_attach, cdp_detach, service-owned evaluate, and development-only passkey_chooser desktop evidence."

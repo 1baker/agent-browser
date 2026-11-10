@@ -150,6 +150,17 @@ impl ServiceRequestFieldSpec {
 const SERVICE_REQUEST_FIELDS: &[ServiceRequestFieldSpec] = &[
     ServiceRequestFieldSpec::structural("action", FieldKind::String, true),
     ServiceRequestFieldSpec::structural("params", FieldKind::Object, false),
+    // Authority is opaque command data until the native issuer admits it. It
+    // must never become trace metadata or a route-selection hint.
+    ServiceRequestFieldSpec::field("taskAuthority", FieldKind::Object, true, false, false),
+    ServiceRequestFieldSpec::field("taskStepId", FieldKind::String, true, false, false),
+    ServiceRequestFieldSpec::field(
+        "taskEvidenceBytes",
+        FieldKind::PositiveInteger,
+        true,
+        false,
+        false,
+    ),
     ServiceRequestFieldSpec::field(
         "jobTimeoutMs",
         FieldKind::PositiveInteger,
@@ -816,6 +827,8 @@ pub(crate) fn normalize_service_request(
         }
     }
 
+    validate_native_task_context(&command)?;
+
     if action == "remote_view_open" {
         require_handoff_creation_context(&command)
             .map_err(|message| issue(ServiceRequestIssueKind::InvalidRequest, message))?;
@@ -1016,6 +1029,26 @@ fn desktop_interact_operation_principal_id(request: &Map<String, Value>) -> Stri
         "operation-principal-v1:{:x}",
         Sha256::digest(canonical.as_bytes())
     )
+}
+
+fn validate_native_task_context(command: &Value) -> Result<(), ServiceRequestIssue> {
+    let fields = ["taskAuthority", "taskStepId", "taskEvidenceBytes"];
+    if fields.iter().all(|field| command.get(field).is_none()) {
+        return Ok(());
+    }
+    let valid = command["taskAuthority"].is_object()
+        && command["taskStepId"].as_str().is_some_and(|value| {
+            !value.trim().is_empty() && value.len() <= 128 && !value.contains('\0')
+        })
+        && command["taskEvidenceBytes"]
+            .as_u64()
+            .is_some_and(|value| value > 0)
+        && serde_json::to_vec(&command["taskAuthority"]).is_ok_and(|bytes| bytes.len() <= 65_536);
+    if !valid {
+        return Err(issue(ServiceRequestIssueKind::InvalidFieldValue,
+            "native task context requires bounded taskAuthority, taskStepId and positive taskEvidenceBytes together"));
+    }
+    Ok(())
 }
 
 fn validate_canonical_fields(request: &Map<String, Value>) -> Result<(), ServiceRequestIssue> {
@@ -2688,6 +2721,53 @@ mod tests {
     }
 
     #[test]
+    fn native_broker_authority_survives_http_normalization_without_trace_leak() {
+        let request = json!({
+            "action": "cdp_attach", "cdpAttachmentAllowed": true,
+            "serviceTabHandle": test_tab_handle(true),
+            "serviceName": "AuraCall", "agentName": "Codex", "taskName": "Original reply",
+            "taskAuthority": {"version": 1, "taskId": "public-fixture-only"},
+            "taskStepId": "attach-1", "taskEvidenceBytes": 8_388_608,
+            "params": {"params": {"brokerTransport": true, "expectedUrl": "https://example.test/"}}
+        });
+        let normalized = normalize(request.clone()).expect("recognize, never grant authority");
+        for field in ["taskAuthority", "taskStepId", "taskEvidenceBytes"] {
+            assert_eq!(normalized.command[field], request[field]);
+            assert!(normalized.trace.get(field).is_none());
+        }
+        assert_eq!(normalized.command["params"]["brokerTransport"], true);
+        let mut invalid = request;
+        invalid["cdpAttachmentAllowed"] = json!(false);
+        assert_eq!(
+            normalize(invalid).unwrap_err().kind,
+            ServiceRequestIssueKind::ForbiddenCdpExecution
+        );
+    }
+
+    #[test]
+    fn native_broker_authority_requires_complete_bounded_tuple() {
+        let request = json!({"action": "url", "taskAuthority": {"taskId": "fixture"},
+            "taskStepId": "step-1", "taskEvidenceBytes": 1});
+        for field in ["taskAuthority", "taskStepId", "taskEvidenceBytes"] {
+            let mut invalid = request.clone();
+            invalid.as_object_mut().unwrap().remove(field);
+            assert!(normalize(invalid).is_err());
+        }
+        for (field, value) in [
+            ("taskAuthority", json!([])),
+            ("taskAuthority", json!({"oversize": "x".repeat(65_536)})),
+            ("taskStepId", json!("")),
+            ("taskStepId", json!("x".repeat(129))),
+            ("taskEvidenceBytes", json!(0)),
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = value;
+            assert!(normalize(invalid).is_err(), "{field}");
+        }
+        assert!(normalize(json!({"action": "url"})).is_ok());
+    }
+
+    #[test]
     fn handoff_creation_context_is_required_before_service_queueing() {
         let complete = json!({"action":"remote_view_open",
             "serviceName":"codex","agentName":"Codex","taskName":"Open accounting",
@@ -3166,7 +3246,7 @@ mod tests {
         let canonical_names = sorted_names(properties.keys().cloned());
         let spec_names = spec_role_names(|_| true);
 
-        assert_eq!(canonical_names.len(), 102);
+        assert_eq!(canonical_names.len(), 105);
         assert_eq!(canonical_names, spec_names);
         assert_eq!(
             role_contract["canonicalPropertyCount"].as_u64(),
