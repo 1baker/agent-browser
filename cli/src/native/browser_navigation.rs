@@ -1,3 +1,6 @@
+/// Response-only logical session names for the Service browsers read.
+pub(crate) mod managed_observation;
+
 #[allow(dead_code, unused_imports)]
 pub(crate) mod action_commands {
     use crate::native::action_runtime::runtime::{
