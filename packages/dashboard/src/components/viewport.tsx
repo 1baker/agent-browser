@@ -34,6 +34,7 @@ import {
   viewportWidthAtom,
   viewportHeightAtom,
   browserConnectedAtom,
+  streamConnectedAtom,
   screencastingAtom,
   recordingAtom,
   streamEngineAtom,
@@ -41,6 +42,7 @@ import {
   sendInputAtom,
 } from "@/store/stream";
 import { activeSessionNameAtom, activePortAtom } from "@/store/sessions";
+import { viewportEmptyState } from "@/lib/viewport-empty-state";
 
 const SCREENCAST_ENGINES = new Set(["chrome"]);
 
@@ -125,6 +127,7 @@ export function Viewport() {
   const viewportWidth = useAtomValue(viewportWidthAtom);
   const viewportHeight = useAtomValue(viewportHeightAtom);
   const browserConnected = useAtomValue(browserConnectedAtom);
+  const streamConnected = useAtomValue(streamConnectedAtom);
   const screencasting = useAtomValue(screencastingAtom);
   const recording = useAtomValue(recordingAtom);
   const engine = useAtomValue(streamEngineAtom);
@@ -523,13 +526,21 @@ export function Viewport() {
             onContextMenu={(e) => e.preventDefault()}
           />
         ) : (
-          <div className="text-center text-sm text-muted-foreground">
-            {browserConnected
-              ? SCREENCAST_ENGINES.has(engine)
-                ? "Waiting for frames..."
-                : `Screencast not available for ${engine}`
-              : "No browser connected"}
-          </div>
+          (() => {
+            const empty = viewportEmptyState({
+              streamConnected,
+              browserConnected,
+              engine,
+              sessionName,
+              screencastEngines: SCREENCAST_ENGINES,
+            });
+            return (
+              <div className="max-w-sm text-center text-sm text-muted-foreground">
+                <p>{empty.title}</p>
+                {empty.hint && <p className="mt-1 text-xs">{empty.hint}</p>}
+              </div>
+            );
+          })()
         )}
       </div>
 
