@@ -3184,9 +3184,10 @@ For a live retained Chrome in the default Linux DEV lane, use the
 [retained DEV transition](docs/src/app/installation/page.mdx#retained-dev-transition).
 The operator command holds the existing native admission drain and publication
 lock, retires the exact host, and publishes the sealed successor with the drain
-still held. Inspect the original journal after uncertainty. Only finish after
-the exact successor is ready and the original Chrome/profile still matches.
-This operation does not admit a Service owner or grant browser input.
+still held. Finish starts the qualified successor host, binds ingress to the
+same observed process and releases the original drain after checking Chrome
+and profile continuity. Inspect the original journal after uncertainty.
+Service owner admission follows separately.
 
 For a separate development installation, set `AGENT_BROWSER_DEV_NAMESPACE` to
 1–8 lowercase letters or digits, starting with a letter. Its launcher, service

@@ -1,8 +1,10 @@
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
+import { execFileSync } from 'node:child_process';
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
   readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const held = new WeakSet();
+const heldIngress = new WeakMap();
 export const developmentDrainPath = (descriptor) =>
   join(descriptor.stateDir, 'runtime-adoption', 'admission-drain.json');
 
@@ -92,10 +94,61 @@ export function beginDevelopmentAdmissionDrain(descriptor, guard, transactionId,
   return { bytes, identity: { dev: identity.dev, ino: identity.ino } };
 }
 
-export function finishDevelopmentAdmissionDrain(descriptor, guard) {
+export function developmentDrainWasReleased(descriptor, originalDrain, receiptPath) {
+  return !metadata(developmentDrainPath(descriptor))
+    && sameFile(receiptPath, originalDrain.identity, originalDrain.bytes);
+}
+
+/** Link the exact drain into the original journal before removing it from
+ * dispatch. Its inode proves release
+ * even if the process exits before the terminal event is appended.
+ */
+export function finishDevelopmentAdmissionDrain(descriptor, guard, receiptPath, beforeRelease) {
   assertDevelopmentPublication(descriptor, guard);
   if (!guard.drainBinding) throw new Error('development_transition_drain_missing');
+  linkSync(guard.drain, receiptPath);
+  syncDirectory(dirname(receiptPath));
+  beforeRelease();
+  assertDevelopmentPublication(descriptor, guard);
   unlinkSync(guard.drain);
   syncDirectory(dirname(guard.drain));
   guard.drainBinding = null;
+}
+
+/** Use the same Linux flock inode as RuntimeHostIngressRepository. The parent
+ * retains the inherited open file description after the lock command exits.
+ */
+export function withDevelopmentIngressLock(descriptor, guard, operation) {
+  assertDevelopmentPublication(descriptor, guard);
+  const path = descriptor.runtimeHostIngressState + '.lock';
+  const fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+  try {
+    const bound = fstatSync(fd);
+    if (!bound.isFile() || bound.uid !== process.getuid() || (bound.mode & 0o022) !== 0) {
+      throw new Error('development_transition_ingress_lock_invalid');
+    }
+    execFileSync('/usr/bin/python3', ['-I', '-S', '-c',
+      'import fcntl; fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)'],
+    { stdio: ['ignore', 'ignore', 'pipe', fd], timeout: 2000 });
+    const assertHeld = () => {
+      assertDevelopmentPublication(descriptor, guard);
+      const current = metadata(path);
+      if (!current?.isFile() || current.uid !== bound.uid || current.mode !== bound.mode
+          || current.dev !== bound.dev || current.ino !== bound.ino) {
+        throw new Error('development_transition_ingress_lock_changed');
+      }
+    };
+    const token = {};
+    heldIngress.set(token, { descriptor, assertHeld });
+    try {
+      assertHeld();
+      return operation(token);
+    } finally { heldIngress.delete(token); }
+  } finally { closeSync(fd); }
+}
+
+export function assertDevelopmentIngressHeld(descriptor, token) {
+  const held = heldIngress.get(token);
+  if (held?.descriptor !== descriptor) throw new Error('development_transition_ingress_guard_lost');
+  held.assertHeld();
 }

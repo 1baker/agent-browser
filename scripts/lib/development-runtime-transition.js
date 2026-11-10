@@ -4,9 +4,12 @@ import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdi
   openSync, readFileSync, readlinkSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { hostname, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { developmentRuntimeDescriptor, developmentRuntimeStateDirectory, installDevelopmentRuntime,
-  observeDevelopmentRuntimeHostReadiness, publishDevelopmentRuntimeIngress } from './development-runtime.js';
-import { assertDevelopmentPublication, beginDevelopmentAdmissionDrain, finishDevelopmentAdmissionDrain, syncDirectory,
+  observeDevelopmentRuntimeHostReadiness, prepareDevelopmentCandidate, publishDevelopmentRuntimeIngress,
+  renderDevelopmentUnits } from './development-runtime.js';
+import { assertDevelopmentIngressHeld, assertDevelopmentPublication, beginDevelopmentAdmissionDrain, developmentDrainWasReleased,
+  finishDevelopmentAdmissionDrain, syncDirectory, withDevelopmentIngressLock,
   withDevelopmentPublicationLock, writeExclusivePrivate } from './development-runtime-drain.js';
 
 const SCHEMA = 'agent-browser.dev-retained-transition.v1';
@@ -96,23 +99,40 @@ function appendEvent(directory, event) {
     fsyncSync(fd); } finally { closeSync(fd); syncDirectory(directory); }
 }
 
+function readDrainBinding(directory, request) {
+  const drain = JSON.parse(readPrivateBytes(join(directory, 'drain-binding.json'), 65536));
+  const codec = JSON.parse(drain.bytes);
+  if (codec.transactionId !== request.transactionId || codec.candidateGenerationId !== request.candidateGenerationId
+      || codec.transactionRevision !== 1 || !Number.isSafeInteger(drain.identity?.dev)
+      || !Number.isSafeInteger(drain.identity?.ino)) fail('original_drain_mismatch');
+  return drain;
+}
+
 /** Offline original readback. A missing terminal event is uncertain, never permission to retry. */
 export function inspectDevelopmentTransition({ transactionId, env = process.env }) {
-  const directory = transactionDirectory(developmentRuntimeStateDirectory(env), transactionId);
+  const stateDir = developmentRuntimeStateDirectory(env);
+  const directory = transactionDirectory(stateDir, transactionId);
   const request = readDevelopmentTransitionRequest(join(directory, 'request.json'));
   if (request.transactionId !== transactionId) fail('original_request_mismatch');
   let events;
+  let torn;
   try {
     const text = readPrivateBytes(join(directory, 'events.jsonl'), 1048576);
-    if (!text.endsWith('\n')) fail('journal_uncertain');
-    events = text.trim().split('\n').map((line) => JSON.parse(line));
+    torn = !text.endsWith('\n');
+    const complete = torn ? text.slice(0, text.lastIndexOf('\n') + 1) : text;
+    events = complete.trim().split('\n').map((line) => JSON.parse(line));
   } catch { return { state: 'RECOVERY_REQUIRED', transactionId, journal: directory }; }
-  return { state: events.at(-1)?.state || 'RECOVERY_REQUIRED', transactionId,
+  let state = torn ? 'RECOVERY_REQUIRED' : events.at(-1)?.state || 'RECOVERY_REQUIRED';
+  if (events.at(-1)?.state === 'RELEASE_PREPARED' && developmentDrainWasReleased({ stateDir },
+    readDrainBinding(directory, request), join(directory, 'released-drain.json'))) {
+    state = 'PUBLISHED_OWNER_ADMISSION_REQUIRED';
+  }
+  return { state, transactionId,
     candidateSha256: request.candidateSha256, journal: directory, events };
 }
 
-/** Finish only the original published transaction after real successor readiness.
- * This neither starts a unit nor issues owner/profile/task/Send authority.
+/** Start the exact successor once and complete the original ingress selection.
+ * Native owner/profile-child admission is a later operation.
  */
 export function finishDevelopmentTransition({ transactionId, env = process.env,
   effects = createDevelopmentTransitionEffects(env) }) {
@@ -121,25 +141,48 @@ export function finishDevelopmentTransition({ transactionId, env = process.env,
   const original = inspectDevelopmentTransition({ transactionId, env });
   if (original.state !== 'PUBLISHED_DRAIN_HELD') fail('original_not_finishable');
   const request = readDevelopmentTransitionRequest(join(directory, 'request.json'));
-  const drain = JSON.parse(readPrivateBytes(join(directory, 'drain-binding.json'), 65536));
-  const codec = JSON.parse(drain.bytes);
-  if (codec.transactionId !== transactionId || codec.candidateGenerationId !== request.candidateGenerationId
-      || codec.transactionRevision !== 1 || !Number.isSafeInteger(drain.identity?.dev)
-      || !Number.isSafeInteger(drain.identity?.ino)) fail('original_drain_mismatch');
+  const drain = readDrainBinding(directory, request);
   return withDevelopmentPublicationLock(descriptor, null, (guard) => {
     // Re-read under the same lock; an earlier finish intent is never replayed.
     if (inspectDevelopmentTransition({ transactionId, env }).state !== 'PUBLISHED_DRAIN_HELD') {
       fail('original_not_finishable');
     }
-    effects.assertSuccessor(request, descriptor);
+    const plan = JSON.parse(readPrivateBytes(join(directory, 'start-plan.json'), 1048576));
+    const published = JSON.parse(readPrivateBytes(join(directory, 'published-plan.json'), 1048576));
+    const checkpoint = (state, data = {}) => {
+      assertDevelopmentPublication(descriptor, guard);
+      appendEvent(directory, { state, ...data });
+    };
+    effects.assertPassiveStartupSupported(request, descriptor);
+    effects.assertStartable(request, descriptor, plan, published);
     effects.assertRetained(request, descriptor);
-    appendEvent(directory, { state: 'RELEASE_INTENT' });
-    assertDevelopmentPublication(descriptor, guard);
-    effects.publishSuccessorIngress(request, descriptor);
-    effects.assertSuccessor(request, descriptor);
+    checkpoint('SUCCESSOR_RELOAD_INTENT');
+    effects.reloadUnits(descriptor);
+    effects.assertStartable(request, descriptor, plan, published, true);
     effects.assertRetained(request, descriptor);
-    finishDevelopmentAdmissionDrain(descriptor, guard);
-    appendEvent(directory, { state: 'PUBLISHED_OWNER_ADMISSION_REQUIRED' });
+    checkpoint('SUCCESSOR_START_INTENT');
+    effects.startHost(descriptor);
+    const successor = effects.waitForSuccessor(request, descriptor);
+    const assertSuccessor = () => {
+      if (!isDeepStrictEqual(effects.assertSuccessor(request, descriptor), successor)) fail('successor_changed');
+      effects.assertSuccessorPassive(request, descriptor, successor, drain);
+      effects.assertRetained(request, descriptor);
+    };
+    checkpoint('SUCCESSOR_READY', { successor });
+    withDevelopmentIngressLock(descriptor, guard, (ingressGuard) => {
+      assertSuccessor();
+      checkpoint('INGRESS_PUBLICATION_INTENT');
+      const ingress = effects.publishSuccessorIngress(request, descriptor, successor, plan, ingressGuard);
+      assertSuccessor();
+      effects.assertIngressSelected(request, descriptor, successor, ingress);
+      checkpoint('RELEASE_PREPARED', { successor, ingressRevision: ingress.revision });
+      finishDevelopmentAdmissionDrain(descriptor, guard, join(directory, 'released-drain.json'), () => {
+        effects.assertIngressSelected(request, descriptor, successor, ingress);
+        assertSuccessor();
+        assertDevelopmentIngressHeld(descriptor, ingressGuard);
+      });
+      appendEvent(directory, { state: 'PUBLISHED_OWNER_ADMISSION_REQUIRED' });
+    });
     return { state: 'PUBLISHED_OWNER_ADMISSION_REQUIRED', transactionId,
       journal: directory, browserAuthorityQualified: false, clientsStarted: false };
   }, drain);
@@ -154,46 +197,55 @@ export function transitionDevelopmentRuntime({ request, env = process.env,
   const descriptor = developmentRuntimeDescriptor(env);
   const directory = transactionDirectory(descriptor.stateDir, selected.transactionId);
   return withDevelopmentPublicationLock(descriptor, null, (guard) => {
-    effects.validateCandidate(selected, descriptor);
     effects.assertOriginal(selected, descriptor);
-    mkdirSync(dirname(directory), { recursive: true, mode: 0o700 });
-    mkdirSync(directory, { mode: 0o700 }); // O_EXCL-like original operation claim: never join by replay.
-    writeExclusivePrivate(join(directory, 'request.json'), JSON.stringify(selected));
-    appendEvent(directory, { state: 'CLAIMED' });
-    const checkpoint = (state) => {
-      assertDevelopmentPublication(descriptor, guard);
-      appendEvent(directory, { state });
-    };
-    try {
-      const drain = beginDevelopmentAdmissionDrain(descriptor, guard,
-        selected.transactionId, selected.candidateGenerationId);
-      writeExclusivePrivate(join(directory, 'drain-binding.json'), JSON.stringify(drain));
-      checkpoint('ADMISSION_DRAINING');
-      // Revalidate after publishing the guard; observations never create a browser/client.
-      effects.assertOriginal(selected, descriptor);
-      checkpoint('CLIENT_STOP_INTENT');
-      effects.stopClients(descriptor);
-      effects.assertOriginal(selected, descriptor);
-      checkpoint('ORIGINAL_RETIRE_INTENT');
-      effects.retireOriginal(selected, descriptor);
-      effects.assertRetired(selected, descriptor);
-      effects.assertRetained(selected, descriptor);
-      checkpoint('ORIGINAL_RETIRED');
-      effects.validateCandidate(selected, descriptor);
-      checkpoint('PUBLICATION_INTENT');
-      const published = effects.publish(selected, descriptor, guard);
-      effects.assertRetired(selected, descriptor);
-      effects.assertRetained(selected, descriptor);
-      if (published.generation.generationId !== selected.candidateGenerationId
-          || published.generation.sha256 !== selected.candidateSha256) fail('publication_mismatch');
-      checkpoint('PUBLISHED_DRAIN_HELD');
-      return { state: 'PUBLISHED_DRAIN_HELD', transactionId: selected.transactionId,
-        journal: directory, browserAuthorityQualified: false, clientsStarted: false };
-    } catch (error) {
-      // No reverse operation, restart or claim cleanup. Inspection is the only automatic follow-up.
-      appendEvent(directory, { state: 'RECOVERY_REQUIRED', error: String(error.message || error) });
-      throw error;
-    }
+    return effects.withLegacyWriterExclusion(selected, descriptor, (assertHeld) => {
+      assertHeld();
+      effects.assertPassiveStartupSupported(selected, descriptor);
+      const candidate = effects.validateCandidate(selected, descriptor);
+      const startPlan = effects.pinStartPlan(selected, descriptor);
+      mkdirSync(dirname(directory), { recursive: true, mode: 0o700 });
+      mkdirSync(directory, { mode: 0o700 }); // O_EXCL-like original operation claim: never join by replay.
+      writeExclusivePrivate(join(directory, 'request.json'), JSON.stringify(selected));
+      writeExclusivePrivate(join(directory, 'start-plan.json'), JSON.stringify(startPlan));
+      appendEvent(directory, { state: 'CLAIMED' });
+      const checkpoint = (state) => {
+        assertDevelopmentPublication(descriptor, guard);
+        appendEvent(directory, { state });
+      };
+      try {
+        const drain = beginDevelopmentAdmissionDrain(descriptor, guard,
+          selected.transactionId, selected.candidateGenerationId);
+        writeExclusivePrivate(join(directory, 'drain-binding.json'), JSON.stringify(drain));
+        checkpoint('ADMISSION_DRAINING');
+        // Revalidate after publishing the guard; observations never create a browser/client.
+        effects.assertOriginal(selected, descriptor);
+        assertHeld();
+        checkpoint('CLIENT_STOP_INTENT');
+        effects.stopClients(descriptor, selected);
+        effects.assertOriginal(selected, descriptor);
+        assertHeld();
+        checkpoint('ORIGINAL_RETIRE_INTENT');
+        effects.retireOriginal(selected, descriptor, assertHeld);
+        effects.assertRetired(selected, descriptor);
+        effects.assertRetained(selected, descriptor);
+        checkpoint('ORIGINAL_RETIRED');
+        checkpoint('PUBLICATION_INTENT');
+        const published = effects.publish(selected, descriptor, guard, candidate);
+        effects.assertRetired(selected, descriptor);
+        effects.assertRetained(selected, descriptor);
+        if (published.generation.generationId !== selected.candidateGenerationId
+            || published.generation.sha256 !== selected.candidateSha256) fail('publication_mismatch');
+        writeExclusivePrivate(join(directory, 'published-plan.json'),
+          JSON.stringify(effects.readPublishedPlan(selected, descriptor, startPlan)));
+        checkpoint('PUBLISHED_DRAIN_HELD');
+        return { state: 'PUBLISHED_DRAIN_HELD', transactionId: selected.transactionId,
+          journal: directory, browserAuthorityQualified: false, clientsStarted: false };
+      } catch (error) {
+        // No reverse operation, restart or claim cleanup. Inspection is the only automatic follow-up.
+        appendEvent(directory, { state: 'RECOVERY_REQUIRED', error: String(error.message || error) });
+        throw error;
+      }
+    });
   });
 }
 
@@ -203,13 +255,24 @@ function systemctl(args, env) {
 
 function unit(name, env) {
   const fields = ['LoadState', 'ActiveState', 'MainPID', 'KillMode', 'ExecMainStatus', 'Result',
-    'ExecStop', 'ExecStopPost', 'ExitType'];
-  const text = systemctl(['show', name, `--property=${fields.join(',')}`], env);
+    'ExitType', 'ControlGroup', 'ExecStart', 'FragmentPath', 'DropInPaths',
+    'NeedDaemonReload', 'Requires', 'Wants', 'InvocationID', 'NRestarts', 'Restart'];
+  const text = systemctl(['show', '--all', name, `--property=${fields.join(',')}`], env);
   const values = Object.fromEntries(text.trim().split('\n').map((line) => {
     const index = line.indexOf('='); return [line.slice(0, index), line.slice(index + 1)];
   }));
   if (fields.some((field) => !Object.hasOwn(values, field))) fail('unit_observation_incomplete');
   return values;
+}
+
+function unitHasNoStopHooks(name, env) {
+  // systemctl's text rendering omits empty arrays even with --all.
+  const object = '/org/freedesktop/systemd1/unit/' + name.replace(/[^a-zA-Z0-9]/g,
+    (character) => '_' + character.charCodeAt(0).toString(16).padStart(2, '0'));
+  const output = execFileSync('busctl', ['--user', 'get-property', 'org.freedesktop.systemd1',
+    object, 'org.freedesktop.systemd1.Service', 'ExecStop', 'ExecStopPost'],
+  { env, encoding: 'utf8', timeout: 5000 });
+  return output.trim() === 'a(sasbttttuii) 0\na(sasbttttuii) 0';
 }
 
 function processIdentity(pid) {
@@ -224,6 +287,18 @@ function processIdentity(pid) {
 function assertIdentity(expected) {
   const actual = processIdentity(expected.pid);
   if (['pid', 'startToken', 'sha256'].some((key) => actual[key] !== expected[key])) fail('process_changed');
+}
+
+/** Compare real systemd ControlGroup paths, including child cgroups. */
+export function assertOutsideClientCgroups(procCgroups, clientGroups) {
+  const paths = procCgroups.trim().split('\n').map((line) => line.split(':').slice(2).join(':'));
+  if (!paths.length || paths.some((path) => !path.startsWith('/'))
+      || clientGroups.some((group) => !group.startsWith('/') || group === '/' || group.endsWith('/'))) {
+    fail('browser_cgroup_unproven');
+  }
+  if (paths.some((path) => clientGroups.some((group) => path === group || path.startsWith(group + '/')))) {
+    fail('browser_in_client_unit');
+  }
 }
 
 /** Real user-systemd and kernel adapter; no ensure-daemon, SDK, CDP or browser action. */
@@ -243,7 +318,7 @@ export function createDevelopmentTransitionEffects(env) {
   };
   if (!process.getuid() || descriptor.namespace || Object.entries(expectedPaths).some(([key, path]) =>
     descriptor[key] !== path || realpathSync(path) !== path)) fail('default_dev_realm_mismatch');
-  const namespace = (pid, descriptor) => {
+  const namespace = (pid, descriptor, controlGroup) => {
     const environment = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
     for (const value of [`HOME=${descriptor.pseudoHome}`, `AGENT_BROWSER_SOCKET_DIR=${descriptor.socketDir}`,
       'AGENT_BROWSER_RUNTIME_HOST=1', 'AGENT_BROWSER_RUNTIME_ENVIRONMENT=development']) {
@@ -252,16 +327,16 @@ export function createDevelopmentTransitionEffects(env) {
       }
     }
     const cgroups = readFileSync(`/proc/${pid}/cgroup`, 'utf8');
-    if (!cgroups.split('\n').some((line) => line.endsWith(`/${descriptor.unitNames.runtimeHost}`))) fail('host_cgroup_mismatch');
+    if (!controlGroup || !cgroups.split('\n').some((line) =>
+      line.split(':').slice(2).join(':') === controlGroup)) fail('host_cgroup_mismatch');
   };
-  const retained = (request, descriptor) => {
+  const retained = (request, descriptor, clientGroups = []) => {
     const renderer = digest(readFileSync(descriptor.browserExecutable));
     for (const browser of request.retained) {
       assertIdentity(browser);
       if (browser.sha256 !== renderer) fail('renderer_mismatch');
       const cgroups = readFileSync(`/proc/${browser.pid}/cgroup`, 'utf8');
-      if ([descriptor.unitNames.dashboard, descriptor.unitNames.backend].some((name) =>
-        cgroups.split('\n').some((line) => line.endsWith(`/${name}`)))) fail('browser_in_client_unit');
+      assertOutsideClientCgroups(cgroups, clientGroups);
       const parent = realpathSync(join(descriptor.stateDir, 'service', 'disposable-profiles'));
       const profile = realpathSync(browser.profile);
       if (dirname(profile) !== parent || lstatSync(profile).uid !== process.getuid()
@@ -293,9 +368,10 @@ export function createDevelopmentTransitionEffects(env) {
     const host = unit(descriptor.unitNames.runtimeHost, env);
     if (host.LoadState !== 'loaded' || host.ActiveState !== 'active'
         || Number(host.MainPID) !== request.host.pid || host.KillMode !== 'process'
-        || host.ExecStop !== '' || host.ExecStopPost !== '' || host.ExitType !== 'main') fail('host_unit_mismatch');
+        || host.ExitType !== 'main'
+        || !unitHasNoStopHooks(descriptor.unitNames.runtimeHost, env)) fail('host_unit_mismatch');
     assertIdentity(request.host);
-    namespace(request.host.pid, descriptor);
+    namespace(request.host.pid, descriptor, host.ControlGroup);
     retained(request, descriptor);
   };
   const retired = (request, descriptor) => {
@@ -306,58 +382,170 @@ export function createDevelopmentTransitionEffects(env) {
           || observed.ExecMainStatus !== '0' || observed.Result !== 'success') fail('retirement_not_clean');
     }
   };
+  const candidatePath = (request, descriptor) =>
+    join(descriptor.generations, request.candidateGenerationId, 'bin', 'agent-browser');
+  const clients = (descriptor) => [descriptor.unitNames.dashboard, descriptor.unitNames.backend];
+  const assertClientsStopped = (descriptor) => {
+    for (const name of clients(descriptor)) {
+      const client = unit(name, env);
+      if (client.ActiveState !== 'inactive' || client.MainPID !== '0') fail('client_unit_running');
+    }
+  };
+  const laneFiles = (descriptor) => {
+    const directory = dirname(descriptor.laneManifest);
+    return readdirSync(directory).filter((name) => name.endsWith('.json')).sort().map((name) => {
+      const bytes = readFileSync(join(directory, name), 'utf8');
+      return { name, bytes, manifest: JSON.parse(bytes) };
+    });
+  };
+  const laneScope = ({ name, manifest }) => ({
+    name, session: manifest.session, streamPort: manifest.streamPort, runtimeProfile: manifest.runtimeProfile,
+  });
+  const publishedPlan = (request, descriptor, plan) => {
+    const binary = candidatePath(request, descriptor);
+    const hostUnit = join(descriptor.systemdDir, descriptor.unitNames.runtimeHost);
+    if (realpathSync(descriptor.current) !== dirname(dirname(binary))
+        || !lstatSync(binary).isFile() || digest(readFileSync(binary)) !== request.candidateSha256
+        || !lstatSync(hostUnit).isFile() || digest(readFileSync(hostUnit)) !== plan.hostUnitSha256) {
+      fail('published_plan_changed');
+    }
+    const lanes = laneFiles(descriptor);
+    if (!isDeepStrictEqual(lanes.map(laneScope), plan.lanes)
+        || lanes.some(({ manifest }) => manifest.schemaVersion !== 'agent-browser.session-supervisor.v1'
+          || manifest.executablePath !== binary || manifest.executableSha256 !== request.candidateSha256)) {
+      fail('supervised_lane_plan_changed');
+    }
+    return lanes.map(({ name, bytes }) => ({ name, sha256: digest(bytes) }));
+  };
+  const assertSuccessor = (request, descriptor) => {
+    if (existsSync(`/proc/${request.host.pid}`)) fail('original_process_not_absent');
+    if (realpathSync(descriptor.current) !== dirname(dirname(candidatePath(request, descriptor)))) {
+      fail('generation_changed');
+    }
+    assertClientsStopped(descriptor);
+    const observed = unit(descriptor.unitNames.runtimeHost, env);
+    if (observed.NRestarts !== '0') fail('successor_restarted');
+    if (observed.LoadState !== 'loaded' || observed.ActiveState !== 'active'
+        || !(Number(observed.MainPID) > 1) || !/^[0-9a-f]{32}$/.test(observed.InvocationID)) fail('successor_not_ready');
+    const identity = processIdentity(Number(observed.MainPID));
+    namespace(identity.pid, descriptor, observed.ControlGroup);
+    if (identity.sha256 !== request.candidateSha256
+        || identity.startToken.split(':')[1] !== request.host.startToken.split(':')[1]) fail('successor_changed');
+    const readiness = observeDevelopmentRuntimeHostReadiness({ descriptor,
+      generationBinary: candidatePath(request, descriptor), sha256: request.candidateSha256, env, exactProcess: identity });
+    if (readiness.state === 'wrong_owner') fail('successor_changed');
+    if (readiness.state !== 'ready') fail('successor_not_ready');
+    return { ...readiness.binding, sha256: identity.sha256, invocationId: observed.InvocationID,
+      controlGroup: observed.ControlGroup, socketDir: descriptor.socketDir, home: descriptor.pseudoHome };
+  };
   return {
+    // Neither gate can be inferred from a caller's request or the original
+    // ordinary drain. Bind the actual holders before enabling systemd effects.
+    withLegacyWriterExclusion() { fail('legacy_ingress_holder_unavailable'); },
+    assertPassiveStartupSupported() { fail('native_passive_start_unavailable'); },
+    assertSuccessorPassive() { fail('native_passive_start_unavailable'); },
     validateCandidate(request) {
-      if (digest(readFileSync(request.candidateBinary)) !== request.candidateSha256) fail('candidate_changed');
-      const manifest = JSON.parse(readFileSync(join(dirname(request.candidateBinary), 'candidate-manifest.json'), 'utf8'));
-      if (manifest.schemaVersion !== 'agent-browser.candidate-manifest.v1'
-          || manifest.binarySha256 !== request.candidateSha256 || manifest.source?.state !== 'clean'
-          || !/^[a-f0-9]{40}$/.test(manifest.source.commit) || !SHA.test(manifest.source.tree)) fail('candidate_unsealed');
-      const tree = execFileSync('git', ['cat-file', 'tree', `${manifest.source.commit}^{tree}`], { timeout: 5000 });
-      if (digest(tree) !== manifest.source.tree) fail('candidate_source_mismatch');
+      return prepareDevelopmentCandidate(request.candidateBinary, env,
+        { generationId: request.candidateGenerationId, sha256: request.candidateSha256 });
     },
     assertOriginal: original, assertRetained: retained, assertRetired: retired,
-    assertSuccessor(request, descriptor) {
-      if (existsSync(`/proc/${request.host.pid}`)) fail('original_process_not_absent');
-      const current = realpathSync(descriptor.current);
-      if (current !== join(realpathSync(descriptor.generations), request.candidateGenerationId)) fail('generation_changed');
-      const generationBinary = join(current, 'bin', 'agent-browser');
-      if (digest(readFileSync(generationBinary)) !== request.candidateSha256) fail('candidate_changed');
-      const observed = unit(descriptor.unitNames.runtimeHost, env);
-      if (observed.LoadState !== 'loaded' || observed.ActiveState !== 'active'
-          || !(Number(observed.MainPID) > 1)) fail('successor_not_ready');
-      const identity = processIdentity(Number(observed.MainPID));
-      namespace(identity.pid, descriptor);
-      if (identity.sha256 !== request.candidateSha256
-          || identity.startToken.split(':')[1] !== request.host.startToken.split(':')[1]
-          || observeDevelopmentRuntimeHostReadiness({ descriptor, generationBinary,
-            sha256: request.candidateSha256, env }).state !== 'ready') fail('successor_not_ready');
+    pinStartPlan(request, descriptor) {
+      const previousIngress = readPrivateBytes(descriptor.runtimeHostIngressState, 1048576);
+      const ingress = JSON.parse(previousIngress);
+      if (ingress.schemaVersion !== 'agent-browser.runtime-host-ingress.v1'
+          || !Number.isSafeInteger(ingress.revision) || ingress.revision < 1
+          || ingress.revision === Number.MAX_SAFE_INTEGER || ingress.activeTransactionId !== null
+          || ingress.candidateBackend !== null || ingress.bootEpoch !== request.host.startToken.split(':').slice(0, 2).join(':')
+          || ingress.selectedBackend?.pid !== request.host.pid
+          || ingress.selectedBackend.binarySha256 !== request.host.sha256
+          || ingress.selectedBackend.generationId !== request.expectedGenerationId
+          || ingress.selectedBackend.socketDir !== descriptor.socketDir
+          || ingress.selectedBackend.topology !== 'single_host') fail('original_ingress_mismatch');
+      const name = descriptor.laneManifest.split('/').at(-1);
+      const lanes = laneFiles(descriptor).map(laneScope).filter((lane) => lane.name !== name);
+      lanes.push({ name, session: descriptor.laneSession, streamPort: descriptor.laneStreamPort,
+        runtimeProfile: descriptor.laneSession });
+      lanes.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+      const units = renderDevelopmentUnits(descriptor, candidatePath(request, descriptor), env);
+      return { previousIngress, lanes, hostUnitSha256: digest(units[descriptor.unitNames.runtimeHost]) };
     },
-    publishSuccessorIngress(request, descriptor) {
-      this.assertSuccessor(request, descriptor);
+    readPublishedPlan: publishedPlan,
+    assertStartable(request, descriptor, plan, published, reloaded = false) {
+      retired(request, descriptor);
+      if (!isDeepStrictEqual(publishedPlan(request, descriptor, plan), published)
+          || readPrivateBytes(descriptor.runtimeHostIngressState, 1048576) !== plan.previousIngress) {
+        fail('start_plan_changed');
+      }
+      if (systemctl(['list-jobs', '--no-legend', '--plain'], env).split('\n').some((line) =>
+        descriptor.units.includes(line.trim().split(/\s+/)[1]))) fail('conflicting_unit_job');
+      if (reloaded) {
+        const host = unit(descriptor.unitNames.runtimeHost, env);
+        const binary = candidatePath(request, descriptor);
+        const command = host.ExecStart.match(/^\{\s*path=(\S+) ; argv\[\]=([^;]+?) ;/);
+        if (host.LoadState !== 'loaded' || host.NeedDaemonReload !== 'no'
+            || host.FragmentPath !== join(descriptor.systemdDir, descriptor.unitNames.runtimeHost)
+            || host.DropInPaths !== '' || host.Restart !== 'on-failure'
+            || command?.[1] !== binary || command[2] !== binary + ' session supervisor run-host'
+            || [host.Requires, host.Wants].some((dependencies) =>
+              dependencies.split(/\s+/).some((name) => clients(descriptor).includes(name)))) fail('loaded_unit_mismatch');
+      }
+    },
+    reloadUnits() { systemctl(['daemon-reload'], env); },
+    startHost(descriptor) {
+      systemctl(['--job-mode=fail', 'start', descriptor.unitNames.runtimeHost], env);
+    },
+    assertSuccessor,
+    waitForSuccessor(request, descriptor) {
+      const deadline = Date.now() + 20000;
+      for (;;) {
+        try { return assertSuccessor(request, descriptor); }
+        catch (error) {
+          if (error.message !== 'development_transition_successor_not_ready' || Date.now() >= deadline) throw error;
+        }
+        execFileSync('sleep', ['0.05'], { timeout: 1000 });
+      }
+    },
+    publishSuccessorIngress(request, descriptor, successor, plan, ingressGuard) {
       return publishDevelopmentRuntimeIngress({ descriptor, generationId: request.candidateGenerationId,
-        generationBinary: join(descriptor.generations, request.candidateGenerationId, 'bin', 'agent-browser'),
-        sha256: request.candidateSha256 });
+        generationBinary: candidatePath(request, descriptor), sha256: request.candidateSha256,
+        successor, expectedPrevious: plan.previousIngress, ingressGuard });
     },
-    stopClients(descriptor) {
+    assertIngressSelected(request, descriptor, successor, ingress) {
+      const actual = JSON.parse(readPrivateBytes(descriptor.runtimeHostIngressState, 1048576));
+      const selected = actual.selectedBackend;
+      if (!isDeepStrictEqual(actual, ingress) || selected.pid !== successor.pid
+          || selected.socketIdentity !== successor.socketIdentity || selected.hostId !== successor.hostId
+          || selected.socketDir !== successor.socketDir || selected.generationId !== request.candidateGenerationId
+          || selected.binarySha256 !== successor.sha256) fail('ingress_selection_changed');
+    },
+    stopClients(descriptor, request) {
+      const groups = clients(descriptor).flatMap((name) => {
+        const client = unit(name, env);
+        if (client.ControlGroup) return [client.ControlGroup];
+        if (client.ActiveState !== 'inactive' || client.MainPID !== '0') fail('client_cgroup_unproven');
+        return [];
+      });
+      retained(request, descriptor, groups);
       systemctl(['stop', descriptor.unitNames.dashboard, descriptor.unitNames.backend], env);
     },
-    retireOriginal(request, descriptor) {
+    retireOriginal(request, descriptor, assertHeld) {
       original(request, descriptor);
+      assertHeld();
       // Real kernel handle, no numeric-PID signal, unit-name race, stop-job timer or fallback.
       execFileSync('/usr/bin/python3', ['-I', '-S', '-c', SIGNAL_ORIGINAL,
         String(request.host.pid), request.host.startToken, request.host.sha256,
         descriptor.unitNames.runtimeHost], { env, timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
       const deadline = Date.now() + 20000;
       while (existsSync(`/proc/${request.host.pid}`) && Date.now() < deadline) {
+        assertHeld();
         assertIdentity(request.host);
         execFileSync('sleep', ['0.05'], { timeout: 1000 });
       }
       retired(request, descriptor);
     },
-    publish(request, descriptor, publicationGuard) {
+    publish(request, descriptor, publicationGuard, preparedCandidate) {
       retired(request, descriptor);
-      return installDevelopmentRuntime({ binary: request.candidateBinary, activate: false, env, publicationGuard,
+      return installDevelopmentRuntime({ binary: request.candidateBinary, activate: false, env, publicationGuard, preparedCandidate,
         expectedCandidate: { generationId: request.candidateGenerationId, sha256: request.candidateSha256 } });
     },
   };

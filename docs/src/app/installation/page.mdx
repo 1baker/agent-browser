@@ -64,11 +64,15 @@ host security boundary.
   operation requires current recovery qualification. Preserve the drain and
   journal; never clear them to retry an uncertain effect.
 - `node scripts/development-runtime.js transition-finish --transaction-id <id> --apply`
-  requires an already started, exact ready successor, the original Chrome and
-  profile, and the same held drain. It publishes the exact successor's
-  native ingress while the drain is held, then releases only that drain. Owner and
-  profile-child admission are separate; the command supplies no task, input or
-  Send authority.
+  starts one qualified passive DEV host while the original drain is held and
+  the dashboard clients are stopped. It binds native ingress to that exact
+  process and verifies the original Chrome and profile before release. The
+  journal keeps the original drain inode as release evidence. Owner and
+  profile-child admission follow separately.
+
+The transition fails closed until an installed-host holder excludes legacy
+handoff writers and the selected successor can start with autonomous writes
+held. The held drain and a stopped dashboard do not provide those controls.
 
 Use a private regular JSON file owned by the invoking user. The closed schema
 `agent-browser.dev-retained-transition.v1` has `schemaVersion`, `transactionId`,

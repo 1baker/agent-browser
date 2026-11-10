@@ -3,11 +3,11 @@ import { createHash } from 'node:crypto';
 import {
   accessSync,
   chmodSync,
-  copyFileSync,
   closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -21,7 +21,7 @@ import {
   writeFileSync,
   constants as fsConstants,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { developmentRuntimeNamespace, requireNamespacedDevelopmentPorts } from './development-runtime-namespace.js';
 import {
@@ -31,9 +31,11 @@ import {
   synchronizeDevelopmentAgentSkill,
 } from './development-presentation-provider.js';
 import { probeDevelopmentPresentationProvider } from './development-presentation-provider-deployment.js';
-import { assertDevelopmentPublication, withDevelopmentPublicationLock } from './development-runtime-drain.js';
+import { assertDevelopmentIngressHeld, assertDevelopmentPublication, syncDirectory, withDevelopmentPublicationLock,
+  writeExclusivePrivate } from './development-runtime-drain.js';
 
 export const DEVELOPMENT_RUNTIME_SCHEMA = 'agent-browser.development-runtime.v1';
+const preparedCandidates = new WeakMap();
 const PROTECTED_LEASE_AUTHORITY_SOCKET_UNIT = 'agent-browser-lease-authority.socket';
 const PROTECTED_LEASE_AUTHORITY_SOCKET_PATH = '/run/agent-browser/lease-authority.sock';
 const PROTECTED_LEASE_AUTHORITY_OPERATOR_GROUP = 'agent-browser';
@@ -328,36 +330,8 @@ WantedBy=default.target
   };
 }
 
-export function installDevelopmentRuntime(options) {
-  const descriptor = developmentRuntimeDescriptor(options.env || process.env);
-  return withDevelopmentPublicationLock(descriptor, options.publicationGuard, (publicationGuard) =>
-    installDevelopmentRuntimeLocked({ ...options, publicationGuard }));
-}
-
-function installDevelopmentRuntimeLocked({
-  binary,
-  env = process.env,
-  activate = true,
-  publicationGuard,
-  expectedCandidate = null,
-  snapshotProduction = productionSnapshot,
-  verifyProduction = assertProductionUnchanged,
-  observeUnit = unitStatus,
-}) {
-  const descriptor = developmentRuntimeDescriptor(env);
-  assertDevelopmentPublication(descriptor, publicationGuard);
-  // A non-activating install changes selected manifests, launchers and units.
-  // Refuse before any publication write if the old process group can still use them.
-  if (!activate) {
-    const unsafeUnits = descriptor.units.filter((name) => {
-      const unit = observeUnit(name, env);
-      return unit.mainPid != null ||
-        !['inactive', 'failed', 'fixture'].includes(unit.activeState);
-    });
-    if (unsafeUnits.length) {
-      throw new Error(`Non-activating publication requires stopped development units: ${unsafeUnits.join(', ')}. Use install with activation to update the complete host/dashboard group.`);
-    }
-  }
+/** Seal the selected bytes before any retirement or generation publication. */
+export function prepareDevelopmentCandidate(binary, env, expectedCandidate = null) {
   const sourceBinary = resolve(binary);
   if (!existsSync(sourceBinary)) throw new Error(`Development candidate does not exist: ${sourceBinary}`);
   const bytes = readFileSync(sourceBinary);
@@ -384,11 +358,69 @@ function installDevelopmentRuntimeLocked({
     source = { commit: candidate.source.commit, tree, state: 'clean' };
     sourceManifestSha256 = createHash('sha256').update(manifestBytes).digest('hex');
   }
-  const version = binaryVersion(sourceBinary, env);
+  if (expectedCandidate && (!source || expectedCandidate.sha256 !== sha256)) {
+    throw new Error('development_transition_candidate_identity_mismatch');
+  }
+  // The caller's pathname is mutable. Version and installation use this one
+  // verified image, which stays private throughout inspection.
+  const staging = mkdtempSync(join(tmpdir(), 'agent-browser-dev-image-'));
+  let version;
+  try {
+    const image = join(staging, 'agent-browser');
+    writeExclusivePrivate(image, bytes);
+    chmodSync(image, 0o500);
+    version = binaryVersion(image, env);
+    if (!readFileSync(image).equals(bytes)) throw new Error('development_transition_image_changed');
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
   const generationId = `${version}-${sha256.slice(0, 12)}`;
   if (expectedCandidate && (generationId !== expectedCandidate.generationId || sha256 !== expectedCandidate.sha256)) {
     throw new Error('development_transition_candidate_identity_mismatch');
   }
+  const token = Object.freeze({ generationId, sha256 });
+  preparedCandidates.set(token, { sourceBinary, bytes, sha256, source, sourceManifestSha256, version, generationId });
+  return token;
+}
+
+export function installDevelopmentRuntime(options) {
+  const descriptor = developmentRuntimeDescriptor(options.env || process.env);
+  return withDevelopmentPublicationLock(descriptor, options.publicationGuard, (publicationGuard) =>
+    installDevelopmentRuntimeLocked({ ...options, publicationGuard }));
+}
+
+function installDevelopmentRuntimeLocked({
+  binary,
+  env = process.env,
+  activate = true,
+  publicationGuard,
+  expectedCandidate = null,
+  preparedCandidate = null,
+  snapshotProduction = productionSnapshot,
+  verifyProduction = assertProductionUnchanged,
+  observeUnit = unitStatus,
+}) {
+  const descriptor = developmentRuntimeDescriptor(env);
+  assertDevelopmentPublication(descriptor, publicationGuard);
+  // A non-activating install changes selected manifests, launchers and units.
+  // Refuse before any publication write if the old process group can still use them.
+  if (!activate) {
+    const unsafeUnits = descriptor.units.filter((name) => {
+      const unit = observeUnit(name, env);
+      return unit.mainPid != null ||
+        !['inactive', 'failed', 'fixture'].includes(unit.activeState);
+    });
+    if (unsafeUnits.length) {
+      throw new Error(`Non-activating publication requires stopped development units: ${unsafeUnits.join(', ')}. Use install with activation to update the complete host/dashboard group.`);
+    }
+  }
+  const token = preparedCandidate ?? prepareDevelopmentCandidate(binary, env, expectedCandidate);
+  const image = preparedCandidates.get(token);
+  if (!image || image.sourceBinary !== resolve(binary) || (expectedCandidate &&
+      (!image.source || image.generationId !== expectedCandidate.generationId || image.sha256 !== expectedCandidate.sha256))) {
+    throw new Error('development_transition_candidate_identity_mismatch');
+  }
+  const { sourceBinary, bytes, sha256, source, sourceManifestSha256, version, generationId } = image;
   const generationDir = join(descriptor.generations, generationId);
   const generationBinary = join(generationDir, 'bin', 'agent-browser');
   const before = snapshotProduction(env);
@@ -408,15 +440,17 @@ function installDevelopmentRuntimeLocked({
   mkdirSync(descriptor.socketDir, { recursive: true, mode: 0o700 });
   mkdirSync(descriptor.systemdDir, { recursive: true, mode: 0o700 });
   mkdirSync(dirname(descriptor.executable), { recursive: true, mode: 0o755 });
-  if (existsSync(generationBinary)) {
-    const installedSha256 = createHash('sha256').update(readFileSync(generationBinary)).digest('hex');
-    if (installedSha256 !== sha256) {
-      throw new Error(`Immutable development generation checksum mismatch: ${generationBinary}`);
-    }
-  } else {
-    copyFileSync(sourceBinary, generationBinary);
+  if (!existsSync(generationBinary)) {
+    writeExclusivePrivate(generationBinary, bytes);
     chmodSync(generationBinary, 0o755);
   }
+  const verifyInstalledImage = () => {
+    if (!lstatSync(generationBinary).isFile() ||
+        createHash('sha256').update(readFileSync(generationBinary)).digest('hex') !== sha256) {
+      throw new Error(`Immutable development generation checksum mismatch: ${generationBinary}`);
+    }
+  };
+  verifyInstalledImage();
   writeJsonAtomic(join(generationDir, 'generation.json'), {
     schemaVersion: DEVELOPMENT_RUNTIME_SCHEMA,
     environment: descriptor.environment,
@@ -501,12 +535,13 @@ function installDevelopmentRuntimeLocked({
   }
 
   assertDevelopmentPublication(descriptor, publicationGuard);
-  const units = renderDevelopmentUnits(descriptor, generationBinary);
+  const units = renderDevelopmentUnits(descriptor, generationBinary, env);
   for (const [name, content] of Object.entries(units)) {
     const path = join(descriptor.systemdDir, name);
     previousUnits.set(path, existsSync(path) ? readFileSync(path, 'utf8') : null);
     writeFileAtomic(path, content, 0o644);
   }
+  verifyInstalledImage();
   replaceSymlink(descriptor.current, generationDir);
   writeFileAtomic(
     descriptor.executable,
@@ -633,7 +668,8 @@ export function evaluateDevelopmentRuntimeHostReadiness({
   return { state: ready ? 'ready' : 'pending' };
 }
 
-export function observeDevelopmentRuntimeHostReadiness({ descriptor, generationBinary, sha256, env }) {
+export function observeDevelopmentRuntimeHostReadiness({ descriptor, generationBinary, sha256, env,
+  exactProcess = null }) {
   const unit = unitStatus(descriptor.unitNames.runtimeHost, env);
   const listenerPid = listeningProcessId(descriptor.laneStreamPort);
   let listenerCgroup = null;
@@ -647,11 +683,34 @@ export function observeDevelopmentRuntimeHostReadiness({ descriptor, generationB
       startToken = `linux:${boot}:${ticks}`;
     } catch { /* An exiting process has not proved readiness. */ }
   }
-  return evaluateDevelopmentRuntimeHostReadiness({ unit,
-    host: readJson(join(descriptor.socketDir, 'runtime-host.json')),
-    identity: readJson(join(descriptor.socketDir, 'runtime-host.identity.json')),
+  const host = readJson(join(descriptor.socketDir, 'runtime-host.json'));
+  const identity = readJson(join(descriptor.socketDir, 'runtime-host.identity.json'));
+  const readiness = evaluateDevelopmentRuntimeHostReadiness({ unit, host, identity,
     listenerPid, listenerCgroup, startToken, expectedUnit: descriptor.unitNames.runtimeHost,
     generationBinary, sha256 });
+  if (readiness.state !== 'ready' || !exactProcess) return readiness;
+  if (exactProcess.pid !== listenerPid || exactProcess.startToken !== startToken) {
+    return { state: 'wrong_owner' };
+  }
+  // Join the manifest's pathname identity to the actual listening socket in
+  // the same process. The kernel socket inode and pathname inode are distinct.
+  const path = join(descriptor.socketDir, 'runtime-host.sock');
+  const socket = lstatSync(path, { bigint: true });
+  const socketIdentity = 'unix:' + socket.dev + ':' + socket.ino;
+  const owned = new Set(readdirSync('/proc/' + listenerPid + '/fd').flatMap((fd) => {
+    try { return [readlinkSync('/proc/' + listenerPid + '/fd/' + fd)]; }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  }));
+  const listeners = readFileSync('/proc/' + listenerPid + '/net/unix', 'utf8').split('\n')
+    .map((line) => line.trim().split(/\s+/))
+    .filter((fields) => fields[7] === path && fields[3] === '00010000' && fields[4] === '0001' && fields[5] === '01');
+  if (!socket.isSocket() || socket.uid !== BigInt(process.getuid())
+      || host.socketIdentity !== socketIdentity || listeners.length !== 1
+      || !owned.has('socket:[' + listeners[0][6] + ']') || host.hostId !== 'runtime-host:' + listenerPid) {
+    return { state: 'wrong_owner' };
+  }
+  return { state: 'ready', binding: { pid: listenerPid, startToken, socketIdentity,
+    hostId: host.hostId, executablePath: generationBinary } };
 }
 
 export function developmentRuntimeStatus({ env = process.env } = {}) {
@@ -824,9 +883,14 @@ export function publishDevelopmentRuntimeIngress({
   generationId,
   generationBinary,
   sha256,
+  successor = null,
+  expectedPrevious = null,
+  ingressGuard = null,
 }) {
-  const host = readJson(join(descriptor.socketDir, 'runtime-host.json'));
-  const identity = readJson(join(descriptor.socketDir, 'runtime-host.identity.json'));
+  if (successor) assertDevelopmentIngressHeld(descriptor, ingressGuard);
+  const host = successor ? { ...successor, executableGeneration: successor.sha256 }
+    : readJson(join(descriptor.socketDir, 'runtime-host.json'));
+  const identity = successor ?? readJson(join(descriptor.socketDir, 'runtime-host.identity.json'));
   if (
     !host ||
     !identity ||
@@ -841,7 +905,14 @@ export function publishDevelopmentRuntimeIngress({
   const bootId = /^linux:([^:]+):/.exec(identity.startToken || '')?.[1] || null;
   const bootEpoch = bootId ? `linux:${bootId}` : null;
   if (!bootEpoch) throw new Error('Development runtime host start token does not identify the current boot');
-  const previous = readJson(descriptor.runtimeHostIngressState);
+  const previous = successor ? JSON.parse(expectedPrevious) : readJson(descriptor.runtimeHostIngressState);
+  if (successor && (readFileSync(descriptor.runtimeHostIngressState, 'utf8') !== expectedPrevious
+      || previous.schemaVersion !== 'agent-browser.runtime-host-ingress.v1'
+      || previous.bootEpoch !== bootEpoch || !Number.isSafeInteger(previous.revision)
+      || previous.revision < 1 || previous.revision === Number.MAX_SAFE_INTEGER
+      || previous.activeTransactionId !== null || previous.candidateBackend !== null)) {
+    throw new Error('development_transition_ingress_changed');
+  }
   if (previous?.activeTransactionId) {
     throw new Error(`Development runtime ingress has an active transaction: ${previous.activeTransactionId}`);
   }
@@ -862,7 +933,22 @@ export function publishDevelopmentRuntimeIngress({
     candidateBackend: null,
     fallbackBackend: null,
   };
-  writeJsonAtomic(descriptor.runtimeHostIngressState, registry);
+  if (successor) {
+    const directory = mkdtempSync(join(dirname(descriptor.runtimeHostIngressState), '.dev-ingress-'));
+    try {
+      const staged = join(directory, 'registry.json');
+      const bytes = JSON.stringify(registry, null, 2) + '\n';
+      writeExclusivePrivate(staged, bytes);
+      assertDevelopmentIngressHeld(descriptor, ingressGuard);
+      renameSync(staged, descriptor.runtimeHostIngressState);
+      syncDirectory(dirname(descriptor.runtimeHostIngressState));
+      if (readFileSync(descriptor.runtimeHostIngressState, 'utf8') !== bytes) {
+        throw new Error('development_transition_ingress_readback_changed');
+      }
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  } else {
+    writeJsonAtomic(descriptor.runtimeHostIngressState, registry);
+  }
   return registry;
 }
 
@@ -1197,7 +1283,7 @@ function fetchJson(url, headers = []) {
 
 function listeningProcessId(port) {
   try {
-    const output = execFileSync('ss', ['-ltnp'], { encoding: 'utf8' });
+    const output = execFileSync('ss', ['-ltnp'], { encoding: 'utf8', timeout: 5000 });
     const line = output.split(/\r?\n/).find((candidate) =>
       new RegExp(`:${port}\\s`).test(candidate),
     );

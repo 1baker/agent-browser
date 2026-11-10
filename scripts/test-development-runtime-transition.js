@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync,
   renameSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { developmentRuntimeDescriptor, installDevelopmentRuntime } from './lib/development-runtime.js';
-import { finishDevelopmentTransition, inspectDevelopmentTransition, transitionDevelopmentRuntime,
+import { developmentRuntimeDescriptor, installDevelopmentRuntime,
+  publishDevelopmentRuntimeIngress } from './lib/development-runtime.js';
+import { assertOutsideClientCgroups, finishDevelopmentTransition, inspectDevelopmentTransition, transitionDevelopmentRuntime,
   readDevelopmentTransitionRequest, validateDevelopmentTransitionRequest } from './lib/development-runtime-transition.js';
 import { assertDevelopmentPublication, developmentDrainPath } from './lib/development-runtime-drain.js';
 
@@ -38,8 +41,33 @@ try {
       retained: [{ pid: 43, startToken: 'linux:00000000-0000-0000-0000-000000000000:43',
         sha256: 'c'.repeat(64), profile: join(root, 'owned-profile') }] };
     const calls = [];
-    const effects = Object.fromEntries(['validateCandidate', 'assertOriginal', 'assertSuccessor', 'publishSuccessorIngress', 'stopClients',
-      'retireOriginal', 'assertRetired', 'assertRetained'].map((key) => [key, () => calls.push(key)]));
+    const effects = Object.fromEntries(['validateCandidate', 'assertOriginal', 'stopClients',
+      'retireOriginal', 'assertRetired', 'assertRetained', 'reloadUnits', 'startHost', 'assertStartable',
+      'assertPassiveStartupSupported', 'assertSuccessorPassive'].map((key) => [key, () => calls.push(key)]));
+    const previousIngress = JSON.stringify({ schemaVersion: 'agent-browser.runtime-host-ingress.v1', revision: 3,
+      bootEpoch: 'linux:00000000-0000-0000-0000-000000000000', activeTransactionId: null,
+      selectedBackend: { pid: 42 }, candidateBackend: null, fallbackBackend: null });
+    const successor = { pid: 44, hostId: 'runtime-host:44', startToken: 'linux:00000000-0000-0000-0000-000000000000:44',
+      sha256: request.candidateSha256, socketDir: descriptor.socketDir, socketIdentity: 'unix:100:200',
+      executablePath: join(descriptor.generations, request.candidateGenerationId, 'bin', 'agent-browser') };
+    mkdirSync(descriptor.stateDir, { recursive: true, mode: 0o700 });
+    writeFileSync(descriptor.runtimeHostIngressState, previousIngress, { mode: 0o600 });
+    effects.withLegacyWriterExclusion = (_, __, operation) => operation(() => {});
+    effects.pinStartPlan = () => ({ previousIngress });
+    effects.readPublishedPlan = () => [];
+    effects.waitForSuccessor = () => { calls.push('waitForSuccessor'); return { ...successor }; };
+    effects.assertSuccessor = () => { calls.push('assertSuccessor'); return { ...successor }; };
+    effects.publishSuccessorIngress = (_, selected, observed, plan, ingressGuard) => {
+      calls.push('publishSuccessorIngress');
+      return publishDevelopmentRuntimeIngress({ descriptor: selected, generationId: request.candidateGenerationId,
+        generationBinary: observed.executablePath, sha256: observed.sha256, successor: observed,
+        expectedPrevious: plan.previousIngress, ingressGuard });
+    };
+    effects.assertIngressSelected = (_, selected, observed, ingress) => {
+      calls.push('assertIngressSelected');
+      assert.deepEqual(JSON.parse(readFileSync(selected.runtimeHostIngressState, 'utf8')), ingress);
+      assert.equal(ingress.selectedBackend.pid, observed.pid);
+    };
     effects.publish = (_, selected, guard) => {
       calls.push('publish');
       assertDevelopmentPublication(selected, guard);
@@ -54,15 +82,15 @@ try {
     const execute = () => transitionDevelopmentRuntime({ request, env: selectedEnv, effects });
     const inspect = () => inspectDevelopmentTransition({ transactionId: name, env: selectedEnv });
     const finish = () => finishDevelopmentTransition({ transactionId: name, env: selectedEnv, effects });
-    run({ request, descriptor, effects, calls, execute, inspect, finish, selectedEnv });
+    run({ request, descriptor, effects, calls, execute, inspect, finish, selectedEnv, successor });
     cases++;
     console.log(`PASS: ${name}`);
   };
 
   scenario('ordered-drain-held', ({ execute, calls, descriptor, inspect }) => {
     assert.equal(execute().state, 'PUBLISHED_DRAIN_HELD');
-    assert.deepEqual(calls, ['validateCandidate', 'assertOriginal', 'assertOriginal', 'stopClients',
-      'assertOriginal', 'retireOriginal', 'assertRetired', 'assertRetained', 'validateCandidate',
+    assert.deepEqual(calls, ['assertOriginal', 'assertPassiveStartupSupported', 'validateCandidate',
+      'assertOriginal', 'stopClients', 'assertOriginal', 'retireOriginal', 'assertRetired', 'assertRetained',
       'publish', 'assertRetired', 'assertRetained']);
     assert.equal(inspect().state, 'PUBLISHED_DRAIN_HELD');
     assert(existsSync(developmentDrainPath(descriptor)));
@@ -87,12 +115,12 @@ try {
       assert.equal(calls.length, count, 'original effects must not replay');
     });
   }
-  scenario('candidate-drift-before-publication', ({ execute, effects, calls, inspect }) => {
-    let observations = 0;
-    effects.validateCandidate = () => { if (++observations === 2) throw new Error('candidate-changed'); };
+  scenario('candidate-refused-before-retirement', ({ execute, effects, calls, descriptor }) => {
+    effects.validateCandidate = () => { throw new Error('candidate-changed'); };
     assert.throws(execute, /candidate-changed/);
     assert(!calls.includes('publish'));
-    assert.equal(inspect().state, 'RECOVERY_REQUIRED');
+    assert(!existsSync(developmentDrainPath(descriptor)));
+    assert(!calls.includes('retireOriginal'));
   });
   scenario('drain-tamper', ({ execute, effects, descriptor, calls, inspect }) => {
     effects.retireOriginal = () => writeFileSync(developmentDrainPath(descriptor), '{}');
@@ -131,25 +159,29 @@ try {
     execute();
     const count = calls.length;
     assert.equal(finish().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
-    assert.deepEqual(calls.slice(count), ['assertSuccessor', 'assertRetained', 'publishSuccessorIngress',
-      'assertSuccessor', 'assertRetained']);
+    assert.deepEqual(calls.slice(count), ['assertPassiveStartupSupported', 'assertStartable', 'assertRetained',
+      'reloadUnits', 'assertStartable', 'assertRetained', 'startHost', 'waitForSuccessor',
+      'assertSuccessor', 'assertSuccessorPassive', 'assertRetained', 'publishSuccessorIngress',
+      'assertSuccessor', 'assertSuccessorPassive', 'assertRetained', 'assertIngressSelected',
+      'assertIngressSelected', 'assertSuccessor', 'assertSuccessorPassive', 'assertRetained']);
     assert(!existsSync(developmentDrainPath(descriptor)));
     assert.equal(inspect().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
     assert.throws(finish, /original_not_finishable/);
   });
   scenario('finish-needs-real-successor', ({ execute, finish, inspect, descriptor, effects }) => {
     execute();
-    effects.assertSuccessor = () => { throw new Error('successor-not-ready'); };
+    effects.waitForSuccessor = () => { throw new Error('successor-not-ready'); };
     assert.throws(finish, /successor-not-ready/);
-    assert.equal(inspect().state, 'PUBLISHED_DRAIN_HELD');
+    assert.equal(inspect().state, 'SUCCESSOR_START_INTENT');
     assert(existsSync(developmentDrainPath(descriptor)));
   });
-  scenario('finish-final-currentness-loss', ({ execute, finish, inspect, descriptor, effects }) => {
+  scenario('finish-final-currentness-loss', ({ execute, finish, inspect, descriptor, effects, successor }) => {
     execute();
     let observations = 0;
-    effects.assertSuccessor = () => { if (++observations === 2) throw new Error('successor-changed'); };
-    assert.throws(finish, /successor-changed/);
-    assert.equal(inspect().state, 'RELEASE_INTENT');
+    effects.assertSuccessor = () => ++observations === 3
+      ? { ...successor, pid: successor.pid + 1 } : { ...successor };
+    assert.throws(finish, /successor_changed/);
+    assert.equal(inspect().state, 'RELEASE_PREPARED');
     assert(existsSync(developmentDrainPath(descriptor)));
     assert.throws(finish, /original_not_finishable/);
   });
@@ -186,13 +218,88 @@ try {
     effects.publishSuccessorIngress = () => { throw new Error('ingress-uncertain'); };
     assert.throws(finish, /ingress-uncertain/);
     assert(existsSync(developmentDrainPath(descriptor)));
-    assert.equal(inspect().state, 'RELEASE_INTENT');
+    assert.equal(inspect().state, 'INGRESS_PUBLICATION_INTENT');
     assert.throws(finish, /original_not_finishable/);
   });
   scenario('original-operation-no-second-claim', ({ execute, finish, effects }) => {
     execute(); finish();
     effects.assertOriginal = () => {};
     assert.throws(execute, /EEXIST/);
+  });
+  scenario('missing-legacy-holder-refuses-before-drain', ({ execute, effects, calls, descriptor }) => {
+    effects.withLegacyWriterExclusion = () => { throw new Error('legacy_ingress_holder_unavailable'); };
+    assert.throws(execute, /legacy_ingress_holder_unavailable/);
+    assert(!existsSync(developmentDrainPath(descriptor)));
+    assert(!calls.includes('stopClients'));
+  });
+  scenario('native-passive-hold-required-before-start', ({ execute, finish, effects, calls, inspect }) => {
+    execute();
+    effects.assertPassiveStartupSupported = () => { throw new Error('native_passive_start_unavailable'); };
+    assert.throws(finish, /native_passive_start_unavailable/);
+    assert.equal(inspect().state, 'PUBLISHED_DRAIN_HELD');
+    assert(!calls.includes('reloadUnits'));
+  });
+  scenario('ingress-revision-conflict-refuses-release', ({ execute, finish, effects, descriptor }) => {
+    execute();
+    const foreign = JSON.parse(readFileSync(descriptor.runtimeHostIngressState, 'utf8'));
+    foreign.revision++;
+    effects.startHost = () => writeFileSync(descriptor.runtimeHostIngressState, JSON.stringify(foreign));
+    assert.throws(finish, /ingress_changed/);
+    assert.deepEqual(JSON.parse(readFileSync(descriptor.runtimeHostIngressState, 'utf8')), foreign);
+    assert(existsSync(developmentDrainPath(descriptor)));
+  });
+  scenario('ingress-publisher-holds-native-lock', ({ execute, finish, effects, descriptor }) => {
+    execute();
+    const publish = effects.publishSuccessorIngress;
+    effects.publishSuccessorIngress = (...args) => {
+      const peer = spawnSync('/usr/bin/python3', ['-I', '-S', '-c',
+        'import fcntl, sys; fcntl.flock(open(sys.argv[1], "rb"), fcntl.LOCK_EX | fcntl.LOCK_NB)',
+        descriptor.runtimeHostIngressState + '.lock'], { encoding: 'utf8', timeout: 2000 });
+      assert.equal(peer.status, 1);
+      assert.match(peer.stderr, /BlockingIOError/);
+      return publish(...args);
+    };
+    assert.equal(finish().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
+  });
+  scenario('finish-readback-after-terminal-event-write-fails', ({ execute, finish, inspect, effects, descriptor, calls }) => {
+    const result = execute();
+    const events = join(result.journal, 'events.jsonl');
+    let reads = 0;
+    const verify = effects.assertIngressSelected;
+    effects.assertIngressSelected = (...args) => {
+      verify(...args);
+      if (++reads === 2) { renameSync(events, events + '.saved'); mkdirSync(events); }
+    };
+    assert.throws(finish, /EISDIR/);
+    rmSync(events, { recursive: true });
+    renameSync(events + '.saved', events);
+    assert(!existsSync(developmentDrainPath(descriptor)));
+    assert.equal(inspect().events.at(-1).state, 'RELEASE_PREPARED');
+    assert.equal(inspect().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
+    appendFileSync(events, '{"state":"PUBLISHED_OWNER_ADMISSION_REQU');
+    assert.equal(inspect().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
+    assert.throws(finish, /original_not_finishable/);
+    assert.equal(calls.filter((call) => call === 'startHost').length, 1);
+  });
+  scenario('retained-chrome-in-descendant-client-cgroup', () => {
+    const group = '/user.slice/user@1000.service/app.slice/agent-browser-dev-dashboard.service';
+    assert.throws(() => assertOutsideClientCgroups('0::' + group + '/chrome/renderer\n', [group]),
+      /browser_in_client_unit/);
+    assert.doesNotThrow(() => assertOutsideClientCgroups('0::' + group + '.other/chrome\n', [group]));
+  });
+  scenario('candidate-source-replaced-before-publication', ({ selectedEnv }) => {
+    const source = join(root, 'mutable-fixture');
+    const image = '#!/bin/sh\necho "agent-browser 0.28.0-snapshot"\n';
+    writeFileSync(source, image, { mode: 0o700 });
+    let observations = 0;
+    const installed = installDevelopmentRuntime({ binary: source, env: selectedEnv, activate: false,
+      snapshotProduction: () => {
+        if (++observations === 1) writeFileSync(source, '#!/bin/sh\nexit 99\n');
+        return {};
+      }, verifyProduction: () => {} });
+    assert.equal(readFileSync(installed.generation.binary, 'utf8'), image);
+    assert.equal(installed.generation.sha256, createHash('sha256').update(image).digest('hex'));
+    assert.match(installed.generation.generationId, /^0\.28\.0-snapshot-/);
   });
   scenario('private-request-reader', ({ request }) => {
     const path = join(root, 'private-input.json');

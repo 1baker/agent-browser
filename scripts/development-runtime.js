@@ -230,7 +230,7 @@ Commands:
   install [--binary <path>] [--no-activate]  Install and activate an isolated development generation; --no-activate requires stopped units
   transition --request <private-json> --apply  Drain/retire the exact DEV host and publish a sealed successor; leaves drain held
   transition-inspect --transaction-id <id>    Read the original journal without retrying effects
-  transition-finish --transaction-id <id> --apply  Release the original drain only after exact successor readiness
+  transition-finish --transaction-id <id> --apply  Start the qualified DEV host, bind ingress, then release the original drain
   status                                    Read development runtime identity and health
   doctor                                    Validate units, executable, and manifest identity
   gc [--retain <count>]                     Remove unselected, non-running old generations
