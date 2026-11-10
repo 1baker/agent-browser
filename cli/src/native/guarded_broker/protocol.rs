@@ -1,13 +1,13 @@
 //! The existing AuraCall broker wire shape, independent of browser ownership.
 //! The dispatcher must match these data against its retained attachment and
 //! consume genuine authority before using the original cached browser client.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const INVALID: &str = "broker_transport_request_invalid";
 pub(crate) const ACTION: &str = "__broker_transport";
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Binding {
     pub attachment_id: String,
@@ -44,7 +44,7 @@ impl Binding {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct TaskContext {
     pub task_authority: Value,
@@ -136,8 +136,10 @@ pub(crate) fn decode(value: &Value) -> Result<Request, &'static str> {
     {
         if !bounded_string(method, 128)
             || !params.is_object()
+            || params.get("sessionId").is_some()
+            || params.get("targetId").is_some()
             || !task_context.task_authority.is_object()
-            || !bounded_string(&task_context.task_step_id, 4096)
+            || !bounded_string(&task_context.task_step_id, 128)
             || task_context.task_evidence_bytes == 0
             || ![
                 &task_context.task_name,
@@ -147,6 +149,9 @@ pub(crate) fn decode(value: &Value) -> Result<Request, &'static str> {
             .into_iter()
             .all(|s| bounded_string(s, 4096))
         {
+            return Err(INVALID);
+        }
+        if serde_json::to_vec(task_context).map_err(|_| INVALID)?.len() > 65_536 {
             return Err(INVALID);
         }
     }

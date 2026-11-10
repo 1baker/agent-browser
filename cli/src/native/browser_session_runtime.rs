@@ -478,6 +478,22 @@ fn create_private_directory(path: &Path) -> Result<(), String> {
 }
 
 enum BrowserRuntimeCommand {
+    CaptureGuardedClient {
+        selection: super::guarded_broker::retained::Selection,
+        reply: mpsc::Sender<
+            Result<std::sync::Arc<super::guarded_broker::retained::CachedClient>, String>,
+        >,
+    },
+    CheckGuardedClient {
+        client: std::sync::Arc<super::guarded_broker::retained::CachedClient>,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    AdmitGuardedCommand {
+        client: std::sync::Arc<super::guarded_broker::retained::CachedClient>,
+        command: Value,
+        current_url: String,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     ReconcileProfile {
         profile: BrowserProfileCatalogEntry,
         browser: Option<ManagedBrowserInstance>,
@@ -565,7 +581,75 @@ pub(crate) struct BrowserManagerRuntime {
     idle_retirement_after_check: Option<fn(&ManagedBrowserInstance) -> Result<(), String>>,
 }
 
+/// A Source-created handle to the original worker, never a new runtime or
+/// browser. Short cache checks are independent of long broker CDP awaits.
+#[derive(Clone)]
+pub(crate) struct RetainedBrokerRuntime {
+    commands: mpsc::Sender<BrowserRuntimeCommand>,
+}
+
+impl RetainedBrokerRuntime {
+    pub(crate) fn admit(
+        &self,
+        client: std::sync::Arc<super::guarded_broker::retained::CachedClient>,
+        command: Value,
+        current_url: String,
+    ) -> Result<(), String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::AdmitGuardedCommand {
+                client,
+                command,
+                current_url,
+                reply,
+            },
+            receiver,
+        )
+    }
+
+    fn request<T>(
+        &self,
+        command: BrowserRuntimeCommand,
+        reply: mpsc::Receiver<Result<T, String>>,
+    ) -> Result<T, String> {
+        self.commands
+            .send(command)
+            .map_err(|_| "broker_retained_worker_ended")?;
+        reply
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "broker_retained_worker_unavailable")?
+    }
+
+    pub(crate) fn capture(
+        &self,
+        selection: super::guarded_broker::retained::Selection,
+    ) -> Result<std::sync::Arc<super::guarded_broker::retained::CachedClient>, String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::CaptureGuardedClient { selection, reply },
+            receiver,
+        )
+    }
+
+    pub(crate) fn check(
+        &self,
+        client: std::sync::Arc<super::guarded_broker::retained::CachedClient>,
+    ) -> Result<(), String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::CheckGuardedClient { client, reply },
+            receiver,
+        )
+    }
+}
+
 impl BrowserManagerRuntime {
+    pub(crate) fn retained_broker_runtime(&self) -> RetainedBrokerRuntime {
+        RetainedBrokerRuntime {
+            commands: self.commands.clone(),
+        }
+    }
+
     pub(crate) fn start(config: BrowserManagerRuntimeConfig) -> Result<Self, String> {
         let (commands, receiver) = mpsc::channel();
         let (startup_sender, startup_receiver) = mpsc::sync_channel(1);
@@ -1045,6 +1129,37 @@ fn run_browser_worker(
     let mut next_browser_sequence = 0_u64;
     while let Ok(command) = receiver.recv() {
         match command {
+            BrowserRuntimeCommand::AdmitGuardedCommand {
+                client,
+                command,
+                current_url,
+                reply,
+            } => {
+                let result = browsers
+                    .get_mut(&client.selection().browser().id)
+                    .ok_or_else(|| "broker_retained_cache_missing".to_string())
+                    .and_then(|state| client.admit_native(state, &command, &current_url));
+                let _ = reply.send(result);
+            }
+            BrowserRuntimeCommand::CaptureGuardedClient { selection, reply } => {
+                // Do not call recorded_browser_is_live: its cache-miss path
+                // reconnects. A guarded attachment requires the original cache.
+                let result = browsers
+                    .get(&selection.browser().id)
+                    .ok_or_else(|| "broker_retained_cache_missing".to_string())
+                    .and_then(|state| {
+                        super::guarded_broker::retained::CachedClient::capture(state, selection)
+                    })
+                    .map(std::sync::Arc::new);
+                let _ = reply.send(result);
+            }
+            BrowserRuntimeCommand::CheckGuardedClient { client, reply } => {
+                let result = browsers
+                    .get(&client.selection().browser().id)
+                    .ok_or_else(|| "broker_retained_cache_missing".to_string())
+                    .and_then(|state| client.require_cached(state));
+                let _ = reply.send(result);
+            }
             BrowserRuntimeCommand::OperationBaseline {
                 shared_browser_ids,
                 reply,

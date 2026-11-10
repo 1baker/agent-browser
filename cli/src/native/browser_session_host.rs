@@ -31,6 +31,74 @@ pub(crate) type DefaultBrowserSessionHost = BrowserSessionHost<
 pub(crate) type SharedBrowserSessionHost =
     std::sync::Arc<std::sync::Mutex<Option<DefaultBrowserSessionHost>>>;
 
+/// Source-owned retained cache acquisition only. Missing hosts refuse; they
+/// are never loaded, migrated, launched or recovered by this private route.
+pub(crate) async fn capture_shared_guarded_client(
+    shared: SharedBrowserSessionHost,
+    lane: String,
+    command: serde_json::Value,
+) -> Result<
+    (
+        super::browser_session_runtime::RetainedBrokerRuntime,
+        std::sync::Arc<super::guarded_broker::retained::CachedClient>,
+    ),
+    String,
+> {
+    tokio::task::spawn_blocking(move || {
+        let (runtime, selection) = {
+            let mut shared = shared
+                .lock()
+                .map_err(|_| "browser_session_host_lock_poisoned")?;
+            let host = shared.as_mut().ok_or("broker_retained_host_missing")?;
+            host.refresh_before_ordinary_command()?;
+            let runtime = host
+                .retained_broker_runtime
+                .clone()
+                .ok_or("broker_retained_runtime_missing")?;
+            let selection = super::guarded_broker::retained::Selection::from_state(
+                &host.state,
+                &host.catalog,
+                &lane,
+                &command,
+                current_unix_ms(),
+            )?;
+            (runtime, selection)
+        };
+        let client = runtime.capture(selection)?;
+        Ok((runtime, client))
+    })
+    .await
+    .map_err(|_| "broker_retained_join_failed")?
+}
+
+pub(crate) async fn check_shared_guarded_client(
+    shared: SharedBrowserSessionHost,
+    runtime: super::browser_session_runtime::RetainedBrokerRuntime,
+    client: std::sync::Arc<super::guarded_broker::retained::CachedClient>,
+    command: serde_json::Value,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        {
+            let mut shared = shared
+                .lock()
+                .map_err(|_| "browser_session_host_lock_poisoned")?;
+            let host = shared.as_mut().ok_or("broker_retained_host_missing")?;
+            host.refresh_before_ordinary_command()?;
+            let current = super::guarded_broker::retained::Selection::from_state(
+                &host.state,
+                &host.catalog,
+                client.selection().lane(),
+                &command,
+                current_unix_ms(),
+            )?;
+            client.selection().require_current(&current)?;
+        }
+        runtime.check(client)
+    })
+    .await
+    .map_err(|_| "broker_retained_join_failed")?
+}
+
 /// Validate pending-human configuration before any owner or browser effect.
 /// Zero selects no automatic deadline; ordinary agent work has no human hold.
 fn pending_human_retention(command: &serde_json::Value) -> Result<Option<u64>, String> {
@@ -475,6 +543,7 @@ pub(crate) fn load_default_browser_session_host() -> Result<DefaultBrowserSessio
         maximum_browser_processes: None,
         remote_view_desktop_contexts: Vec::new(),
     })?;
+    let retained_broker_runtime = runtime.retained_broker_runtime();
     let effects = super::browser_session_remote_view::runtime_effects(
         BrowserSessionEffectAdapter::new(runtime),
         remote_view,
@@ -496,6 +565,7 @@ pub(crate) fn load_default_browser_session_host() -> Result<DefaultBrowserSessio
             exact_url_history_maximum_bytes: 64 * 1024 * 1024,
         },
     )?;
+    host.retained_broker_runtime = Some(retained_broker_runtime);
     let mut policy = host.state.retention_policy.clone();
     if std::env::var_os("AGENT_BROWSER_DURABLE_HANDOFF_TTL_MS").is_some() {
         let ttl = configured_u64("AGENT_BROWSER_DURABLE_HANDOFF_TTL_MS", 0)?;
@@ -695,6 +765,7 @@ pub(crate) struct BrowserSessionHost<P, E> {
     manager_config: BrowserSessionManagerConfig,
     exact_url_history_maximum_bytes: u64,
     native_use_cursor: usize,
+    retained_broker_runtime: Option<super::browser_session_runtime::RetainedBrokerRuntime>,
 }
 
 impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<P, E> {
@@ -747,6 +818,7 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
             },
             exact_url_history_maximum_bytes: config.exact_url_history_maximum_bytes,
             native_use_cursor: 0,
+            retained_broker_runtime: None,
         })
     }
 
@@ -3173,6 +3245,7 @@ mod tests {
             manager_config: BrowserSessionManagerConfig::default(),
             exact_url_history_maximum_bytes: 1024,
             native_use_cursor: 0,
+            retained_broker_runtime: None,
         };
         host.state.browsers.insert(
             launch.browser_id.clone(),

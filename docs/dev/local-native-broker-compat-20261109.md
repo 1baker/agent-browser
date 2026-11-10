@@ -48,8 +48,29 @@ the corrected focused cases and all 36 normalizer cases pass. Existing attach
 policy and stale-handle refusals remain in force. This closes a Source seam,
 not native issuer admission.
 
-These modules are data/accounting layers, not an authority issuer or an
-operational broker. Retained dispatch, genuine admission, confirmation, command
-execution, event delivery and actual detach remain required before this branch
-is ready for review. No runtime install, browser operation or provider Send is
-selected here.
+## Current integration
+
+The private daemon dispatcher now reaches the existing retained host and cached
+manager without ordinary acquisition, recovery or target switching. A private
+lane witness checks its original registry generation and policy before and
+after work. The managed logical name and formal Service owner are checked
+separately: `logicalSessionName` routes, while `sessionName`, owner, lease and
+trace identifiers remain formal. The producer owns the additive browsers-list
+projection; this branch independently checks it against current owner tables.
+
+Native admission keeps profile child permissions, active connection custody,
+Service owner expiry, physical profile/process/boot identity, cached client/page
+identity, runtime drain and configured policy checks. Task issue stages a durable
+single-use confirmation; only its consumed stored command issues an ordered
+plan. Authority publication fsyncs the file and directory, and a private file
+lock serializes ledger mutations across host processes. No ledger lock is held
+while a browser command awaits. Events have an independent bounded receiver;
+dialog resolution does not wait behind the command it unblocks. Unknown command
+or outcome-publication effects leave the consumed step and attachment held.
+
+The current focused run has 36 passing provider-free component cases, including
+dispatch selection and reserved-target refusal. Earlier runs add no unique
+coverage. These are not a genuine retained-browser chain. Production-used
+positive synthetic transport integration, final workspace checks and independent
+native/Claude review remain open before merge/install. The native implementation
+is still WIP; no browser operation or provider Send has occurred.

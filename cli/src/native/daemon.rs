@@ -421,6 +421,7 @@ fn write_executable_sha_in_background(executable_sha_path: PathBuf, startup_star
 
 #[derive(Clone)]
 struct RuntimeLane {
+    broker_generation: Arc<()>,
     control_plane: ControlPlaneHandle,
     stream_client: Option<Arc<RwLock<Option<Arc<CdpClient>>>>>,
     stream_server: Option<Arc<StreamServer>>,
@@ -429,11 +430,40 @@ struct RuntimeLane {
     configuration_committed: bool,
 }
 
+/// Source-owned witness to an existing lane, never a lane constructor or a
+/// caller-supplied policy. Generation identity survives only this exact lane.
+#[derive(Clone)]
+pub(crate) struct RetainedBrokerLane {
+    lanes: Arc<crate::runtime_host::RuntimeLaneRegistry<RuntimeLane>>,
+    name: String,
+    generation: Arc<()>,
+    config: crate::runtime_host::RuntimeLaneConfig,
+}
+
+impl RetainedBrokerLane {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+    pub(crate) fn current_config(&self) -> Result<&crate::runtime_host::RuntimeLaneConfig, String> {
+        let current = self
+            .lanes
+            .get(&self.name)
+            .ok_or("broker_retained_lane_ended")?;
+        if !Arc::ptr_eq(&current.broker_generation, &self.generation)
+            || current.config != self.config
+        {
+            return Err("broker_retained_lane_changed".into());
+        }
+        Ok(&self.config)
+    }
+}
+
 #[derive(Clone)]
 struct RuntimeHostRouter {
     lanes: Arc<crate::runtime_host::RuntimeLaneRegistry<RuntimeLane>>,
     browser_sessions:
         Arc<std::sync::Mutex<Option<super::browser_session_host::DefaultBrowserSessionHost>>>,
+    guarded_broker: Arc<super::guarded_broker::Controller>,
     creation_lock: Arc<Mutex<()>>,
     socket_dir: PathBuf,
     service_reconcile_interval_ms: Option<u64>,
@@ -450,6 +480,15 @@ struct RuntimeHostWorkerOptions {
 }
 
 impl RuntimeHostRouter {
+    fn retained_broker_lane(&self, name: &str) -> Option<RetainedBrokerLane> {
+        let current = self.lanes.get(name)?;
+        Some(RetainedBrokerLane {
+            lanes: self.lanes.clone(),
+            name: name.into(),
+            generation: current.broker_generation,
+            config: current.config,
+        })
+    }
     fn new(
         socket_dir: PathBuf,
         initial_session: &str,
@@ -492,6 +531,7 @@ impl RuntimeHostRouter {
         lanes.insert(
             initial_session.to_string(),
             RuntimeLane {
+                broker_generation: Arc::new(()),
                 control_plane,
                 stream_client,
                 stream_server,
@@ -503,6 +543,7 @@ impl RuntimeHostRouter {
         Ok(Self {
             lanes,
             browser_sessions,
+            guarded_broker: Arc::new(super::guarded_broker::Controller::new()),
             creation_lock: Arc::new(Mutex::new(())),
             socket_dir,
             service_reconcile_interval_ms: options.service_reconcile_interval_ms,
@@ -565,6 +606,7 @@ impl RuntimeHostRouter {
                     return self.lanes.insert(
                         session.to_string(),
                         RuntimeLane {
+                            broker_generation: Arc::new(()),
                             control_plane,
                             stream_client: old.stream_client,
                             stream_server: old.stream_server,
@@ -607,6 +649,7 @@ impl RuntimeHostRouter {
             }
         };
         let lane = RuntimeLane {
+            broker_generation: Arc::new(()),
             control_plane: ControlPlaneWorker::start_with_options(
                 DaemonState::new_for_runtime_lane_with_stream(
                     session,
@@ -1210,6 +1253,23 @@ async fn handle_connection<S>(
                     .get("action")
                     .and_then(|value| value.as_str())
                     .map(str::to_owned);
+                if let Some(response) = router
+                    .guarded_broker
+                    .handle(
+                        router.browser_sessions.clone(),
+                        &lane_session,
+                        router.retained_broker_lane(&lane_session),
+                        &cmd,
+                    )
+                    .await
+                {
+                    let mut serialized = serialize_daemon_response(response).await;
+                    serialized.push('\n');
+                    if writer.write_all(serialized.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 // Managed routing needs the same native caller attribution as
                 // the fallback lane before it evaluates an installer claim.
                 if action

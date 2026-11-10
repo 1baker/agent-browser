@@ -101,6 +101,15 @@ fn native_broker_protocol_rejects_bad_envelope_cursor_and_missing_authority() {
 }
 
 #[test]
+fn native_broker_protocol_rejects_inner_target_override_before_dispatch() {
+    for field in ["sessionId", "targetId"] {
+        let mut value = frame("command");
+        value["brokerRequest"]["params"][field] = json!("foreign");
+        assert!(decode(&value).is_err(), "{field}");
+    }
+}
+
+#[test]
 fn native_broker_protocol_does_not_convert_formal_ids_or_missing_profiles() {
     for (field, value) in [
         ("sessionName", json!("session:native:fixture")),

@@ -507,6 +507,147 @@ pub(crate) fn bind_native_service_tab_command(
     Ok(bound)
 }
 
+/// A guarded attachment has two Source identities: a logical managed lane and
+/// its formal native owner. Validate both against the original stores, without
+/// rewriting the caller handle or temporarily mutating DaemonState.
+fn guarded_service_tab_snapshot(
+    command: &Value,
+    selection: &crate::native::guarded_broker::retained::Selection,
+) -> Result<(ServiceState, crate::native::service_model::ServiceTabHandle), String> {
+    let handle = command
+        .get("serviceTabHandle")
+        .and_then(Value::as_object)
+        .ok_or("broker_service_handle_missing")?;
+    let snapshot = LockedServiceStateRepository::default_json()?.load_snapshot()?;
+    let owner = snapshot
+        .sessions
+        .get(selection.session_id())
+        .ok_or("broker_service_owner_missing")?;
+    if owner.id != selection.session_id() {
+        return Err("broker_service_owner_mismatch".into());
+    }
+    crate::native::guarded_broker::retained::require_service_owner_current(
+        owner,
+        chrono::Utc::now(),
+    )?;
+    let current = snapshot
+        .service_tab_handle(&selection.tab().id)
+        .filter(|handle| handle.valid)
+        .ok_or("broker_native_handle_not_current")?;
+    if handle.get("valid").and_then(Value::as_bool) != Some(true)
+        || handle.get("logicalSessionName").and_then(Value::as_str) != Some(selection.lane())
+        || handle.get("sessionName").and_then(Value::as_str) != Some(selection.session_id())
+        || current.browser_id != selection.browser().id
+        || current.target_id.as_deref() != Some(selection.tab().target_id.as_str())
+        || current.profile_id.as_deref() != Some(selection.profile_id())
+        || current.owner_session_id.as_deref() != Some(selection.session_id())
+        || current.lease_id.as_deref() != Some(selection.session_id())
+        || handle
+            .get("traceFilter")
+            .and_then(|value| value.get("sessionId"))
+            .and_then(Value::as_str)
+            != Some(selection.session_id())
+    {
+        return Err("broker_native_owner_binding_mismatch".into());
+    }
+    let expected =
+        serde_json::to_value(&current).map_err(|_| "broker_native_handle_unavailable")?;
+    for field in [
+        "browserId",
+        "profileId",
+        "tabId",
+        "targetId",
+        "ownerSessionId",
+        "leaseId",
+        "leaseState",
+        "cleanupPolicy",
+        "leaseHeartbeatExpected",
+    ] {
+        if handle.get(field) != expected.get(field) {
+            return Err(format!("broker_native_handle_mismatch:{field}"));
+        }
+    }
+    if current.profile_access.is_none()
+        || command
+            .get("connectionInstanceId")
+            .and_then(Value::as_str)
+            .is_none()
+    {
+        return Err("broker_native_child_custody_missing".into());
+    }
+    validate_handle_profile_selectors(&snapshot, handle, command)?;
+    Ok((snapshot, current))
+}
+
+pub(crate) fn validate_guarded_service_tab_handle(
+    command: &Value,
+    selection: &crate::native::guarded_broker::retained::Selection,
+) -> Result<Option<ProfileChildAccess>, String> {
+    guarded_service_tab_snapshot(command, selection)?;
+    authorize_profile_child_access(
+        command["serviceTabHandle"]
+            .as_object()
+            .ok_or("broker_service_handle_missing")?,
+        command,
+    )
+}
+
+/// Passive reads retain the existing controller's exact live child connection.
+/// They cannot reconnect it or turn a revoked/disconnected child into authority.
+pub(crate) fn observe_guarded_service_tab_handle(
+    command: &Value,
+    selection: &crate::native::guarded_broker::retained::Selection,
+) -> Result<(), String> {
+    let (snapshot, current) = guarded_service_tab_snapshot(command, selection)?;
+    let child = current
+        .profile_access
+        .as_ref()
+        .ok_or("broker_native_child_custody_missing")?;
+    if child.connection_state
+        != crate::native::service_profile_access_policy::ProfileConnectionState::Active
+        || child.connection_instance_id.as_deref() != command["connectionInstanceId"].as_str()
+    {
+        return Err("broker_native_child_connection_changed".into());
+    }
+    let authenticated = command["servicePrincipalId"]
+        .as_str()
+        .filter(|value| !value.is_empty());
+    let subject = authenticated.or_else(|| {
+        command["clientSubjectId"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+    });
+    let assurance = if authenticated.is_some() {
+        ProfileIdentityAssurance::RegisteredCapability
+    } else if subject.is_some() {
+        ProfileIdentityAssurance::SelfDeclared
+    } else {
+        ProfileIdentityAssurance::Unknown
+    };
+    let policy = snapshot
+        .profiles
+        .get(selection.profile_id())
+        .and_then(|profile| profile.access_policy.clone())
+        .unwrap_or_else(|| {
+            ServiceProfileAccessPolicy::shared_local_default(selection.profile_id())
+        });
+    let result = evaluate_profile_child_access(ProfileChildAccessRequest {
+        child,
+        current_policy: &policy,
+        subject_id: subject,
+        assurance,
+        connection_instance_id: command["connectionInstanceId"]
+            .as_str()
+            .ok_or("broker_native_child_custody_missing")?,
+        permission: ProfilePermission::TabObserve,
+        reconnect: false,
+    });
+    if !result.allowed {
+        return Err("broker_native_child_observation_refused".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_service_tab_handle_for_daemon(
     handle: &Map<String, Value>,
     cmd: &Value,
