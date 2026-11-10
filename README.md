@@ -1,5 +1,22 @@
 # agent-browser
 
+**In one sentence:** Agent Browser lets AI agents use a real web browser (open pages, click, fill in forms) and hand the same browser to a person when needed, for example to log in, before the agent carries on.
+
+**Who it is for:** People building AI agents that must work on real websites.
+
+**How it works:**
+
+```mermaid
+flowchart LR
+    Agent[AI agent] -->|open, click, type| AB[Agent Browser]
+    AB --> Web[Real website]
+    AB -->|needs a human, e.g. login| You[You, in the same browser]
+    You -->|hand back| AB
+```
+
+---
+
+
 Make real browser work easier to complete, hand to a person, and continue afterward.
 
 Agent Browser provides reusable browser operation, task-appropriate disposable
