@@ -458,6 +458,30 @@ impl RetainedBrokerLane {
     }
 }
 
+/// A private lane witness over a real disposable registry/control worker.
+/// This helper supplies no admission or browser-command implementation.
+#[cfg(test)]
+pub(crate) fn retained_broker_lane_for_fixture(
+    socket_dir: PathBuf,
+    name: &str,
+) -> RetainedBrokerLane {
+    RuntimeHostRouter::new(
+        socket_dir,
+        name,
+        None,
+        None,
+        None,
+        RuntimeHostWorkerOptions {
+            service_reconcile_interval_ms: None,
+            service_job_timeout_ms: None,
+            service_monitor_interval_ms: None,
+        },
+    )
+    .expect("disposable lane")
+    .retained_broker_lane(name)
+    .expect("retained fixture lane")
+}
+
 #[derive(Clone)]
 struct RuntimeHostRouter {
     lanes: Arc<crate::runtime_host::RuntimeLaneRegistry<RuntimeLane>>,

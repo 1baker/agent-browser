@@ -2,6 +2,8 @@
 mod authority;
 mod controller;
 mod events;
+#[cfg(all(test, target_os = "linux"))]
+mod integration_tests;
 mod ledger;
 mod policy;
 pub(crate) mod protocol;

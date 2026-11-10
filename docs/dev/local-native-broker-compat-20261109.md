@@ -68,12 +68,13 @@ while a browser command awaits. Events have an independent bounded receiver;
 dialog resolution does not wait behind the command it unblocks. Unknown command
 or outcome-publication effects leave the consumed step and attachment held.
 
-The current focused run has 36 passing provider-free component cases, including
-dispatch selection and reserved-target refusal. Earlier runs add no unique
-coverage. These are not a genuine retained-browser chain. Production-used
-positive synthetic transport integration, final workspace checks and independent
-native/Claude review remain open before merge/install. The native implementation
-is still WIP; no browser operation or provider Send has occurred.
+The final focused run has 40 passing provider-free cases, including one positive
+production-dispatch integration case. Earlier repeats add no unique coverage.
+The integration uses disposable authoritative stores, real child admission,
+durable confirmation/ordered ledgers, original worker/cache identity and a
+loopback WebSocket. Physical browser/profile association and the CDP peer are
+synthetic. Final independent native/Claude review remains open before merge and
+controlled runtime adoption; no real browser operation or provider Send occurred.
 
 ## Integration review corrections
 
@@ -88,9 +89,16 @@ refuse new control. A later command builds its own URL selector; only navigation
 sets one. Mapping/encoding refusals finish known no-dispatch accounting while
 retaining the consumed request ID.
 
-The correction's initial component run passes 39 cases; these do not establish
-the positive dispatcher chain. The positive attach/fresh-authority/command and
-cleanup integration fixture and final exact-head reviews remain required.
+The positive case stages/confirms attach authority, attaches, issues fresh
+diagnostics and mutation authority, executes Runtime.enable and Input.insertText
+on the original page session, polls real retained broadcast events while filtering
+a foreign session, refuses an unsupported lifecycle method before dispatch, and
+detaches. All three durable ordered ledgers complete; the original child
+connection and cached client pointer remain unchanged until detach. Fixture setup
+errors were corrected without claiming a predecessor behavioral RED. Formatting
+and production workspace Clippy pass; unrelated historical all-target test-lint
+failures remain recorded separately.
+
 The process retains at most 32 attachment records, including completed records;
 reclaiming completed capacity is deferred under the critical-path priority rule.
 No loaded runtime, browser or provider operation has been changed.

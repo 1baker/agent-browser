@@ -478,6 +478,13 @@ fn create_private_directory(path: &Path) -> Result<(), String> {
 }
 
 enum BrowserRuntimeCommand {
+    #[cfg(test)]
+    InstallGuardedFixtureCache {
+        browser_id: String,
+        state: Box<DaemonState>,
+        process: crate::process_identity::ObservedProcessIdentity,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     CaptureGuardedClient {
         selection: super::guarded_broker::retained::Selection,
         reply: mpsc::Sender<
@@ -589,6 +596,30 @@ pub(crate) struct RetainedBrokerRuntime {
 }
 
 impl RetainedBrokerRuntime {
+    /// Preload an already connected public loopback client into the original
+    /// worker. Admission and currentness use the production worker branches.
+    #[cfg(test)]
+    pub(crate) fn install_fixture_cache(
+        &self,
+        browser_id: String,
+        manager: BrowserManager,
+        process: crate::process_identity::ObservedProcessIdentity,
+    ) -> Result<(), String> {
+        let mut state = DaemonState::new();
+        state.browser = Some(manager);
+        state.browser_session_manager_owned = true;
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::InstallGuardedFixtureCache {
+                browser_id,
+                state: Box::new(state),
+                process,
+                reply,
+            },
+            receiver,
+        )
+    }
+
     pub(crate) fn admit(
         &self,
         client: std::sync::Arc<super::guarded_broker::retained::CachedClient>,
@@ -1127,8 +1158,26 @@ fn run_browser_worker(
     let mut shared_browser_tabs = HashMap::<String, BTreeSet<String>>::new();
     let mut reconciled_targets = HashMap::<(String, String), String>::new();
     let mut next_browser_sequence = 0_u64;
+    #[cfg(test)]
+    let mut fixture_profile_processes = HashMap::new();
     while let Ok(command) = receiver.recv() {
         match command {
+            #[cfg(test)]
+            BrowserRuntimeCommand::InstallGuardedFixtureCache {
+                browser_id,
+                state,
+                process,
+                reply,
+            } => {
+                let result = if browsers.contains_key(&browser_id) {
+                    Err("fixture_cache_already_present".into())
+                } else {
+                    fixture_profile_processes.insert(browser_id.clone(), process);
+                    browsers.insert(browser_id, *state);
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
             BrowserRuntimeCommand::AdmitGuardedCommand {
                 client,
                 command,
@@ -1142,6 +1191,11 @@ fn run_browser_worker(
                 let _ = reply.send(result);
             }
             BrowserRuntimeCommand::CaptureGuardedClient { selection, reply } => {
+                #[cfg(test)]
+                let selection = match fixture_profile_processes.get(&selection.browser().id) {
+                    Some(process) => selection.with_fixture_profile_process(process.clone()),
+                    None => selection,
+                };
                 // Do not call recorded_browser_is_live: its cache-miss path
                 // reconnects. A guarded attachment requires the original cache.
                 let result = browsers

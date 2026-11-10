@@ -769,6 +769,15 @@ pub(crate) struct BrowserSessionHost<P, E> {
 }
 
 impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<P, E> {
+    #[cfg(test)]
+    pub(crate) fn retained_runtime_for_fixture(
+        &self,
+    ) -> super::browser_session_runtime::RetainedBrokerRuntime {
+        self.retained_broker_runtime
+            .clone()
+            .expect("existing runtime")
+    }
+
     pub(crate) fn load(
         mut persistence: P,
         effects: E,

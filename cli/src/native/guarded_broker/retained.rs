@@ -37,6 +37,8 @@ pub(crate) struct Selection {
     browser: ManagedBrowserInstance,
     tab: ManagedBrowserTab,
     profile: PathBuf,
+    #[cfg(test)]
+    fixture_profile_process: Option<ObservedProcessIdentity>,
 }
 
 impl Selection {
@@ -108,7 +110,17 @@ impl Selection {
             browser: browser.clone(),
             tab: tab.clone(),
             profile: profile_path,
+            #[cfg(test)]
+            fixture_profile_process: None,
         })
+    }
+
+    /// The integration fixture replaces only physical profile observation.
+    /// Kernel process/boot, cached-client and native custody checks stay real.
+    #[cfg(test)]
+    pub(crate) fn with_fixture_profile_process(mut self, process: ObservedProcessIdentity) -> Self {
+        self.fixture_profile_process = Some(process);
+        self
     }
 
     pub(crate) fn session_id(&self) -> &str {
@@ -148,6 +160,10 @@ impl Selection {
     }
 
     fn observe_profile_process(&self) -> Result<ObservedProcessIdentity, String> {
+        #[cfg(test)]
+        if let Some(process) = &self.fixture_profile_process {
+            return Ok(process.clone());
+        }
         #[cfg(target_os = "linux")]
         {
             let identity =
