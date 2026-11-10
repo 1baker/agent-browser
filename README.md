@@ -3180,6 +3180,14 @@ Development host activation preserves retained browser children and persistent p
 
 Non-activating development publication (`install --no-activate`) requires all development host and dashboard units to be stopped. It refuses before changing selected manifests, units or launchers if a unit is running or its state is unknown. Use normal `pnpm development-runtime:install` to activate the complete host and dashboard group.
 
+For a live retained Chrome in the default Linux DEV lane, use the
+[retained DEV transition](docs/src/app/installation/page.mdx#retained-dev-transition).
+The operator command holds the existing native admission drain and publication
+lock, retires the exact host, and publishes the sealed successor with the drain
+still held. Inspect the original journal after uncertainty. Only finish after
+the exact successor is ready and the original Chrome/profile still matches.
+This operation does not admit a Service owner or grant browser input.
+
 For a separate development installation, set `AGENT_BROWSER_DEV_NAMESPACE` to
 1–8 lowercase letters or digits, starting with a letter. Its launcher, service
 units, state, containers, route users, and local ingress names are independent

@@ -31,6 +31,7 @@ import {
   synchronizeDevelopmentAgentSkill,
 } from './development-presentation-provider.js';
 import { probeDevelopmentPresentationProvider } from './development-presentation-provider-deployment.js';
+import { assertDevelopmentPublication, withDevelopmentPublicationLock } from './development-runtime-drain.js';
 
 export const DEVELOPMENT_RUNTIME_SCHEMA = 'agent-browser.development-runtime.v1';
 const PROTECTED_LEASE_AUTHORITY_SOCKET_UNIT = 'agent-browser-lease-authority.socket';
@@ -65,6 +66,13 @@ export function evaluateProtectedLeaseAuthorityStatus({ unit, socket, operatorGr
   return { ready: reasons.length === 0, reasons };
 }
 
+/** Resolve journal storage without needing an installed browser executable. */
+export function developmentRuntimeStateDirectory(env = process.env) {
+  const { name } = developmentRuntimeNamespace(env);
+  const userHome = resolve(env.AGENT_BROWSER_DEV_USER_HOME || homedir());
+  return join(resolve(env.AGENT_BROWSER_DEV_HOME || join(userHome, '.local/share', name, 'home')), '.agent-browser');
+}
+
 export function developmentRuntimeDescriptor(env = process.env) {
   const namespace = developmentRuntimeNamespace(env);
   requireNamespacedDevelopmentPorts(env);
@@ -73,9 +81,8 @@ export function developmentRuntimeDescriptor(env = process.env) {
     env.AGENT_BROWSER_DEV_INSTALL_ROOT || join(userHome, '.local', 'lib', namespace.name),
   );
   const remoteView = developmentRemoteViewBinding(env, installRoot);
-  const pseudoHome = resolve(
-    env.AGENT_BROWSER_DEV_HOME || join(userHome, '.local', 'share', namespace.name, 'home'),
-  );
+  const stateDir = developmentRuntimeStateDirectory(env);
+  const pseudoHome = dirname(stateDir);
   const runtimeBase = resolve(
     env.AGENT_BROWSER_DEV_RUNTIME_DIR ||
       join(env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.() ?? 1000}`, namespace.name),
@@ -102,7 +109,7 @@ export function developmentRuntimeDescriptor(env = process.env) {
     generations: join(installRoot, 'generations'),
     current: join(installRoot, 'current'),
     pseudoHome,
-    stateDir: join(pseudoHome, '.agent-browser'),
+    stateDir,
     runtimeHostIngressState: join(pseudoHome, '.agent-browser', 'runtime-host-ingress.json'),
     authDir: join(pseudoHome, '.agent-browser', 'dashboard-auth'),
     browserExecutable,
@@ -321,17 +328,26 @@ WantedBy=default.target
   };
 }
 
-export function installDevelopmentRuntime({
+export function installDevelopmentRuntime(options) {
+  const descriptor = developmentRuntimeDescriptor(options.env || process.env);
+  return withDevelopmentPublicationLock(descriptor, options.publicationGuard, (publicationGuard) =>
+    installDevelopmentRuntimeLocked({ ...options, publicationGuard }));
+}
+
+function installDevelopmentRuntimeLocked({
   binary,
   env = process.env,
   activate = true,
+  publicationGuard,
+  expectedCandidate = null,
   snapshotProduction = productionSnapshot,
   verifyProduction = assertProductionUnchanged,
   observeUnit = unitStatus,
 }) {
   const descriptor = developmentRuntimeDescriptor(env);
+  assertDevelopmentPublication(descriptor, publicationGuard);
   // A non-activating install changes selected manifests, launchers and units.
-  // Refuse before any write if the old process group can still use them.
+  // Refuse before any publication write if the old process group can still use them.
   if (!activate) {
     const unsafeUnits = descriptor.units.filter((name) => {
       const unit = observeUnit(name, env);
@@ -370,6 +386,9 @@ export function installDevelopmentRuntime({
   }
   const version = binaryVersion(sourceBinary, env);
   const generationId = `${version}-${sha256.slice(0, 12)}`;
+  if (expectedCandidate && (generationId !== expectedCandidate.generationId || sha256 !== expectedCandidate.sha256)) {
+    throw new Error('development_transition_candidate_identity_mismatch');
+  }
   const generationDir = join(descriptor.generations, generationId);
   const generationBinary = join(generationDir, 'bin', 'agent-browser');
   const before = snapshotProduction(env);
@@ -382,6 +401,7 @@ export function installDevelopmentRuntime({
     : null;
   const previousUnits = new Map();
 
+  assertDevelopmentPublication(descriptor, publicationGuard);
   mkdirSync(join(generationDir, 'bin'), { recursive: true, mode: 0o700 });
   mkdirSync(descriptor.stateDir, { recursive: true, mode: 0o700 });
   mkdirSync(descriptor.authDir, { recursive: true, mode: 0o700 });
@@ -480,6 +500,7 @@ export function installDevelopmentRuntime({
     }
   }
 
+  assertDevelopmentPublication(descriptor, publicationGuard);
   const units = renderDevelopmentUnits(descriptor, generationBinary);
   for (const [name, content] of Object.entries(units)) {
     const path = join(descriptor.systemdDir, name);
@@ -495,8 +516,9 @@ export function installDevelopmentRuntime({
 
   try {
     if (activate && env.AGENT_BROWSER_DEV_SKIP_SYSTEMD !== '1') {
-      activateDevelopmentRuntime({ descriptor, generationId, generationBinary, sha256, env });
+      activateDevelopmentRuntime({ descriptor, generationId, generationBinary, sha256, env, publicationGuard });
     }
+    assertDevelopmentPublication(descriptor, publicationGuard);
     synchronizeDevelopmentAgentSkill({ env });
     const after = snapshotProduction(env);
     verifyProduction(before, after);
@@ -513,6 +535,8 @@ export function installDevelopmentRuntime({
       status: developmentRuntimeStatus({ env }),
     };
   } catch (error) {
+    // Do not restore selectors or units after losing the publication fence.
+    assertDevelopmentPublication(descriptor, publicationGuard);
     if (activate && env.AGENT_BROWSER_DEV_SKIP_SYSTEMD !== '1' && !previousCurrent) {
       try {
         systemctl(['disable', '--now', ...descriptor.units], env);
@@ -545,7 +569,7 @@ export function installDevelopmentRuntime({
           const previousBinary = join(previousCurrent, 'bin', 'agent-browser');
           activateDevelopmentRuntime({ descriptor, generationId: basename(previousCurrent),
             generationBinary: previousBinary,
-            sha256: createHash('sha256').update(readFileSync(previousBinary)).digest('hex'), env });
+            sha256: createHash('sha256').update(readFileSync(previousBinary)).digest('hex'), env, publicationGuard });
         } else systemctl(['daemon-reload'], env);
       } catch {
         // Preserve the original activation error; doctor will expose rollback issues.
@@ -556,14 +580,21 @@ export function installDevelopmentRuntime({
 }
 
 /** Start only the runtime host until exact host ownership is ready, then admit dashboard clients. */
-export function activateDevelopmentRuntime({
+export function activateDevelopmentRuntime(options) {
+  return withDevelopmentPublicationLock(options.descriptor, options.publicationGuard, (publicationGuard) =>
+    activateDevelopmentRuntimeLocked({ ...options, publicationGuard }));
+}
+
+function activateDevelopmentRuntimeLocked({
   descriptor, generationId, generationBinary, sha256, env = process.env,
+  publicationGuard,
   runSystemctl = systemctl, observeHost = observeDevelopmentRuntimeHostReadiness,
   publishIngress = publishDevelopmentRuntimeIngress, waitForManifest = waitForDevelopmentManifest,
   now = Date.now, wait = () => execFileSync('sleep', ['0.25']),
 }) {
   const timeout = Number(env.AGENT_BROWSER_DEV_START_TIMEOUT_MS || 20_000);
   if (!Number.isFinite(timeout) || timeout < 1) throw new Error('Invalid development startup timeout');
+  assertDevelopmentPublication(descriptor, publicationGuard);
   runSystemctl(['daemon-reload'], env);
   runSystemctl(['enable', ...descriptor.units], env);
   runSystemctl(['stop', descriptor.unitNames.dashboard, descriptor.unitNames.backend], env);
@@ -602,7 +633,7 @@ export function evaluateDevelopmentRuntimeHostReadiness({
   return { state: ready ? 'ready' : 'pending' };
 }
 
-function observeDevelopmentRuntimeHostReadiness({ descriptor, generationBinary, sha256, env }) {
+export function observeDevelopmentRuntimeHostReadiness({ descriptor, generationBinary, sha256, env }) {
   const unit = unitStatus(descriptor.unitNames.runtimeHost, env);
   const listenerPid = listeningProcessId(descriptor.laneStreamPort);
   let listenerCgroup = null;
@@ -872,6 +903,12 @@ function executableFile(path) {
 
 export function garbageCollectDevelopmentRuntime({ env = process.env, retain = 2 } = {}) {
   const descriptor = developmentRuntimeDescriptor(env);
+  return withDevelopmentPublicationLock(descriptor, null, () =>
+    garbageCollectDevelopmentRuntimeLocked({ env, retain }));
+}
+
+function garbageCollectDevelopmentRuntimeLocked({ env = process.env, retain = 2 } = {}) {
+  const descriptor = developmentRuntimeDescriptor(env);
   const selected = resolvedLink(descriptor.current);
   const liveExecutables = liveDevelopmentExecutables(descriptor.generations);
   if (!existsSync(descriptor.generations)) return { success: true, removed: [], retained: [] };
@@ -975,7 +1012,7 @@ export function assertProductionUnchanged(before, after) {
 }
 
 function binaryVersion(binary, env) {
-  const output = execFileSync(binary, ['--version'], { env, encoding: 'utf8' }).trim();
+  const output = execFileSync(binary, ['--version'], { env, encoding: 'utf8', timeout: 5000 }).trim();
   return output.replace(/^agent-browser\s+/i, '').replace(/[^0-9A-Za-z.+-]/g, '_') || 'unknown';
 }
 

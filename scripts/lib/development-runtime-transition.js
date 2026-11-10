@@ -1,0 +1,364 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync,
+  openSync, readFileSync, readlinkSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { hostname, userInfo } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { developmentRuntimeDescriptor, developmentRuntimeStateDirectory, installDevelopmentRuntime,
+  observeDevelopmentRuntimeHostReadiness, publishDevelopmentRuntimeIngress } from './development-runtime.js';
+import { assertDevelopmentPublication, beginDevelopmentAdmissionDrain, finishDevelopmentAdmissionDrain, syncDirectory,
+  withDevelopmentPublicationLock, writeExclusivePrivate } from './development-runtime-drain.js';
+
+const SCHEMA = 'agent-browser.dev-retained-transition.v1';
+const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/;
+const SHA = /^[a-f0-9]{64}$/;
+const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const fail = (code) => { throw new Error(`development_transition_${code}`); };
+
+// pidfd pins the process while checking kernel identity. Unit-name or numeric-PID
+// signals alone could hit a replacement between the check and the signal.
+const SIGNAL_ORIGINAL = `
+import hashlib, os, signal, sys
+pid, token, sha, unit = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+fd = os.pidfd_open(pid, 0)
+try:
+    root = '/proc/' + str(pid)
+    assert os.stat(root).st_uid == os.getuid(), 'owner changed'
+    stat = open(root + '/stat').read()
+    ticks = stat[stat.rindex(')') + 2:].split()[19]
+    boot = open('/proc/sys/kernel/random/boot_id').read().strip()
+    assert 'linux:' + boot + ':' + ticks == token, 'start changed'
+    with open(root + '/exe', 'rb') as f:
+        assert hashlib.file_digest(f, 'sha256').hexdigest() == sha, 'executable changed'
+    assert any(x.endswith('/' + unit) for x in open(root + '/cgroup').read().splitlines()), 'unit changed'
+    signal.pidfd_send_signal(fd, signal.SIGTERM)
+finally:
+    os.close(fd)
+`;
+
+function keys(value, expected) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+      || Object.keys(value).sort().join() !== [...expected].sort().join()) fail('request_invalid');
+}
+
+/** Selectors bind the original operation; they do not grant browser, task or Send rights. */
+export function validateDevelopmentTransitionRequest(request) {
+  keys(request, ['schemaVersion', 'transactionId', 'candidateBinary', 'candidateSha256',
+    'candidateGenerationId', 'expectedGenerationId', 'expectedHostSourceCommit', 'host', 'retained']);
+  if (['schemaVersion', 'transactionId', 'candidateBinary', 'candidateSha256', 'candidateGenerationId',
+    'expectedGenerationId', 'expectedHostSourceCommit'].some((key) => typeof request[key] !== 'string'
+      || request[key].includes('\0'))) fail('request_invalid');
+  if (request.schemaVersion !== SCHEMA || !ID.test(request.transactionId)
+      || !ID.test(request.expectedGenerationId) || !ID.test(request.candidateGenerationId)
+      || !/^[a-f0-9]{40}$/.test(request.expectedHostSourceCommit)
+      || !SHA.test(request.candidateSha256) || !isAbsolute(request.candidateBinary)
+      || !request.candidateGenerationId.endsWith(`-${request.candidateSha256.slice(0, 12)}`)
+      || request.candidateGenerationId === request.expectedGenerationId
+      || !Array.isArray(request.retained) || request.retained.length !== 1) fail('request_invalid');
+  for (const [record, browser] of [[request.host, false], [request.retained[0], true]]) {
+    keys(record, ['pid', 'startToken', 'sha256', ...(browser ? ['profile'] : [])]);
+    if (!Number.isSafeInteger(record.pid) || record.pid <= 1 || typeof record.sha256 !== 'string'
+        || typeof record.startToken !== 'string' || !SHA.test(record.sha256)
+        || !/^linux:[0-9a-f-]{36}:\d+$/.test(record.startToken)
+        || (browser && (typeof record.profile !== 'string' || record.profile.includes('\0')
+          || !isAbsolute(record.profile)))) fail('request_invalid');
+  }
+  // Clone before effects so a caller cannot mutate the request during a callback.
+  return JSON.parse(JSON.stringify(request));
+}
+
+function readPrivateBytes(path, limit) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0
+        || stat.size > limit) fail('request_not_private');
+    return readFileSync(fd, 'utf8');
+  } finally { closeSync(fd); }
+}
+
+export function readDevelopmentTransitionRequest(path) {
+  const text = readPrivateBytes(path, 65536);
+  let value;
+  try { value = JSON.parse(text); } catch { fail('request_invalid'); }
+  return validateDevelopmentTransitionRequest(value);
+}
+
+function transactionDirectory(stateDir, transactionId) {
+  if (typeof transactionId !== 'string' || !ID.test(transactionId)) fail('transaction_id_invalid');
+  return join(stateDir, 'runtime-adoption', 'dev-transitions', transactionId);
+}
+
+function appendEvent(directory, event) {
+  const fd = openSync(join(directory, 'events.jsonl'), constants.O_WRONLY | constants.O_APPEND
+    | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+  try { writeFileSync(fd, `${JSON.stringify({ ...event, recordedAt: new Date().toISOString() })}\n`);
+    fsyncSync(fd); } finally { closeSync(fd); syncDirectory(directory); }
+}
+
+/** Offline original readback. A missing terminal event is uncertain, never permission to retry. */
+export function inspectDevelopmentTransition({ transactionId, env = process.env }) {
+  const directory = transactionDirectory(developmentRuntimeStateDirectory(env), transactionId);
+  const request = readDevelopmentTransitionRequest(join(directory, 'request.json'));
+  if (request.transactionId !== transactionId) fail('original_request_mismatch');
+  let events;
+  try {
+    const text = readPrivateBytes(join(directory, 'events.jsonl'), 1048576);
+    if (!text.endsWith('\n')) fail('journal_uncertain');
+    events = text.trim().split('\n').map((line) => JSON.parse(line));
+  } catch { return { state: 'RECOVERY_REQUIRED', transactionId, journal: directory }; }
+  return { state: events.at(-1)?.state || 'RECOVERY_REQUIRED', transactionId,
+    candidateSha256: request.candidateSha256, journal: directory, events };
+}
+
+/** Finish only the original published transaction after real successor readiness.
+ * This neither starts a unit nor issues owner/profile/task/Send authority.
+ */
+export function finishDevelopmentTransition({ transactionId, env = process.env,
+  effects = createDevelopmentTransitionEffects(env) }) {
+  const descriptor = developmentRuntimeDescriptor(env);
+  const directory = transactionDirectory(descriptor.stateDir, transactionId);
+  const original = inspectDevelopmentTransition({ transactionId, env });
+  if (original.state !== 'PUBLISHED_DRAIN_HELD') fail('original_not_finishable');
+  const request = readDevelopmentTransitionRequest(join(directory, 'request.json'));
+  const drain = JSON.parse(readPrivateBytes(join(directory, 'drain-binding.json'), 65536));
+  const codec = JSON.parse(drain.bytes);
+  if (codec.transactionId !== transactionId || codec.candidateGenerationId !== request.candidateGenerationId
+      || codec.transactionRevision !== 1 || !Number.isSafeInteger(drain.identity?.dev)
+      || !Number.isSafeInteger(drain.identity?.ino)) fail('original_drain_mismatch');
+  return withDevelopmentPublicationLock(descriptor, null, (guard) => {
+    // Re-read under the same lock; an earlier finish intent is never replayed.
+    if (inspectDevelopmentTransition({ transactionId, env }).state !== 'PUBLISHED_DRAIN_HELD') {
+      fail('original_not_finishable');
+    }
+    effects.assertSuccessor(request, descriptor);
+    effects.assertRetained(request, descriptor);
+    appendEvent(directory, { state: 'RELEASE_INTENT' });
+    assertDevelopmentPublication(descriptor, guard);
+    effects.publishSuccessorIngress(request, descriptor);
+    effects.assertSuccessor(request, descriptor);
+    effects.assertRetained(request, descriptor);
+    finishDevelopmentAdmissionDrain(descriptor, guard);
+    appendEvent(directory, { state: 'PUBLISHED_OWNER_ADMISSION_REQUIRED' });
+    return { state: 'PUBLISHED_OWNER_ADMISSION_REQUIRED', transactionId,
+      journal: directory, browserAuthorityQualified: false, clientsStarted: false };
+  }, drain);
+}
+
+/** Drain native effects, retire only the original owner, and publish stopped units.
+ * Success deliberately retains the drain. Starting/admitting a successor is a separate act.
+ */
+export function transitionDevelopmentRuntime({ request, env = process.env,
+  effects = createDevelopmentTransitionEffects(env) }) {
+  const selected = validateDevelopmentTransitionRequest(request);
+  const descriptor = developmentRuntimeDescriptor(env);
+  const directory = transactionDirectory(descriptor.stateDir, selected.transactionId);
+  return withDevelopmentPublicationLock(descriptor, null, (guard) => {
+    effects.validateCandidate(selected, descriptor);
+    effects.assertOriginal(selected, descriptor);
+    mkdirSync(dirname(directory), { recursive: true, mode: 0o700 });
+    mkdirSync(directory, { mode: 0o700 }); // O_EXCL-like original operation claim: never join by replay.
+    writeExclusivePrivate(join(directory, 'request.json'), JSON.stringify(selected));
+    appendEvent(directory, { state: 'CLAIMED' });
+    const checkpoint = (state) => {
+      assertDevelopmentPublication(descriptor, guard);
+      appendEvent(directory, { state });
+    };
+    try {
+      const drain = beginDevelopmentAdmissionDrain(descriptor, guard,
+        selected.transactionId, selected.candidateGenerationId);
+      writeExclusivePrivate(join(directory, 'drain-binding.json'), JSON.stringify(drain));
+      checkpoint('ADMISSION_DRAINING');
+      // Revalidate after publishing the guard; observations never create a browser/client.
+      effects.assertOriginal(selected, descriptor);
+      checkpoint('CLIENT_STOP_INTENT');
+      effects.stopClients(descriptor);
+      effects.assertOriginal(selected, descriptor);
+      checkpoint('ORIGINAL_RETIRE_INTENT');
+      effects.retireOriginal(selected, descriptor);
+      effects.assertRetired(selected, descriptor);
+      effects.assertRetained(selected, descriptor);
+      checkpoint('ORIGINAL_RETIRED');
+      effects.validateCandidate(selected, descriptor);
+      checkpoint('PUBLICATION_INTENT');
+      const published = effects.publish(selected, descriptor, guard);
+      effects.assertRetired(selected, descriptor);
+      effects.assertRetained(selected, descriptor);
+      if (published.generation.generationId !== selected.candidateGenerationId
+          || published.generation.sha256 !== selected.candidateSha256) fail('publication_mismatch');
+      checkpoint('PUBLISHED_DRAIN_HELD');
+      return { state: 'PUBLISHED_DRAIN_HELD', transactionId: selected.transactionId,
+        journal: directory, browserAuthorityQualified: false, clientsStarted: false };
+    } catch (error) {
+      // No reverse operation, restart or claim cleanup. Inspection is the only automatic follow-up.
+      appendEvent(directory, { state: 'RECOVERY_REQUIRED', error: String(error.message || error) });
+      throw error;
+    }
+  });
+}
+
+function systemctl(args, env) {
+  return execFileSync('systemctl', ['--user', ...args], { env, encoding: 'utf8', timeout: 5000 });
+}
+
+function unit(name, env) {
+  const fields = ['LoadState', 'ActiveState', 'MainPID', 'KillMode', 'ExecMainStatus', 'Result',
+    'ExecStop', 'ExecStopPost', 'ExitType'];
+  const text = systemctl(['show', name, `--property=${fields.join(',')}`], env);
+  const values = Object.fromEntries(text.trim().split('\n').map((line) => {
+    const index = line.indexOf('='); return [line.slice(0, index), line.slice(index + 1)];
+  }));
+  if (fields.some((field) => !Object.hasOwn(values, field))) fail('unit_observation_incomplete');
+  return values;
+}
+
+function processIdentity(pid) {
+  const path = `/proc/${pid}`;
+  if (lstatSync(path).uid !== process.getuid()) fail('process_owner_mismatch');
+  const stat = readFileSync(`${path}/stat`, 'utf8');
+  const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(/\s+/)[19];
+  const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+  return { pid, startToken: `linux:${boot}:${ticks}`, sha256: digest(readFileSync(`${path}/exe`)) };
+}
+
+function assertIdentity(expected) {
+  const actual = processIdentity(expected.pid);
+  if (['pid', 'startToken', 'sha256'].some((key) => actual[key] !== expected[key])) fail('process_changed');
+}
+
+/** Real user-systemd and kernel adapter; no ensure-daemon, SDK, CDP or browser action. */
+export function createDevelopmentTransitionEffects(env) {
+  if (process.platform !== 'linux') fail('linux_required');
+  if (env.AGENT_BROWSER_DEV_SKIP_SYSTEMD === '1') fail('real_systemd_required');
+  // Default DEV only; refuse production and arbitrary realm overrides before locking.
+  const home = realpathSync(userInfo().homedir);
+  const descriptor = developmentRuntimeDescriptor(env);
+  const expectedPaths = {
+    pseudoHome: join(home, '.local/share/agent-browser-dev/home'),
+    stateDir: join(home, '.local/share/agent-browser-dev/home/.agent-browser'),
+    installRoot: join(home, '.local/lib/agent-browser-dev'),
+    executable: join(home, '.local/bin/agent-browser-dev'),
+    systemdDir: join(home, '.config/systemd/user'),
+    socketDir: `/run/user/${process.getuid()}/agent-browser-dev`,
+  };
+  if (!process.getuid() || descriptor.namespace || Object.entries(expectedPaths).some(([key, path]) =>
+    descriptor[key] !== path || realpathSync(path) !== path)) fail('default_dev_realm_mismatch');
+  const namespace = (pid, descriptor) => {
+    const environment = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+    for (const value of [`HOME=${descriptor.pseudoHome}`, `AGENT_BROWSER_SOCKET_DIR=${descriptor.socketDir}`,
+      'AGENT_BROWSER_RUNTIME_HOST=1', 'AGENT_BROWSER_RUNTIME_ENVIRONMENT=development']) {
+      if (environment.filter((entry) => entry.split('=')[0] === value.split('=')[0]).join() !== value) {
+        fail('host_namespace_mismatch');
+      }
+    }
+    const cgroups = readFileSync(`/proc/${pid}/cgroup`, 'utf8');
+    if (!cgroups.split('\n').some((line) => line.endsWith(`/${descriptor.unitNames.runtimeHost}`))) fail('host_cgroup_mismatch');
+  };
+  const retained = (request, descriptor) => {
+    const renderer = digest(readFileSync(descriptor.browserExecutable));
+    for (const browser of request.retained) {
+      assertIdentity(browser);
+      if (browser.sha256 !== renderer) fail('renderer_mismatch');
+      const cgroups = readFileSync(`/proc/${browser.pid}/cgroup`, 'utf8');
+      if ([descriptor.unitNames.dashboard, descriptor.unitNames.backend].some((name) =>
+        cgroups.split('\n').some((line) => line.endsWith(`/${name}`)))) fail('browser_in_client_unit');
+      const parent = realpathSync(join(descriptor.stateDir, 'service', 'disposable-profiles'));
+      const profile = realpathSync(browser.profile);
+      if (dirname(profile) !== parent || lstatSync(profile).uid !== process.getuid()
+          || readlinkSync(join(profile, 'SingletonLock')) !== `${hostname()}-${browser.pid}`) {
+        fail('profile_lock_mismatch');
+      }
+      // Read link metadata only; never open a credential, History or Cookie database.
+      const database = new Set(['History', 'Cookies', 'Network/Cookies', 'Web Data', 'Login Data']
+        .map((name) => join(profile, name)));
+      if (!readdirSync(`/proc/${browser.pid}/fd`).some((fd) => {
+        try { return database.has(readlinkSync(`/proc/${browser.pid}/fd/${fd}`)); }
+        catch { return false; }
+      })) fail('profile_process_unproven');
+    }
+  };
+  const original = (request, descriptor) => {
+    const current = realpathSync(descriptor.current);
+    if (dirname(current) !== realpathSync(descriptor.generations)
+        || current !== join(realpathSync(descriptor.generations), request.expectedGenerationId)) {
+      fail('generation_changed');
+    }
+    const manifest = JSON.parse(readFileSync(join(current, 'generation.json'), 'utf8'));
+    const currentBinary = join(current, 'bin', 'agent-browser');
+    if (manifest.generationId !== request.expectedGenerationId || manifest.environment !== 'development'
+        || manifest.sha256 !== request.host.sha256 || manifest.source?.commit !== request.expectedHostSourceCommit
+        || manifest.source?.state !== 'clean'
+        || digest(readFileSync(currentBinary)) !== request.host.sha256
+        || realpathSync(`/proc/${request.host.pid}/exe`) !== realpathSync(currentBinary)) fail('host_source_mismatch');
+    const host = unit(descriptor.unitNames.runtimeHost, env);
+    if (host.LoadState !== 'loaded' || host.ActiveState !== 'active'
+        || Number(host.MainPID) !== request.host.pid || host.KillMode !== 'process'
+        || host.ExecStop !== '' || host.ExecStopPost !== '' || host.ExitType !== 'main') fail('host_unit_mismatch');
+    assertIdentity(request.host);
+    namespace(request.host.pid, descriptor);
+    retained(request, descriptor);
+  };
+  const retired = (request, descriptor) => {
+    if (existsSync(`/proc/${request.host.pid}`)) fail('original_process_not_absent');
+    for (const name of descriptor.units) {
+      const observed = unit(name, env);
+      if (observed.MainPID !== '0' || observed.ActiveState !== 'inactive'
+          || observed.ExecMainStatus !== '0' || observed.Result !== 'success') fail('retirement_not_clean');
+    }
+  };
+  return {
+    validateCandidate(request) {
+      if (digest(readFileSync(request.candidateBinary)) !== request.candidateSha256) fail('candidate_changed');
+      const manifest = JSON.parse(readFileSync(join(dirname(request.candidateBinary), 'candidate-manifest.json'), 'utf8'));
+      if (manifest.schemaVersion !== 'agent-browser.candidate-manifest.v1'
+          || manifest.binarySha256 !== request.candidateSha256 || manifest.source?.state !== 'clean'
+          || !/^[a-f0-9]{40}$/.test(manifest.source.commit) || !SHA.test(manifest.source.tree)) fail('candidate_unsealed');
+      const tree = execFileSync('git', ['cat-file', 'tree', `${manifest.source.commit}^{tree}`], { timeout: 5000 });
+      if (digest(tree) !== manifest.source.tree) fail('candidate_source_mismatch');
+    },
+    assertOriginal: original, assertRetained: retained, assertRetired: retired,
+    assertSuccessor(request, descriptor) {
+      if (existsSync(`/proc/${request.host.pid}`)) fail('original_process_not_absent');
+      const current = realpathSync(descriptor.current);
+      if (current !== join(realpathSync(descriptor.generations), request.candidateGenerationId)) fail('generation_changed');
+      const generationBinary = join(current, 'bin', 'agent-browser');
+      if (digest(readFileSync(generationBinary)) !== request.candidateSha256) fail('candidate_changed');
+      const observed = unit(descriptor.unitNames.runtimeHost, env);
+      if (observed.LoadState !== 'loaded' || observed.ActiveState !== 'active'
+          || !(Number(observed.MainPID) > 1)) fail('successor_not_ready');
+      const identity = processIdentity(Number(observed.MainPID));
+      namespace(identity.pid, descriptor);
+      if (identity.sha256 !== request.candidateSha256
+          || identity.startToken.split(':')[1] !== request.host.startToken.split(':')[1]
+          || observeDevelopmentRuntimeHostReadiness({ descriptor, generationBinary,
+            sha256: request.candidateSha256, env }).state !== 'ready') fail('successor_not_ready');
+    },
+    publishSuccessorIngress(request, descriptor) {
+      this.assertSuccessor(request, descriptor);
+      return publishDevelopmentRuntimeIngress({ descriptor, generationId: request.candidateGenerationId,
+        generationBinary: join(descriptor.generations, request.candidateGenerationId, 'bin', 'agent-browser'),
+        sha256: request.candidateSha256 });
+    },
+    stopClients(descriptor) {
+      systemctl(['stop', descriptor.unitNames.dashboard, descriptor.unitNames.backend], env);
+    },
+    retireOriginal(request, descriptor) {
+      original(request, descriptor);
+      // Real kernel handle, no numeric-PID signal, unit-name race, stop-job timer or fallback.
+      execFileSync('/usr/bin/python3', ['-I', '-S', '-c', SIGNAL_ORIGINAL,
+        String(request.host.pid), request.host.startToken, request.host.sha256,
+        descriptor.unitNames.runtimeHost], { env, timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
+      const deadline = Date.now() + 20000;
+      while (existsSync(`/proc/${request.host.pid}`) && Date.now() < deadline) {
+        assertIdentity(request.host);
+        execFileSync('sleep', ['0.05'], { timeout: 1000 });
+      }
+      retired(request, descriptor);
+    },
+    publish(request, descriptor, publicationGuard) {
+      retired(request, descriptor);
+      return installDevelopmentRuntime({ binary: request.candidateBinary, activate: false, env, publicationGuard,
+        expectedCandidate: { generationId: request.candidateGenerationId, sha256: request.candidateSha256 } });
+    },
+  };
+}
