@@ -752,6 +752,41 @@ impl RuntimeHostRouter {
         self.lanes.insert(session.to_string(), lane)
     }
 
+    /// Register the real original-name control-plane lane for explicit owner
+    /// admission. This grants no profile/task authority and starts no browser.
+    /// A committed different configuration is never replaced or weakened.
+    async fn prepare_retained_owner_lane(
+        &self,
+        session: &str,
+        command: &Value,
+        config: Option<crate::runtime_host::RuntimeLaneConfig>,
+    ) -> Result<(), String> {
+        let request = super::retained_owner_admission::Request::parse(command["request"].clone())?;
+        let config = config.ok_or("retained_admission_lane_configuration_required")?;
+        if session != request.session_name
+            || config.runtime_profile.as_deref() != Some(request.profile_id.as_str())
+            || config.session_name.as_deref() != Some(request.session_name.as_str())
+            || config.profile.is_some()
+            || config.service_reconcile_interval_ms != Some(0)
+            || config.service_monitor_interval_ms != Some(0)
+        {
+            return Err("retained_admission_lane_binding_mismatch".into());
+        }
+        if let Some(existing) = self.lanes.get(session) {
+            if !existing.configuration_committed || existing.config != config {
+                return Err("retained_admission_existing_lane_configuration_conflict".into());
+            }
+        }
+        self.lane(session, Some(config.clone())).await?;
+        let current = self
+            .retained_broker_lane(session)
+            .ok_or("retained_admission_lane_disappeared")?;
+        if current.current_config()? != &config {
+            return Err("retained_admission_existing_lane_configuration_conflict".into());
+        }
+        Ok(())
+    }
+
     async fn close_lane(&self, session: &str) {
         if let Some(lane) = self.lanes.remove(session) {
             lane.control_plane.shutdown().await;
@@ -1334,6 +1369,40 @@ async fn handle_connection<S>(
                     .get("action")
                     .and_then(|value| value.as_str())
                     .map(str::to_owned);
+                if action.as_deref() == Some("browser_session_admit_service") {
+                    let source_request = cmd["request"].clone();
+                    let existing = tokio::task::spawn_blocking(move || {
+                        let request =
+                            super::retained_owner_admission::Request::parse(source_request)?;
+                        super::retained_owner_admission::require_existing_owner(&request)
+                    })
+                    .await
+                    .map_err(|_| "retained_admission_preflight_worker_failed".to_string())
+                    .and_then(|value| value);
+                    let configured = match existing {
+                        Ok(()) => {
+                            router
+                                .prepare_retained_owner_lane(
+                                    &lane_session,
+                                    &cmd,
+                                    lane_config.clone(),
+                                )
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = configured {
+                        let mut response = serialize_daemon_response(
+                            serde_json::json!({"id":cmd["id"],"success":false,"error":error}),
+                        )
+                        .await;
+                        response.push('\n');
+                        if writer.write_all(response.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 if super::guarded_broker::owner_cache::selected(&cmd) {
                     super::service_request_provenance::attribute_native_session(
                         &mut cmd,
@@ -1728,6 +1797,78 @@ mod tests {
         cleanup_owned_auth_token(&root, "runtime-host", "retiring-token", true);
         assert_eq!(fs::read(&token_path).unwrap(), [0xff]);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_owner_admission_registers_real_passive_lane_without_replacing_other_configuration(
+    ) {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "HOME",
+            "AGENT_BROWSER_HOME",
+            "AGENT_BROWSER_RUNTIME_HOST",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+        ]);
+        let home =
+            std::env::temp_dir().join(format!("retained-admission-route-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        guard.set("HOME", home.to_str().unwrap());
+        guard.set(
+            "AGENT_BROWSER_HOME",
+            home.join("agent-home").to_str().unwrap(),
+        );
+        guard.set("AGENT_BROWSER_SOCKET_DIR", home.to_str().unwrap());
+        guard.set("AGENT_BROWSER_RUNTIME_HOST", "1");
+        guard.set(
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            home.join("supervisor").to_str().unwrap(),
+        );
+        let router = RuntimeHostRouter::new(
+            home.clone(),
+            "incumbent",
+            None,
+            None,
+            None,
+            RuntimeHostWorkerOptions {
+                service_reconcile_interval_ms: Some(0),
+                service_job_timeout_ms: None,
+                service_monitor_interval_ms: Some(0),
+            },
+        )
+        .unwrap();
+        let (request, _, _) = super::super::retained_owner_admission::tests::fixture();
+        let command = serde_json::json!({"request":request});
+        let config = crate::runtime_host::RuntimeLaneConfig {
+            runtime_profile: Some(request.profile_id.clone()),
+            session_name: Some(request.session_name.clone()),
+            service_reconcile_interval_ms: Some(0),
+            service_monitor_interval_ms: Some(0),
+            ..crate::runtime_host::RuntimeLaneConfig::default()
+        };
+        assert!(router
+            .prepare_retained_owner_lane("foreign", &command, Some(config.clone()))
+            .await
+            .is_err());
+        assert!(router.retained_broker_lane(&request.session_name).is_none());
+        router
+            .prepare_retained_owner_lane(&request.session_name, &command, Some(config.clone()))
+            .await
+            .unwrap();
+        let lane = router.retained_broker_lane(&request.session_name).unwrap();
+        assert_eq!(lane.current_config().unwrap(), &config);
+        assert!(
+            router.browser_sessions.lock().unwrap().is_none(),
+            "routing must not create a native browser host or authority"
+        );
+        let mut changed = config.clone();
+        changed.action_policy = Some("different-policy".into());
+        assert!(router
+            .prepare_retained_owner_lane(&request.session_name, &command, Some(changed))
+            .await
+            .is_err());
+        assert_eq!(lane.current_config().unwrap(), &config);
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[tokio::test]

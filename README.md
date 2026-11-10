@@ -6955,3 +6955,21 @@ upgrade does not guess a missing historical choice from profile contents.
 Retained browser recovery reconciles an unobserved launch claim after proving the exact profile has no live process. The original claim remains in history. Provider environment checks run before process admission, so unavailable desktops do not create new launch claims.
 
 Configure the native Remote View origin, pool, application and public origin in `~/.agent-browser/.env` or the process environment. When native Remote View settings are present, workstation installation and reconciliation verify the native application inventory, admitted pool, and existing protected lease authority. They do not provision RDP users, the RDP privileged helper, XRDP, Docker, or Guacamole. Partial native settings fail validation. Missing authority readiness requires a separate authority repair; a native upgrade does not install or replace that service. Live-browser upgrades prepare retained source owners before verifying that source writers are quiet. Candidate startup remains blocked until that stability check passes.
+
+
+## Explicit admission of a retained native owner
+
+Use the existing native owner when its browser is running but has no service-owned tab binding. After installing a matching reviewed DEV candidate, the owner can explicitly admit that exact process, profile, session and tab:
+
+```bash
+agent-browser-dev --session existing-owner --json service owner-admission admit /private/owner-request.json
+agent-browser-dev --json service owner-admission inspect original-admission-id
+```
+
+In plain English: the first command creates a finite, policy-checked service binding for the browser already owned by Agent Browser. It does not start a daemon, launch a browser, create a tab, select a page, enter text or grant permission to Send. The second command reads the original saved result after a lost response; it does not retry or renew the operation.
+
+The request is an owner-only regular file with mode `0600`. Its closed schema is `agent-browser.retained-owner-admission-request.v1`. Supply `admissionId`, the original `sessionName`, `sessionId`, `browserId`, `profileId`, `tabId`, `targetId`, the verified `expectedPid`, `expectedStartToken` and `expectedExecutableSha256`, absolute `expiresAtMs`, positive `minimumRemainingMs`, and the exact `serviceName`, `agentName` and `taskName` of the receiving child. These values select facts to check; JSON validity or assurance labels cannot create authority. No credentials belong in the request.
+
+The managed host verifies the original profile/process and reads the exact target URL through its existing worker without focus, navigation or task-marker cleanup. Current profile policy must permit local observation and control of the admitted child. Restricted/exclusive policies and conflicting owners refuse. Every subsequent child call must use the same service, agent and task labels; task-name changes are not equivalent subjects.
+
+The requested remaining lifetime and minimum whole-call horizon must fit the actual configured native owner lifetime. Its default is five minutes; a larger SDK watchdog does not extend it. This command does not change configuration, borrow previous rights or reset task/once/UNKNOWN history. An uncertain or consumed admission is readback-only, including when a different admission ID selects the same original resource. Historical readback is not fresh authority; revalidate actual handles before use.
