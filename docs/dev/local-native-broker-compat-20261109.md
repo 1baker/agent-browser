@@ -34,8 +34,15 @@ projection. Those files and the incumbent dirty checkout remain untouched.
 
 ## Implementation progress
 
-The closed protocol decoder and exact binding checks are being implemented
-first. This data-only layer is not an authority issuer or an operational broker.
-Retained dispatch, genuine admission, confirmation, command execution, event
-isolation and detach remain required before this branch is ready for review.
-No runtime install, browser operation or provider Send is selected here.
+The closed protocol decoder, exact binding checks and attachment-local replay
+accounting pass nine focused provider-free cases. The accounting preserves
+consumed commands after known or unknown outcomes, lets passive reads proceed
+while a command waits, and holds cleanup when effects are uncertain. A real
+public regression caught growing cleanup history; the corrected final run
+passes all nine cases. Repeated runs add no unique coverage.
+
+These modules are data/accounting layers, not an authority issuer or an
+operational broker. Retained dispatch, genuine admission, confirmation, command
+execution, event delivery and actual detach remain required before this branch
+is ready for review. No runtime install, browser operation or provider Send is
+selected here.
