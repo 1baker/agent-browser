@@ -20,6 +20,11 @@ use crate::connection::write_daemon_process_identity;
 use crate::process_identity::capture_process_identity;
 use agent_browser_cdp::client::CdpClient;
 
+#[cfg(target_os = "linux")]
+mod passive_start;
+
+pub(crate) const DEV_TRANSITION_ENV: &str = "AGENT_BROWSER_DEV_TRANSITION_ID";
+
 const DAEMON_AUTH_TOKEN_ENV: &str = "AGENT_BROWSER_DAEMON_AUTH_TOKEN";
 const DAEMON_AUTH_FIELD: &str = "_agentBrowserAuthToken";
 const CONNECTION_READ_AHEAD_CAPACITY: usize = 8;
@@ -107,8 +112,66 @@ fn file_sha256(path: &Path) -> Result<String, std::io::Error> {
 }
 
 pub async fn run_daemon(session: &str) {
+    if let Err(error) = run_daemon_startup(session, None).await {
+        eprintln!("{error}");
+        process::exit(1);
+    }
+}
+
+pub(crate) async fn run_supervised_daemon(session: &str, token: &str) -> Result<(), String> {
+    run_daemon_startup(session, Some(token)).await
+}
+
+async fn run_daemon_startup(session: &str, supervised_token: Option<&str>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Some((startup, start)) = passive_start::Startup::from_environment()? {
+        let token = supervised_token.ok_or("passive startup requires the supervised host")?;
+        // An implicit connection socket directory may still follow the old
+        // ingress selector. Bind and publish auth only in the explicit DEV path.
+        let socket_dir = env::var("AGENT_BROWSER_SOCKET_DIR")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or("passive startup requires an explicit absolute DEV socket directory")?;
+        let socket_path = socket_dir.join(format!(
+            "{}.sock",
+            crate::runtime_host::endpoint_key(session)
+        ));
+        let endpoints = startup.prepare(&start, session, &socket_path, || {
+            crate::connection::write_daemon_auth_token(session, token)
+        })?;
+        run_daemon_inner(session, Some((startup, start, endpoints))).await;
+        return Ok(());
+    }
+
+    if let Some(token) = supervised_token {
+        crate::connection::write_daemon_auth_token(session, token)?;
+    }
+    run_daemon_inner(
+        session,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+    .await;
+    Ok(())
+}
+
+async fn run_daemon_inner(
+    session: &str,
+    #[cfg(target_os = "linux")] passive: Option<(
+        passive_start::Startup,
+        passive_start::SelectedStart,
+        passive_start::ReservedEndpoints,
+    )>,
+) {
     let startup_started = Instant::now();
-    super::service_failure_journal::initialize_failure_journal();
+    #[cfg(target_os = "linux")]
+    let is_passive = passive.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let is_passive = false;
+    if !is_passive {
+        super::service_failure_journal::initialize_failure_journal();
+    }
     let socket_dir = get_daemon_socket_dir();
     let endpoint_key = crate::runtime_host::endpoint_key(session).to_string();
     if !socket_dir.exists() {
@@ -166,6 +229,7 @@ pub async fn run_daemon(session: &str) {
         }
     }
 
+    let socket_path = socket_dir.join(format!("{}.sock", endpoint_key));
     let pid_path = socket_dir.join(format!("{}.pid", endpoint_key));
     let _ = fs::write(&pid_path, process::id().to_string());
     secure_daemon_file(&pid_path);
@@ -200,24 +264,29 @@ pub async fn run_daemon(session: &str) {
 
     // On Unix the daemon listens on a Unix domain socket; on Windows it uses
     // TCP, so there is no .sock file — only a .port file written by the server.
-    let socket_path = socket_dir.join(format!("{}.sock", endpoint_key));
-
     #[cfg(unix)]
-    if socket_path.exists() {
+    if !is_passive && socket_path.exists() {
         let _ = fs::remove_file(&socket_path);
     }
 
     #[cfg(unix)]
-    let socket_listener = match tokio::net::UnixListener::bind(&socket_path) {
-        Ok(listener) => {
-            secure_daemon_file(&socket_path);
-            log_startup_milestone(startup_started, "socket-bound");
-            write_executable_sha_in_background(executable_sha_path.clone(), startup_started);
-            listener
-        }
-        Err(e) => {
-            let _ = writeln!(std::io::stderr(), "Failed to bind socket: {}", e);
-            process::exit(1);
+    let socket_listener = if is_passive {
+        // The successor already owns the bound descriptor. It must not
+        // create an accept queue while the operator still holds the drain.
+        write_executable_sha_in_background(executable_sha_path.clone(), startup_started);
+        None
+    } else {
+        match tokio::net::UnixListener::bind(&socket_path) {
+            Ok(listener) => {
+                secure_daemon_file(&socket_path);
+                log_startup_milestone(startup_started, "socket-bound");
+                write_executable_sha_in_background(executable_sha_path.clone(), startup_started);
+                Some(listener)
+            }
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "Failed to bind socket: {}", e);
+                process::exit(1);
+            }
         }
     };
     #[cfg(unix)]
@@ -248,110 +317,152 @@ pub async fn run_daemon(session: &str) {
         None
     };
 
-    let stream_path = socket_dir.join(format!("{}.stream", session));
-    let _ = fs::remove_file(&stream_path);
-    let _ = fs::remove_file(socket_dir.join(format!("{}.engine", session)));
-    let _ = fs::remove_file(socket_dir.join(format!("{}.provider", session)));
-    let _ = fs::remove_file(socket_dir.join(format!("{}.extensions", session)));
-
-    if let Ok(days_str) = env::var("AGENT_BROWSER_STATE_EXPIRE_DAYS") {
-        if let Ok(days) = days_str.parse::<u64>() {
-            if days > 0 {
-                let _ = state::state_clean(days);
-            }
-        }
-    }
-
-    let mut stream_client: Option<Arc<RwLock<Option<Arc<CdpClient>>>>> = None;
-    let mut stream_server_instance: Option<Arc<StreamServer>> = None;
-    let preferred_port = env::var("AGENT_BROWSER_STREAM_PORT")
-        .ok()
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let strict_stream_port = env::var("AGENT_BROWSER_STREAM_PORT_STRICT")
-        .ok()
-        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"));
-    match StreamServer::start_without_client(
-        preferred_port,
-        session.to_string(),
-        !strict_stream_port,
-    )
-    .await
-    {
-        Ok((stream_server, client_slot)) => {
-            stream_client = Some(client_slot.clone());
-            if let Err(e) = fs::write(&stream_path, stream_server.port().to_string()) {
-                let _ = writeln!(std::io::stderr(), "Failed to write .stream file: {}", e);
-            } else {
-                secure_daemon_file(&stream_path);
-            }
-            stream_server_instance = Some(Arc::new(stream_server));
-            log_startup_milestone(startup_started, "stream-server-ready");
-        }
-        Err(e) => {
-            let _ = writeln!(std::io::stderr(), "Stream server failed to start: {}", e);
-            log_startup_milestone(startup_started, "stream-server-failed");
-            if strict_stream_port {
-                process::exit(1);
-            }
-        }
-    }
-
-    // Do not move stable ingress merely because the replacement control socket
-    // exists. Publish it only after the host's stream surface is also ready.
-    if let Some((_, manifest)) = runtime_host_manifest_path.as_ref() {
-        let ingress_path =
-            crate::runtime_host_ingress::RuntimeHostIngressRepository::default_path();
-        if ingress_path.is_file() {
-            let repository =
-                crate::runtime_host_ingress::RuntimeHostIngressRepository::new(ingress_path);
-            if let Err(error) = repository.adopt_current_process_replacement(
-                socket_dir.clone(),
-                manifest.executable_generation.clone(),
-                manifest.host_id.clone(),
-                manifest.socket_identity.clone(),
-            ) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "Runtime host ingress reconciliation deferred: {error}"
+    #[cfg(target_os = "linux")]
+    let (released, socket_listener, prebound_streams, _reserved_control) =
+        if let Some((startup, start, mut endpoints)) = passive {
+            let (_, manifest) = runtime_host_manifest_path
+                .as_ref()
+                .expect("managed passive host");
+            let released = passive_start::require(
+                startup
+                    .wait_for_release(&socket_dir, start, &daemon_identity, manifest, &endpoints)
+                    .await,
+            );
+            if released {
+                let (control, streams) = passive_start::require(
+                    endpoints
+                        .activate()
+                        .map_err(|error| format!("passive startup listen: {error}")),
                 );
+                super::service_failure_journal::initialize_failure_journal();
+                (true, Some(control), Some(streams), Some(endpoints))
+            } else {
+                (false, None, None, Some(endpoints))
+            }
+        } else {
+            (true, socket_listener, None, None)
+        };
+    #[cfg(not(target_os = "linux"))]
+    let released = true;
+
+    let stream_path = socket_dir.join(format!("{}.stream", session));
+    let active = async {
+        let _ = fs::remove_file(&stream_path);
+        let _ = fs::remove_file(socket_dir.join(format!("{}.engine", session)));
+        let _ = fs::remove_file(socket_dir.join(format!("{}.provider", session)));
+        let _ = fs::remove_file(socket_dir.join(format!("{}.extensions", session)));
+
+        if let Ok(days_str) = env::var("AGENT_BROWSER_STATE_EXPIRE_DAYS") {
+            if let Ok(days) = days_str.parse::<u64>() {
+                if days > 0 {
+                    let _ = state::state_clean(days);
+                }
             }
         }
-    }
 
-    // Auto-shutdown the daemon after this many ms of inactivity (no commands received).
-    // Disabled when unset or 0.
-    let idle_timeout_ms = env::var("AGENT_BROWSER_IDLE_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&ms| ms > 0);
-    let service_reconcile_interval_ms = env::var("AGENT_BROWSER_SERVICE_RECONCILE_INTERVAL_MS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&ms| ms > 0);
-    let service_job_timeout_ms = env::var("AGENT_BROWSER_SERVICE_JOB_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&ms| ms > 0);
-    let service_monitor_interval_ms = env::var("AGENT_BROWSER_SERVICE_MONITOR_INTERVAL_MS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&ms| ms > 0);
+        let mut stream_client: Option<Arc<RwLock<Option<Arc<CdpClient>>>>> = None;
+        let mut stream_server_instance: Option<Arc<StreamServer>> = None;
+        let preferred_port = env::var("AGENT_BROWSER_STREAM_PORT")
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let strict_stream_port = env::var("AGENT_BROWSER_STREAM_PORT_STRICT")
+            .ok()
+            .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"));
+        match StreamServer::start_without_client(
+            preferred_port,
+            session.to_string(),
+            !strict_stream_port,
+        )
+        .await
+        {
+            Ok((stream_server, client_slot)) => {
+                stream_client = Some(client_slot.clone());
+                if let Err(e) = fs::write(&stream_path, stream_server.port().to_string()) {
+                    let _ = writeln!(std::io::stderr(), "Failed to write .stream file: {}", e);
+                } else {
+                    secure_daemon_file(&stream_path);
+                }
+                stream_server_instance = Some(Arc::new(stream_server));
+                log_startup_milestone(startup_started, "stream-server-ready");
+            }
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "Stream server failed to start: {}", e);
+                log_startup_milestone(startup_started, "stream-server-failed");
+                if strict_stream_port {
+                    process::exit(1);
+                }
+            }
+        }
 
-    let result = run_socket_server(
-        #[cfg(unix)]
-        socket_listener,
-        &socket_path,
-        session,
-        daemon_auth_token.clone(),
-        stream_client,
-        stream_server_instance,
-        idle_timeout_ms,
-        service_reconcile_interval_ms,
-        service_job_timeout_ms,
-        service_monitor_interval_ms,
-    )
-    .await;
+        // Do not move stable ingress merely because the replacement control socket
+        // exists. Publish it only after the host's stream surface is also ready.
+        if let Some((_, manifest)) = runtime_host_manifest_path.as_ref().filter(|_| !is_passive) {
+            let ingress_path =
+                crate::runtime_host_ingress::RuntimeHostIngressRepository::default_path();
+            if ingress_path.is_file() {
+                let repository =
+                    crate::runtime_host_ingress::RuntimeHostIngressRepository::new(ingress_path);
+                if let Err(error) = repository.adopt_current_process_replacement(
+                    socket_dir.clone(),
+                    manifest.executable_generation.clone(),
+                    manifest.host_id.clone(),
+                    manifest.socket_identity.clone(),
+                ) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "Runtime host ingress reconciliation deferred: {error}"
+                    );
+                }
+            }
+        }
+
+        // Auto-shutdown the daemon after this many ms of inactivity (no commands received).
+        // Disabled when unset or 0.
+        let idle_timeout_ms = env::var("AGENT_BROWSER_IDLE_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&ms| ms > 0);
+        let service_reconcile_interval_ms = env::var("AGENT_BROWSER_SERVICE_RECONCILE_INTERVAL_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&ms| ms > 0);
+        let service_job_timeout_ms = env::var("AGENT_BROWSER_SERVICE_JOB_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&ms| ms > 0);
+        let service_monitor_interval_ms = env::var("AGENT_BROWSER_SERVICE_MONITOR_INTERVAL_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&ms| ms > 0);
+
+        run_socket_server(
+            #[cfg(unix)]
+            socket_listener.expect("active Unix control listener"),
+            &socket_path,
+            session,
+            daemon_auth_token.clone(),
+            stream_client,
+            stream_server_instance,
+            idle_timeout_ms,
+            service_reconcile_interval_ms,
+            service_job_timeout_ms,
+            service_monitor_interval_ms,
+        )
+        .await
+    };
+    let result = if released {
+        #[cfg(target_os = "linux")]
+        if let Some(streams) = prebound_streams {
+            StreamServer::with_prebound_startup_streams(streams, active).await
+        } else {
+            active.await
+        }
+        #[cfg(not(target_os = "linux"))]
+        active.await
+    } else {
+        Ok(())
+    };
 
     // A retiring executable-handoff daemon must not delete artifacts written
     // by its replacement after the shared session path has been rebound.
@@ -381,10 +492,12 @@ pub async fn run_daemon(session: &str) {
         let _ = fs::remove_file(socket_dir.join(format!("{}.identity.json", endpoint_key)));
         let _ = fs::remove_file(&version_path);
         let _ = fs::remove_file(&executable_sha_path);
-        let _ = fs::remove_file(&stream_path);
-        let _ = fs::remove_file(socket_dir.join(format!("{}.engine", session)));
-        let _ = fs::remove_file(socket_dir.join(format!("{}.provider", session)));
-        let _ = fs::remove_file(socket_dir.join(format!("{}.extensions", session)));
+        if released {
+            let _ = fs::remove_file(&stream_path);
+            let _ = fs::remove_file(socket_dir.join(format!("{}.engine", session)));
+            let _ = fs::remove_file(socket_dir.join(format!("{}.provider", session)));
+            let _ = fs::remove_file(socket_dir.join(format!("{}.extensions", session)));
+        }
         if let Some((path, _)) = runtime_host_manifest_path.as_ref() {
             crate::runtime_host::remove_manifest_if_owned(path);
         }

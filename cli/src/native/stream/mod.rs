@@ -76,6 +76,14 @@ impl Default for FrameMetadata {
     }
 }
 
+#[cfg(target_os = "linux")]
+tokio::task_local! {
+    // Startup and synchronous lane preloads run in the host's startup future.
+    // Request handlers spawned from the accept loops never inherit this scope.
+    static PREBOUND_STARTUP_STREAMS:
+        std::cell::RefCell<std::collections::BTreeMap<String, TcpListener>>;
+}
+
 pub struct StreamServer {
     port: u16,
     session_name: String,
@@ -192,21 +200,52 @@ impl StreamServer {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) async fn with_prebound_startup_streams<F: std::future::Future>(
+        listeners: std::collections::BTreeMap<String, TcpListener>,
+        startup: F,
+    ) -> F::Output {
+        PREBOUND_STARTUP_STREAMS
+            .scope(std::cell::RefCell::new(listeners), startup)
+            .await
+    }
+
     async fn start_inner(
         preferred_port: u16,
         client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
         session_id: String,
         allow_port_fallback: bool,
     ) -> Result<(Self, Arc<RwLock<Option<Arc<CdpClient>>>>), String> {
-        let addr = format!("127.0.0.1:{}", preferred_port);
-        let listener = match TcpListener::bind(&addr).await {
-            Ok(l) => l,
-            Err(_) if allow_port_fallback && preferred_port != 0 => {
-                TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .map_err(|e| format!("Failed to bind stream server: {}", e))?
+        #[cfg(target_os = "linux")]
+        let prebound = PREBOUND_STARTUP_STREAMS
+            .try_with(|listeners| {
+                listeners
+                    .borrow_mut()
+                    .remove(&session_id)
+                    .filter(|listener| {
+                        listener
+                            .local_addr()
+                            .is_ok_and(|addr| addr.port() == preferred_port)
+                    })
+                    .ok_or("runtime_host_passive_stream_binding_changed")
+            })
+            .ok()
+            .transpose()?;
+        #[cfg(not(target_os = "linux"))]
+        let prebound = None;
+        let listener = if let Some(listener) = prebound {
+            listener
+        } else {
+            let addr = format!("127.0.0.1:{}", preferred_port);
+            match TcpListener::bind(&addr).await {
+                Ok(l) => l,
+                Err(_) if allow_port_fallback && preferred_port != 0 => {
+                    TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .map_err(|e| format!("Failed to bind stream server: {}", e))?
+                }
+                Err(e) => return Err(format!("Failed to bind stream server: {}", e)),
             }
-            Err(e) => return Err(format!("Failed to bind stream server: {}", e)),
         };
 
         let actual_addr = listener

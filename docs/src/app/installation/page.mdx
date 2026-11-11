@@ -42,6 +42,48 @@ pnpm build:native
 ./bin/agent-browser install
 ```
 
+## Retained DEV transition
+
+The Source checkout provides an operator-only transition for one retained
+disposable profile in the installed default Linux DEV lane. It requires
+user-systemd, Linux `pidfd`, Python 3.11 or newer, a sealed successor and the
+installed Source provenance for graceful browser relinquishment. First qualify
+the exact operation, the current host and the other writer controls. The native
+drain blocks ordinary admitted effects; legacy maintenance handoffs and direct
+desktop or debugger controllers need their own exclusion. It is not a general
+host security boundary.
+
+- `node scripts/development-runtime.js transition --request <private-json> --apply`
+  uses the original private request. It takes the convergence lock, writes the
+  native drain, stops DEV dashboard clients, and sends only SIGTERM to the exact
+  original host. It publishes with all DEV units stopped only after clean exit
+  and the same Chrome process and profile are observed. Success is
+  `PUBLISHED_DRAIN_HELD`; it does not start a successor.
+- `node scripts/development-runtime.js transition-inspect --transaction-id <id>`
+  reads the original operation without retrying it. A failed or incomplete
+  operation requires current recovery qualification. Preserve the drain and
+  journal; never clear them to retry an uncertain effect.
+- `node scripts/development-runtime.js transition-finish --transaction-id <id> --apply`
+  starts one qualified passive DEV host while the original drain is held and
+  the dashboard clients are stopped. It binds native ingress to that exact
+  process and verifies the original Chrome and profile before release. The
+  journal keeps the original drain inode as release evidence. Owner and
+  profile-child admission follow separately.
+
+The transition fails closed until an installed-host holder excludes legacy
+handoff writers and the selected successor can start with autonomous writes
+held. The held drain and a stopped dashboard do not provide those controls.
+
+Use a private regular JSON file owned by the invoking user. The closed schema
+`agent-browser.dev-retained-transition.v1` has `schemaVersion`, `transactionId`,
+`candidateBinary` (absolute sealed path), `candidateSha256`,
+`candidateGenerationId`, `expectedGenerationId`, `expectedHostSourceCommit`,
+`host` and `retained`. `host` contains `pid`, `startToken` (Linux boot ID and
+process start ticks), and `sha256` of the executable. `retained` contains one
+record with the same identity fields plus the absolute `profile` path. These
+are selectors checked against the real host, executable and profile lock, not
+permission or a readiness receipt. Keep the request and journal local.
+
 ## Linux dependencies
 
 On Linux, install system dependencies:

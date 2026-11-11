@@ -49,6 +49,13 @@ path in `params`. Existing-profile tasks use the current browser; clients do not
 establish ownership or repair stale internal records before downloading.
 Ordinary continuation reconciles interrupted publication using the current live
 profile browser, preserving the task and authenticated state.
+For default Linux DEV generation replacement with a retained browser, the
+operator-only `scripts/development-runtime.js transition` holds native admission
+closed through exact old-host retirement and stopped-unit publication. Inspect
+the original transaction after uncertainty. Finish starts the qualified passive
+host, verifies the same successor through ingress publication and preserves the
+original drain as release evidence. Owner admission follows separately.
+Do not call these commands as a substitute for ordinary task continuation.
 A new ordinary task command refreshes stale clean session state before acting;
 unpublished effects remain held for reconciliation without command replay.
 
