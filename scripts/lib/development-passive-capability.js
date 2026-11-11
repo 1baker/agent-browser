@@ -119,16 +119,38 @@ export function compareExecutableInputs({ closure, operatorRoot, artifactClass }
   if (!readFileSync(join(root, REQUIRED_INPUTS[0]), 'utf8').includes(PASSIVE_START_V2_SCHEMA)) {
     fail('passive_capability_v2_absent', 'operator Source does not declare ' + PASSIVE_START_V2_SCHEMA);
   }
-  return [...recorded.keys()];
+  return recorded;
 }
 
-function operatorProvenance(operatorRoot, paths) {
-  const git = (args) => execFileSync('git', ['-C', operatorRoot, ...args], { encoding: 'utf8', timeout: 30000 }).trim();
+const GENERATED = (path) => path.startsWith('packages/dashboard/out/'); // built output, never tracked
+
+/**
+ * Compare committed bytes, not `git status`: assume-unchanged or skip-worktree flags
+ * can hide edits from status. Every non-generated input must be a regular tracked
+ * blob in HEAD whose bytes match the sealed digest, so operatorCommit is truthful.
+ */
+function operatorProvenance(operatorRoot, recorded) {
+  const git = (args, input) => execFileSync('git', ['-C', operatorRoot, ...args],
+    { input, maxBuffer: 1 << 30, timeout: 60000 });
   let commit;
-  try { commit = git(['rev-parse', 'HEAD']); } catch { fail('passive_capability_operator_commit_unavailable'); }
-  // The compared inputs must be the committed bytes, so the recorded operator commit is truthful.
-  const dirty = git(['status', '--porcelain', '--', ...paths.filter((p) => !p.startsWith('packages/dashboard/out/'))]);
-  if (dirty) fail('passive_capability_operator_inputs_dirty', dirty.split('\n')[0].slice(3));
+  try { commit = git(['rev-parse', '--verify', 'HEAD^{commit}']).toString().trim(); }
+  catch { fail('passive_capability_operator_commit_unavailable'); }
+  const tracked = [...recorded.keys()].filter((path) => !GENERATED(path));
+  const entries = new Map();
+  for (const line of git(['ls-tree', '-r', '-z', commit, '--', ...tracked]).toString().split('\0')) {
+    const match = /^(\d+) (\w+) ([0-9a-f]+)\t(.+)$/.exec(line);
+    if (match) entries.set(match[4], { mode: match[1], type: match[2], blob: match[3] });
+  }
+  for (const path of tracked) {
+    const entry = entries.get(path);
+    if (!entry || entry.type !== 'blob' || !['100644', '100755'].includes(entry.mode)) {
+      fail('passive_capability_operator_input_untracked', path);
+    }
+    const bytes = git(['cat-file', 'blob', entry.blob]);
+    if (createHash('sha256').update(bytes).digest('hex') !== recorded.get(path)) {
+      fail('passive_capability_operator_commit_mismatch', path);
+    }
+  }
   return commit;
 }
 

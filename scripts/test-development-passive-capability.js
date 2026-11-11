@@ -98,12 +98,23 @@ try {
     'passive_capability_input_mismatch', 'changed input');
   const original = readFileSync(join(good.root, 'cli/src/main.rs'));
   writeFileSync(join(good.root, 'cli/src/main.rs'), original); // unchanged bytes, still clean
-  const dirtyRepo = join(scratch, 'dirty');
-  cpSync(good.root, dirtyRepo, { recursive: true });
-  writeFileSync(join(dirtyRepo, 'Cargo.lock'), '# lock\n'); // same bytes...
-  git(dirtyRepo, 'update-index', '--chmod=+x', 'Cargo.lock'); // ...but a staged mode change makes it dirty
-  refuses(() => assertPassiveCapability({ request: good.request, operatorRoot: dirtyRepo }),
-    'passive_capability_operator_inputs_dirty', 'dirty input');
+  // Committed bytes, not git status: a skip-worktree edit hides from status but not from HEAD.
+  const hidden = join(scratch, 'hidden');
+  cpSync(good.root, hidden, { recursive: true });
+  git(hidden, 'update-index', '--skip-worktree', 'cli/src/main.rs');
+  writeFileSync(join(hidden, 'cli/src/main.rs'), 'mod native;\nfn main() { hidden(); }\n');
+  git(hidden, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'noop', '--allow-empty');
+  assert.equal(git(hidden, 'status', '--porcelain'), '', 'status hides the skip-worktree edit');
+  refuses(() => assertPassiveCapability({ request: good.request, operatorRoot: hidden }),
+    'passive_capability_input_mismatch', 'skip-worktree edit');
+  // Working tree matches the build but HEAD does not: the recorded commit would be untruthful.
+  const uncommitted = join(scratch, 'uncommitted');
+  cpSync(good.root, uncommitted, { recursive: true });
+  writeFileSync(join(uncommitted, 'cli/src/main.rs'), 'mod native;\nfn main() { other(); }\n');
+  git(uncommitted, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qam', 'diverge');
+  writeFileSync(join(uncommitted, 'cli/src/main.rs'), original);
+  refuses(() => assertPassiveCapability({ request: good.request, operatorRoot: uncommitted }),
+    'passive_capability_operator_commit_mismatch', 'HEAD differs from compared bytes');
 
   // 5. Missing operator input.
   const missing = join(scratch, 'missing');
