@@ -559,7 +559,8 @@ pub(crate) fn default_receipt_root() -> Result<PathBuf, String> {
 }
 
 /// One explicit successor to a completed V1 admission, never a replay or an
-/// automatic renewal. Original journal bytes and native task state stay intact.
+/// automatic renewal. Original journal bytes and native identity/history stay
+/// intact; the host coherently advances only selected finite lease bookkeeping.
 /// Root/provider non-use is an external release gate, not a native assertion.
 pub(crate) struct Continuation {
     original: Request,
