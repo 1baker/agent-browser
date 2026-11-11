@@ -3202,6 +3202,9 @@ directory. Atomic replacement during shutdown is allowed only when the original
 path, contents and parent identity remain unchanged. The latest file identity
 is rechecked during the final bounded commit. Mutable observation snapshots and
 SQLite WAL files are not immutable once/carry ledgers.
+For each selected file, a fixed `-wal` sibling must be absent or an empty,
+qualified regular file at observation and final commit. Pending or unqualified
+WAL metadata refuses without reading or checkpointing the WAL.
 Changed or unqualified state holds without replay,
 force-kill, profile copying, new rights or a fallback to another mode.
 Service owner admission follows separately.

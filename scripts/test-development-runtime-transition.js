@@ -322,6 +322,25 @@ try {
       assert.equal(inspect().state, 'RECOVERY_REQUIRED');
     });
   }
+  scenario('native-history-refuses-nonempty-or-unqualified-wal', (fixture) => {
+    graceful(fixture);
+    const { request } = fixture;
+    const parent = join(root, 'sqlite-history');
+    mkdirSync(parent, { mode: 0o700 });
+    const path = join(parent, 'runtime.sqlite3'), bytes = 'selected main bytes';
+    writeFileSync(path, bytes, { mode: 0o600 });
+    request.continuity.historyFiles = [{ path, sha256: createHash('sha256').update(bytes).digest('hex') }];
+    const observe = () => ({ inventory: [{ id: 'original-target', type: 'page', url: 'https://example.test' }],
+      endpoint: { port: 54321, browserPath: '/devtools/browser/fixture', inode: '42' } });
+    captureRetainedContinuity(request, observe); // no WAL
+    writeFileSync(path + '-wal', '', { mode: 0o600 });
+    captureRetainedContinuity(request, observe); // empty WAL
+    writeFileSync(path + '-wal', 'committed record');
+    assert.throws(() => captureRetainedContinuity(request, observe), /history_wal_unqualified/);
+    rmSync(path + '-wal');
+    symlinkSync(path, path + '-wal');
+    assert.throws(() => captureRetainedContinuity(request, observe), /history_wal_unqualified/);
+  });
   scenario('closed-target-observer-uses-only-original-owned-listener', () => {
     // A Python HTTP fixture owns its own listener and synthetic profile marker.
     // This exercises the real observer without Chrome, a service or a native task.
@@ -362,6 +381,7 @@ request = {'retained':[{'pid':os.getpid(),'profile':str(profile),'startToken':'l
         'sha256':hashlib.sha256(history.read_bytes()).hexdigest()}]}}
 success = "const {captureRetainedContinuity,assertRetainedContinuityCurrent}=await import(process.argv[1]); const request=JSON.parse(process.argv[2]); const evidence=captureRetainedContinuity(request); assertRetainedContinuityCurrent(request,evidence); console.log(JSON.stringify(evidence));"
 epoch = "const {renameSync,writeFileSync,readFileSync}=await import('node:fs'); const {captureRetainedContinuity,assertRetainedContinuityCurrent}=await import(process.argv[1]); const request=JSON.parse(process.argv[2]); const evidence=captureRetainedContinuity(request); const path=request.continuity.historyFiles[0].path; const bytes=readFileSync(path); renameSync(path,path+'.previous'); writeFileSync(path,bytes,{mode:0o600}); try {assertRetainedContinuityCurrent(request,evidence);process.exit(1);} catch(e) {if(!e.message.includes('continuity_changed'))throw e;}"
+wal = "const {writeFileSync,unlinkSync}=await import('node:fs'); const {captureRetainedContinuity,assertRetainedContinuityCurrent}=await import(process.argv[1]); const request=JSON.parse(process.argv[2]); const evidence=captureRetainedContinuity(request); const path=request.continuity.historyFiles[0].path+'-wal'; writeFileSync(path,'committed record',{mode:0o600}); try {assertRetainedContinuityCurrent(request,evidence);process.exit(1);} catch(e) {if(!e.message.includes('history_wal_unqualified'))throw e;} finally {unlinkSync(path);}"
 refusal = "const {captureRetainedContinuity}=await import(process.argv[1]); try {captureRetainedContinuity(JSON.parse(process.argv[2])); process.exit(1);} catch(e) {if(!e.message.includes('retained_target_unproven')) throw e;}"
 def run(code, value):
     return subprocess.run([sys.argv[1],'--input-type=module','-e',code,sys.argv[2],json.dumps(value)],capture_output=True,text=True,timeout=8)
@@ -375,11 +395,12 @@ try:
     assert run(refusal,wrong).returncode == 0
     assert seen == ['/json/list']
     assert run(epoch,request).returncode == 0
+    assert run(wal,request).returncode == 0
     mode[0] = 'changed'
     assert run(refusal,request).returncode == 0
     mode[0] = 'redirect'
     assert run(refusal,request).returncode == 0
-    assert seen == ['/json/list'] * 4, seen
+    assert seen == ['/json/list'] * 5, seen
 finally:
     server.shutdown()
     server.server_close()

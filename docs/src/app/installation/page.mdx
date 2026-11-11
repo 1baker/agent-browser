@@ -94,6 +94,9 @@ or single-link, user-owned files directly inside a verified user-owned private
 directory. Shutdown may atomically replace a ledger only with unchanged original
 contents at the same canonical path and parent identity. Mutable observation
 snapshots and SQLite WAL files are not immutable once/carry ledgers.
+Each selected file's fixed `-wal` sibling must be absent or an empty qualified
+regular file at observation and final commit. Pending or unqualified WAL refuses
+without reading its contents or performing a SQLite checkpoint.
 Loss, content or parent drift, or uncertainty holds before publication; finish rechecks the
 original checkpoint before start and before ingress release. One graceful
 termination is the only selected retirement effect. There is no force-kill,

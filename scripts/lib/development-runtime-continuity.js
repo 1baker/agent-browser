@@ -52,6 +52,16 @@ function historyMetadata(file, readDigest) {
       mode: Number(parent.mode & 0o7777n) };
   };
   const parent = parentMetadata();
+  // Main-file hashes cannot prove unchanged records with pending WAL contents.
+  // Inspect only this fixed sibling's metadata; never open or checkpoint it.
+  const assertNoPendingWal = () => {
+    let wal;
+    try { wal = lstatSync(file.path + '-wal', { bigint: true }); }
+    catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    const privateParent = parent.uid === String(process.getuid()) && (parent.mode & 0o077) === 0;
+    if (!wal.isFile() || wal.uid !== BigInt(process.getuid()) || wal.nlink !== 1n || wal.size !== 0n
+        || ((wal.mode & 0o077n) !== 0n && !privateParent)) fail('history_wal_unqualified');
+  };
   const fd = openSync(file.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd, { bigint: true });
@@ -60,7 +70,9 @@ function historyMetadata(file, readDigest) {
     if (!before.isFile() || before.uid !== BigInt(process.getuid())
         || (!privateLeaf && (!privateParent || before.nlink !== 1n))
         || before.size > 67108864n) fail('history_file_unproven');
+    assertNoPendingWal();
     const digest = readDigest ? sha256(readFileSync(fd)) : file.sha256;
+    assertNoPendingWal();
     const after = fstatSync(fd, { bigint: true });
     if (!isDeepStrictEqual(parent, parentMetadata())) fail('history_parent_changed');
     if (before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs
