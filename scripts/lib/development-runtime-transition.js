@@ -510,6 +510,14 @@ export function assertOutsideClientCgroups(procCgroups, clientGroups) {
   }
 }
 
+/** Match only known database descriptors in this exact canonical Chrome user-data root. */
+export function retainedProfileDatabaseMatches(profile, descriptorPath) {
+  if (typeof profile !== 'string' || !isAbsolute(profile) || resolve(profile) !== profile) return false;
+  return ['', 'Default'].some((directory) =>
+    ['History', 'Cookies', 'Network/Cookies', 'Web Data', 'Login Data'].some((file) =>
+      descriptorPath === join(profile, directory, file)));
+}
+
 /** Real user-systemd and kernel adapter; no ensure-daemon, SDK, CDP or browser action. */
 export function createDevelopmentTransitionEffects(env) {
   if (process.platform !== 'linux') fail('linux_required');
@@ -554,10 +562,8 @@ export function createDevelopmentTransitionEffects(env) {
         fail('profile_lock_mismatch');
       }
       // Read link metadata only; never open a credential, History or Cookie database.
-      const database = new Set(['History', 'Cookies', 'Network/Cookies', 'Web Data', 'Login Data']
-        .map((name) => join(profile, name)));
       if (!readdirSync(`/proc/${browser.pid}/fd`).some((fd) => {
-        try { return database.has(readlinkSync(`/proc/${browser.pid}/fd/${fd}`)); }
+        try { return retainedProfileDatabaseMatches(profile, readlinkSync(`/proc/${browser.pid}/fd/${fd}`)); }
         catch { return false; }
       })) fail('profile_process_unproven');
     }

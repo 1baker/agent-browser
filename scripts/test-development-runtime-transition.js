@@ -11,7 +11,7 @@ import { developmentRuntimeDescriptor, installDevelopmentRuntime,
 import { assertOutsideClientCgroups, developmentUnitRetirementMatches, finishDevelopmentTransition, inspectDevelopmentTransition, passiveSocketOwnershipMatches,
   transitionDevelopmentRuntime,
   originalHostStillPresent, probePassiveStreamPorts, readDevelopmentTransitionRequest, validateDevelopmentTransitionRequest,
-  waitForRetiredStreamPorts, waitForStartedPassiveSuccessor } from './lib/development-runtime-transition.js';
+  retainedProfileDatabaseMatches, waitForRetiredStreamPorts, waitForStartedPassiveSuccessor } from './lib/development-runtime-transition.js';
 import { assertDevelopmentPublication, developmentDrainPath } from './lib/development-runtime-drain.js';
 import { captureRetainedContinuity, retainedTargetEvidence } from './lib/development-runtime-continuity.js';
 
@@ -650,6 +650,20 @@ finally:
     assert.throws(() => assertOutsideClientCgroups('0::' + group + '/chrome/renderer\n', [group]),
       /browser_in_client_unit/);
     assert.doesNotThrow(() => assertOutsideClientCgroups('0::' + group + '.other/chrome\n', [group]));
+  });
+  scenario('owned-profile-descriptor-supports-default-without-peer-or-suffix-matches', () => {
+    const profile = join(root, 'owned-user-data');
+    for (const directory of ['', 'Default']) {
+      for (const database of ['History', 'Cookies', 'Network/Cookies', 'Web Data', 'Login Data']) {
+        assert(retainedProfileDatabaseMatches(profile, join(profile, directory, database)));
+      }
+    }
+    for (const descriptor of [join(profile + '-peer', 'Default', 'History'),
+      join(profile, 'Other', 'History'), join(profile, 'Default', 'History-journal'),
+      join(profile, 'Default', 'History') + ' (deleted)', join(root, 'History')]) {
+      assert.equal(retainedProfileDatabaseMatches(profile, descriptor), false);
+    }
+    assert.equal(retainedProfileDatabaseMatches(profile + '/.', join(profile, 'Default', 'History')), false);
   });
   scenario('candidate-source-replaced-before-publication', ({ selectedEnv }) => {
     const source = join(root, 'mutable-fixture');
