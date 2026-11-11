@@ -23,6 +23,8 @@ use agent_browser_cdp::client::CdpClient;
 #[cfg(target_os = "linux")]
 mod passive_start;
 
+pub(crate) const DEV_TRANSITION_ENV: &str = "AGENT_BROWSER_DEV_TRANSITION_ID";
+
 const DAEMON_AUTH_TOKEN_ENV: &str = "AGENT_BROWSER_DAEMON_AUTH_TOKEN";
 const DAEMON_AUTH_FIELD: &str = "_agentBrowserAuthToken";
 const CONNECTION_READ_AHEAD_CAPACITY: usize = 8;
@@ -124,15 +126,21 @@ async fn run_daemon_startup(session: &str, supervised_token: Option<&str>) -> Re
     #[cfg(target_os = "linux")]
     if let Some((startup, start)) = passive_start::Startup::from_environment()? {
         let token = supervised_token.ok_or("passive startup requires the supervised host")?;
-        startup.claim_and_publish_auth(&start, || {
+        // An implicit connection socket directory may still follow the old
+        // ingress selector. Bind and publish auth only in the explicit DEV path.
+        let socket_dir = env::var("AGENT_BROWSER_SOCKET_DIR")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or("passive startup requires an explicit absolute DEV socket directory")?;
+        let socket_path = socket_dir.join(format!(
+            "{}.sock",
+            crate::runtime_host::endpoint_key(session)
+        ));
+        let endpoints = startup.prepare(&start, session, &socket_path, || {
             crate::connection::write_daemon_auth_token(session, token)
         })?;
-        let streams = startup.bind_streams(session).await?;
-        StreamServer::with_prebound_startup_streams(
-            streams,
-            run_daemon_inner(session, Some((startup, start))),
-        )
-        .await;
+        run_daemon_inner(session, Some((startup, start, endpoints))).await;
         return Ok(());
     }
 
@@ -153,6 +161,7 @@ async fn run_daemon_inner(
     #[cfg(target_os = "linux")] passive: Option<(
         passive_start::Startup,
         passive_start::SelectedStart,
+        passive_start::ReservedEndpoints,
     )>,
 ) {
     let startup_started = Instant::now();
@@ -221,10 +230,6 @@ async fn run_daemon_inner(
     }
 
     let socket_path = socket_dir.join(format!("{}.sock", endpoint_key));
-    #[cfg(target_os = "linux")]
-    if is_passive {
-        passive_start::require(passive_start::require_absent_socket(&socket_path));
-    }
     let pid_path = socket_dir.join(format!("{}.pid", endpoint_key));
     let _ = fs::write(&pid_path, process::id().to_string());
     secure_daemon_file(&pid_path);
@@ -265,16 +270,23 @@ async fn run_daemon_inner(
     }
 
     #[cfg(unix)]
-    let socket_listener = match tokio::net::UnixListener::bind(&socket_path) {
-        Ok(listener) => {
-            secure_daemon_file(&socket_path);
-            log_startup_milestone(startup_started, "socket-bound");
-            write_executable_sha_in_background(executable_sha_path.clone(), startup_started);
-            listener
-        }
-        Err(e) => {
-            let _ = writeln!(std::io::stderr(), "Failed to bind socket: {}", e);
-            process::exit(1);
+    let socket_listener = if is_passive {
+        // The successor already owns the bound descriptor. It must not
+        // create an accept queue while the operator still holds the drain.
+        write_executable_sha_in_background(executable_sha_path.clone(), startup_started);
+        None
+    } else {
+        match tokio::net::UnixListener::bind(&socket_path) {
+            Ok(listener) => {
+                secure_daemon_file(&socket_path);
+                log_startup_milestone(startup_started, "socket-bound");
+                write_executable_sha_in_background(executable_sha_path.clone(), startup_started);
+                Some(listener)
+            }
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "Failed to bind socket: {}", e);
+                process::exit(1);
+            }
         }
     };
     #[cfg(unix)]
@@ -306,27 +318,35 @@ async fn run_daemon_inner(
     };
 
     #[cfg(target_os = "linux")]
-    let released = if let Some((startup, start)) = passive {
-        let (_, manifest) = runtime_host_manifest_path
-            .as_ref()
-            .expect("managed passive host");
-        let released = passive_start::require(
-            startup
-                .wait_for_release(&socket_dir, start, &daemon_identity, manifest)
-                .await,
-        );
-        if released {
-            super::service_failure_journal::initialize_failure_journal();
-        }
-        released
-    } else {
-        true
-    };
+    let (released, socket_listener, prebound_streams, _reserved_control) =
+        if let Some((startup, start, mut endpoints)) = passive {
+            let (_, manifest) = runtime_host_manifest_path
+                .as_ref()
+                .expect("managed passive host");
+            let released = passive_start::require(
+                startup
+                    .wait_for_release(&socket_dir, start, &daemon_identity, manifest, &endpoints)
+                    .await,
+            );
+            if released {
+                let (control, streams) = passive_start::require(
+                    endpoints
+                        .activate()
+                        .map_err(|error| format!("passive startup listen: {error}")),
+                );
+                super::service_failure_journal::initialize_failure_journal();
+                (true, Some(control), Some(streams), Some(endpoints))
+            } else {
+                (false, None, None, Some(endpoints))
+            }
+        } else {
+            (true, socket_listener, None, None)
+        };
     #[cfg(not(target_os = "linux"))]
     let released = true;
 
     let stream_path = socket_dir.join(format!("{}.stream", session));
-    let result = if released {
+    let active = async {
         let _ = fs::remove_file(&stream_path);
         let _ = fs::remove_file(socket_dir.join(format!("{}.engine", session)));
         let _ = fs::remove_file(socket_dir.join(format!("{}.provider", session)));
@@ -418,7 +438,7 @@ async fn run_daemon_inner(
 
         run_socket_server(
             #[cfg(unix)]
-            socket_listener,
+            socket_listener.expect("active Unix control listener"),
             &socket_path,
             session,
             daemon_auth_token.clone(),
@@ -430,6 +450,16 @@ async fn run_daemon_inner(
             service_monitor_interval_ms,
         )
         .await
+    };
+    let result = if released {
+        #[cfg(target_os = "linux")]
+        if let Some(streams) = prebound_streams {
+            StreamServer::with_prebound_startup_streams(streams, active).await
+        } else {
+            active.await
+        }
+        #[cfg(not(target_os = "linux"))]
+        active.await
     } else {
         Ok(())
     };

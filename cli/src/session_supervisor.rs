@@ -918,16 +918,19 @@ fn run_supervised_host(paths: &SessionSupervisorPaths) -> Result<Value, String> 
     let manifest = manifests
         .first()
         .ok_or("runtime_host_supervisor_empty: no lane manifests are installed")?;
+    let passive_start = env::var_os(crate::native::daemon::DEV_TRANSITION_ENV).is_some();
     for candidate in &manifests {
         verify_manifest_executable(candidate)?;
-        let listener =
-            TcpListener::bind(("127.0.0.1", candidate.stream_port)).map_err(|error| {
-                format!(
-                    "port_conflict: loopback port {} for lane {} is unavailable: {error}",
-                    candidate.stream_port, candidate.session
-                )
-            })?;
-        drop(listener);
+        if !passive_start {
+            let listener =
+                TcpListener::bind(("127.0.0.1", candidate.stream_port)).map_err(|error| {
+                    format!(
+                        "port_conflict: loopback port {} for lane {} is unavailable: {error}",
+                        candidate.stream_port, candidate.session
+                    )
+                })?;
+            drop(listener);
+        }
     }
     env::set_var(crate::runtime_host::RUNTIME_HOST_ENV, "1");
     let token = generate_daemon_auth_token()?;

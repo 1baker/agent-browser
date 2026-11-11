@@ -3,13 +3,16 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::net::TcpListener;
+use socket2::{Domain, SockAddr, Socket, Type};
+use tokio::net::{TcpListener, UnixListener};
 
 use crate::process_identity::{
     capture_process_identity, current_boot_epoch, RecordedProcessIdentity,
@@ -20,7 +23,7 @@ use crate::runtime_host_ingress::{
     RuntimeHostIngressRegistry, RuntimeHostIngressRepository, RuntimeHostTopology,
 };
 
-const TRANSITION_ENV: &str = "AGENT_BROWSER_DEV_TRANSITION_ID";
+use super::DEV_TRANSITION_ENV;
 const DRAIN_SCHEMA: &str = "agent-browser.runtime-adoption.v1";
 const REQUEST_SCHEMA: &str = "agent-browser.dev-retained-transition.v1";
 const COMMITTED_DRAIN: &str = "released-drain.v2.json";
@@ -137,6 +140,8 @@ struct Readiness<'a> {
     boot_epoch: &'a str,
     successor: &'a Successor,
     stream_ports: BTreeMap<&'a str, u16>,
+    control_socket_inode: String,
+    stream_socket_inodes: BTreeMap<&'a str, String>,
 }
 
 pub(super) struct Startup {
@@ -149,10 +154,10 @@ pub(super) struct Startup {
 
 impl Startup {
     pub(super) fn from_environment() -> Result<Option<(Self, SelectedStart)>, String> {
-        let selected = match std::env::var(TRANSITION_ENV) {
+        let selected = match std::env::var(DEV_TRANSITION_ENV) {
             Ok(id) => Some(id),
             Err(std::env::VarError::NotPresent) => None,
-            Err(error) => return Err(format!("{TRANSITION_ENV}: {error}")),
+            Err(error) => return Err(format!("{DEV_TRANSITION_ENV}: {error}")),
         };
         let managed_dev = crate::runtime_host::admission_enabled()
             && std::env::var("AGENT_BROWSER_RUNTIME_ENVIRONMENT").as_deref() == Ok("development");
@@ -200,7 +205,9 @@ impl Startup {
             .map_err(|error| format!("passive startup admission drain: {error}"))?
         else {
             return if selected.is_some() {
-                Err("passive startup requires the original active drain".into())
+                // The tag selects a single operator start. Even a committed
+                // receipt cannot authorize another tagged invocation.
+                Err("passive startup tag requires the original active drain; restart requires a tag-free unit".into())
             } else {
                 Ok(None)
             };
@@ -261,15 +268,25 @@ impl Startup {
         }
     }
 
-    /// Publish only this process's volatile endpoint authentication after its
-    /// once claim is durable. A replacement must leave the existing token alone.
-    pub(super) fn claim_and_publish_auth(
+    /// A refused start must leave the current endpoint and its token alone.
+    pub(super) fn prepare(
         &self,
         start: &SelectedStart,
-        publish: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
+        initial_session: &str,
+        socket_path: &Path,
+        publish_auth: impl FnOnce() -> Result<(), String>,
+    ) -> Result<ReservedEndpoints, String> {
         self.claim_start(start)?;
-        publish()
+        let streams = self.bind_streams(initial_session)?;
+        let endpoints = ReservedEndpoints::bind(socket_path, streams)
+            .map_err(|error| format!("passive startup control bind: {error}"))?;
+        if PrivateRecord::required(&self.drain_path)? != self.original
+            || !endpoints.owns_control_path()
+        {
+            return Err("passive startup endpoint or original drain changed".into());
+        }
+        publish_auth()?;
+        Ok(endpoints)
     }
 
     fn claim_start(&self, start: &SelectedStart) -> Result<(), String> {
@@ -308,10 +325,7 @@ impl Startup {
             .map_err(|error| format!("passive startup once claim: {error}"))
     }
 
-    pub(super) async fn bind_streams(
-        &self,
-        initial_session: &str,
-    ) -> Result<BTreeMap<String, TcpListener>, String> {
+    fn bind_streams(&self, initial_session: &str) -> Result<BTreeMap<String, Socket>, String> {
         if !self
             .lanes
             .iter()
@@ -325,10 +339,10 @@ impl Startup {
                 .stream_port
                 .filter(|port| *port > 0)
                 .ok_or("passive startup requires a configured stream port")?;
-            let listener = TcpListener::bind(("127.0.0.1", port))
-                .await
+            let address = SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+            let socket = bind_stream(Domain::IPV4, &address)
                 .map_err(|error| format!("passive startup stream bind failed: {error}"))?;
-            listeners.insert(session.clone(), listener);
+            listeners.insert(session.clone(), socket);
         }
         Ok(listeners)
     }
@@ -339,6 +353,7 @@ impl Startup {
         start: SelectedStart,
         identity: &RecordedProcessIdentity,
         manifest: &RuntimeHostManifest,
+        endpoints: &ReservedEndpoints,
     ) -> Result<bool, String> {
         let boot_epoch = current_boot_epoch().ok_or("passive startup boot identity missing")?;
         let successor = Successor {
@@ -360,20 +375,32 @@ impl Startup {
             || manifest.executable_generation != successor.start.sha256
             || successor.start.sha256 != self.request.candidate_sha256
             || !socket_matches(&socket, &successor.socket_identity)
+            || !endpoints.owns_control_path()
             || PrivateRecord::required(&self.drain_path)? != self.original
         {
             return Err("passive startup current identity mismatch".into());
         }
         let readiness = Readiness {
-            schema_version: "agent-browser.dev-passive-start.v1",
+            schema_version: "agent-browser.dev-passive-start.v2",
             original: self.original(),
             boot_epoch: &boot_epoch,
             successor: &successor,
-            stream_ports: self
-                .lanes
+            stream_ports: endpoints
+                .stream_ports()
+                .map_err(|error| error.to_string())?,
+            control_socket_inode: socket_inode(
+                endpoints
+                    .control
+                    .as_ref()
+                    .ok_or("passive startup control socket missing")?,
+            )
+            .map_err(|error| error.to_string())?,
+            stream_socket_inodes: endpoints
+                .streams
                 .iter()
-                .filter_map(|(session, lane)| lane.stream_port.map(|port| (session.as_str(), port)))
-                .collect(),
+                .map(|(lane, socket)| Ok((lane.as_str(), socket_inode(socket)?)))
+                .collect::<io::Result<_>>()
+                .map_err(|error| error.to_string())?,
         };
         let record = socket_dir.join(format!(
             "runtime-host.passive-start.{}.json",
@@ -526,19 +553,119 @@ fn absent(path: &Path) -> io::Result<bool> {
 }
 
 fn socket_matches(path: &Path, identity: &str) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    fs::symlink_metadata(path).is_ok_and(|meta| {
-        meta.file_type().is_socket()
-            && meta.uid() == unsafe { libc::geteuid() }
-            && format!("unix:{}:{}", meta.dev(), meta.ino()) == identity
-    })
+    socket_path_identity(path).is_ok_and(|current| current == identity)
 }
 
-pub(super) fn require_absent_socket(path: &Path) -> Result<(), String> {
-    if absent(path).map_err(|error| error.to_string())? {
-        Ok(())
-    } else {
-        Err("passive startup found an existing control socket".into())
+fn socket_path_identity(path: &Path) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other("control socket ownership mismatch"));
+    }
+    Ok(format!("unix:{}:{}", meta.dev(), meta.ino()))
+}
+
+fn bind_stream(domain: Domain, address: &SockAddr) -> io::Result<Socket> {
+    let socket = Socket::new(domain, Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(address)?;
+    Ok(socket)
+}
+
+fn socket_inode(socket: &impl AsRawFd) -> io::Result<String> {
+    Ok(
+        fs::metadata(format!("/proc/self/fd/{}", socket.as_raw_fd()))?
+            .ino()
+            .to_string(),
+    )
+}
+
+/// Kernel-bound descriptors without accept queues. A request begun while the
+/// drain is held cannot carry into the released listener epoch.
+pub(super) struct ReservedEndpoints {
+    control: Option<Socket>,
+    streams: BTreeMap<String, Socket>,
+    control_path: PathBuf,
+    control_identity: String,
+}
+
+impl ReservedEndpoints {
+    fn bind(control_path: &Path, streams: BTreeMap<String, Socket>) -> io::Result<Self> {
+        let parent = control_path
+            .parent()
+            .ok_or_else(|| io::Error::other("control socket parent missing"))?;
+        if absent(parent)? {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(parent)?;
+        }
+        let parent_meta = fs::symlink_metadata(parent)?;
+        if !parent_meta.is_dir()
+            || parent_meta.uid() != unsafe { libc::geteuid() }
+            || parent_meta.mode() & 0o077 != 0
+        {
+            return Err(io::Error::other("control socket directory is not private"));
+        }
+        let socket = bind_stream(Domain::UNIX, &SockAddr::unix(control_path)?)?;
+        let endpoints = Self {
+            control: Some(socket),
+            streams,
+            control_path: control_path.to_path_buf(),
+            control_identity: socket_path_identity(control_path)?,
+        };
+        fs::set_permissions(control_path, fs::Permissions::from_mode(0o600))?;
+        Ok(endpoints)
+    }
+
+    fn owns_control_path(&self) -> bool {
+        socket_matches(&self.control_path, &self.control_identity)
+    }
+
+    fn stream_ports(&self) -> io::Result<BTreeMap<&str, u16>> {
+        self.streams
+            .iter()
+            .map(|(lane, socket)| {
+                let port = socket
+                    .local_addr()?
+                    .as_socket_ipv4()
+                    .filter(|address| *address.ip() == Ipv4Addr::LOCALHOST)
+                    .ok_or_else(|| {
+                        io::Error::other("passive stream is not bound to IPv4 loopback")
+                    })?
+                    .port();
+                Ok((lane.as_str(), port))
+            })
+            .collect()
+    }
+
+    pub(super) fn activate(&mut self) -> io::Result<(UnixListener, BTreeMap<String, TcpListener>)> {
+        if !self.owns_control_path() {
+            return Err(io::Error::other("passive startup control path changed"));
+        }
+        let control = self
+            .control
+            .take()
+            .ok_or_else(|| io::Error::other("control socket already activated"))?;
+        // No listen call is reachable before the original durable release.
+        for socket in self.streams.values().chain(std::iter::once(&control)) {
+            socket.listen(1024)?;
+        }
+        let streams = std::mem::take(&mut self.streams)
+            .into_iter()
+            .map(|(lane, socket)| {
+                TcpListener::from_std(socket.into()).map(|listener| (lane, listener))
+            })
+            .collect::<io::Result<_>>()?;
+        let control = std::os::unix::net::UnixListener::from(OwnedFd::from(control));
+        Ok((UnixListener::from_std(control)?, streams))
+    }
+}
+
+impl Drop for ReservedEndpoints {
+    fn drop(&mut self) {
+        if self.owns_control_path() {
+            let _ = fs::remove_file(&self.control_path);
+        }
     }
 }
 
@@ -554,7 +681,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpStream, UnixListener, UnixStream};
+    use tokio::net::{TcpStream, UnixStream};
 
     const TRANSACTION: &str = "fixture-transition";
     const BOOT: &str = "linux:fixture";
@@ -568,11 +695,15 @@ mod tests {
     }
 
     impl Fixture {
-        fn new() -> (Self, UnixListener) {
+        fn new() -> (Self, ReservedEndpoints) {
             let root = std::env::temp_dir().join(format!("ab-passive-{}", uuid::Uuid::new_v4()));
             let adoption = root.join("runtime-adoption");
             let directory = adoption.join("dev-transitions").join(TRANSACTION);
-            fs::create_dir_all(&directory).unwrap();
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&directory)
+                .unwrap();
             let drain_path = adoption.join("admission-drain.json");
             let sha = "a".repeat(64);
             let generation = format!("fixture-{}", &sha[..12]);
@@ -596,7 +727,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let socket = root.join("runtime-host.sock");
-            let listener = UnixListener::bind(&socket).unwrap();
+            let listener = ReservedEndpoints::bind(&socket, BTreeMap::new()).unwrap();
             let meta = fs::symlink_metadata(&socket).unwrap();
             let successor = Successor {
                 start: SelectedStart {
@@ -710,31 +841,86 @@ mod tests {
         assert!(Startup::load(drain.clone(), None).unwrap().is_none());
     }
 
+    fn set_stream(fixture: &mut Fixture, lane: &str, port: u16) {
+        fixture.startup.lanes.push((
+            lane.to_string(),
+            RuntimeLaneConfig {
+                stream_port: Some(port),
+                ..Default::default()
+            },
+        ));
+    }
+
     #[tokio::test]
     async fn passive_start_rejected_replacement_cannot_overwrite_token() {
-        let (fixture, _socket) = Fixture::new();
+        let (mut fixture, _socket) = Fixture::new();
+        let port = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        set_stream(&mut fixture, "selected", port);
         let start = &fixture.successor.start;
         let path = fixture.root.join("runtime-host.token");
+        let control = fixture.root.join("selected.sock");
         fixture.events(b"{\"state\":\"SUCCESSOR_START_INTENT\"}\n");
-        fixture
+        let endpoints = fixture
             .startup
-            .claim_and_publish_auth(start, || {
-                write_new(&path, &"fixture-original")
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
+            .prepare(start, "selected", &control, || {
+                fs::write(&path, b"fixture-original").map_err(|error| error.to_string())
             })
             .unwrap();
+        drop(endpoints);
         let mut replacement: SelectedStart =
             serde_json::from_value(serde_json::to_value(start).unwrap()).unwrap();
         replacement.pid += 1;
         replacement.invocation_id = "b".repeat(32);
-        assert!(fixture
+        let result = fixture
             .startup
-            .claim_and_publish_auth(&replacement, || {
+            .prepare(&replacement, "selected", &control, || {
                 fs::write(&path, b"fixture-replacement").map_err(|error| error.to_string())
-            })
-            .is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"\"fixture-original\"");
+            });
+        assert!(matches!(result, Err(error) if error.contains("once claim")));
+        assert_eq!(fs::read(&path).unwrap(), b"fixture-original");
+        assert!(absent(&control).unwrap());
+    }
+
+    #[tokio::test]
+    async fn passive_start_endpoint_conflicts_leave_original_metadata_untouched() {
+        for conflict in ["control", "stream"] {
+            let (mut fixture, _control) = Fixture::new();
+            let busy = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = busy.local_addr().unwrap().port();
+            set_stream(&mut fixture, "selected", port);
+            let control = if conflict == "control" {
+                drop(busy);
+                fixture.socket.clone()
+            } else {
+                fixture.root.join("selected.sock")
+            };
+            let token = fixture.root.join("runtime-host.token");
+            let pid = fixture.root.join("runtime-host.pid");
+            fs::write(&token, b"original-token").unwrap();
+            fs::write(&pid, b"original-pid").unwrap();
+            fixture.events(b"{\"state\":\"SUCCESSOR_START_INTENT\"}\n");
+            let result =
+                fixture
+                    .startup
+                    .prepare(&fixture.successor.start, "selected", &control, || {
+                        fs::write(&token, b"replacement-token").map_err(|error| error.to_string())
+                    });
+            assert!(matches!(result, Err(error) if error.contains(&format!("{conflict} bind"))));
+            assert_eq!(fs::read(&token).unwrap(), b"original-token");
+            assert_eq!(fs::read(&pid).unwrap(), b"original-pid");
+            assert!(socket_matches(
+                &fixture.socket,
+                &fixture.successor.socket_identity
+            ));
+            if conflict == "stream" {
+                assert!(absent(&control).unwrap());
+            }
+        }
     }
 
     #[tokio::test]
@@ -777,116 +963,98 @@ mod tests {
             fixture.released(),
             "committed move survives a torn final append"
         );
+        assert!(matches!(
+            Startup::load(fixture.startup.drain_path.clone(), Some(TRANSACTION)),
+            Err(error) if error.contains("tag-free unit")
+        ));
+        assert!(Startup::load(fixture.startup.drain_path.clone(), None)
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
-    async fn passive_start_queues_requests_without_starting_workers_then_reuses_listeners() {
-        let (mut fixture, unix) = Fixture::new();
-        let streams = [
-            (
-                "initial".to_string(),
-                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
-            ),
-            (
-                "preloaded".to_string(),
-                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
-            ),
+    async fn passive_start_rejects_connections_until_release_then_reuses_descriptors() {
+        let (mut fixture, mut endpoints) = Fixture::new();
+        let reservations = [
+            TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
+            TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
         ];
-        fixture.startup.lanes = streams
-            .iter()
-            .map(|(name, listener)| {
-                (
-                    name.clone(),
-                    RuntimeLaneConfig {
-                        stream_port: Some(listener.local_addr().unwrap().port()),
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect();
-        let initial_port = fixture.startup.lanes[0].1.stream_port.unwrap();
-        let preload_port = fixture.startup.lanes[1].1.stream_port.unwrap();
-        let mut native_client = UnixStream::connect(&fixture.socket).await.unwrap();
-        let mut stream_client = TcpStream::connect(("127.0.0.1", initial_port))
-            .await
-            .unwrap();
-        let mut preload_client = TcpStream::connect(("127.0.0.1", preload_port))
-            .await
-            .unwrap();
-        native_client.write_all(b"queued-native").await.unwrap();
-        for client in [&mut stream_client, &mut preload_client] {
-            client
-                .write_all(b"OPTIONS / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
-        }
+        let initial_port = reservations[0].local_addr().unwrap().port();
+        let preload_port = reservations[1].local_addr().unwrap().port();
+        drop(reservations);
+        set_stream(&mut fixture, "initial", initial_port);
+        set_stream(&mut fixture, "preloaded", preload_port);
+        endpoints.streams = fixture.startup.bind_streams("initial").unwrap();
+        let control_inode = socket_inode(endpoints.control.as_ref().unwrap()).unwrap();
+        let initial_inode = socket_inode(&endpoints.streams["initial"]).unwrap();
+        let preload_inode = socket_inode(&endpoints.streams["preloaded"]).unwrap();
 
         let (activated_tx, mut activated) = tokio::sync::oneshot::channel();
         let (responses_tx, responses) = tokio::sync::oneshot::channel();
         let waiting = &fixture;
-        let active = async move {
+        let startup = async move {
             waiting
                 .startup
                 .await_release(&waiting.socket, &waiting.successor, BOOT, &waiting.ingress)
                 .await;
-            let (initial, _) = super::super::StreamServer::start_without_client(
-                initial_port,
-                "initial".into(),
-                false,
-            )
-            .await
-            .unwrap();
-            let (preload, _) = super::super::StreamServer::start_without_client(
-                preload_port,
-                "preloaded".into(),
-                false,
-            )
-            .await
-            .unwrap();
-            assert_eq!(initial.port(), initial_port);
-            assert_eq!(preload.port(), preload_port);
-            let _ = activated_tx.send(());
-            let (mut stream, _) = unix.accept().await.unwrap();
-            let mut request = [0; 13];
-            stream.read_exact(&mut request).await.unwrap();
-            assert_eq!(&request, b"queued-native");
-            stream.write_all(b"released").await.unwrap();
-            // Keep the actual accept loops alive until the queued sockets are served.
-            responses.await.unwrap();
-            initial.shutdown().await;
-            preload.shutdown().await;
+            let (unix, streams) = endpoints.activate().unwrap();
+            assert_eq!(socket_inode(&unix).unwrap(), control_inode);
+            assert_eq!(socket_inode(&streams["initial"]).unwrap(), initial_inode);
+            assert_eq!(socket_inode(&streams["preloaded"]).unwrap(), preload_inode);
+            super::super::StreamServer::with_prebound_startup_streams(streams, async move {
+                let (initial, _) = super::super::StreamServer::start_without_client(
+                    initial_port,
+                    "initial".into(),
+                    false,
+                )
+                .await
+                .unwrap();
+                let (preload, _) = super::super::StreamServer::start_without_client(
+                    preload_port,
+                    "preloaded".into(),
+                    false,
+                )
+                .await
+                .unwrap();
+                assert_eq!(initial.port(), initial_port);
+                assert_eq!(preload.port(), preload_port);
+                let _ = activated_tx.send(());
+                let (mut stream, _) = unix.accept().await.unwrap();
+                let mut request = [0; 5];
+                stream.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request, b"fresh");
+                stream.write_all(b"released").await.unwrap();
+                responses.await.unwrap();
+                initial.shutdown().await;
+                preload.shutdown().await;
+            })
+            .await;
         };
-        let startup = super::super::StreamServer::with_prebound_startup_streams(
-            BTreeMap::from(streams),
-            active,
-        );
         let operator = async {
-            let mut byte = [0];
-            assert!(
-                tokio::time::timeout(Duration::from_millis(25), native_client.read(&mut byte))
-                    .await
-                    .is_err()
-            );
-            assert!(
-                tokio::time::timeout(Duration::from_millis(25), stream_client.read(&mut byte))
-                    .await
-                    .is_err()
-            );
-            assert!(tokio::time::timeout(
-                Duration::from_millis(25),
-                preload_client.read(&mut byte)
-            )
-            .await
-            .is_err());
+            assert!(matches!(UnixStream::connect(&fixture.socket).await,
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused));
+            for port in [initial_port, preload_port] {
+                assert!(matches!(TcpStream::connect(("127.0.0.1", port)).await,
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused));
+            }
             assert!(activated.try_recv().is_err());
             fixture.publish_ingress(2);
             fixture.commit_intent(&fixture.successor, "");
             fixture.move_drain();
             activated.await.unwrap();
+            let mut native = UnixStream::connect(&fixture.socket).await.unwrap();
+            native.write_all(b"fresh").await.unwrap();
             let mut reply = [0; 8];
-            native_client.read_exact(&mut reply).await.unwrap();
+            native.read_exact(&mut reply).await.unwrap();
             assert_eq!(&reply, b"released");
-            for mut client in [stream_client, preload_client] {
+            for port in [initial_port, preload_port] {
+                let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                client
+                    .write_all(
+                        b"OPTIONS / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
                 let mut response = [0; 12];
                 client.read_exact(&mut response).await.unwrap();
                 assert_eq!(&response, b"HTTP/1.1 204");
@@ -902,7 +1070,7 @@ mod tests {
 
     #[tokio::test]
     async fn passive_start_requires_exact_stream_mapping_and_preserves_normal_start() {
-        let (mut fixture, _socket) = Fixture::new();
+        let (mut fixture, mut endpoints) = Fixture::new();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         fixture.startup.lanes = vec![(
@@ -912,13 +1080,14 @@ mod tests {
                 ..Default::default()
             },
         )];
-        assert!(fixture.startup.bind_streams("wrong").await.is_err());
+        assert!(fixture.startup.bind_streams("wrong").is_err());
         assert!(
-            fixture.startup.bind_streams("selected").await.is_err(),
+            fixture.startup.bind_streams("selected").is_err(),
             "no fallback port"
         );
         drop(listener);
-        let listeners = fixture.startup.bind_streams("selected").await.unwrap();
+        endpoints.streams = fixture.startup.bind_streams("selected").unwrap();
+        let (_control, listeners) = endpoints.activate().unwrap();
         super::super::StreamServer::with_prebound_startup_streams(
             listeners,
             async {
