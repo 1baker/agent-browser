@@ -265,52 +265,55 @@ pub(crate) fn select(
 }
 
 /// Production observer uses the existing original-profile lock/FD observer,
-/// then pins the kernel start and executable bytes. No endpoint or client is
+/// then verifies the required kernel-image SHA256 in the same qualified context.
+/// UID, process and profile currentness remain mandatory. No endpoint or client is
 /// created here. Tests substitute this one physical dependency, not admission.
 pub(crate) fn observe(selected: &Selected, request: &Request) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::MetadataExt;
-        let identity = super::browser_session_profile_reuse::current_profile_browser_identity(
-            Path::new(&selected.profile.user_data_dir),
-        )?
-        .ok_or("retained_admission_physical_owner_missing")?;
-        if identity.pid != request.expected_pid
-            || identity.start_token.as_deref() != Some(request.expected_start_token.as_str())
-            || fs::metadata(format!("/proc/{}", identity.pid))
-                .map_err(|_| "retained_admission_process_missing")?
-                .uid()
-                != unsafe { libc::geteuid() }
-        {
-            return Err("retained_admission_physical_owner_changed".into());
-        }
-        let mut executable = fs::File::open(format!("/proc/{}/exe", identity.pid))
-            .map_err(|_| "retained_admission_executable_unavailable")?;
-        let mut digest = Sha256::new();
-        let mut buffer = [0_u8; 65536];
-        loop {
-            let count = executable
-                .read(&mut buffer)
-                .map_err(|_| "retained_admission_executable_unavailable")?;
-            if count == 0 {
-                break;
-            }
-            digest.update(&buffer[..count]);
-        }
-        if format!("{:x}", digest.finalize())
-            != request.expected_executable_sha256.to_ascii_lowercase()
-            || crate::process_identity::observe_process(identity.pid)
-                != crate::process_identity::ProcessObservation::Observed(identity)
-        {
-            return Err("retained_admission_physical_owner_changed".into());
-        }
-        Ok(())
+        observe_with(
+            selected,
+            request,
+            super::browser_session_profile_reuse::current_profile_browser_identity,
+            crate::process_identity::profile_observer::verify_executable,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (selected, request);
         Err("retained_admission_physical_observer_unsupported".into())
     }
+}
+
+/// Fixed observation dependencies let synthetic tests exercise this actual
+/// receiving composition, including the required image guard, without proc or
+/// helper effects. Production always supplies the native profile/image readers.
+#[cfg(target_os = "linux")]
+pub(crate) fn observe_with(
+    selected: &Selected,
+    request: &Request,
+    profile_identity: impl FnOnce(
+        &Path,
+    ) -> Result<
+        Option<crate::process_identity::ObservedProcessIdentity>,
+        String,
+    >,
+    verify_image: impl FnOnce(
+        &crate::process_identity::ObservedProcessIdentity,
+        &Path,
+        &str,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
+    let profile = Path::new(&selected.profile.user_data_dir);
+    let identity = profile_identity(profile)?.ok_or("retained_admission_physical_owner_missing")?;
+    if identity.pid != request.expected_pid
+        || identity.start_token.as_deref() != Some(request.expected_start_token.as_str())
+    {
+        return Err("retained_admission_physical_owner_changed".into());
+    }
+    // The real image verifier re-proves same UID, exact profile and process
+    // before/after hashing the kernel-selected executable in its qualified context.
+    verify_image(&identity, profile, &request.expected_executable_sha256)
 }
 
 fn admitted_child(

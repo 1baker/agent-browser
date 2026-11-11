@@ -22,6 +22,8 @@ pub(crate) enum Failure {
     RequestInvalid,
     TransportUnavailable,
     ResponseInvalid,
+    ExecutableUnavailable,
+    ExecutableMismatch,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -36,6 +38,8 @@ pub(super) struct Request {
     root: Root,
     uid: u32,
     observer_image: Image,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_executable_sha256: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,18 +54,22 @@ struct Image {
 
 impl Image {
     fn current() -> Result<Self, Failure> {
-        use std::os::unix::fs::MetadataExt;
         // Pin the running image, not a caller-selected executable. The child
         // checks this same identity before it can return any profile proof.
         let metadata =
             std::fs::metadata("/proc/self/exe").map_err(|_| Failure::TransportUnavailable)?;
-        Ok(Self {
+        Ok(Self::from_metadata(&metadata))
+    }
+
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
             device: metadata.dev(),
             inode: metadata.ino(),
             length: metadata.len(),
             modified: metadata.mtime(),
             modified_ns: metadata.mtime_nsec(),
-        })
+        }
     }
 }
 
@@ -87,6 +95,7 @@ trait Probe {
     fn uid(&self, pid: u32) -> Result<u32, Failure>;
     fn root(&self, path: &Path) -> Result<Root, Failure>;
     fn files(&self, pid: u32) -> Result<Vec<PathBuf>, Failure>;
+    fn executable_matches(&self, pid: u32, expected: &str) -> Result<bool, Failure>;
 }
 
 struct Local;
@@ -128,6 +137,26 @@ impl Probe for Local {
         })
     }
 
+    fn executable_matches(&self, pid: u32, expected: &str) -> Result<bool, Failure> {
+        let path = format!("/proc/{pid}/exe");
+        let mut file = std::fs::File::open(&path)
+            .map_err(|error| io_failure(error, Failure::ExecutableUnavailable))?;
+        let before = Image::from_metadata(
+            &file
+                .metadata()
+                .map_err(|error| io_failure(error, Failure::ExecutableUnavailable))?,
+        );
+        let matched = executable_matches(&mut file, expected)?;
+        let after = Image::from_metadata(
+            &std::fs::metadata(&path)
+                .map_err(|error| io_failure(error, Failure::ExecutableUnavailable))?,
+        );
+        if before != after {
+            return Err(Failure::ProcessChanged);
+        }
+        Ok(matched)
+    }
+
     fn files(&self, pid: u32) -> Result<Vec<PathBuf>, Failure> {
         let entries = std::fs::read_dir(format!("/proc/{pid}/fd"))
             .map_err(|error| io_failure(error, Failure::FdUnavailable))?;
@@ -147,6 +176,29 @@ impl Probe for Local {
         }
         Ok(files)
     }
+}
+
+/// Hash only the selected kernel image, with bounded reads. The digest remains
+/// inside this context; the request supplies a comparison target, not proof.
+fn executable_matches(reader: &mut impl std::io::Read, expected: &str) -> Result<bool, Failure> {
+    const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 65536];
+    let mut total = 0_u64;
+    loop {
+        let count = reader
+            .read(&mut buffer)
+            .map_err(|error| io_failure(error, Failure::ExecutableUnavailable))?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        if total > MAX_IMAGE_BYTES {
+            return Err(Failure::ExecutableUnavailable);
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(hex::encode(digest.finalize()) == expected.to_ascii_lowercase())
 }
 
 impl Request {
@@ -184,6 +236,7 @@ impl Request {
             root,
             uid: unsafe { libc::geteuid() },
             observer_image: Image::current()?,
+            expected_executable_sha256: None,
         })
     }
 
@@ -197,6 +250,12 @@ impl Request {
             && uuid::Uuid::parse_str(&self.nonce).is_ok()
             && self.uid == unsafe { libc::geteuid() }
             && Image::current().as_ref() == Ok(&self.observer_image)
+            && self
+                .expected_executable_sha256
+                .as_ref()
+                .is_none_or(|digest| {
+                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
     }
 
     fn matches(&self, value: &ObservedProcessIdentity) -> bool {
@@ -240,6 +299,10 @@ fn prove(probe: &impl Probe, request: &Request) -> Result<bool, Failure> {
         return Err(Failure::ProfileChanged);
     }
     let files = probe.files(request.pid)?;
+    let image_matches = match &request.expected_executable_sha256 {
+        Some(expected) => probe.executable_matches(request.pid, expected)?,
+        None => true,
+    };
     let after = exact_identity(probe, request)?;
     if before != after {
         return Err(Failure::ProcessChanged);
@@ -266,6 +329,9 @@ fn prove(probe: &impl Probe, request: &Request) -> Result<bool, Failure> {
         if probe.root(Path::new(actual))? != root {
             return Ok(false);
         }
+    }
+    if !image_matches {
+        return Err(Failure::ExecutableMismatch);
     }
     Ok(files.iter().any(|file| {
         [
@@ -308,10 +374,63 @@ fn observe_with(
 }
 
 pub(crate) fn observe(identity: &ObservedProcessIdentity, profile: &Path) -> Result<bool, Failure> {
-    let request = Request::new(identity, profile)?;
+    observe_request(&Request::new(identity, profile)?)
+}
+
+/// Admission always supplies its required image hash. General profile reuse
+/// does not require a caller image digest and retains the profile-only path.
+pub(crate) fn verify_executable(
+    identity: &ObservedProcessIdentity,
+    profile: &Path,
+    expected: &str,
+) -> Result<(), String> {
+    verify_executable_with(
+        identity,
+        profile,
+        expected,
+        Local.root(profile),
+        observe_request,
+    )
+}
+
+fn verify_executable_with(
+    identity: &ObservedProcessIdentity,
+    profile: &Path,
+    expected: &str,
+    root: Result<Root, Failure>,
+    observer: impl FnOnce(&Request) -> Result<bool, Failure>,
+) -> Result<(), String> {
+    let result = root
+        .and_then(|root| Request::bound(identity, profile, root))
+        .and_then(|mut request| {
+            request.expected_executable_sha256 = Some(expected.to_owned());
+            observer(&request)
+        });
+    admission_result(result)
+}
+
+fn admission_result(result: Result<bool, Failure>) -> Result<(), String> {
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("retained_admission_physical_owner_changed".into()),
+        Err(failure) => {
+            eprintln!("retained_admission_image_observation_detail: {failure:?}");
+            Err(match failure {
+                Failure::PermissionDenied
+                | Failure::ExecutableUnavailable
+                | Failure::TransportUnavailable => "retained_admission_executable_unavailable",
+                Failure::ProcessUnavailable => "retained_admission_process_missing",
+                _ => "retained_admission_physical_owner_changed",
+            }
+            .into())
+        }
+    }
+}
+
+fn observe_request(request: &Request) -> Result<bool, Failure> {
     observe_with(
         &Local,
-        &request,
+        request,
         |request| {
             let bytes = serde_json::to_vec(request).map_err(|_| Failure::RequestInvalid)?;
             let response = super::namespace_observer::observe_profile(&bytes)
@@ -354,6 +473,10 @@ mod tests {
         uid: u32,
         changed: Cell<bool>,
         swap_root: bool,
+        image_denied: bool,
+        hash_reads: Cell<usize>,
+        image_partial: bool,
+        image_changed: bool,
     }
 
     impl Fixture {
@@ -372,6 +495,10 @@ mod tests {
                 uid: unsafe { libc::geteuid() },
                 changed: Cell::new(false),
                 swap_root: false,
+                image_denied: false,
+                hash_reads: Cell::new(0),
+                image_partial: false,
+                image_changed: false,
             }
         }
     }
@@ -395,6 +522,30 @@ mod tests {
                 device: 1,
                 inode: if self.changed.get() { 2 } else { 1 },
             })
+        }
+        fn executable_matches(&self, _: u32, expected: &str) -> Result<bool, Failure> {
+            if self.image_denied {
+                return Err(Failure::PermissionDenied);
+            }
+            self.hash_reads.set(self.hash_reads.get() + 1);
+            if self.image_partial {
+                struct Partial(bool);
+                impl std::io::Read for Partial {
+                    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                        if self.0 {
+                            return Err(std::io::ErrorKind::UnexpectedEof.into());
+                        }
+                        self.0 = true;
+                        buffer[..3].copy_from_slice(b"abc");
+                        Ok(3)
+                    }
+                }
+                return executable_matches(&mut Partial(false), expected);
+            }
+            if self.image_changed {
+                return executable_matches(&mut std::io::Cursor::new(b"changed-image"), expected);
+            }
+            executable_matches(&mut std::io::Cursor::new(b"abc"), expected)
         }
         fn files(&self, _: u32) -> Result<Vec<PathBuf>, Failure> {
             if self.swap_root {
@@ -645,5 +796,142 @@ mod tests {
             serde_json::json!({"request_sha256": "x", "outcome": {"Ok": true}, "path": "/private"});
         assert!(serde_json::from_value::<Response>(value).is_err());
         assert!(serde_json::from_slice::<Response>(b"not-json").is_err());
+    }
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn admission_fixture() -> Fixture {
+        let mut fixture = Fixture::new();
+        fixture.identity.pid = 4242;
+        fixture.identity.start_token = Some("synthetic-start".into());
+        fixture
+    }
+
+    // Exercise the production receiving composition and the real proof/hash
+    // implementation. Only kernel reads and helper transport are synthetic.
+    fn receive(
+        local: &Fixture,
+        host: &Fixture,
+        change: impl FnOnce(&mut crate::native::retained_owner_admission::Request),
+    ) -> Result<(), String> {
+        use crate::native::retained_owner_admission as admission;
+        let (mut requested, state, catalog) = admission::tests::fixture();
+        let selected = admission::select(&state, &catalog, &requested).unwrap();
+        requested.expected_executable_sha256 = ABC_SHA256.into();
+        change(&mut requested);
+        admission::observe_with(
+            &selected,
+            &requested,
+            |path| {
+                let proof =
+                    Request::bound(&local.identity, path, local.root(path).unwrap()).unwrap();
+                observe_with(
+                    local,
+                    &proof,
+                    |r| remote(host, r),
+                    |_| ProcessObservation::Observed(host.identity.clone()),
+                )
+                .map(|matched| matched.then_some(local.identity.clone()))
+                .map_err(|_| "browser_session_profile_process_identity_unavailable".into())
+            },
+            |identity, path, expected| {
+                verify_executable_with(identity, path, expected, local.root(path), |proof| {
+                    observe_with(
+                        local,
+                        proof,
+                        |r| remote(host, r),
+                        |_| ProcessObservation::Observed(host.identity.clone()),
+                    )
+                })
+            },
+        )
+    }
+
+    #[test]
+    fn profile_observer_receiving_admission_hashes_in_the_qualified_context() {
+        for mode in ["local", "exe_and_fd_denied", "image_open_denied"] {
+            let mut local = admission_fixture();
+            let host = admission_fixture();
+            if mode == "exe_and_fd_denied" {
+                local.denied = true;
+                local.fd_error = Some(Failure::PermissionDenied);
+                local.image_denied = true;
+            } else if mode == "image_open_denied" {
+                local.image_denied = true;
+            }
+            assert_eq!(receive(&local, &host, |_| ()), Ok(()), "{mode}");
+            assert_eq!(local.hash_reads.get(), usize::from(mode == "local"));
+            assert_eq!(host.hash_reads.get(), usize::from(mode != "local"));
+        }
+    }
+
+    #[test]
+    fn profile_observer_receiving_admission_requires_actual_expected_sha_and_identity() {
+        for mode in ["local", "delegated"] {
+            for fault in [
+                "sha",
+                "pid",
+                "start",
+                "boot",
+                "root",
+                "image_partial",
+                "profile_partial",
+                "image",
+                "uid",
+            ] {
+                let mut local = admission_fixture();
+                let mut host = admission_fixture();
+                if mode == "delegated" {
+                    local.denied = true;
+                    local.image_denied = true;
+                }
+                let observer = if mode == "local" {
+                    &mut local
+                } else {
+                    &mut host
+                };
+                match fault {
+                    "boot" => observer.identity.start_token = Some("linux:other-boot:123".into()),
+                    "root" => observer.swap_root = true,
+                    "image_partial" => observer.image_partial = true,
+                    "profile_partial" => observer.fd_error = Some(Failure::FdPartial),
+                    "image" => observer.image_changed = true,
+                    "uid" => observer.uid += 1,
+                    _ => (),
+                }
+                let result = receive(&local, &host, |request| match fault {
+                    "sha" => request.expected_executable_sha256 = "0".repeat(64),
+                    "pid" => request.expected_pid += 1,
+                    "start" => request.expected_start_token = "changed-start".into(),
+                    _ => (),
+                });
+                assert!(result.is_err(), "{mode}/{fault}");
+                if fault == "sha" {
+                    assert_eq!(
+                        result,
+                        Err("retained_admission_physical_owner_changed".into())
+                    );
+                }
+                if fault == "image_partial" {
+                    assert_eq!(
+                        result,
+                        Err("retained_admission_executable_unavailable".into())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn profile_observer_image_outcome_exports_no_executable_digest_or_bytes() {
+        let host = Fixture::new();
+        let mut proof = request(&host);
+        proof.expected_executable_sha256 = Some(ABC_SHA256.into());
+        let response = remote(&host, &proof).unwrap();
+        assert_eq!(response.outcome, Ok(true));
+        let encoded = serde_json::to_string(&response).unwrap();
+        assert!(!encoded.contains(ABC_SHA256));
+        assert!(!encoded.contains("synthetic"));
+        proof.expected_executable_sha256 = Some("invalid".into());
+        assert_eq!(prove(&host, &proof), Err(Failure::RequestInvalid));
     }
 }
