@@ -10,7 +10,7 @@ import { developmentRuntimeDescriptor, installDevelopmentRuntime,
   publishDevelopmentRuntimeIngress, renderDevelopmentUnits } from './lib/development-runtime.js';
 import { assertOutsideClientCgroups, developmentUnitRetirementMatches, finishDevelopmentTransition, inspectDevelopmentTransition, passiveSocketOwnershipMatches,
   transitionDevelopmentRuntime,
-  originalHostStillPresent, readDevelopmentTransitionRequest, validateDevelopmentTransitionRequest,
+  originalHostStillPresent, probePassiveStreamPorts, readDevelopmentTransitionRequest, validateDevelopmentTransitionRequest,
   waitForRetiredStreamPorts, waitForStartedPassiveSuccessor } from './lib/development-runtime-transition.js';
 import { assertDevelopmentPublication, developmentDrainPath } from './lib/development-runtime-drain.js';
 
@@ -57,7 +57,9 @@ try {
     writeFileSync(descriptor.runtimeHostIngressState, previousIngress, { mode: 0o600 });
     effects.withLegacyWriterExclusion = (_, __, operation) => operation(() => {});
     effects.startHost = () => { calls.push('startHost'); return { ...successor }; };
-    effects.pinStartPlan = () => ({ previousIngress });
+    effects.pinStartPlan = () => ({
+      previousIngress, lanes: [{ session: descriptor.laneSession, streamPort: descriptor.laneStreamPort }],
+    });
     effects.readPublishedPlan = () => [];
     effects.waitForSuccessor = () => { calls.push('waitForSuccessor'); return { ...successor }; };
     effects.assertSuccessor = () => { calls.push('assertSuccessor'); return { ...successor }; };
@@ -126,6 +128,27 @@ try {
     assert(!existsSync(developmentDrainPath(descriptor)));
     assert(!calls.includes('retireOriginal'));
   });
+  for (const [name, invalidPort] of [['duplicate-lane-port', null], ['privileged-lane-port', 1023]]) {
+    scenario(name, ({ execute, effects, calls, descriptor, request, selectedEnv }) => {
+      const pin = effects.pinStartPlan;
+      effects.pinStartPlan = () => {
+        const plan = pin();
+        plan.lanes.push({ session: 'other', streamPort: invalidPort ?? descriptor.laneStreamPort });
+        return plan;
+      };
+      assert.throws(execute, /successor_stream_ports_invalid/);
+      assert.throws(() => probePassiveStreamPorts(
+        [descriptor.laneStreamPort, invalidPort ?? descriptor.laneStreamPort], selectedEnv),
+      /successor_stream_ports_invalid/);
+      assert(!calls.includes('validateCandidate'));
+      assert(!calls.includes('stopClients'));
+      assert(!calls.includes('retireOriginal'));
+      assert(!calls.includes('publish'));
+      assert(!calls.includes('startHost'));
+      assert(!existsSync(developmentDrainPath(descriptor)));
+      assert(!existsSync(join(descriptor.stateDir, 'runtime-adoption', 'dev-transitions', request.transactionId)));
+    });
+  }
   scenario('drain-tamper', ({ execute, effects, descriptor, calls, inspect }) => {
     effects.retireOriginal = () => writeFileSync(developmentDrainPath(descriptor), '{}');
     assert.throws(execute, /drain_changed/);

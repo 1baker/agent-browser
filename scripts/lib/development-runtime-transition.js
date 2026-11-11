@@ -251,8 +251,9 @@ export function transitionDevelopmentRuntime({ request, env = process.env,
     return effects.withLegacyWriterExclusion(selected, descriptor, (assertHeld) => {
       assertHeld();
       effects.assertPassiveStartupSupported(selected, descriptor);
-      const candidate = effects.validateCandidate(selected, descriptor);
       const startPlan = effects.pinStartPlan(selected, descriptor);
+      validatePassiveStreamPorts(plannedStreamPorts(startPlan));
+      const candidate = effects.validateCandidate(selected, descriptor);
       mkdirSync(dirname(directory), { recursive: true, mode: 0o700 });
       mkdirSync(directory, { mode: 0o700 }); // O_EXCL-like original operation claim: never join by replay.
       writeExclusivePrivate(join(directory, 'request.json'), JSON.stringify(selected));
@@ -423,11 +424,23 @@ finally:
         endpoint.close()
 `;
 
-export function probePassiveStreamPorts(ports, env, timeout = 5000) {
-  if (!ports.length || new Set(ports).size !== ports.length
-      || ports.some((port) => !Number.isInteger(port) || port < 1 || port > 65535)) {
-    fail('successor_stream_ports_invalid');
+function plannedStreamPorts(plan) {
+  return Array.isArray(plan?.lanes) ? plan.lanes.map((lane) => lane?.streamPort) : [];
+}
+
+function validatePassiveStreamPorts(ports) {
+  if (!Array.isArray(ports) || !ports.length) fail('successor_stream_ports_invalid');
+  const seen = new Set();
+  for (const port of ports) {
+    if (!Number.isInteger(port) || port < 1024 || port > 65535 || seen.has(port)) {
+      fail('successor_stream_ports_invalid');
+    }
+    seen.add(port);
   }
+}
+
+export function probePassiveStreamPorts(ports, env, timeout = 5000) {
+  validatePassiveStreamPorts(ports);
   return execFileSync('/usr/bin/python3', ['-I', '-S', '-c', PROBE_PASSIVE_STREAM_PORTS,
     ...ports.map(String)], { env, encoding: 'utf8', timeout }).trim();
 }
@@ -675,7 +688,7 @@ export function createDevelopmentTransitionEffects(env) {
       }
     },
     waitForRetiredStreamPorts(plan) {
-      const ports = plan.lanes.map(({ streamPort }) => streamPort);
+      const ports = plannedStreamPorts(plan);
       waitForRetiredStreamPorts((timeout) => probePassiveStreamPorts(ports, env, timeout),
         (ms) => execFileSync('sleep', [String(ms / 1000)], { timeout: 1000 }));
     },
