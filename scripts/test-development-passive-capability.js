@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { createCandidateBuildPlan, executeCandidateBuildPlan } from './lib/candidate-build-executor.js';
 import { candidateBuildArtifactPaths, createCandidateBuildFilesystemAdapter } from './lib/candidate-build-filesystem-adapter.js';
 import { assertPassiveCapability, PASSIVE_START_V2_SCHEMA } from './lib/development-passive-capability.js';
@@ -30,7 +30,9 @@ const BASE = ['Cargo.toml', 'Cargo.lock', 'cli/Cargo.toml', 'package.json', 'pac
 
 /** A committed repo with a real sealed candidate; returns the request the transition would carry. */
 async function sealedRepo(name, { marker = true, compiled = RUST, production = false, target = 'x86_64-unknown-linux-gnu',
-  features = [], envInputs = {}, gitInputs = false, outputDirectoryConfig = false, sourceOverride = null } = {}) {
+  features = [], envInputs = {}, gitInputs = false, outputDirectoryConfig = false, sourceOverride = null,
+  generatedCdp = false, generatedCdpMissingInput = null,
+  generatedCrate = 'agent-browser-cdp-0123456789abcdef' } = {}) {
   const root = join(scratch, name);
   write(root, 'Cargo.toml', '[workspace]\n');
   write(root, 'Cargo.lock', '# lock\n');
@@ -42,6 +44,14 @@ async function sealedRepo(name, { marker = true, compiled = RUST, production = f
   write(root, 'package.json', '{"version":"0.28.0"}\n');
   write(root, 'packages/dashboard/package.json', '{"version":"0.28.0"}\n');
   if (outputDirectoryConfig) write(root, '.cargo/config.toml', '[build]\ntarget-dir = "cli/target"\n');
+  const generatorInputs = ['crates/agent-browser-cdp/build.rs',
+    'crates/agent-browser-cdp/cdp-protocol/browser_protocol.json',
+    'crates/agent-browser-cdp/cdp-protocol/js_protocol.json'];
+  if (generatedCdp) {
+    write(root, generatorInputs[0], 'fn main() {}\n');
+    write(root, generatorInputs[1], '{"domains":[]}\n');
+    write(root, generatorInputs[2], '{"domains":[]}\n');
+  }
   if (production) {
     write(root, 'packages/dashboard/out/index.html', '<html>dashboard</html>\n');
     write(root, 'cli/assets/embedded.txt', 'asset\n');
@@ -50,7 +60,7 @@ async function sealedRepo(name, { marker = true, compiled = RUST, production = f
   git(root, 'init', '-q');
   git(root, '-c', 'user.email=t@t', '-c', 'user.name=t', 'add', '-A');
   git(root, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'fixture');
-  const source = sourceOverride ?? (outputDirectoryConfig ? {
+  const source = sourceOverride ?? (outputDirectoryConfig || generatedCdp ? {
     commit: git(root, 'rev-parse', 'HEAD'),
     tree: createHash('sha256').update(execFileSync('git', ['-C', root, 'cat-file', 'tree', 'HEAD^{tree}'])).digest('hex'),
     state: 'clean',
@@ -60,6 +70,8 @@ async function sealedRepo(name, { marker = true, compiled = RUST, production = f
     source,
     target, toolchain: 'rustc 1.90.0', features, reviewedEnvironmentInputs: envInputs,
   });
+  const generatedPath = join(plan.outputDirectory, plan.target, plan.cargoProfile,
+    'build', generatedCrate, 'out', 'cdp_generated.rs');
   const runner = async (command) => {
     if (command.program !== 'scripts/ci/cargo-safe.sh') return;
     const paths = candidateBuildArtifactPaths(plan);
@@ -67,6 +79,10 @@ async function sealedRepo(name, { marker = true, compiled = RUST, production = f
     writeFileSync(paths.binary, `candidate-binary-${name}`);
     const branch = git(root, 'symbolic-ref', 'HEAD').replace(/^refs\//, '.git/refs/');
     const extra = [...(production ? ['cli/assets/embedded.txt'] : []), ...(gitInputs ? ['.git/HEAD', branch] : [])];
+    if (generatedCdp) {
+      write(root, relative(root, generatedPath), '// synthetic generated Rust\n');
+      extra.push(relative(root, generatedPath), ...generatorInputs.filter((path) => path !== generatedCdpMissingInput));
+    }
     writeFileSync(paths.depInfo, `${paths.binary}: ${[...compiled, ...BASE, ...extra].join(' ')}\n`);
   };
   const result = await executeCandidateBuildPlan(plan, createCandidateBuildFilesystemAdapter({
@@ -74,7 +90,7 @@ async function sealedRepo(name, { marker = true, compiled = RUST, production = f
   }));
   assert.equal(result.outcome, 'artifact_sealed');
   const { binaryPath, binarySha256 } = result.candidate;
-  return { root, plan, request: { candidateBinary: binaryPath, candidateSha256: binarySha256 } };
+  return { root, plan, generatedPath, request: { candidateBinary: binaryPath, candidateSha256: binarySha256 } };
 }
 
 function refuses(fn, code, label) {
@@ -236,6 +252,35 @@ try {
   write(untrackedLocationConfig, '.cargo/config.toml', '[build]\ntarget-dir = "cli/target"\n');
   refuses(() => assertPassiveCapability({ request: good.request, operatorRoot: untrackedLocationConfig }),
     'passive_capability_input_unsealed', 'output-only configuration must be committed');
+
+  // Cargo's exact generated CDP Rust output binds its sealed generator and both inputs.
+  const generated = await sealedRepo('generated-cdp', { generatedCdp: true });
+  const generatedOperator = join(scratch, 'generated-operator');
+  cpSync(generated.root, generatedOperator, { recursive: true,
+    filter: (path) => path !== join(generated.root, 'cli/target') });
+  const generatedProof = assertPassiveCapability({ request: generated.request, operatorRoot: generatedOperator });
+  assert.equal(generatedProof.build.generated[relative(generated.root, generated.generatedPath)],
+    createHash('sha256').update('// synthetic generated Rust\n').digest('hex'));
+  assert.ok(!existsSync(join(generatedOperator, relative(generated.root, generated.generatedPath))));
+  passed += 1;
+  const changedProtocol = join(scratch, 'changed-generated-protocol');
+  cpSync(generatedOperator, changedProtocol, { recursive: true });
+  write(changedProtocol, 'crates/agent-browser-cdp/cdp-protocol/js_protocol.json', '{"domains":[{}]}\n');
+  refuses(() => assertPassiveCapability({ request: generated.request, operatorRoot: changedProtocol }),
+    'passive_capability_input_mismatch', 'changed generator input');
+  writeFileSync(generated.generatedPath, '// changed after sealing\n');
+  refuses(() => assertPassiveCapability({ request: generated.request, operatorRoot: generatedOperator }),
+    'passive_capability_input_mismatch', 'changed generated bytes');
+  const missingRecipe = await sealedRepo('generated-missing-recipe', {
+    generatedCdp: true, generatedCdpMissingInput: 'crates/agent-browser-cdp/cdp-protocol/js_protocol.json',
+  });
+  refuses(() => assertPassiveCapability({ request: missingRecipe.request, operatorRoot: missingRecipe.root }),
+    'passive_capability_generated_input_unqualified', 'generator input absent from seal');
+  const unknownGenerated = await sealedRepo('unknown-generated-crate', {
+    generatedCdp: true, generatedCrate: 'unqualified-crate-0123456789abcdef',
+  });
+  refuses(() => assertPassiveCapability({ request: unknownGenerated.request, operatorRoot: unknownGenerated.root }),
+    'passive_capability_operator_input_untracked', 'unknown generated crate');
 
   // 12. Complete request binding: a renamed completion with a consistent but foreign digest is refused.
   const rebound = await sealedRepo('rebound');
