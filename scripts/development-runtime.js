@@ -228,7 +228,7 @@ function printHelp() {
 
 Commands:
   install [--binary <path>] [--no-activate]  Install and activate an isolated development generation; --no-activate requires stopped units
-  transition --request <private-json> --apply  Drain/retire the exact DEV host and publish a sealed successor; leaves drain held
+  transition --request <private-json> --apply  Drain/retire the exact DEV host; strict by default, explicit graceful-exit needs continuity selectors; leaves drain held
   transition-inspect --transaction-id <id>    Read the original journal without retrying effects
   transition-finish --transaction-id <id> --apply  Start the qualified DEV host, bind ingress, then release the original drain
   status                                    Read development runtime identity and health

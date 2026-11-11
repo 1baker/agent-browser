@@ -70,9 +70,36 @@ host security boundary.
   journal keeps the original drain inode as release evidence. Owner and
   profile-child admission follow separately.
 
-The transition fails closed until an installed-host holder excludes legacy
-handoff writers and the selected successor can start with autonomous writes
-held. The held drain and a stopped dashboard do not provide those controls.
+The default strict mode fails closed until an installed-host holder excludes
+legacy handoff writers. Both modes require a successor that can start with
+autonomous writes held. The ordinary drain and stopped dashboard alone do not
+provide those controls.
+
+The explicitly selected private request mode `retirementMode: "graceful-exit"`
+permits already-admitted and background shutdown work until the exact original
+host exits normally. It makes no pre-exit no-write promise. Require nonempty
+`continuity.targetIds` and `continuity.historyFiles`; each history selector has
+an absolute private `path` and expected lowercase `sha256`. The real operator
+must qualify that these files cover the original once, carry and UNKNOWN
+records. The list and its hashes never create authority or certify completeness.
+
+After checking retained process/profile custody, this mode observes only the
+original Chrome-owned loopback listener's fixed `/json/list` metadata endpoint.
+It sends no WebSocket or CDP command, follows no redirect, and has no retry or
+fallback. The private checkpoint retains selected target IDs and URL hashes,
+plus the selected files' digests and filesystem identities, without their
+contents. Retained-profile databases cannot be supplied as history files; profile
+aliases are refused before these observations. Loss, drift,
+replacement or uncertainty holds before publication; finish rechecks the
+original checkpoint before start and before ingress release. One graceful
+termination is the only selected retirement effect. There is no force-kill,
+browser/profile replacement, authority renewal or automatic replay.
+The final network observation precedes the physical ingress lock. During its
+bounded commit, local process/profile, listener ownership and history-file
+identity/size/timestamp checks revalidate that snapshot without network waits
+or history-content hashing. Existing executable identity checks still hash the
+selected executable bytes. This does not exclude direct human or debugger writers;
+their actual custody controls remain part of runtime qualification.
 
 Use a private regular JSON file owned by the invoking user. The closed schema
 `agent-browser.dev-retained-transition.v1` has `schemaVersion`, `transactionId`,

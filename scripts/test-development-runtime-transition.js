@@ -11,8 +11,9 @@ import { developmentRuntimeDescriptor, installDevelopmentRuntime,
 import { assertOutsideClientCgroups, developmentUnitRetirementMatches, finishDevelopmentTransition, inspectDevelopmentTransition, passiveSocketOwnershipMatches,
   transitionDevelopmentRuntime,
   originalHostStillPresent, probePassiveStreamPorts, readDevelopmentTransitionRequest, validateDevelopmentTransitionRequest,
-  waitForRetiredStreamPorts, waitForStartedPassiveSuccessor } from './lib/development-runtime-transition.js';
+  retainedProfileDatabaseMatches, waitForRetiredStreamPorts, waitForStartedPassiveSuccessor } from './lib/development-runtime-transition.js';
 import { assertDevelopmentPublication, developmentDrainPath } from './lib/development-runtime-drain.js';
+import { captureRetainedContinuity, retainedTargetEvidence } from './lib/development-runtime-continuity.js';
 
 const root = mkdtempSync(join(tmpdir(), 'ab-dev-transition-'));
 const browser = join(root, 'chrome');
@@ -102,6 +103,219 @@ try {
     assert(existsSync(developmentDrainPath(descriptor)));
     assert(!existsSync(join(descriptor.stateDir, 'convergence', 'workstation.lock')));
     assert.throws(execute, /drain_held/);
+  });
+  const graceful = ({ request, effects, calls }) => {
+    request.retirementMode = 'graceful-exit';
+    request.continuity = { targetIds: ['original-target'],
+      historyFiles: [{ path: join(root, 'original-once.json'), sha256: 'e'.repeat(64) }] };
+    effects.withLegacyWriterExclusion = () => assert.fail('graceful mode cannot claim a legacy hold');
+    effects.captureContinuity = () => {
+      calls.push('captureContinuity');
+      return { targetIds: ['original-target'], histories: [{ sha256: 'e'.repeat(64) }] };
+    };
+    effects.assertContinuityCurrent = () => {};
+    mkdirSync(request.retained[0].profile, { recursive: true, mode: 0o700 });
+  };
+  scenario('explicit-graceful-mode-checks-original-continuity', (fixture) => {
+    graceful(fixture);
+    const { execute, calls, inspect, finish } = fixture;
+    assert.equal(execute().state, 'PUBLISHED_DRAIN_HELD');
+    assert.equal(calls.filter((name) => name === 'retireOriginal').length, 1);
+    const retirement = calls.indexOf('retireOriginal');
+    assert.deepEqual(calls.slice(retirement - 3, retirement),
+      ['assertRetained', 'captureContinuity', 'assertRetained']);
+    assert(calls.slice(retirement + 1, calls.indexOf('publish')).includes('captureContinuity'));
+    assert.equal(inspect().retirementMode, 'graceful-exit');
+    assert.equal(finish().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
+  });
+  scenario('graceful-shutdown-history-drift-holds-before-publication', (fixture) => {
+    graceful(fixture);
+    const { execute, effects, calls, inspect, descriptor } = fixture;
+    effects.retireOriginal = () => {
+      calls.push('retireOriginal');
+      effects.captureContinuity = () => ({ histories: [{ sha256: 'f'.repeat(64) }] });
+    };
+    assert.throws(execute, /continuity_changed/);
+    assert(!calls.includes('publish'));
+    assert.equal(inspect().state, 'RECOVERY_REQUIRED');
+    assert(existsSync(developmentDrainPath(descriptor)));
+    assert.throws(execute, /drain_held/);
+    assert.equal(calls.filter((name) => name === 'retireOriginal').length, 1);
+  });
+  scenario('graceful-target-unavailable-holds-before-signal', (fixture) => {
+    graceful(fixture);
+    const { execute, effects, calls, inspect } = fixture;
+    effects.captureContinuity = () => { throw new Error('retained_target_unavailable'); };
+    assert.throws(execute, /retained_target_unavailable/);
+    assert(!calls.includes('retireOriginal'));
+    assert(!calls.includes('publish'));
+    assert.equal(inspect().state, 'RECOVERY_REQUIRED');
+  });
+  scenario('graceful-original-checkpoint-required-at-finish', (fixture) => {
+    graceful(fixture);
+    const { execute, effects, finish, calls } = fixture;
+    execute();
+    effects.captureContinuity = () => ({ targetIds: ['replacement-target'] });
+    assert.throws(finish, /continuity_changed/);
+    assert(!calls.includes('startHost'));
+  });
+  scenario('graceful-missing-private-checkpoint-never-resumes', (fixture) => {
+    graceful(fixture);
+    const { execute, finish, calls } = fixture;
+    const result = execute();
+    renameSync(join(result.journal, 'retained-continuity.json'), join(result.journal, 'saved-original-continuity.json'));
+    assert.throws(finish, /ENOENT/);
+    assert(!calls.includes('startHost'));
+  });
+  scenario('graceful-continuity-drift-during-publication-keeps-drain', (fixture) => {
+    graceful(fixture);
+    const { execute, effects, inspect, descriptor } = fixture;
+    const publish = effects.publish;
+    effects.publish = (...args) => {
+      const result = publish(...args);
+      effects.captureContinuity = () => ({ targetIds: ['replacement-after-publication'] });
+      return result;
+    };
+    assert.throws(execute, /continuity_changed/);
+    assert.equal(inspect().state, 'RECOVERY_REQUIRED');
+    assert(existsSync(developmentDrainPath(descriptor)));
+  });
+  scenario('release-uses-local-readback-under-ingress-lock', (fixture) => {
+    graceful(fixture);
+    const { execute, finish, effects } = fixture;
+    let underIngress = false;
+    const capture = effects.captureContinuity;
+    effects.captureContinuity = (...args) => {
+      assert(!underIngress, 'network observation must precede the ingress lock');
+      return capture(...args);
+    };
+    effects.assertSuccessorPassive = () => { underIngress = true; };
+    effects.assertContinuityCurrent = () => assert(underIngress);
+    execute();
+    assert.equal(finish().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
+  });
+  scenario('graceful-mode-is-never-an-inferred-fallback', ({ request }) => {
+    assert.throws(() => validateDevelopmentTransitionRequest({ ...request,
+      retirementMode: 'graceful-exit' }), /request_invalid/);
+    assert.throws(() => validateDevelopmentTransitionRequest({ ...request,
+      retirementMode: 'typo' }), /request_invalid/);
+  });
+  scenario('continuity-selector-and-live-target-refusals', (fixture) => {
+    graceful(fixture);
+    const { request } = fixture;
+    for (const value of [
+      { ...request.continuity, targetIds: [] },
+      { ...request.continuity, targetIds: ['duplicate', 'duplicate'] },
+      { ...request.continuity, historyFiles: [] },
+      { ...request.continuity, historyFiles: [{ path: request.retained[0].profile + '/Cookies', sha256: 'e'.repeat(64) }] },
+      { ...request.continuity, ready: true },
+    ]) assert.throws(() => validateDevelopmentTransitionRequest({ ...request, continuity: value }), /request_invalid/);
+    for (const rows of [[], [{ id: 'original-target', type: 'worker', url: 'https://example.test' }],
+      [{ id: 'original-target', type: 'page', url: 'x' }, { id: 'original-target', type: 'page', url: 'x' }]]) {
+      assert.throws(() => retainedTargetEvidence(['original-target'], rows), /retained_target_unproven/);
+    }
+    for (const alias of [request.retained[0].profile + '/.', request.retained[0].profile + '/']) {
+      assert.throws(() => validateDevelopmentTransitionRequest({ ...request,
+        retained: [{ ...request.retained[0], profile: alias }] }), /request_invalid/);
+    }
+  });
+  scenario('continuity-history-exact-bytes-without-content-projection', (fixture) => {
+    graceful(fixture);
+    const { request } = fixture;
+    const path = join(root, 'private-unknown-once.json');
+    const bytes = '{"once":"UNKNOWN","oldUsed":2,"left":0}\n';
+    writeFileSync(path, bytes, { mode: 0o600 });
+    request.continuity.historyFiles = [{ path, sha256: createHash('sha256').update(bytes).digest('hex') }];
+    const inventory = [{ id: 'original-target', type: 'page', url: 'https://example.test/private' }];
+    const observation = () => ({ inventory, endpoint: { port: 54321, browserPath: '/devtools/browser/fixture', inode: '42' } });
+    const evidence = captureRetainedContinuity(request, observation);
+    assert.equal(evidence.histories[0].sha256, request.continuity.historyFiles[0].sha256);
+    assert(!JSON.stringify(evidence).includes('UNKNOWN'));
+    assert(!JSON.stringify(evidence).includes('https://'));
+    const alias = join(root, 'profile-alias');
+    symlinkSync(request.retained[0].profile, alias);
+    assert.throws(() => captureRetainedContinuity({ ...request,
+      retained: [{ ...request.retained[0], profile: alias }] }, () => assert.fail('profile alias must refuse before metadata I/O')),
+    /retained_profile_unproven/);
+    writeFileSync(path, '{"once":"unused"}');
+    assert.throws(() => captureRetainedContinuity(request, observation), /history_file_changed/);
+    writeFileSync(path, bytes);
+    chmodSync(path, 0o644);
+    assert.throws(() => captureRetainedContinuity(request, observation), /history_file_unproven/);
+    chmodSync(path, 0o600);
+    const original = captureRetainedContinuity(request, observation);
+    renameSync(path, path + '.saved');
+    writeFileSync(path, bytes, { mode: 0o600 });
+    assert.notDeepEqual(captureRetainedContinuity(request, observation), original,
+      'replaced inode with identical bytes is distinct continuity');
+    const changed = retainedTargetEvidence(['original-target'], [{ ...inventory[0], url: 'https://example.test/other' }]);
+    assert.notDeepEqual(changed, original.targets);
+  });
+  scenario('closed-target-observer-uses-only-original-owned-listener', () => {
+    // A Python HTTP fixture owns its own listener and synthetic profile marker.
+    // This exercises the real observer without Chrome, a service or a native task.
+    const script = `
+import hashlib, http.server, json, os, pathlib, subprocess, sys, threading
+root = pathlib.Path(sys.argv[3]) / 'listener-fixture'
+root.mkdir(mode=0o700)
+profile = root / 'synthetic-profile'
+profile.mkdir(mode=0o700)
+history = root / 'once.json'
+history.write_text('{"status":"UNKNOWN"}')
+history.chmod(0o600)
+seen, mode = [], ['normal']
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        seen.append(self.path)
+        if mode[0] == 'redirect':
+            self.send_response(302)
+            self.send_header('Location', '/unapproved')
+            self.end_headers()
+            return
+        if mode[0] == 'changed':
+            (profile / 'DevToolsActivePort').write_text(str(server.server_port) + '\\n/devtools/browser/changed\\n')
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps([{'id':'original-target','type':'page','url':'https://example.test/private'}]).encode())
+server = http.server.HTTPServer(('127.0.0.1',0), Handler)
+thread = threading.Thread(target=server.serve_forever,daemon=True)
+thread.start()
+(profile / 'DevToolsActivePort').write_text(str(server.server_port) + '\\n/devtools/browser/fixture\\n')
+stat = pathlib.Path('/proc/self/stat').read_text()
+ticks = stat[stat.rindex(')')+2:].split()[19]
+boot = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+request = {'retained':[{'pid':os.getpid(),'profile':str(profile),'startToken':'linux:'+boot+':'+ticks,
+    'sha256':hashlib.sha256(pathlib.Path('/proc/self/exe').read_bytes()).hexdigest()}],
+    'continuity':{'targetIds':['original-target'],'historyFiles':[{'path':str(history),
+        'sha256':hashlib.sha256(history.read_bytes()).hexdigest()}]}}
+success = "const {captureRetainedContinuity,assertRetainedContinuityCurrent}=await import(process.argv[1]); const request=JSON.parse(process.argv[2]); const evidence=captureRetainedContinuity(request); assertRetainedContinuityCurrent(request,evidence); console.log(JSON.stringify(evidence));"
+refusal = "const {captureRetainedContinuity}=await import(process.argv[1]); try {captureRetainedContinuity(JSON.parse(process.argv[2])); process.exit(1);} catch(e) {if(!e.message.includes('retained_target_unproven')) throw e;}"
+def run(code, value):
+    return subprocess.run([sys.argv[1],'--input-type=module','-e',code,sys.argv[2],json.dumps(value)],capture_output=True,text=True,timeout=8)
+try:
+    result = run(success,request)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)['targets'][0]['id'] == 'original-target'
+    assert 'https://' not in result.stdout and 'UNKNOWN' not in result.stdout
+    wrong = json.loads(json.dumps(request))
+    wrong['retained'][0]['startToken'] += '0'
+    assert run(refusal,wrong).returncode == 0
+    assert seen == ['/json/list']
+    mode[0] = 'changed'
+    assert run(refusal,request).returncode == 0
+    mode[0] = 'redirect'
+    assert run(refusal,request).returncode == 0
+    assert seen == ['/json/list'] * 3, seen
+finally:
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=2)
+`;
+    const result = spawnSync('/usr/bin/python3', ['-I', '-S', '-c', script, process.execPath,
+      new URL('./lib/development-runtime-continuity.js', import.meta.url).href, root],
+    { encoding: 'utf8', timeout: 30000 });
+    assert.equal(result.status, 0, result.stderr);
   });
   scenario('host-precondition', ({ execute, effects, calls, descriptor }) => {
     effects.assertOriginal = () => { throw new Error('changed-host'); };
@@ -436,6 +650,20 @@ try {
     assert.throws(() => assertOutsideClientCgroups('0::' + group + '/chrome/renderer\n', [group]),
       /browser_in_client_unit/);
     assert.doesNotThrow(() => assertOutsideClientCgroups('0::' + group + '.other/chrome\n', [group]));
+  });
+  scenario('owned-profile-descriptor-supports-default-without-peer-or-suffix-matches', () => {
+    const profile = join(root, 'owned-user-data');
+    for (const directory of ['', 'Default']) {
+      for (const database of ['History', 'Cookies', 'Network/Cookies', 'Web Data', 'Login Data']) {
+        assert(retainedProfileDatabaseMatches(profile, join(profile, directory, database)));
+      }
+    }
+    for (const descriptor of [join(profile + '-peer', 'Default', 'History'),
+      join(profile, 'Other', 'History'), join(profile, 'Default', 'History-journal'),
+      join(profile, 'Default', 'History') + ' (deleted)', join(root, 'History')]) {
+      assert.equal(retainedProfileDatabaseMatches(profile, descriptor), false);
+    }
+    assert.equal(retainedProfileDatabaseMatches(profile + '/.', join(profile, 'Default', 'History')), false);
   });
   scenario('candidate-source-replaced-before-publication', ({ selectedEnv }) => {
     const source = join(root, 'mutable-fixture');
