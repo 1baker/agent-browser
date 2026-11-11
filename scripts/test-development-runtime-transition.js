@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { developmentRuntimeDescriptor, installDevelopmentRuntime,
   publishDevelopmentRuntimeIngress, renderDevelopmentUnits } from './lib/development-runtime.js';
-import { assertOutsideClientCgroups, finishDevelopmentTransition, inspectDevelopmentTransition, transitionDevelopmentRuntime,
+import { assertOutsideClientCgroups, finishDevelopmentTransition, inspectDevelopmentTransition, passiveSocketOwnershipMatches,
+  transitionDevelopmentRuntime,
   readDevelopmentTransitionRequest, validateDevelopmentTransitionRequest, waitForStartedPassiveSuccessor } from './lib/development-runtime-transition.js';
 import { assertDevelopmentPublication, developmentDrainPath } from './lib/development-runtime-drain.js';
 
@@ -325,6 +326,20 @@ try {
     assert.equal(readFileSync(receipt, 'utf8'), 'foreign receipt');
     assert(existsSync(developmentDrainPath(descriptor)));
     assert.equal(inspect().state, 'RELEASE_COMMIT_INTENT');
+  });
+  scenario('passive-sockets-must-be-bound-unlistening-and-owned', ({ descriptor }) => {
+    const path = join(descriptor.socketDir, 'runtime-host.sock');
+    const ports = { lane: 4951, other: 4952 };
+    const evidence = { controlSocketInode: '104', streamSocketInodes: { lane: '105', other: '106' } };
+    const owned = new Set(['socket:[104]', 'socket:[105]', 'socket:[106]']);
+    const bound = `000: 00000002 00000000 00000000 0001 01 104 ${path}\n`;
+    assert(passiveSocketOwnershipMatches(evidence, path, bound, owned, ports));
+    assert(!passiveSocketOwnershipMatches(evidence, path, bound.replace('00000000 0001', '00010000 0001'), owned, ports));
+    assert(!passiveSocketOwnershipMatches(evidence, path, bound + bound, owned, ports));
+    assert(!passiveSocketOwnershipMatches(evidence, path, bound, new Set(['socket:[104]', 'socket:[105]']), ports));
+    assert(!passiveSocketOwnershipMatches({ ...evidence, streamSocketInodes: { lane: '104', other: '106' } },
+      path, bound, owned, ports));
+    assert(!passiveSocketOwnershipMatches(evidence, path, bound, owned, { lane: 4951 }));
   });
   scenario('transition-id-is-host-only', ({ descriptor, request, selectedEnv }) => {
     const ordinary = renderDevelopmentUnits(descriptor, binary, selectedEnv);

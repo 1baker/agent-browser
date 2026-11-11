@@ -6,7 +6,7 @@ import { hostname, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { developmentRuntimeDescriptor, developmentRuntimeStateDirectory, installDevelopmentRuntime,
-  observeDevelopmentRuntimeHostReadiness, prepareDevelopmentCandidate, publishDevelopmentRuntimeIngress,
+  prepareDevelopmentCandidate, publishDevelopmentRuntimeIngress,
   renderDevelopmentUnits } from './development-runtime.js';
 import { assertDevelopmentIngressHeld, assertDevelopmentPublication, beginDevelopmentAdmissionDrain, developmentDrainPath,
   developmentDrainWasReleased,
@@ -138,6 +138,20 @@ export function inspectDevelopmentTransition({ transactionId, env = process.env 
   }
   return { state, transactionId,
     candidateSha256: request.candidateSha256, journal: directory, events };
+}
+
+/** Confirm the native passive record refers to the selected process's bound sockets. */
+export function passiveSocketOwnershipMatches(evidence, socketPath, unixTable, ownedFds, streamPorts) {
+  const { controlSocketInode: control, streamSocketInodes: streams } = evidence;
+  if (!streams || typeof streams !== 'object' || Array.isArray(streams)
+      || !isDeepStrictEqual(Object.keys(streams).sort(), Object.keys(streamPorts).sort())) return false;
+  const inodes = [control, ...Object.values(streams)];
+  if (new Set(inodes).size !== inodes.length || inodes.some((inode) =>
+    typeof inode !== 'string' || !/^[1-9]\d*$/.test(inode) || !ownedFds.has(`socket:[${inode}]`))) return false;
+  const entries = unixTable.split('\n').map((line) => line.trim().split(/\s+/))
+    .filter((fields) => fields[7] === socketPath);
+  // Linux flags 00000000 describe a bound, unlistening stream socket.
+  return entries.length === 1 && isDeepStrictEqual(entries[0].slice(3, 7), ['00000000', '0001', '01', control]);
 }
 
 /** Wait for both kernel readiness and the process-owned passive record. */
@@ -466,11 +480,12 @@ export function createDevelopmentTransitionEffects(env) {
     namespace(identity.pid, descriptor, observed.ControlGroup, request.transactionId);
     if (identity.sha256 !== request.candidateSha256
         || identity.startToken.split(':')[1] !== request.host.startToken.split(':')[1]) fail('successor_changed');
-    const readiness = observeDevelopmentRuntimeHostReadiness({ descriptor,
-      generationBinary: candidatePath(request, descriptor), sha256: request.candidateSha256, env, exactProcess: identity });
-    if (readiness.state === 'wrong_owner') fail('successor_changed');
-    if (readiness.state !== 'ready') fail('successor_not_ready');
-    return { ...readiness.binding, sha256: identity.sha256, invocationId: observed.InvocationID,
+    const executablePath = candidatePath(request, descriptor);
+    if (realpathSync(`/proc/${identity.pid}/exe`) !== realpathSync(executablePath)) fail('successor_changed');
+    const socket = lstatSync(join(descriptor.socketDir, 'runtime-host.sock'), { bigint: true });
+    if (!socket.isSocket() || socket.uid !== BigInt(process.getuid())) fail('successor_socket_changed');
+    return { ...identity, executablePath, invocationId: observed.InvocationID,
+      socketIdentity: `unix:${socket.dev}:${socket.ino}`, hostId: `runtime-host:${identity.pid}`,
       controlGroup: observed.ControlGroup, socketDir: descriptor.socketDir, home: descriptor.pseudoHome };
   };
   const matchesOriginal = (record, request, drain) => record.transactionId === request.transactionId
@@ -482,12 +497,22 @@ export function createDevelopmentTransitionEffects(env) {
     const evidence = JSON.parse(readPrivateBytes(path, 65536));
     const streamPorts = Object.fromEntries(plan.lanes.filter(({ streamPort }) => streamPort != null)
       .map(({ session, streamPort }) => [session, streamPort]));
-    if (evidence.schemaVersion !== 'agent-browser.dev-passive-start.v1'
+    if (evidence.schemaVersion !== 'agent-browser.dev-passive-start.v2'
         || !matchesOriginal(evidence, request, drain)
         || evidence.bootEpoch !== successor.startToken.split(':').slice(0, 2).join(':')
         || !isDeepStrictEqual(evidence.streamPorts, streamPorts)
         || [...START_KEYS, 'socketIdentity', 'hostId', 'socketDir'].some((key) =>
           evidence.successor?.[key] !== successor[key])) fail('successor_passive_unproven');
+    const socketPath = join(descriptor.socketDir, 'runtime-host.sock');
+    const proc = `/proc/${successor.pid}`;
+    const ownedFds = new Set(readdirSync(`${proc}/fd`).map((fd) => {
+      try { return readlinkSync(`${proc}/fd/${fd}`); }
+      catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+    }));
+    const unixTable = readFileSync(`${proc}/net/unix`, 'utf8');
+    if (!passiveSocketOwnershipMatches(evidence, socketPath, unixTable, ownedFds, streamPorts)) {
+      fail('successor_passive_sockets_unproven');
+    }
   };
   return {
     // Neither gate can be inferred from a caller's request or the original
