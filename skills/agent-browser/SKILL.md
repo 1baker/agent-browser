@@ -55,6 +55,14 @@ closed through exact old-host retirement and stopped-unit publication. Inspect
 the original transaction after uncertainty. Finish starts the qualified passive
 host, verifies the same successor through ingress publication and preserves the
 original drain as release evidence. Owner admission follows separately.
+Strict mode still requires the installed legacy-writer holder. An explicitly
+selected private request may use `retirementMode: "graceful-exit"`, with nonempty
+`continuity.targetIds` and `continuity.historyFiles` path/SHA-256 selectors.
+This permits shutdown work before normal host exit; it promises no pre-exit
+writer exclusion. The original Chrome/profile, live selected target identities
+and URL digests, and private history bytes must remain unchanged. The operator
+must qualify coverage of all relevant once/carry/UNKNOWN histories separately.
+Missing evidence or changed state holds the same transaction without replay.
 Do not call these commands as a substitute for ordinary task continuation.
 A new ordinary task command refreshes stale clean session state before acting;
 unpublished effects remain held for reconciliation without command replay.

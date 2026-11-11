@@ -3187,6 +3187,17 @@ lock, retires the exact host, and publishes the sealed successor with the drain
 still held. Finish starts the qualified successor host, binds ingress to the
 same observed process and releases the original drain after checking Chrome
 and profile continuity. Inspect the original journal after uncertainty.
+The private request defaults to strict legacy-writer exclusion. An explicitly
+selected `retirementMode: "graceful-exit"` instead permits existing shutdown work
+until the exact original host exits normally. It requires `continuity.targetIds`
+and `continuity.historyFiles` (absolute private path and expected SHA-256 pairs).
+The operator must establish that this set covers the original once, carry and
+UNKNOWN histories; a supplied list is not a completeness or authority proof.
+The mode checks the owned Chrome listener's fixed, read-only target inventory
+and selected history bytes before retirement, after exit and before publication
+and release. It stores only target identifiers, URL digests and file identities
+in the private transaction. Changed or unqualified state holds without replay,
+force-kill, profile copying, new rights or a fallback to another mode.
 Service owner admission follows separately.
 
 For a separate development installation, set `AGENT_BROWSER_DEV_NAMESPACE` to

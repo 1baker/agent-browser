@@ -1,0 +1,121 @@
+// Closed, read-only lifecycle observations for the explicit DEV graceful-exit mode.
+// Selectors identify the records to preserve; they grant no browser or task rights.
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import { isAbsolute, resolve, sep } from 'node:path';
+
+const fail = (code) => { throw new Error(`development_transition_${code}`); };
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value)
+  && Object.keys(value).sort().join() === [...keys].sort().join();
+
+export function validateRetainedContinuity(value, profile) {
+  if (!exact(value, ['targetIds', 'historyFiles']) || !Array.isArray(value.targetIds)
+      || !value.targetIds.length || value.targetIds.length > 64
+      || value.targetIds.some((id) => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id))
+      || new Set(value.targetIds).size !== value.targetIds.length
+      || !Array.isArray(value.historyFiles) || !value.historyFiles.length || value.historyFiles.length > 256) {
+    fail('request_invalid');
+  }
+  const paths = new Set();
+  for (const file of value.historyFiles) {
+    if (!exact(file, ['path', 'sha256']) || typeof file.path !== 'string' || file.path.includes('\0')
+        || !isAbsolute(file.path) || resolve(file.path) !== file.path
+        || file.path === profile || file.path.startsWith(profile + sep)
+        || typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(file.sha256)
+        || paths.has(file.path)) fail('request_invalid');
+    paths.add(file.path);
+  }
+}
+
+/** Project only the requested live page identities and URL digests, never page text or credentials. */
+export function retainedTargetEvidence(targetIds, inventory) {
+  if (!Array.isArray(inventory) || inventory.length > 4096) fail('retained_target_unproven');
+  return targetIds.map((id) => {
+    const matches = inventory.filter((row) => row?.id === id);
+    if (matches.length !== 1 || matches[0].type !== 'page' || typeof matches[0].url !== 'string'
+        || matches[0].url.length > 65536) fail('retained_target_unproven');
+    return { id, type: 'page', urlSha256: sha256(matches[0].url) };
+  });
+}
+
+function historyEvidence(file) {
+  // No profile databases, symlink aliases, state imports, SQLite writes or content parsing.
+  if (realpathSync(file.path) !== file.path) fail('history_file_unproven');
+  const fd = openSync(file.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile() || before.uid !== BigInt(process.getuid()) || (before.mode & 0o077n) !== 0n
+        || before.size > 67108864n) fail('history_file_unproven');
+    const digest = sha256(readFileSync(fd));
+    const after = fstatSync(fd, { bigint: true });
+    if (before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs
+        || digest !== file.sha256) fail('history_file_changed');
+    return { path: file.path, sha256: digest, device: String(before.dev), inode: String(before.ino) };
+  } finally { closeSync(fd); }
+}
+
+// Exactly one GET, fixed loopback path, no redirects/proxies/WebSocket/CDP commands.
+// Both sides of that read must identify the original process and its actual listener.
+const TARGET_INVENTORY = `
+import hashlib, http.client, json, os, re, sys
+browser = json.loads(sys.argv[1])
+pid, profile = browser['pid'], browser['profile']
+root = '/proc/' + str(pid)
+def current():
+    assert os.stat(root).st_uid == os.getuid()
+    stat = open(root + '/stat').read()
+    ticks = stat[stat.rindex(')') + 2:].split()[19]
+    boot = open('/proc/sys/kernel/random/boot_id').read().strip()
+    assert 'linux:' + boot + ':' + ticks == browser['startToken']
+    with open(root + '/exe', 'rb') as image:
+        assert hashlib.file_digest(image, 'sha256').hexdigest() == browser['sha256']
+    namespace, own_namespace = os.stat(root + '/ns/net'), os.stat('/proc/self/ns/net')
+    assert (namespace.st_dev, namespace.st_ino) == (own_namespace.st_dev, own_namespace.st_ino)
+    with open(profile + '/DevToolsActivePort') as active:
+        lines = active.read(1024).splitlines()
+    assert len(lines) == 2 and lines[0].isdigit()
+    port = int(lines[0])
+    assert 1024 <= port <= 65535 and re.fullmatch(r'/devtools/browser/[A-Za-z0-9-]+', lines[1])
+    owned = set()
+    for name in os.listdir(root + '/fd'):
+        try: owned.add(os.readlink(root + '/fd/' + name))
+        except FileNotFoundError: pass
+    with open(root + '/net/tcp') as table:
+        rows = [line.split() for line in list(table)[1:]]
+    listeners = [row for row in rows if row[1] == '0100007F:' + format(port, '04X') and row[3] == '0A']
+    assert len(listeners) == 1 and int(listeners[0][7]) == os.getuid()
+    inode = listeners[0][9]
+    assert 'socket:[' + inode + ']' in owned
+    return (port, lines[1], inode)
+before = current()
+connection = http.client.HTTPConnection('127.0.0.1', before[0], timeout=2)
+try:
+    connection.request('GET', '/json/list', headers={'Connection': 'close'})
+    response = connection.getresponse()
+    assert response.status == 200
+    payload = response.read(1048577)
+    assert len(payload) <= 1048576
+    inventory = json.loads(payload)
+    assert isinstance(inventory, list) and len(inventory) <= 4096
+    assert current() == before
+    print(json.dumps(inventory))
+finally:
+    connection.close()
+`;
+
+/** Lifecycle-only observation; callers must establish retained custody before and after it. */
+export function captureRetainedContinuity(request, readInventory = (browser) => {
+  try {
+    return JSON.parse(execFileSync('/usr/bin/python3', ['-I', '-S', '-c', TARGET_INVENTORY,
+      JSON.stringify(browser)], { encoding: 'utf8', timeout: 5000, maxBuffer: 1048576,
+      stdio: ['ignore', 'pipe', 'pipe'] }));
+  } catch { fail('retained_target_unproven'); }
+}) {
+  validateRetainedContinuity(request.continuity, request.retained[0].profile);
+  return {
+    targets: retainedTargetEvidence(request.continuity.targetIds, readInventory(request.retained[0])),
+    histories: request.continuity.historyFiles.map(historyEvidence),
+  };
+}

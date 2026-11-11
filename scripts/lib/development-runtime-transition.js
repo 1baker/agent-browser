@@ -12,6 +12,7 @@ import { assertDevelopmentIngressHeld, assertDevelopmentPublication, beginDevelo
   developmentDrainWasReleased,
   finishDevelopmentAdmissionDrain, syncDirectory, withDevelopmentIngressLock,
   withDevelopmentPublicationLock, writeExclusivePrivate } from './development-runtime-drain.js';
+import { captureRetainedContinuity, validateRetainedContinuity } from './development-runtime-continuity.js';
 
 const SCHEMA = 'agent-browser.dev-retained-transition.v1';
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/;
@@ -49,8 +50,12 @@ function keys(value, expected) {
 
 /** Selectors bind the original operation; they do not grant browser, task or Send rights. */
 export function validateDevelopmentTransitionRequest(request) {
+  const modeFields = Object.hasOwn(request ?? {}, 'retirementMode') ? ['retirementMode'] : [];
+  const continuityFields = request?.retirementMode === 'graceful-exit' ? ['continuity'] : [];
   keys(request, ['schemaVersion', 'transactionId', 'candidateBinary', 'candidateSha256',
-    'candidateGenerationId', 'expectedGenerationId', 'expectedHostSourceCommit', 'host', 'retained']);
+    'candidateGenerationId', 'expectedGenerationId', 'expectedHostSourceCommit', 'host', 'retained',
+    ...modeFields, ...continuityFields]);
+  if (modeFields.length && !['strict', 'graceful-exit'].includes(request.retirementMode)) fail('request_invalid');
   if (['schemaVersion', 'transactionId', 'candidateBinary', 'candidateSha256', 'candidateGenerationId',
     'expectedGenerationId', 'expectedHostSourceCommit'].some((key) => typeof request[key] !== 'string'
       || request[key].includes('\0'))) fail('request_invalid');
@@ -69,6 +74,7 @@ export function validateDevelopmentTransitionRequest(request) {
         || (browser && (typeof record.profile !== 'string' || record.profile.includes('\0')
           || !isAbsolute(record.profile)))) fail('request_invalid');
   }
+  if (continuityFields.length) validateRetainedContinuity(request.continuity, request.retained[0].profile);
   // Clone before effects so a caller cannot mutate the request during a callback.
   return JSON.parse(JSON.stringify(request));
 }
@@ -137,7 +143,23 @@ export function inspectDevelopmentTransition({ transactionId, env = process.env 
     } else if (!existsSync(developmentDrainPath({ stateDir }))) state = 'RECOVERY_REQUIRED';
   }
   return { state, transactionId,
-    candidateSha256: request.candidateSha256, journal: directory, events };
+    candidateSha256: request.candidateSha256, retirementMode: request.retirementMode ?? 'strict',
+    journal: directory, events };
+}
+
+// An observation is retained privately, not accepted from the request as authority.
+function captureContinuity(request, descriptor, effects) {
+  effects.assertRetained(request, descriptor);
+  const evidence = effects.captureContinuity(request, descriptor);
+  effects.assertRetained(request, descriptor);
+  if (!evidence || typeof evidence !== 'object') fail('continuity_unproven');
+  return { transactionId: request.transactionId, retained: request.retained, evidence };
+}
+
+function assertContinuity(request, descriptor, directory, effects) {
+  if (request.retirementMode !== 'graceful-exit') return;
+  const original = JSON.parse(readPrivateBytes(join(directory, 'retained-continuity.json'), 1048576));
+  if (!isDeepStrictEqual(original, captureContinuity(request, descriptor, effects))) fail('continuity_changed');
 }
 
 /** Confirm the native passive record refers to the selected process's bound sockets. */
@@ -196,6 +218,7 @@ export function finishDevelopmentTransition({ transactionId, env = process.env,
     };
     effects.assertPassiveStartupSupported(request, descriptor);
     effects.assertStartable(request, descriptor, plan, published);
+    assertContinuity(request, descriptor, directory, effects);
     effects.assertRetained(request, descriptor);
     checkpoint('SUCCESSOR_RELOAD_INTENT');
     effects.reloadUnits(descriptor);
@@ -218,6 +241,7 @@ export function finishDevelopmentTransition({ transactionId, env = process.env,
       if (!isDeepStrictEqual(effects.assertSuccessor(request, descriptor), successor)) fail('successor_changed');
       effects.assertSuccessorPassive(request, descriptor, successor, drain, plan);
       effects.assertRetained(request, descriptor);
+      assertContinuity(request, descriptor, directory, effects);
     };
     checkpoint('SUCCESSOR_READY', { successor });
     withDevelopmentIngressLock(descriptor, guard, (ingressGuard) => {
@@ -248,7 +272,12 @@ export function transitionDevelopmentRuntime({ request, env = process.env,
   const directory = transactionDirectory(descriptor.stateDir, selected.transactionId);
   return withDevelopmentPublicationLock(descriptor, null, (guard) => {
     effects.assertOriginal(selected, descriptor);
-    return effects.withLegacyWriterExclusion(selected, descriptor, (assertHeld) => {
+    // Graceful mode explicitly permits already-admitted/background work until
+    // exact normal exit. Its lock assertion is never a legacy-writer assertion.
+    const withRetirementGuard = selected.retirementMode === 'graceful-exit'
+      ? (operation) => operation(() => assertDevelopmentPublication(descriptor, guard))
+      : (operation) => effects.withLegacyWriterExclusion(selected, descriptor, operation);
+    return withRetirementGuard((assertHeld) => {
       assertHeld();
       effects.assertPassiveStartupSupported(selected, descriptor);
       const startPlan = effects.pinStartPlan(selected, descriptor);
@@ -275,15 +304,22 @@ export function transitionDevelopmentRuntime({ request, env = process.env,
         effects.stopClients(descriptor, selected);
         effects.assertOriginal(selected, descriptor);
         assertHeld();
+        if (selected.retirementMode === 'graceful-exit') {
+          writeExclusivePrivate(join(directory, 'retained-continuity.json'),
+            JSON.stringify(captureContinuity(selected, descriptor, effects)));
+          checkpoint('RETIREMENT_CONTINUITY_CAPTURED');
+        }
         checkpoint('ORIGINAL_RETIRE_INTENT');
         effects.retireOriginal(selected, descriptor, assertHeld);
         effects.assertRetired(selected, descriptor);
         effects.assertRetained(selected, descriptor);
+        assertContinuity(selected, descriptor, directory, effects);
         checkpoint('ORIGINAL_RETIRED');
         checkpoint('PUBLICATION_INTENT');
         const published = effects.publish(selected, descriptor, guard, candidate);
         effects.assertRetired(selected, descriptor);
         effects.assertRetained(selected, descriptor);
+        assertContinuity(selected, descriptor, directory, effects);
         if (published.generation.generationId !== selected.candidateGenerationId
             || published.generation.sha256 !== selected.candidateSha256) fail('publication_mismatch');
         writeExclusivePrivate(join(directory, 'published-plan.json'),
@@ -646,6 +682,7 @@ export function createDevelopmentTransitionEffects(env) {
         { generationId: request.candidateGenerationId, sha256: request.candidateSha256 });
     },
     assertOriginal: original, assertRetained: retained, assertRetired: retired,
+    captureContinuity(request) { return captureRetainedContinuity(request); },
     pinStartPlan(request, descriptor) {
       const previousIngress = readPrivateBytes(descriptor.runtimeHostIngressState, 1048576);
       const ingress = JSON.parse(previousIngress);
