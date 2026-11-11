@@ -3196,7 +3196,13 @@ UNKNOWN histories; a supplied list is not a completeness or authority proof.
 The mode checks the owned Chrome listener's fixed, read-only target inventory
 and selected history bytes before retirement, after exit and before publication
 and release. It stores only target identifiers, URL digests and file identities
-in the private transaction. Changed or unqualified state holds without replay,
+in the private transaction. A history file must be owner-private, or be a
+single-link, user-owned file directly inside a verified user-owned private
+directory. Atomic replacement during shutdown is allowed only when the original
+path, contents and parent identity remain unchanged. The latest file identity
+is rechecked during the final bounded commit. Mutable observation snapshots and
+SQLite WAL files are not immutable once/carry ledgers.
+Changed or unqualified state holds without replay,
 force-kill, profile copying, new rights or a fallback to another mode.
 Service owner admission follows separately.
 
