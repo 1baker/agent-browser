@@ -221,7 +221,11 @@ function validateNamespacedRuntimeIsolation(descriptor, env, userHome) {
   }
 }
 
-export function renderDevelopmentUnits(descriptor, generationBinary, environment = process.env) {
+export function renderDevelopmentUnits(descriptor, generationBinary, environment = process.env, transitionId = null) {
+  if (transitionId !== null && (typeof transitionId !== 'string'
+      || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/.test(transitionId))) {
+    throw new Error('development_transition_id_invalid');
+  }
   const resourceValue = (name, maximum = 18446744073709551615n) => {
     const raw = environment[name];
     if (raw === undefined) return null;
@@ -275,7 +279,7 @@ StartLimitBurst=5
 [Service]
 Type=simple
 ${common}
-ExecStart=${generationBinary} session supervisor run-host
+${transitionId === null ? '' : `Environment=AGENT_BROWSER_DEV_TRANSITION_ID=${transitionId}\n`}ExecStart=${generationBinary} session supervisor run-host
 Restart=on-failure
 RestartSec=2
 KillMode=process
@@ -396,6 +400,8 @@ function installDevelopmentRuntimeLocked({
   publicationGuard,
   expectedCandidate = null,
   preparedCandidate = null,
+  transitionId = null,
+  observeStatus = developmentRuntimeStatus,
   snapshotProduction = productionSnapshot,
   verifyProduction = assertProductionUnchanged,
   observeUnit = unitStatus,
@@ -445,8 +451,11 @@ function installDevelopmentRuntimeLocked({
     chmodSync(generationBinary, 0o755);
   }
   const verifyInstalledImage = () => {
-    if (!lstatSync(generationBinary).isFile() ||
-        createHash('sha256').update(readFileSync(generationBinary)).digest('hex') !== sha256) {
+    const installed = lstatSync(generationBinary);
+    if (!installed.isFile() || (installed.mode & 0o777) !== 0o755) {
+      throw new Error(`Immutable development generation is not a 0755 regular file: ${generationBinary}`);
+    }
+    if (createHash('sha256').update(readFileSync(generationBinary)).digest('hex') !== sha256) {
       throw new Error(`Immutable development generation checksum mismatch: ${generationBinary}`);
     }
   };
@@ -535,7 +544,7 @@ function installDevelopmentRuntimeLocked({
   }
 
   assertDevelopmentPublication(descriptor, publicationGuard);
-  const units = renderDevelopmentUnits(descriptor, generationBinary, env);
+  const units = renderDevelopmentUnits(descriptor, generationBinary, env, transitionId);
   for (const [name, content] of Object.entries(units)) {
     const path = join(descriptor.systemdDir, name);
     previousUnits.set(path, existsSync(path) ? readFileSync(path, 'utf8') : null);
@@ -567,7 +576,7 @@ function installDevelopmentRuntimeLocked({
       ...(descriptor.namespace ? { defaultDevelopment: {
         before: defaultDevelopmentBefore, after: defaultDevelopmentAfter, unchanged: true,
       } } : {}),
-      status: developmentRuntimeStatus({ env }),
+      status: observeStatus({ env }),
     };
   } catch (error) {
     // Do not restore selectors or units after losing the publication fence.

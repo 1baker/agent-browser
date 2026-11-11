@@ -1,7 +1,17 @@
 import { execFileSync } from 'node:child_process';
-import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
   readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+
+const RENAME_DRAIN = `
+import ctypes, os, sys
+AT_FDCWD, RENAME_NOREPLACE = -100, 1
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.renameat2(AT_FDCWD, os.fsencode(sys.argv[1]), AT_FDCWD,
+                  os.fsencode(sys.argv[2]), RENAME_NOREPLACE):
+    error = ctypes.get_errno()
+    raise OSError(error, os.strerror(error))
+`;
 
 const held = new WeakSet();
 const heldIngress = new WeakMap();
@@ -99,19 +109,20 @@ export function developmentDrainWasReleased(descriptor, originalDrain, receiptPa
     && sameFile(receiptPath, originalDrain.identity, originalDrain.bytes);
 }
 
-/** Link the exact drain into the original journal before removing it from
- * dispatch. Its inode proves release
- * even if the process exits before the terminal event is appended.
+/** Publish the release by moving the original inode, without a receipt that
+ * can exist before the release. An occupied destination or unsupported rename
+ * leaves the original operation held for inspection.
  */
-export function finishDevelopmentAdmissionDrain(descriptor, guard, receiptPath, beforeRelease) {
+export function finishDevelopmentAdmissionDrain(descriptor, guard, receiptPath) {
   assertDevelopmentPublication(descriptor, guard);
   if (!guard.drainBinding) throw new Error('development_transition_drain_missing');
-  linkSync(guard.drain, receiptPath);
-  syncDirectory(dirname(receiptPath));
-  beforeRelease();
-  assertDevelopmentPublication(descriptor, guard);
-  unlinkSync(guard.drain);
+  execFileSync('/usr/bin/python3', ['-I', '-S', '-c', RENAME_DRAIN, guard.drain, receiptPath],
+    { timeout: 2000, stdio: ['ignore', 'ignore', 'pipe'] });
+  if (!developmentDrainWasReleased(descriptor, guard.drainBinding, receiptPath)) {
+    throw new Error('development_transition_release_currentness_lost');
+  }
   syncDirectory(dirname(guard.drain));
+  syncDirectory(dirname(receiptPath));
   guard.drainBinding = null;
 }
 

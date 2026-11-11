@@ -8,13 +8,16 @@ import { isDeepStrictEqual } from 'node:util';
 import { developmentRuntimeDescriptor, developmentRuntimeStateDirectory, installDevelopmentRuntime,
   observeDevelopmentRuntimeHostReadiness, prepareDevelopmentCandidate, publishDevelopmentRuntimeIngress,
   renderDevelopmentUnits } from './development-runtime.js';
-import { assertDevelopmentIngressHeld, assertDevelopmentPublication, beginDevelopmentAdmissionDrain, developmentDrainWasReleased,
+import { assertDevelopmentIngressHeld, assertDevelopmentPublication, beginDevelopmentAdmissionDrain, developmentDrainPath,
+  developmentDrainWasReleased,
   finishDevelopmentAdmissionDrain, syncDirectory, withDevelopmentIngressLock,
   withDevelopmentPublicationLock, writeExclusivePrivate } from './development-runtime-drain.js';
 
 const SCHEMA = 'agent-browser.dev-retained-transition.v1';
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/;
 const SHA = /^[a-f0-9]{64}$/;
+const RELEASE_RECEIPT = 'released-drain.v2.json';
+const START_KEYS = ['pid', 'startToken', 'executablePath', 'sha256', 'invocationId'];
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const fail = (code) => { throw new Error(`development_transition_${code}`); };
 
@@ -71,7 +74,7 @@ export function validateDevelopmentTransitionRequest(request) {
 }
 
 function readPrivateBytes(path, limit) {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0
@@ -123,9 +126,15 @@ export function inspectDevelopmentTransition({ transactionId, env = process.env 
     events = complete.trim().split('\n').map((line) => JSON.parse(line));
   } catch { return { state: 'RECOVERY_REQUIRED', transactionId, journal: directory }; }
   let state = torn ? 'RECOVERY_REQUIRED' : events.at(-1)?.state || 'RECOVERY_REQUIRED';
-  if (events.at(-1)?.state === 'RELEASE_PREPARED' && developmentDrainWasReleased({ stateDir },
-    readDrainBinding(directory, request), join(directory, 'released-drain.json'))) {
-    state = 'PUBLISHED_OWNER_ADMISSION_REQUIRED';
+  if (events.at(-1)?.state === 'RELEASE_COMMIT_INTENT') {
+    const drain = readDrainBinding(directory, request);
+    const receipt = join(directory, RELEASE_RECEIPT);
+    if (developmentDrainWasReleased({ stateDir }, drain, receipt)) {
+      syncDirectory(dirname(developmentDrainPath({ stateDir })));
+      syncDirectory(directory);
+      state = developmentDrainWasReleased({ stateDir }, drain, receipt)
+        ? 'PUBLISHED_OWNER_ADMISSION_REQUIRED' : 'RECOVERY_REQUIRED';
+    } else if (!existsSync(developmentDrainPath({ stateDir }))) state = 'RECOVERY_REQUIRED';
   }
   return { state, transactionId,
     candidateSha256: request.candidateSha256, journal: directory, events };
@@ -161,11 +170,19 @@ export function finishDevelopmentTransition({ transactionId, env = process.env,
     effects.assertStartable(request, descriptor, plan, published, true);
     effects.assertRetained(request, descriptor);
     checkpoint('SUCCESSOR_START_INTENT');
-    effects.startHost(descriptor);
+    const start = effects.startHost(request, descriptor, drain, directory);
+    if (!start || !Number.isSafeInteger(start.pid) || start.pid <= 1
+        || !/^linux:[0-9a-f-]{36}:\d+$/.test(start.startToken)
+        || !/^[0-9a-f]{32}$/.test(start.invocationId) || /^0+$/.test(start.invocationId)
+        || start.sha256 !== request.candidateSha256
+        || start.executablePath !== join(descriptor.generations, request.candidateGenerationId, 'bin', 'agent-browser')) {
+      fail('selected_start_unproven');
+    }
     const successor = effects.waitForSuccessor(request, descriptor);
+    if (START_KEYS.some((key) => start[key] !== successor[key])) fail('successor_changed');
     const assertSuccessor = () => {
       if (!isDeepStrictEqual(effects.assertSuccessor(request, descriptor), successor)) fail('successor_changed');
-      effects.assertSuccessorPassive(request, descriptor, successor, drain);
+      effects.assertSuccessorPassive(request, descriptor, successor, drain, plan);
       effects.assertRetained(request, descriptor);
     };
     checkpoint('SUCCESSOR_READY', { successor });
@@ -175,12 +192,11 @@ export function finishDevelopmentTransition({ transactionId, env = process.env,
       const ingress = effects.publishSuccessorIngress(request, descriptor, successor, plan, ingressGuard);
       assertSuccessor();
       effects.assertIngressSelected(request, descriptor, successor, ingress);
-      checkpoint('RELEASE_PREPARED', { successor, ingressRevision: ingress.revision });
-      finishDevelopmentAdmissionDrain(descriptor, guard, join(directory, 'released-drain.json'), () => {
-        effects.assertIngressSelected(request, descriptor, successor, ingress);
-        assertSuccessor();
-        assertDevelopmentIngressHeld(descriptor, ingressGuard);
-      });
+      effects.assertIngressSelected(request, descriptor, successor, ingress);
+      assertSuccessor();
+      assertDevelopmentIngressHeld(descriptor, ingressGuard);
+      checkpoint('RELEASE_COMMIT_INTENT', { successor, ingressRevision: ingress.revision });
+      finishDevelopmentAdmissionDrain(descriptor, guard, join(directory, RELEASE_RECEIPT));
       appendEvent(directory, { state: 'PUBLISHED_OWNER_ADMISSION_REQUIRED' });
     });
     return { state: 'PUBLISHED_OWNER_ADMISSION_REQUIRED', transactionId,
@@ -318,10 +334,11 @@ export function createDevelopmentTransitionEffects(env) {
   };
   if (!process.getuid() || descriptor.namespace || Object.entries(expectedPaths).some(([key, path]) =>
     descriptor[key] !== path || realpathSync(path) !== path)) fail('default_dev_realm_mismatch');
-  const namespace = (pid, descriptor, controlGroup) => {
+  const namespace = (pid, descriptor, controlGroup, transactionId = null) => {
     const environment = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
     for (const value of [`HOME=${descriptor.pseudoHome}`, `AGENT_BROWSER_SOCKET_DIR=${descriptor.socketDir}`,
-      'AGENT_BROWSER_RUNTIME_HOST=1', 'AGENT_BROWSER_RUNTIME_ENVIRONMENT=development']) {
+      'AGENT_BROWSER_RUNTIME_HOST=1', 'AGENT_BROWSER_RUNTIME_ENVIRONMENT=development',
+      ...(transactionId === null ? [] : [`AGENT_BROWSER_DEV_TRANSITION_ID=${transactionId}`])]) {
       if (environment.filter((entry) => entry.split('=')[0] === value.split('=')[0]).join() !== value) {
         fail('host_namespace_mismatch');
       }
@@ -428,7 +445,7 @@ export function createDevelopmentTransitionEffects(env) {
     if (observed.LoadState !== 'loaded' || observed.ActiveState !== 'active'
         || !(Number(observed.MainPID) > 1) || !/^[0-9a-f]{32}$/.test(observed.InvocationID)) fail('successor_not_ready');
     const identity = processIdentity(Number(observed.MainPID));
-    namespace(identity.pid, descriptor, observed.ControlGroup);
+    namespace(identity.pid, descriptor, observed.ControlGroup, request.transactionId);
     if (identity.sha256 !== request.candidateSha256
         || identity.startToken.split(':')[1] !== request.host.startToken.split(':')[1]) fail('successor_changed');
     const readiness = observeDevelopmentRuntimeHostReadiness({ descriptor,
@@ -438,12 +455,27 @@ export function createDevelopmentTransitionEffects(env) {
     return { ...readiness.binding, sha256: identity.sha256, invocationId: observed.InvocationID,
       controlGroup: observed.ControlGroup, socketDir: descriptor.socketDir, home: descriptor.pseudoHome };
   };
+  const matchesOriginal = (record, request, drain) => record.transactionId === request.transactionId
+    && record.candidateGenerationId === request.candidateGenerationId
+    && isDeepStrictEqual(record.drainIdentity, drain.identity)
+    && record.drainSha256 === digest(drain.bytes);
   return {
     // Neither gate can be inferred from a caller's request or the original
     // ordinary drain. Bind the actual holders before enabling systemd effects.
     withLegacyWriterExclusion() { fail('legacy_ingress_holder_unavailable'); },
     assertPassiveStartupSupported() { fail('native_passive_start_unavailable'); },
-    assertSuccessorPassive() { fail('native_passive_start_unavailable'); },
+    assertSuccessorPassive(request, descriptor, successor, drain, plan) {
+      const path = join(descriptor.socketDir, `runtime-host.passive-start.${successor.pid}.json`);
+      const evidence = JSON.parse(readPrivateBytes(path, 65536));
+      const streamPorts = Object.fromEntries(plan.lanes.filter(({ streamPort }) => streamPort != null)
+        .map(({ session, streamPort }) => [session, streamPort]));
+      if (evidence.schemaVersion !== 'agent-browser.dev-passive-start.v1'
+          || !matchesOriginal(evidence, request, drain)
+          || evidence.bootEpoch !== successor.startToken.split(':').slice(0, 2).join(':')
+          || !isDeepStrictEqual(evidence.streamPorts, streamPorts)
+          || [...START_KEYS, 'socketIdentity', 'hostId', 'socketDir'].some((key) =>
+            evidence.successor?.[key] !== successor[key])) fail('successor_passive_unproven');
+    },
     validateCandidate(request) {
       return prepareDevelopmentCandidate(request.candidateBinary, env,
         { generationId: request.candidateGenerationId, sha256: request.candidateSha256 });
@@ -466,7 +498,7 @@ export function createDevelopmentTransitionEffects(env) {
       lanes.push({ name, session: descriptor.laneSession, streamPort: descriptor.laneStreamPort,
         runtimeProfile: descriptor.laneSession });
       lanes.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
-      const units = renderDevelopmentUnits(descriptor, candidatePath(request, descriptor), env);
+      const units = renderDevelopmentUnits(descriptor, candidatePath(request, descriptor), env, request.transactionId);
       return { previousIngress, lanes, hostUnitSha256: digest(units[descriptor.unitNames.runtimeHost]) };
     },
     readPublishedPlan: publishedPlan,
@@ -491,8 +523,24 @@ export function createDevelopmentTransitionEffects(env) {
       }
     },
     reloadUnits() { systemctl(['daemon-reload'], env); },
-    startHost(descriptor) {
+    startHost(request, descriptor, drain, directory) {
       systemctl(['--job-mode=fail', 'start', descriptor.unitNames.runtimeHost], env);
+      const path = join(directory, 'successor-started.json');
+      const deadline = Date.now() + 20000;
+      let claim;
+      for (;;) {
+        try { claim = JSON.parse(readPrivateBytes(path, 65536)); break; }
+        catch (error) {
+          if ((error.code !== 'ENOENT' && !(error instanceof SyntaxError)) || Date.now() >= deadline) throw error;
+        }
+        execFileSync('sleep', ['0.05'], { timeout: 1000 });
+      }
+      if (claim.schemaVersion !== 'agent-browser.dev-selected-start.v1'
+          || !matchesOriginal(claim, request, drain)) fail('selected_start_unproven');
+      const host = unit(descriptor.unitNames.runtimeHost, env);
+      if (host.NRestarts !== '0' || host.InvocationID !== claim.start?.invocationId
+          || Number(host.MainPID) !== claim.start.pid) fail('successor_changed');
+      return claim.start;
     },
     assertSuccessor,
     waitForSuccessor(request, descriptor) {
@@ -546,7 +594,7 @@ export function createDevelopmentTransitionEffects(env) {
     publish(request, descriptor, publicationGuard, preparedCandidate) {
       retired(request, descriptor);
       return installDevelopmentRuntime({ binary: request.candidateBinary, activate: false, env, publicationGuard, preparedCandidate,
-        expectedCandidate: { generationId: request.candidateGenerationId, sha256: request.candidateSha256 } });
+        transitionId: request.transactionId, expectedCandidate: { generationId: request.candidateGenerationId, sha256: request.candidateSha256 } });
     },
   };
 }

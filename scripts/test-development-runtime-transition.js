@@ -7,7 +7,7 @@ import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { developmentRuntimeDescriptor, installDevelopmentRuntime,
-  publishDevelopmentRuntimeIngress } from './lib/development-runtime.js';
+  publishDevelopmentRuntimeIngress, renderDevelopmentUnits } from './lib/development-runtime.js';
 import { assertOutsideClientCgroups, finishDevelopmentTransition, inspectDevelopmentTransition, transitionDevelopmentRuntime,
   readDevelopmentTransitionRequest, validateDevelopmentTransitionRequest } from './lib/development-runtime-transition.js';
 import { assertDevelopmentPublication, developmentDrainPath } from './lib/development-runtime-drain.js';
@@ -17,7 +17,7 @@ const browser = join(root, 'chrome');
 const binary = join(root, 'candidate');
 writeFileSync(browser, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
 writeFileSync(binary, '#!/bin/sh\necho "agent-browser 0.28.0-fixture"\n', { mode: 0o700 });
-const env = { ...process.env, AGENT_BROWSER_DEV_USER_HOME: join(root, 'home'),
+const env = { PATH: '/usr/bin:/bin', AGENT_BROWSER_DEV_USER_HOME: join(root, 'home'),
   AGENT_BROWSER_DEV_RUNTIME_DIR: join(root, 'run'), AGENT_BROWSER_DEV_OPERATOR_USER: 'fixture',
   AGENT_BROWSER_DEV_BROWSER_EXECUTABLE: browser, AGENT_BROWSER_DEV_SKIP_SYSTEMD: '1' };
 const descriptor = developmentRuntimeDescriptor(env);
@@ -47,12 +47,13 @@ try {
     const previousIngress = JSON.stringify({ schemaVersion: 'agent-browser.runtime-host-ingress.v1', revision: 3,
       bootEpoch: 'linux:00000000-0000-0000-0000-000000000000', activeTransactionId: null,
       selectedBackend: { pid: 42 }, candidateBackend: null, fallbackBackend: null });
-    const successor = { pid: 44, hostId: 'runtime-host:44', startToken: 'linux:00000000-0000-0000-0000-000000000000:44',
+    const successor = { pid: 44, invocationId: 'd'.repeat(32), hostId: 'runtime-host:44', startToken: 'linux:00000000-0000-0000-0000-000000000000:44',
       sha256: request.candidateSha256, socketDir: descriptor.socketDir, socketIdentity: 'unix:100:200',
       executablePath: join(descriptor.generations, request.candidateGenerationId, 'bin', 'agent-browser') };
     mkdirSync(descriptor.stateDir, { recursive: true, mode: 0o700 });
     writeFileSync(descriptor.runtimeHostIngressState, previousIngress, { mode: 0o600 });
     effects.withLegacyWriterExclusion = (_, __, operation) => operation(() => {});
+    effects.startHost = () => { calls.push('startHost'); return { ...successor }; };
     effects.pinStartPlan = () => ({ previousIngress });
     effects.readPublishedPlan = () => [];
     effects.waitForSuccessor = () => { calls.push('waitForSuccessor'); return { ...successor }; };
@@ -175,15 +176,36 @@ try {
     assert.equal(inspect().state, 'SUCCESSOR_START_INTENT');
     assert(existsSync(developmentDrainPath(descriptor)));
   });
+  scenario('same-digest-replacement-before-first-readiness', ({ execute, finish, effects, calls, successor }) => {
+    execute();
+    const replacement = { ...successor, pid: 45, invocationId: 'e'.repeat(32) };
+    effects.waitForSuccessor = () => replacement;
+    effects.assertSuccessor = () => replacement;
+    assert.throws(finish, /successor_changed/);
+    assert(!calls.includes('publishSuccessorIngress'));
+  });
   scenario('finish-final-currentness-loss', ({ execute, finish, inspect, descriptor, effects, successor }) => {
     execute();
     let observations = 0;
     effects.assertSuccessor = () => ++observations === 3
       ? { ...successor, pid: successor.pid + 1 } : { ...successor };
     assert.throws(finish, /successor_changed/);
-    assert.equal(inspect().state, 'RELEASE_PREPARED');
+    assert.equal(inspect().state, 'INGRESS_PUBLICATION_INTENT');
     assert(existsSync(developmentDrainPath(descriptor)));
     assert.throws(finish, /original_not_finishable/);
+  });
+  scenario('failed-final-check-then-foreign-drain-removal', ({ execute, finish, inspect, descriptor, effects }) => {
+    execute();
+    const verify = effects.assertIngressSelected;
+    let reads = 0;
+    effects.assertIngressSelected = (...args) => {
+      verify(...args);
+      if (++reads === 2) throw new Error('final-fence-lost');
+    };
+    assert.throws(finish, /final-fence-lost/);
+    const drain = developmentDrainPath(descriptor);
+    renameSync(drain, `${drain}.foreign`);
+    assert.notEqual(inspect().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
   });
   scenario('finish-refuses-foreign-drain', ({ execute, finish, descriptor }) => {
     execute();
@@ -243,7 +265,11 @@ try {
     execute();
     const foreign = JSON.parse(readFileSync(descriptor.runtimeHostIngressState, 'utf8'));
     foreign.revision++;
-    effects.startHost = () => writeFileSync(descriptor.runtimeHostIngressState, JSON.stringify(foreign));
+    const start = effects.startHost;
+    effects.startHost = () => {
+      writeFileSync(descriptor.runtimeHostIngressState, JSON.stringify(foreign));
+      return start();
+    };
     assert.throws(finish, /ingress_changed/);
     assert.deepEqual(JSON.parse(readFileSync(descriptor.runtimeHostIngressState, 'utf8')), foreign);
     assert(existsSync(developmentDrainPath(descriptor)));
@@ -261,25 +287,36 @@ try {
     };
     assert.equal(finish().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
   });
-  scenario('finish-readback-after-terminal-event-write-fails', ({ execute, finish, inspect, effects, descriptor, calls }) => {
+  scenario('finish-readback-after-terminal-event-missing', ({ execute, finish, inspect, descriptor, calls }) => {
     const result = execute();
+    assert.equal(finish().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
     const events = join(result.journal, 'events.jsonl');
-    let reads = 0;
-    const verify = effects.assertIngressSelected;
-    effects.assertIngressSelected = (...args) => {
-      verify(...args);
-      if (++reads === 2) { renameSync(events, events + '.saved'); mkdirSync(events); }
-    };
-    assert.throws(finish, /EISDIR/);
-    rmSync(events, { recursive: true });
-    renameSync(events + '.saved', events);
+    const beforeTerminal = readFileSync(events, 'utf8').trimEnd().split('\n').slice(0, -1).join('\n') + '\n';
+    writeFileSync(events, beforeTerminal);
     assert(!existsSync(developmentDrainPath(descriptor)));
-    assert.equal(inspect().events.at(-1).state, 'RELEASE_PREPARED');
+    assert.equal(inspect().events.at(-1).state, 'RELEASE_COMMIT_INTENT');
     assert.equal(inspect().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
     appendFileSync(events, '{"state":"PUBLISHED_OWNER_ADMISSION_REQU');
     assert.equal(inspect().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
     assert.throws(finish, /original_not_finishable/);
     assert.equal(calls.filter((call) => call === 'startHost').length, 1);
+  });
+  scenario('existing-release-receipt-refuses-without-replacement', ({ execute, finish, inspect, descriptor }) => {
+    const result = execute();
+    const receipt = join(result.journal, 'released-drain.v2.json');
+    writeFileSync(receipt, 'foreign receipt', { mode: 0o600 });
+    assert.throws(finish);
+    assert.equal(readFileSync(receipt, 'utf8'), 'foreign receipt');
+    assert(existsSync(developmentDrainPath(descriptor)));
+    assert.equal(inspect().state, 'RELEASE_COMMIT_INTENT');
+  });
+  scenario('transition-id-is-host-only', ({ descriptor, request, selectedEnv }) => {
+    const ordinary = renderDevelopmentUnits(descriptor, binary, selectedEnv);
+    const transition = renderDevelopmentUnits(descriptor, binary, selectedEnv, request.transactionId);
+    assert(!ordinary[descriptor.unitNames.runtimeHost].includes('AGENT_BROWSER_DEV_TRANSITION_ID'));
+    assert(transition[descriptor.unitNames.runtimeHost].includes(`AGENT_BROWSER_DEV_TRANSITION_ID=${request.transactionId}\n`));
+    assert.equal(ordinary[descriptor.unitNames.backend], transition[descriptor.unitNames.backend]);
+    assert.equal(ordinary[descriptor.unitNames.dashboard], transition[descriptor.unitNames.dashboard]);
   });
   scenario('retained-chrome-in-descendant-client-cgroup', () => {
     const group = '/user.slice/user@1000.service/app.slice/agent-browser-dev-dashboard.service';
@@ -292,7 +329,9 @@ try {
     const image = '#!/bin/sh\necho "agent-browser 0.28.0-snapshot"\n';
     writeFileSync(source, image, { mode: 0o700 });
     let observations = 0;
+    let statusReads = 0;
     const installed = installDevelopmentRuntime({ binary: source, env: selectedEnv, activate: false,
+      observeStatus: () => { statusReads++; return { fixture: true }; },
       snapshotProduction: () => {
         if (++observations === 1) writeFileSync(source, '#!/bin/sh\nexit 99\n');
         return {};
@@ -300,6 +339,13 @@ try {
     assert.equal(readFileSync(installed.generation.binary, 'utf8'), image);
     assert.equal(installed.generation.sha256, createHash('sha256').update(image).digest('hex'));
     assert.match(installed.generation.generationId, /^0\.28\.0-snapshot-/);
+    assert.equal(statusReads, 1);
+    assert.deepEqual(installed.status, { fixture: true });
+    writeFileSync(source, image);
+    chmodSync(installed.generation.binary, 0o600);
+    assert.throws(() => installDevelopmentRuntime({ binary: source, env: selectedEnv, activate: false,
+      observeStatus: () => { throw new Error('unexpected-status-read'); },
+      snapshotProduction: () => ({}), verifyProduction: () => {} }), /Immutable development generation/);
   });
   scenario('private-request-reader', ({ request }) => {
     const path = join(root, 'private-input.json');
