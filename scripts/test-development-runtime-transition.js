@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { developmentRuntimeDescriptor, installDevelopmentRuntime,
   publishDevelopmentRuntimeIngress, renderDevelopmentUnits } from './lib/development-runtime.js';
 import { assertOutsideClientCgroups, finishDevelopmentTransition, inspectDevelopmentTransition, transitionDevelopmentRuntime,
-  readDevelopmentTransitionRequest, validateDevelopmentTransitionRequest } from './lib/development-runtime-transition.js';
+  readDevelopmentTransitionRequest, validateDevelopmentTransitionRequest, waitForStartedPassiveSuccessor } from './lib/development-runtime-transition.js';
 import { assertDevelopmentPublication, developmentDrainPath } from './lib/development-runtime-drain.js';
 
 const root = mkdtempSync(join(tmpdir(), 'ab-dev-transition-'));
@@ -184,13 +184,29 @@ try {
     assert.throws(finish, /successor_changed/);
     assert(!calls.includes('publishSuccessorIngress'));
   });
+  scenario('startup-waits-for-the-same-invocations-passive-record', ({ successor }) => {
+    let pauses = 0;
+    const notPublished = Object.assign(new Error('passive record absent'), { code: 'ENOENT' });
+    assert.deepEqual(waitForStartedPassiveSuccessor(successor, () => ({ ...successor }), () => {
+      if (pauses === 0) throw notPublished;
+      if (pauses === 1) throw new SyntaxError('incomplete record');
+    }, () => { pauses++; }), successor);
+    assert.equal(pauses, 2);
+    let elapsed = 0;
+    assert.throws(() => waitForStartedPassiveSuccessor(successor, () => successor,
+      () => { throw notPublished; }, () => { elapsed += 10000; }, () => elapsed), /passive record absent/);
+    assert.equal(elapsed, 20000);
+    assert.throws(() => waitForStartedPassiveSuccessor(successor, () => ({ ...successor, pid: 45 }),
+      () => assert.fail('replacement must not reach passive verification'),
+      () => assert.fail('replacement must not retry')), /successor_changed/);
+  });
   scenario('finish-final-currentness-loss', ({ execute, finish, inspect, descriptor, effects, successor }) => {
     execute();
     let observations = 0;
     effects.assertSuccessor = () => ++observations === 3
       ? { ...successor, pid: successor.pid + 1 } : { ...successor };
     assert.throws(finish, /successor_changed/);
-    assert.equal(inspect().state, 'INGRESS_PUBLICATION_INTENT');
+    assert.equal(inspect().state, 'RELEASE_COMMIT_INTENT');
     assert(existsSync(developmentDrainPath(descriptor)));
     assert.throws(finish, /original_not_finishable/);
   });

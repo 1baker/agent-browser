@@ -140,6 +140,24 @@ export function inspectDevelopmentTransition({ transactionId, env = process.env 
     candidateSha256: request.candidateSha256, journal: directory, events };
 }
 
+/** Wait for both kernel readiness and the process-owned passive record. */
+export function waitForStartedPassiveSuccessor(start, observe, checkPassive, pause, now = Date.now) {
+  const deadline = now() + 20000;
+  for (;;) {
+    try {
+      const successor = observe();
+      if (START_KEYS.some((key) => start[key] !== successor[key])) fail('successor_changed');
+      checkPassive(successor);
+      return successor;
+    } catch (error) {
+      const pending = error.message === 'development_transition_successor_not_ready'
+        || error.code === 'ENOENT' || error instanceof SyntaxError;
+      if (!pending || now() >= deadline) throw error;
+    }
+    pause();
+  }
+}
+
 /** Start the exact successor once and complete the original ingress selection.
  * Native owner/profile-child admission is a later operation.
  */
@@ -178,7 +196,7 @@ export function finishDevelopmentTransition({ transactionId, env = process.env,
         || start.executablePath !== join(descriptor.generations, request.candidateGenerationId, 'bin', 'agent-browser')) {
       fail('selected_start_unproven');
     }
-    const successor = effects.waitForSuccessor(request, descriptor);
+    const successor = effects.waitForSuccessor(request, descriptor, drain, plan, start);
     if (START_KEYS.some((key) => start[key] !== successor[key])) fail('successor_changed');
     const assertSuccessor = () => {
       if (!isDeepStrictEqual(effects.assertSuccessor(request, descriptor), successor)) fail('successor_changed');
@@ -192,10 +210,10 @@ export function finishDevelopmentTransition({ transactionId, env = process.env,
       const ingress = effects.publishSuccessorIngress(request, descriptor, successor, plan, ingressGuard);
       assertSuccessor();
       effects.assertIngressSelected(request, descriptor, successor, ingress);
+      checkpoint('RELEASE_COMMIT_INTENT', { successor, ingressRevision: ingress.revision });
       effects.assertIngressSelected(request, descriptor, successor, ingress);
       assertSuccessor();
       assertDevelopmentIngressHeld(descriptor, ingressGuard);
-      checkpoint('RELEASE_COMMIT_INTENT', { successor, ingressRevision: ingress.revision });
       finishDevelopmentAdmissionDrain(descriptor, guard, join(directory, RELEASE_RECEIPT));
       appendEvent(directory, { state: 'PUBLISHED_OWNER_ADMISSION_REQUIRED' });
     });
@@ -459,23 +477,24 @@ export function createDevelopmentTransitionEffects(env) {
     && record.candidateGenerationId === request.candidateGenerationId
     && isDeepStrictEqual(record.drainIdentity, drain.identity)
     && record.drainSha256 === digest(drain.bytes);
+  const assertSuccessorPassive = (request, descriptor, successor, drain, plan) => {
+    const path = join(descriptor.socketDir, `runtime-host.passive-start.${successor.pid}.json`);
+    const evidence = JSON.parse(readPrivateBytes(path, 65536));
+    const streamPorts = Object.fromEntries(plan.lanes.filter(({ streamPort }) => streamPort != null)
+      .map(({ session, streamPort }) => [session, streamPort]));
+    if (evidence.schemaVersion !== 'agent-browser.dev-passive-start.v1'
+        || !matchesOriginal(evidence, request, drain)
+        || evidence.bootEpoch !== successor.startToken.split(':').slice(0, 2).join(':')
+        || !isDeepStrictEqual(evidence.streamPorts, streamPorts)
+        || [...START_KEYS, 'socketIdentity', 'hostId', 'socketDir'].some((key) =>
+          evidence.successor?.[key] !== successor[key])) fail('successor_passive_unproven');
+  };
   return {
     // Neither gate can be inferred from a caller's request or the original
     // ordinary drain. Bind the actual holders before enabling systemd effects.
     withLegacyWriterExclusion() { fail('legacy_ingress_holder_unavailable'); },
     assertPassiveStartupSupported() { fail('native_passive_start_unavailable'); },
-    assertSuccessorPassive(request, descriptor, successor, drain, plan) {
-      const path = join(descriptor.socketDir, `runtime-host.passive-start.${successor.pid}.json`);
-      const evidence = JSON.parse(readPrivateBytes(path, 65536));
-      const streamPorts = Object.fromEntries(plan.lanes.filter(({ streamPort }) => streamPort != null)
-        .map(({ session, streamPort }) => [session, streamPort]));
-      if (evidence.schemaVersion !== 'agent-browser.dev-passive-start.v1'
-          || !matchesOriginal(evidence, request, drain)
-          || evidence.bootEpoch !== successor.startToken.split(':').slice(0, 2).join(':')
-          || !isDeepStrictEqual(evidence.streamPorts, streamPorts)
-          || [...START_KEYS, 'socketIdentity', 'hostId', 'socketDir'].some((key) =>
-            evidence.successor?.[key] !== successor[key])) fail('successor_passive_unproven');
-    },
+    assertSuccessorPassive,
     validateCandidate(request) {
       return prepareDevelopmentCandidate(request.candidateBinary, env,
         { generationId: request.candidateGenerationId, sha256: request.candidateSha256 });
@@ -543,15 +562,11 @@ export function createDevelopmentTransitionEffects(env) {
       return claim.start;
     },
     assertSuccessor,
-    waitForSuccessor(request, descriptor) {
-      const deadline = Date.now() + 20000;
-      for (;;) {
-        try { return assertSuccessor(request, descriptor); }
-        catch (error) {
-          if (error.message !== 'development_transition_successor_not_ready' || Date.now() >= deadline) throw error;
-        }
-        execFileSync('sleep', ['0.05'], { timeout: 1000 });
-      }
+    waitForSuccessor(request, descriptor, drain, plan, start) {
+      return waitForStartedPassiveSuccessor(start,
+        () => assertSuccessor(request, descriptor),
+        (successor) => assertSuccessorPassive(request, descriptor, successor, drain, plan),
+        () => execFileSync('sleep', ['0.05'], { timeout: 1000 }));
     },
     publishSuccessorIngress(request, descriptor, successor, plan, ingressGuard) {
       return publishDevelopmentRuntimeIngress({ descriptor, generationId: request.candidateGenerationId,
