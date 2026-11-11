@@ -49,7 +49,7 @@ function historyMetadata(file, readDigest) {
     const parent = lstatSync(dirname(file.path), { bigint: true });
     if (!parent.isDirectory()) fail('history_parent_unproven');
     return { device: String(parent.dev), inode: String(parent.ino), uid: String(parent.uid),
-      mode: Number(parent.mode & 0o777n) };
+      mode: Number(parent.mode & 0o7777n) };
   };
   const parent = parentMetadata();
   const fd = openSync(file.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);

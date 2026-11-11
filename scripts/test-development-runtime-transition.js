@@ -297,7 +297,7 @@ try {
     symlinkSync(directory, symlink);
     assert.throws(() => captureRetainedContinuity(selected(join(symlink, 'ledger.json')), observe), /history_file_unproven/);
   });
-  for (const change of ['parent', 'content']) {
+  for (const change of ['parent', 'content', 'special-mode']) {
     scenario(`atomic-ledger-replacement-refuses-${change}-drift`, (fixture) => {
       graceful(fixture);
       const { request, effects, execute, calls, inspect } = fixture;
@@ -313,6 +313,7 @@ try {
       effects.retireOriginal = () => {
         calls.push('retireOriginal');
         if (change === 'parent') { renameSync(parent, parent + '.original'); mkdirSync(parent, { mode: 0o700 }); }
+        else if (change === 'special-mode') chmodSync(parent, 0o1700);
         else renameSync(path, path + '.original');
         writeFileSync(path, change === 'content' ? '{"once":"unused"}' : bytes, { mode: 0o664 });
       };
