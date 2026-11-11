@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 mod namespace_observer;
+#[cfg(target_os = "linux")]
+pub(crate) mod profile_observer;
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
