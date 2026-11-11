@@ -113,6 +113,8 @@ try {
       calls.push('captureContinuity');
       return { targetIds: ['original-target'], histories: [{ sha256: 'e'.repeat(64) }] };
     };
+    effects.assertContinuityCurrent = () => {};
+    mkdirSync(request.retained[0].profile, { recursive: true, mode: 0o700 });
   };
   scenario('explicit-graceful-mode-checks-original-continuity', (fixture) => {
     graceful(fixture);
@@ -178,6 +180,20 @@ try {
     assert.equal(inspect().state, 'RECOVERY_REQUIRED');
     assert(existsSync(developmentDrainPath(descriptor)));
   });
+  scenario('release-uses-local-readback-under-ingress-lock', (fixture) => {
+    graceful(fixture);
+    const { execute, finish, effects } = fixture;
+    let underIngress = false;
+    const capture = effects.captureContinuity;
+    effects.captureContinuity = (...args) => {
+      assert(!underIngress, 'network observation must precede the ingress lock');
+      return capture(...args);
+    };
+    effects.assertSuccessorPassive = () => { underIngress = true; };
+    effects.assertContinuityCurrent = () => assert(underIngress);
+    execute();
+    assert.equal(finish().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
+  });
   scenario('graceful-mode-is-never-an-inferred-fallback', ({ request }) => {
     assert.throws(() => validateDevelopmentTransitionRequest({ ...request,
       retirementMode: 'graceful-exit' }), /request_invalid/);
@@ -198,6 +214,10 @@ try {
       [{ id: 'original-target', type: 'page', url: 'x' }, { id: 'original-target', type: 'page', url: 'x' }]]) {
       assert.throws(() => retainedTargetEvidence(['original-target'], rows), /retained_target_unproven/);
     }
+    for (const alias of [request.retained[0].profile + '/.', request.retained[0].profile + '/']) {
+      assert.throws(() => validateDevelopmentTransitionRequest({ ...request,
+        retained: [{ ...request.retained[0], profile: alias }] }), /request_invalid/);
+    }
   });
   scenario('continuity-history-exact-bytes-without-content-projection', (fixture) => {
     graceful(fixture);
@@ -207,20 +227,26 @@ try {
     writeFileSync(path, bytes, { mode: 0o600 });
     request.continuity.historyFiles = [{ path, sha256: createHash('sha256').update(bytes).digest('hex') }];
     const inventory = [{ id: 'original-target', type: 'page', url: 'https://example.test/private' }];
-    const evidence = captureRetainedContinuity(request, () => inventory);
+    const observation = () => ({ inventory, endpoint: { port: 54321, browserPath: '/devtools/browser/fixture', inode: '42' } });
+    const evidence = captureRetainedContinuity(request, observation);
     assert.equal(evidence.histories[0].sha256, request.continuity.historyFiles[0].sha256);
     assert(!JSON.stringify(evidence).includes('UNKNOWN'));
     assert(!JSON.stringify(evidence).includes('https://'));
+    const alias = join(root, 'profile-alias');
+    symlinkSync(request.retained[0].profile, alias);
+    assert.throws(() => captureRetainedContinuity({ ...request,
+      retained: [{ ...request.retained[0], profile: alias }] }, () => assert.fail('profile alias must refuse before metadata I/O')),
+    /retained_profile_unproven/);
     writeFileSync(path, '{"once":"unused"}');
-    assert.throws(() => captureRetainedContinuity(request, () => inventory), /history_file_changed/);
+    assert.throws(() => captureRetainedContinuity(request, observation), /history_file_changed/);
     writeFileSync(path, bytes);
     chmodSync(path, 0o644);
-    assert.throws(() => captureRetainedContinuity(request, () => inventory), /history_file_unproven/);
+    assert.throws(() => captureRetainedContinuity(request, observation), /history_file_unproven/);
     chmodSync(path, 0o600);
-    const original = captureRetainedContinuity(request, () => inventory);
+    const original = captureRetainedContinuity(request, observation);
     renameSync(path, path + '.saved');
     writeFileSync(path, bytes, { mode: 0o600 });
-    assert.notDeepEqual(captureRetainedContinuity(request, () => inventory), original,
+    assert.notDeepEqual(captureRetainedContinuity(request, observation), original,
       'replaced inode with identical bytes is distinct continuity');
     const changed = retainedTargetEvidence(['original-target'], [{ ...inventory[0], url: 'https://example.test/other' }]);
     assert.notDeepEqual(changed, original.targets);
@@ -263,7 +289,7 @@ request = {'retained':[{'pid':os.getpid(),'profile':str(profile),'startToken':'l
     'sha256':hashlib.sha256(pathlib.Path('/proc/self/exe').read_bytes()).hexdigest()}],
     'continuity':{'targetIds':['original-target'],'historyFiles':[{'path':str(history),
         'sha256':hashlib.sha256(history.read_bytes()).hexdigest()}]}}
-success = "const {captureRetainedContinuity}=await import(process.argv[1]); console.log(JSON.stringify(captureRetainedContinuity(JSON.parse(process.argv[2]))));"
+success = "const {captureRetainedContinuity,assertRetainedContinuityCurrent}=await import(process.argv[1]); const request=JSON.parse(process.argv[2]); const evidence=captureRetainedContinuity(request); assertRetainedContinuityCurrent(request,evidence); console.log(JSON.stringify(evidence));"
 refusal = "const {captureRetainedContinuity}=await import(process.argv[1]); try {captureRetainedContinuity(JSON.parse(process.argv[2])); process.exit(1);} catch(e) {if(!e.message.includes('retained_target_unproven')) throw e;}"
 def run(code, value):
     return subprocess.run([sys.argv[1],'--input-type=module','-e',code,sys.argv[2],json.dumps(value)],capture_output=True,text=True,timeout=8)

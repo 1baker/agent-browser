@@ -2,7 +2,7 @@
 // Selectors identify the records to preserve; they grant no browser or task rights.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, readlinkSync, readdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, resolve, sep } from 'node:path';
 
 const fail = (code) => { throw new Error(`development_transition_${code}`); };
@@ -11,7 +11,8 @@ const exact = (value, keys) => value && typeof value === 'object' && !Array.isAr
   && Object.keys(value).sort().join() === [...keys].sort().join();
 
 export function validateRetainedContinuity(value, profile) {
-  if (!exact(value, ['targetIds', 'historyFiles']) || !Array.isArray(value.targetIds)
+  if (typeof profile !== 'string' || resolve(profile) !== profile
+      || !exact(value, ['targetIds', 'historyFiles']) || !Array.isArray(value.targetIds)
       || !value.targetIds.length || value.targetIds.length > 64
       || value.targetIds.some((id) => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id))
       || new Set(value.targetIds).size !== value.targetIds.length
@@ -40,7 +41,7 @@ export function retainedTargetEvidence(targetIds, inventory) {
   });
 }
 
-function historyEvidence(file) {
+function historyMetadata(file, readDigest) {
   // No profile databases, symlink aliases, state imports, SQLite writes or content parsing.
   if (realpathSync(file.path) !== file.path) fail('history_file_unproven');
   const fd = openSync(file.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -48,18 +49,19 @@ function historyEvidence(file) {
     const before = fstatSync(fd, { bigint: true });
     if (!before.isFile() || before.uid !== BigInt(process.getuid()) || (before.mode & 0o077n) !== 0n
         || before.size > 67108864n) fail('history_file_unproven');
-    const digest = sha256(readFileSync(fd));
+    const digest = readDigest ? sha256(readFileSync(fd)) : file.sha256;
     const after = fstatSync(fd, { bigint: true });
     if (before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs
         || digest !== file.sha256) fail('history_file_changed');
-    return { path: file.path, sha256: digest, device: String(before.dev), inode: String(before.ino) };
+    return { path: file.path, sha256: digest, device: String(before.dev), inode: String(before.ino),
+      bytes: String(before.size), mtimeNs: String(before.mtimeNs), ctimeNs: String(before.ctimeNs) };
   } finally { closeSync(fd); }
 }
 
 // Exactly one GET, fixed loopback path, no redirects/proxies/WebSocket/CDP commands.
 // Both sides of that read must identify the original process and its actual listener.
 const TARGET_INVENTORY = `
-import hashlib, http.client, json, os, re, sys
+import hashlib, http.client, json, os, re, stat as file_stat, sys
 browser = json.loads(sys.argv[1])
 pid, profile = browser['pid'], browser['profile']
 root = '/proc/' + str(pid)
@@ -73,7 +75,10 @@ def current():
         assert hashlib.file_digest(image, 'sha256').hexdigest() == browser['sha256']
     namespace, own_namespace = os.stat(root + '/ns/net'), os.stat('/proc/self/ns/net')
     assert (namespace.st_dev, namespace.st_ino) == (own_namespace.st_dev, own_namespace.st_ino)
-    with open(profile + '/DevToolsActivePort') as active:
+    fd = os.open(profile + '/DevToolsActivePort', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd) as active:
+        metadata = os.fstat(active.fileno())
+        assert file_stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid() and metadata.st_size <= 1024
         lines = active.read(1024).splitlines()
     assert len(lines) == 2 and lines[0].isdigit()
     port = int(lines[0])
@@ -100,7 +105,7 @@ try:
     inventory = json.loads(payload)
     assert isinstance(inventory, list) and len(inventory) <= 4096
     assert current() == before
-    print(json.dumps(inventory))
+    print(json.dumps({'inventory': inventory, 'endpoint': {'port': before[0], 'browserPath': before[1], 'inode': before[2]}}))
 finally:
     connection.close()
 `;
@@ -114,8 +119,39 @@ export function captureRetainedContinuity(request, readInventory = (browser) => 
   } catch { fail('retained_target_unproven'); }
 }) {
   validateRetainedContinuity(request.continuity, request.retained[0].profile);
+  if (realpathSync(request.retained[0].profile) !== request.retained[0].profile) fail('retained_profile_unproven');
+  const { inventory, endpoint } = readInventory(request.retained[0]);
   return {
-    targets: retainedTargetEvidence(request.continuity.targetIds, readInventory(request.retained[0])),
-    histories: request.continuity.historyFiles.map(historyEvidence),
+    targets: retainedTargetEvidence(request.continuity.targetIds, inventory), endpoint,
+    histories: request.continuity.historyFiles.map((file) => historyMetadata(file, true)),
   };
+}
+
+/** Bounded local revalidation during ingress commit: no network or content hashing under flock. */
+export function assertRetainedContinuityCurrent(request, evidence) {
+  const browser = request.retained[0];
+  if (realpathSync(browser.profile) !== browser.profile) fail('retained_profile_unproven');
+  const { port, browserPath, inode } = evidence.endpoint ?? {};
+  if (!Number.isInteger(port) || port < 1024 || port > 65535 || typeof browserPath !== 'string'
+      || !/^\/devtools\/browser\/[A-Za-z0-9-]+$/.test(browserPath)
+      || typeof inode !== 'string' || !/^[1-9]\d*$/.test(inode)) fail('retained_target_unproven');
+  const marker = openSync(browser.profile + '/DevToolsActivePort', constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(marker);
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.size > 1024
+        || readFileSync(marker, 'utf8').trimEnd() !== `${port}\n${browserPath}`) fail('retained_target_unproven');
+  } finally { closeSync(marker); }
+  const proc = `/proc/${browser.pid}`;
+  const rows = readFileSync(`${proc}/net/tcp`, 'utf8').trim().split('\n').slice(1)
+    .map((row) => row.trim().split(/\s+/)).filter((row) =>
+      row[1] === `0100007F:${port.toString(16).toUpperCase().padStart(4, '0')}` && row[3] === '0A');
+  if (rows.length !== 1 || rows[0][7] !== String(process.getuid()) || rows[0][9] !== inode
+      || !readdirSync(`${proc}/fd`).some((fd) => {
+        try { return readlinkSync(`${proc}/fd/${fd}`) === `socket:[${inode}]`; }
+        catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+      })) fail('retained_target_unproven');
+  for (const file of evidence.histories) {
+    const current = historyMetadata(file, false);
+    if (Object.keys(current).some((key) => current[key] !== file[key])) fail('continuity_changed');
+  }
 }

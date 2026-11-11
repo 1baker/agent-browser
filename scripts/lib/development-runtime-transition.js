@@ -12,7 +12,7 @@ import { assertDevelopmentIngressHeld, assertDevelopmentPublication, beginDevelo
   developmentDrainWasReleased,
   finishDevelopmentAdmissionDrain, syncDirectory, withDevelopmentIngressLock,
   withDevelopmentPublicationLock, writeExclusivePrivate } from './development-runtime-drain.js';
-import { captureRetainedContinuity, validateRetainedContinuity } from './development-runtime-continuity.js';
+import { assertRetainedContinuityCurrent, captureRetainedContinuity, validateRetainedContinuity } from './development-runtime-continuity.js';
 
 const SCHEMA = 'agent-browser.dev-retained-transition.v1';
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/;
@@ -159,7 +159,9 @@ function captureContinuity(request, descriptor, effects) {
 function assertContinuity(request, descriptor, directory, effects) {
   if (request.retirementMode !== 'graceful-exit') return;
   const original = JSON.parse(readPrivateBytes(join(directory, 'retained-continuity.json'), 1048576));
-  if (!isDeepStrictEqual(original, captureContinuity(request, descriptor, effects))) fail('continuity_changed');
+  const current = captureContinuity(request, descriptor, effects);
+  if (!isDeepStrictEqual(original, current)) fail('continuity_changed');
+  return current.evidence;
 }
 
 /** Confirm the native passive record refers to the selected process's bound sockets. */
@@ -237,11 +239,13 @@ export function finishDevelopmentTransition({ transactionId, env = process.env,
     }
     const successor = effects.waitForSuccessor(request, descriptor, drain, plan, start);
     if (START_KEYS.some((key) => start[key] !== successor[key])) fail('successor_changed');
+    // Observe network metadata before taking the physical ingress mutex.
+    const continuity = assertContinuity(request, descriptor, directory, effects);
     const assertSuccessor = () => {
       if (!isDeepStrictEqual(effects.assertSuccessor(request, descriptor), successor)) fail('successor_changed');
       effects.assertSuccessorPassive(request, descriptor, successor, drain, plan);
       effects.assertRetained(request, descriptor);
-      assertContinuity(request, descriptor, directory, effects);
+      if (continuity) effects.assertContinuityCurrent(request, descriptor, continuity);
     };
     checkpoint('SUCCESSOR_READY', { successor });
     withDevelopmentIngressLock(descriptor, guard, (ingressGuard) => {
@@ -683,6 +687,7 @@ export function createDevelopmentTransitionEffects(env) {
     },
     assertOriginal: original, assertRetained: retained, assertRetired: retired,
     captureContinuity(request) { return captureRetainedContinuity(request); },
+    assertContinuityCurrent(request, _, evidence) { assertRetainedContinuityCurrent(request, evidence); },
     pinStartPlan(request, descriptor) {
       const previousIngress = readPrivateBytes(descriptor.runtimeHostIngressState, 1048576);
       const ingress = JSON.parse(previousIngress);

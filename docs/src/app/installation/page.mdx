@@ -88,11 +88,17 @@ original Chrome-owned loopback listener's fixed `/json/list` metadata endpoint.
 It sends no WebSocket or CDP command, follows no redirect, and has no retry or
 fallback. The private checkpoint retains selected target IDs and URL hashes,
 plus the selected files' digests and filesystem identities, without their
-contents. Profile databases cannot be supplied as history files. Loss, drift,
+contents. Retained-profile databases cannot be supplied as history files; profile
+aliases are refused before these observations. Loss, drift,
 replacement or uncertainty holds before publication; finish rechecks the
 original checkpoint before start and before ingress release. One graceful
 termination is the only selected retirement effect. There is no force-kill,
 browser/profile replacement, authority renewal or automatic replay.
+The final network observation precedes the physical ingress lock. During its
+bounded commit, local process/profile, listener ownership and history-file
+identity/size/timestamp checks revalidate that snapshot without network waits
+or content hashing. This does not exclude direct human or debugger writers;
+their actual custody controls remain part of runtime qualification.
 
 Use a private regular JSON file owned by the invoking user. The closed schema
 `agent-browser.dev-retained-transition.v1` has `schemaVersion`, `transactionId`,
