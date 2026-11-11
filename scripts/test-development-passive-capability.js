@@ -1,0 +1,154 @@
+#!/usr/bin/env node
+// Offline synthetic tests for the pre-start passive-capability consumer (#157).
+// Real sealing via the existing build executor/adapter with a stubbed compiler; no
+// candidate execution, runtime probe, private evidence or real artifact.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { createCandidateBuildPlan, executeCandidateBuildPlan } from './lib/candidate-build-executor.js';
+import { candidateBuildArtifactPaths, createCandidateBuildFilesystemAdapter } from './lib/candidate-build-filesystem-adapter.js';
+import { assertPassiveCapability, PASSIVE_START_V2_SCHEMA } from './lib/development-passive-capability.js';
+
+const scratch = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'passive-capability-'));
+const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
+let passed = 0;
+
+function write(root, path, body) {
+  mkdirSync(dirname(join(root, path)), { recursive: true });
+  writeFileSync(join(root, path), body);
+}
+
+const RUST = ['cli/src/main.rs', 'cli/src/native/daemon.rs', 'cli/src/native/daemon/passive_start.rs'];
+const BASE = ['Cargo.toml', 'Cargo.lock', 'cli/Cargo.toml', 'package.json', 'packages/dashboard/package.json'];
+
+/** A committed repo with a real sealed candidate; returns the request the transition would carry. */
+async function sealedRepo(name, { marker = true, compiled = RUST, production = false } = {}) {
+  const root = join(scratch, name);
+  write(root, 'Cargo.toml', '[workspace]\n');
+  write(root, 'Cargo.lock', '# lock\n');
+  write(root, 'cli/Cargo.toml', '[package]\nname = "agent-browser"\n');
+  write(root, 'cli/src/main.rs', 'mod native;\nfn main() {}\n');
+  write(root, 'cli/src/native/daemon.rs', 'mod passive_start;\n');
+  write(root, 'cli/src/native/daemon/passive_start.rs',
+    marker ? `const S: &str = "${PASSIVE_START_V2_SCHEMA}";\n` : 'const S: &str = "v1";\n');
+  write(root, 'package.json', '{"version":"0.28.0"}\n');
+  write(root, 'packages/dashboard/package.json', '{"version":"0.28.0"}\n');
+  if (production) {
+    write(root, 'packages/dashboard/out/index.html', '<html>dashboard</html>\n');
+    write(root, 'cli/assets/embedded.txt', 'asset\n');
+  }
+  write(root, '.gitignore', 'cli/target/\n');
+  git(root, 'init', '-q');
+  git(root, '-c', 'user.email=t@t', '-c', 'user.name=t', 'add', '-A');
+  git(root, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'fixture');
+  const plan = createCandidateBuildPlan({
+    repoRoot: root, artifactClass: production ? 'production_shaped' : 'fast_iteration', apply: true,
+    source: { commit: 'a'.repeat(40), tree: 'b'.repeat(64), state: 'clean' },
+    target: 'x86_64-unknown-linux-gnu', toolchain: 'rustc 1.90.0', features: [], reviewedEnvironmentInputs: {},
+  });
+  const runner = async (command) => {
+    if (command.program !== 'scripts/ci/cargo-safe.sh') return;
+    const paths = candidateBuildArtifactPaths(plan);
+    mkdirSync(dirname(paths.binary), { recursive: true });
+    writeFileSync(paths.binary, `candidate-binary-${name}`);
+    const extra = production ? ['cli/assets/embedded.txt'] : [];
+    writeFileSync(paths.depInfo, `${paths.binary}: ${[...compiled, ...BASE, ...extra].join(' ')}\n`);
+  };
+  const result = await executeCandidateBuildPlan(plan, createCandidateBuildFilesystemAdapter({
+    repoRoot: root, commandRunner: runner, clock: () => '2026-11-11T00:00:00Z', operationIdFactory: () => `op-${name}`,
+  }));
+  assert.equal(result.outcome, 'artifact_sealed');
+  const { binaryPath, binarySha256 } = result.candidate;
+  return { root, request: { candidateBinary: binaryPath, candidateSha256: binarySha256 } };
+}
+
+function refuses(fn, code, label) {
+  assert.throws(fn, (error) => error.code === code || String(error.message).startsWith(code), label);
+  passed += 1;
+}
+
+try {
+  // 1. Positive: sealed records verify, inputs equal, v2 declared; both provenance identities kept.
+  const good = await sealedRepo('good');
+  const proof = assertPassiveCapability({ request: good.request, operatorRoot: good.root });
+  assert.equal(proof.binarySha256, good.request.candidateSha256);
+  assert.equal(proof.build.commit, 'a'.repeat(40));
+  assert.equal(proof.operatorCommit, git(good.root, 'rev-parse', 'HEAD'));
+  passed += 1;
+
+  // 2. The request's sha must match the sealed binary.
+  refuses(() => assertPassiveCapability({ request: { ...good.request, candidateSha256: 'f'.repeat(64) }, operatorRoot: good.root }),
+    'passive_capability_binary_mismatch', 'wrong sha');
+
+  // 3. A binary outside the sealed layout, and a symlink to the sealed binary, are refused.
+  writeFileSync(join(scratch, 'loose-binary'), 'x');
+  refuses(() => assertPassiveCapability({ request: { ...good.request, candidateBinary: join(scratch, 'loose-binary') }, operatorRoot: good.root }),
+    'passive_capability_candidate_location_invalid', 'outside layout');
+  symlinkSync(good.request.candidateBinary, join(scratch, 'link-binary'));
+  refuses(() => assertPassiveCapability({ request: { ...good.request, candidateBinary: join(scratch, 'link-binary') }, operatorRoot: good.root }),
+    'passive_capability_candidate_location_invalid', 'symlink');
+
+  // 4. Operator Source drift: a changed compiled input, then a dirty committed input.
+  const operator = join(scratch, 'operator');
+  cpSync(good.root, operator, { recursive: true });
+  writeFileSync(join(operator, 'cli/src/main.rs'), 'mod native;\nfn main() { changed(); }\n');
+  refuses(() => assertPassiveCapability({ request: good.request, operatorRoot: operator }),
+    'passive_capability_input_mismatch', 'changed input');
+  const original = readFileSync(join(good.root, 'cli/src/main.rs'));
+  writeFileSync(join(good.root, 'cli/src/main.rs'), original); // unchanged bytes, still clean
+  const dirtyRepo = join(scratch, 'dirty');
+  cpSync(good.root, dirtyRepo, { recursive: true });
+  writeFileSync(join(dirtyRepo, 'Cargo.lock'), '# lock\n'); // same bytes...
+  git(dirtyRepo, 'update-index', '--chmod=+x', 'Cargo.lock'); // ...but a staged mode change makes it dirty
+  refuses(() => assertPassiveCapability({ request: good.request, operatorRoot: dirtyRepo }),
+    'passive_capability_operator_inputs_dirty', 'dirty input');
+
+  // 5. Missing operator input.
+  const missing = join(scratch, 'missing');
+  cpSync(good.root, missing, { recursive: true });
+  rmSync(join(missing, 'cli/src/native/daemon.rs'));
+  refuses(() => assertPassiveCapability({ request: good.request, operatorRoot: missing }),
+    'passive_capability_input_missing', 'missing input');
+
+  // 6. Tampered sealed records are refused by the reused adapter verification.
+  const tampered = await sealedRepo('tampered');
+  writeFileSync(tampered.request.candidateBinary, 'swapped');
+  refuses(() => assertPassiveCapability({ request: tampered.request, operatorRoot: tampered.root }),
+    'passive_capability_seal_invalid', 'tampered binary');
+  const closureTamper = await sealedRepo('closure-tamper');
+  const closurePath = join(dirname(closureTamper.request.candidateBinary), 'executable-input-closure.json');
+  const closure = JSON.parse(readFileSync(closurePath, 'utf8'));
+  closure.inputs.pop();
+  writeFileSync(closurePath, JSON.stringify(closure));
+  refuses(() => assertPassiveCapability({ request: closureTamper.request, operatorRoot: closureTamper.root }),
+    'passive_capability_seal_invalid', 'tampered closure');
+
+  // 7. Missing completion receipt.
+  const noReceipt = await sealedRepo('no-receipt');
+  const completed = join(noReceipt.root, 'cli/target/candidate-build-state/completed');
+  renameSync(completed, completed + '.gone');
+  refuses(() => assertPassiveCapability({ request: noReceipt.request, operatorRoot: noReceipt.root }),
+    'passive_capability_completion_missing', 'no completion');
+
+  // 8. v2 support absent: passive_start.rs not compiled, or Source lacks the v2 schema.
+  const notCompiled = await sealedRepo('not-compiled', { compiled: ['cli/src/main.rs', 'cli/src/native/daemon.rs'] });
+  refuses(() => assertPassiveCapability({ request: notCompiled.request, operatorRoot: notCompiled.root }),
+    'passive_capability_v2_absent', 'not compiled');
+  const noMarker = await sealedRepo('no-marker', { marker: false });
+  refuses(() => assertPassiveCapability({ request: noMarker.request, operatorRoot: noMarker.root }),
+    'passive_capability_v2_absent', 'no v2 marker');
+
+  // 9. Production build: an extra file in the embedded dashboard directory is an input change.
+  const prod = await sealedRepo('prod', { production: true });
+  assertPassiveCapability({ request: prod.request, operatorRoot: prod.root });
+  passed += 1;
+  write(prod.root, 'packages/dashboard/out/extra.js', 'new();\n');
+  refuses(() => assertPassiveCapability({ request: prod.request, operatorRoot: prod.root }),
+    'passive_capability_input_extra', 'extra dashboard file');
+
+  console.log(`${passed} passive-capability cases passed; no candidate execution or runtime operation.`);
+} finally {
+  rmSync(scratch, { recursive: true, force: true });
+}
