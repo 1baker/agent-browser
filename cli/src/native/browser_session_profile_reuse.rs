@@ -50,41 +50,68 @@ pub(crate) fn current_profile_browser_identity(
         {
             identity
         }
-        _ => return Err("browser_session_profile_process_identity_unavailable".into()),
+        _ => return Err(profile_identity_failure("process_observation_unavailable")),
     };
-    let expected = path
-        .canonicalize()
-        .map_err(|_| "browser_session_profile_unavailable")?;
-    let files = fs::read_dir(format!("/proc/{pid}/fd"))
-        .map_err(|_| "browser_session_profile_process_identity_unavailable")?
-        .flatten()
-        .filter_map(|entry| fs::read_link(entry.path()).ok())
-        .collect::<Vec<_>>();
-    if files.is_empty() || observe_process(pid) != ProcessObservation::Observed(before.clone()) {
-        return Err("browser_session_profile_process_identity_unavailable".into());
+    #[cfg(target_os = "linux")]
+    {
+        crate::process_identity::profile_observer::observe(&before, path)
+            .map(|matched| matched.then_some(before))
+            .map_err(|failure| {
+                let public = profile_identity_failure(&format!("{failure:?}"));
+                if failure
+                    == crate::process_identity::profile_observer::Failure::RootAnchorUnavailable
+                {
+                    // Canonical-root failures already had this public code.
+                    "browser_session_profile_unavailable".into()
+                } else {
+                    public
+                }
+            })
     }
-    if let Some(actual) = before.command_line.as_ref().and_then(|arguments| {
-        crate::process_identity::command_line_option_value(arguments, "--user-data-dir")
-    }) {
-        if fs::canonicalize(actual).ok().as_ref() != Some(&expected) {
-            return Ok(None);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let expected = path
+            .canonicalize()
+            .map_err(|_| "browser_session_profile_unavailable")?;
+        let files = fs::read_dir(format!("/proc/{pid}/fd"))
+            .map_err(|_| "browser_session_profile_process_identity_unavailable")?
+            .flatten()
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .collect::<Vec<_>>();
+        if files.is_empty() || observe_process(pid) != ProcessObservation::Observed(before.clone())
+        {
+            return Err("browser_session_profile_process_identity_unavailable".into());
         }
+        if let Some(actual) = before.command_line.as_ref().and_then(|arguments| {
+            crate::process_identity::command_line_option_value(arguments, "--user-data-dir")
+        }) {
+            if fs::canonicalize(actual).ok().as_ref() != Some(&expected) {
+                return Ok(None);
+            }
+        }
+        // A descendant path alone is insufficient: a parent directory or an upload
+        // can contain another profile's files. Require this root's Chrome databases.
+        let profile_files = [
+            "Default/History",
+            "Default/Web Data",
+            "Default/Network/Cookies",
+        ];
+        Ok(files
+            .iter()
+            .any(|file| {
+                profile_files
+                    .iter()
+                    .any(|relative| file == &expected.join(relative))
+            })
+            .then_some(before))
     }
-    // A descendant path alone is insufficient: a parent directory or an upload
-    // can contain another profile's files. Require this root's Chrome databases.
-    let profile_files = [
-        "Default/History",
-        "Default/Web Data",
-        "Default/Network/Cookies",
-    ];
-    Ok(files
-        .iter()
-        .any(|file| {
-            profile_files
-                .iter()
-                .any(|relative| file == &expected.join(relative))
-        })
-        .then_some(before))
+}
+
+/// Preserve the public compatibility code; diagnostic detail is a closed kind,
+/// never an OS error, profile path, command line, FD target or observed value.
+fn profile_identity_failure(detail: &str) -> String {
+    eprintln!("browser_session_profile_observation_detail: {detail}");
+    "browser_session_profile_process_identity_unavailable".into()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -177,7 +204,7 @@ pub(crate) async fn acquire_task_tab(
     }
     let identity = current_profile_browser_identity(Path::new(&profile.user_data_dir))?
         .filter(|identity| identity.pid == browser.pid)
-        .ok_or("browser_session_profile_process_identity_unavailable")?;
+        .ok_or_else(|| profile_identity_failure("selected_browser_not_observed"))?;
     let task_key = hex::encode(Sha256::digest(format!(
         "{}\0{}\0{}\0{}\0{}",
         identity.pid,
