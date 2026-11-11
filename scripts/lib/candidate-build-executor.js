@@ -77,7 +77,7 @@ function sourceIdentity(source) {
   };
 }
 
-function buildProfile(artifactClass) {
+export function candidateBuildProfile(artifactClass) {
   if (artifactClass === 'production_shaped') {
     return {
       cargoProfile: 'release',
@@ -116,6 +116,11 @@ function command(program, args, cwd, outputDirectory) {
  * digest identifies a build claim; the post-build executable-input collector
  * seals the exact candidate identity from compiler dep-info and artifact bytes.
  */
+/** The request digest that names a build's claim, outputs and completion receipt. */
+export function candidateBuildRequestDigest(requestIdentity) {
+  return digestJson(requestIdentity);
+}
+
 export function createCandidateBuildPlan(input) {
   if (!input || typeof input !== 'object') {
     fail('candidate_build_request_invalid', 'input');
@@ -146,7 +151,7 @@ export function createCandidateBuildPlan(input) {
   const reviewedEnvironmentInputs = normalizedEnvironmentInputs(
     input.reviewedEnvironmentInputs ?? {},
   );
-  const profile = buildProfile(input.artifactClass);
+  const profile = candidateBuildProfile(input.artifactClass);
   const requestIdentity = {
     schemaVersion: 'agent-browser.candidate-build-request.v1',
     artifactClass: input.artifactClass,
@@ -158,7 +163,7 @@ export function createCandidateBuildPlan(input) {
     features,
     reviewedEnvironmentInputs,
   };
-  const requestDigest = digestJson(requestIdentity);
+  const requestDigest = candidateBuildRequestDigest(requestIdentity);
   const outputDirectory = resolve(
     repoRoot,
     'cli/target/candidate-builds',

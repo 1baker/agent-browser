@@ -5,6 +5,8 @@ import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdi
 import { hostname, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { assertPassiveCapability } from './development-passive-capability.js';
 import { developmentRuntimeDescriptor, developmentRuntimeStateDirectory, installDevelopmentRuntime,
   prepareDevelopmentCandidate, publishDevelopmentRuntimeIngress,
   renderDevelopmentUnits } from './development-runtime.js';
@@ -639,7 +641,11 @@ export function createDevelopmentTransitionEffects(env) {
     // Neither gate can be inferred from a caller's request or the original
     // ordinary drain. Bind the actual holders before enabling systemd effects.
     withLegacyWriterExclusion() { fail('legacy_ingress_holder_unavailable'); },
-    assertPassiveStartupSupported() { fail('native_passive_start_unavailable'); },
+    // Compiled passive-start v2 support is proven from the sealed build records and
+    // current operator Source (#157); it grants no owner, rights, writer hold or Send.
+    assertPassiveStartupSupported(request) {
+      return assertPassiveCapability({ request, operatorRoot: fileURLToPath(new URL('../../', import.meta.url)) });
+    },
     assertSuccessorPassive,
     validateCandidate(request) {
       return prepareDevelopmentCandidate(request.candidateBinary, env,
