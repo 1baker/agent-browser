@@ -24,13 +24,19 @@ const DIRECTORY_ROOTS = { production_shaped: ['packages/dashboard/out'] }; // th
 const SUPPORTED_CLASSES = new Set(['fast_iteration', 'production_shaped']);
 const SHA = /^[0-9a-f]{64}$/;
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const REVIEWED_BUILD_ENVIRONMENT = new Map([
+  ['AGENT_BROWSER_CARGO_CACHE', sha256('off')],
+  ['AGENT_BROWSER_CARGO_FAST_LINKER', sha256('off')],
+  ['CARGO_NET_OFFLINE', sha256('true')],
+]);
 
 /** Build-time source-control provenance Cargo records via build.rs; never an operator input. */
 export const isSourceControlInput = (path) => path === '.git/HEAD' || path === '.git/packed-refs'
   || path.startsWith('.git/refs/');
 const GENERATED = (path) => path.startsWith('packages/dashboard/out/'); // built output, never tracked
 /** Build configuration that can change a binary without appearing in Cargo dep-info. */
-const BUILD_CONFIGURATION = (path) => path.startsWith('.cargo/') || /^rust-toolchain(\.toml)?$/.test(path);
+const BUILD_CONFIGURATION_FILES = ['.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml'];
+const OUTPUT_DIRECTORY_CONFIGURATION = Buffer.from('[build]\ntarget-dir = "cli/target"\n');
 
 function fail(code, detail) {
   const error = new Error(detail === undefined ? code : `${code}:${detail}`);
@@ -107,6 +113,9 @@ function readSnapshot(located) {
 function assertSupportedContext(identity, context, target) {
   const profile = SUPPORTED_CLASSES.has(identity.artifactClass) ? candidateBuildProfile(identity.artifactClass) : null;
   if (!profile) fail('passive_capability_context_unsupported', `class ${identity.artifactClass}`);
+  const environment = context.reviewedEnvironmentInputs;
+  const reviewedEnvironment = environment && typeof environment === 'object' && !Array.isArray(environment)
+    && Object.entries(environment).every(([name, digest]) => REVIEWED_BUILD_ENVIRONMENT.get(name) === digest);
   const checks = [
     ['target', identity.target === target && context.target === target],
     ['toolchain', typeof identity.toolchain === 'string' && context.toolchain === identity.toolchain],
@@ -114,16 +123,18 @@ function assertSupportedContext(identity, context, target) {
     ['resolvedBuildProfile', isDeepStrictEqual(identity.resolvedBuildProfile, profile.resolvedBuildProfile)
       && isDeepStrictEqual(context.resolvedBuildProfile, profile.resolvedBuildProfile)],
     ['features', isDeepStrictEqual(identity.features, []) && isDeepStrictEqual(context.features, [])],
-    ['reviewedEnvironmentInputs', Object.keys(context.reviewedEnvironmentInputs ?? {}).length === 0],
+    ['reviewedEnvironmentInputs', reviewedEnvironment],
   ];
   for (const [field, ok] of checks) if (!ok) fail('passive_capability_context_unsupported', field);
 }
 
 /** Committed operator Source: tracked blobs at HEAD, read through git (not `git status`). */
-function committedSource(operatorRoot) {
-  const git = (args) => execFileSync('git', ['-C', operatorRoot, ...args], { maxBuffer: 1 << 30, timeout: 60000 });
+function committedSource(operatorRoot, revision = 'HEAD') {
+  const git = (args) => execFileSync('git', ['-C', operatorRoot, ...args], {
+    maxBuffer: 1 << 30, timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'],
+  });
   let commit;
-  try { commit = git(['rev-parse', '--verify', 'HEAD^{commit}']).toString().trim(); }
+  try { commit = git(['rev-parse', '--verify', `${revision}^{commit}`]).toString().trim(); }
   catch { fail('passive_capability_operator_commit_unavailable'); }
   const entries = new Map();
   for (const line of git(['ls-tree', '-r', '-z', commit]).toString().split('\0')) {
@@ -137,14 +148,38 @@ function committedSource(operatorRoot) {
     }
     return git(['cat-file', 'blob', entry.blob]);
   };
-  return { commit, paths: [...entries.keys()], blob };
+  return {
+    commit,
+    paths: [...entries.keys()],
+    blob,
+    treeSha256: () => sha256(git(['cat-file', 'tree', `${commit}^{tree}`])),
+  };
+}
+
+/** Qualify only the unchanged output-directory setting using the original clean build Source. */
+function verifyOutputDirectoryConfiguration(root, path, source, buildSource) {
+  if (path !== '.cargo/config.toml' || !source.paths.includes(path)
+      || !source.blob(path).equals(OUTPUT_DIRECTORY_CONFIGURATION)
+      || !readFileSync(join(root, path)).equals(OUTPUT_DIRECTORY_CONFIGURATION)
+      || buildSource?.state !== 'clean' || !/^[0-9a-f]{40}$/.test(buildSource.commit ?? '')
+      || !SHA.test(buildSource.tree ?? '')) fail('passive_capability_input_unsealed', path);
+  try {
+    const original = committedSource(root, buildSource.commit);
+    if (original.commit !== buildSource.commit || original.treeSha256() !== buildSource.tree
+        || !original.blob(path).equals(OUTPUT_DIRECTORY_CONFIGURATION)) {
+      fail('passive_capability_input_unsealed', path);
+    }
+  } catch { fail('passive_capability_input_unsealed', path); }
+  return sha256(OUTPUT_DIRECTORY_CONFIGURATION);
 }
 
 /** Every operator-comparable sealed input must equal both the committed blob and the working file. */
-export function compareExecutableInputs({ closure, operatorRoot, artifactClass, source = committedSource(operatorRoot) }) {
+export function compareExecutableInputs({ closure, operatorRoot, artifactClass, buildSource,
+  source = committedSource(operatorRoot) }) {
   const root = realpathSync(operatorRoot);
   const recorded = new Map();
   const sourceControl = {};
+  const configuration = {};
   for (const input of closure.inputs ?? []) {
     if (typeof input?.path !== 'string' || !SHA.test(input.sha256 ?? '') || input.path.startsWith('/')
         || input.path.split('/').includes('..')) fail('passive_capability_closure_invalid', input?.path);
@@ -158,8 +193,17 @@ export function compareExecutableInputs({ closure, operatorRoot, artifactClass, 
     if (sha256(readFileSync(current)) !== digest) fail('passive_capability_input_mismatch', path);
     if (!GENERATED(path) && sha256(source.blob(path)) !== digest) fail('passive_capability_operator_commit_mismatch', path);
   }
-  for (const path of source.paths) {
-    if (BUILD_CONFIGURATION(path) && !recorded.has(path)) fail('passive_capability_input_unsealed', path);
+  for (const path of BUILD_CONFIGURATION_FILES) {
+    let stat;
+    try { stat = lstatSync(join(root, path)); }
+    catch (error) {
+      if (error.code === 'ENOENT' && !source.paths.includes(path)) continue;
+      fail('passive_capability_input_unsealed', path);
+    }
+    if (!stat.isFile()) fail('passive_capability_input_unsealed', path);
+    if (!recorded.has(path)) {
+      configuration[path] = verifyOutputDirectoryConfiguration(root, path, source, buildSource);
+    }
   }
   for (const directory of DIRECTORY_ROOTS[artifactClass] ?? []) {
     const base = join(root, directory);
@@ -172,7 +216,7 @@ export function compareExecutableInputs({ closure, operatorRoot, artifactClass, 
   if (!source.blob(PASSIVE_START).toString('utf8').includes(PASSIVE_START_V2_SCHEMA)) {
     fail('passive_capability_v2_absent', 'committed Source does not declare ' + PASSIVE_START_V2_SCHEMA);
   }
-  return { operatorCommit: source.commit, sourceControl };
+  return { operatorCommit: source.commit, sourceControl, configuration };
 }
 
 /**
@@ -209,14 +253,15 @@ export function assertPassiveCapability({ request, operatorRoot, target = suppor
     fail('passive_capability_request_binding_invalid', snap.fileDigest.slice(0, 12));
   }
   assertSupportedContext(identity, snap.closure.context ?? {}, target);
-  const { operatorCommit, sourceControl } = compareExecutableInputs({
-    closure: snap.closure, operatorRoot, artifactClass: identity.artifactClass,
+  const { operatorCommit, sourceControl, configuration } = compareExecutableInputs({
+    closure: snap.closure, operatorRoot, artifactClass: identity.artifactClass, buildSource: manifest.source,
   });
   return {
     candidateId: verified.candidateId,
     binarySha256: verified.binarySha256,
     executableInputSha256: identity.executableInputSha256,
-    build: { commit: manifest.source?.commit, tree: manifest.source?.tree, state: manifest.source?.state, sourceControl },
+    build: { commit: manifest.source?.commit, tree: manifest.source?.tree, state: manifest.source?.state,
+      sourceControl, configuration },
     operatorCommit,
   };
 }

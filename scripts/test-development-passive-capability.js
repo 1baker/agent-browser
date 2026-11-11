@@ -4,6 +4,7 @@
 // candidate execution, runtime probe, private evidence or real artifact.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -29,7 +30,7 @@ const BASE = ['Cargo.toml', 'Cargo.lock', 'cli/Cargo.toml', 'package.json', 'pac
 
 /** A committed repo with a real sealed candidate; returns the request the transition would carry. */
 async function sealedRepo(name, { marker = true, compiled = RUST, production = false, target = 'x86_64-unknown-linux-gnu',
-  features = [], envInputs = {}, gitInputs = false } = {}) {
+  features = [], envInputs = {}, gitInputs = false, outputDirectoryConfig = false, sourceOverride = null } = {}) {
   const root = join(scratch, name);
   write(root, 'Cargo.toml', '[workspace]\n');
   write(root, 'Cargo.lock', '# lock\n');
@@ -40,6 +41,7 @@ async function sealedRepo(name, { marker = true, compiled = RUST, production = f
     marker ? `const S: &str = "${PASSIVE_START_V2_SCHEMA}";\n` : 'const S: &str = "v1";\n');
   write(root, 'package.json', '{"version":"0.28.0"}\n');
   write(root, 'packages/dashboard/package.json', '{"version":"0.28.0"}\n');
+  if (outputDirectoryConfig) write(root, '.cargo/config.toml', '[build]\ntarget-dir = "cli/target"\n');
   if (production) {
     write(root, 'packages/dashboard/out/index.html', '<html>dashboard</html>\n');
     write(root, 'cli/assets/embedded.txt', 'asset\n');
@@ -48,9 +50,14 @@ async function sealedRepo(name, { marker = true, compiled = RUST, production = f
   git(root, 'init', '-q');
   git(root, '-c', 'user.email=t@t', '-c', 'user.name=t', 'add', '-A');
   git(root, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'fixture');
+  const source = sourceOverride ?? (outputDirectoryConfig ? {
+    commit: git(root, 'rev-parse', 'HEAD'),
+    tree: createHash('sha256').update(execFileSync('git', ['-C', root, 'cat-file', 'tree', 'HEAD^{tree}'])).digest('hex'),
+    state: 'clean',
+  } : { commit: 'a'.repeat(40), tree: 'b'.repeat(64), state: 'clean' });
   const plan = createCandidateBuildPlan({
     repoRoot: root, artifactClass: production ? 'production_shaped' : 'fast_iteration', apply: true,
-    source: { commit: 'a'.repeat(40), tree: 'b'.repeat(64), state: 'clean' },
+    source,
     target, toolchain: 'rustc 1.90.0', features, reviewedEnvironmentInputs: envInputs,
   });
   const runner = async (command) => {
@@ -173,6 +180,20 @@ try {
       'passive_capability_context_unsupported', label);
   }
 
+  // The incumbent's explicit offline/no-cache/no-fast-linker context is supported.
+  const publicBuildEnvironment = Object.fromEntries([
+    ['AGENT_BROWSER_CARGO_CACHE', 'off'], ['AGENT_BROWSER_CARGO_FAST_LINKER', 'off'],
+    ['CARGO_NET_OFFLINE', 'true'],
+  ].map(([name, value]) => [name, createHash('sha256').update(value).digest('hex')]));
+  const offline = await sealedRepo('offline-build', { envInputs: publicBuildEnvironment });
+  assertPassiveCapability({ request: offline.request, operatorRoot: offline.root });
+  passed += 1;
+  const alteredEnvironment = await sealedRepo('altered-environment', {
+    envInputs: { CARGO_NET_OFFLINE: createHash('sha256').update('false').digest('hex') },
+  });
+  refuses(() => assertPassiveCapability({ request: alteredEnvironment.request, operatorRoot: alteredEnvironment.root }),
+    'passive_capability_context_unsupported', 'changed reviewed build value');
+
   // 11. Newly committed build configuration absent from the sealed closure.
   const config = join(scratch, 'config');
   cpSync(good.root, config, { recursive: true });
@@ -181,6 +202,40 @@ try {
   git(config, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'config');
   refuses(() => assertPassiveCapability({ request: good.request, operatorRoot: config }),
     'passive_capability_input_unsealed', 'new .cargo/config.toml');
+
+  // Configuration on disk is relevant even when Git does not track it or ignores it.
+  for (const [name, path] of [['cargo', '.cargo/config.toml'], ['cargo-legacy', '.cargo/config'],
+    ['toolchain', 'rust-toolchain.toml'], ['toolchain-legacy', 'rust-toolchain']]) {
+    const untracked = join(scratch, 'untracked-' + name);
+    cpSync(good.root, untracked, { recursive: true });
+    write(untracked, '.git/info/exclude', '.cargo/\nrust-toolchain*\n');
+    write(untracked, path, name.startsWith('cargo') ? '[build]\nrustflags = ["--cfg=changed"]\n' : '[toolchain]\nchannel = "nightly"\n');
+    refuses(() => assertPassiveCapability({ request: good.request, operatorRoot: untracked }),
+      'passive_capability_input_unsealed', 'untracked or ignored ' + path);
+  }
+
+  // The original clean build proves this exact output-location-only configuration.
+  const locationConfig = await sealedRepo('output-directory-config', { outputDirectoryConfig: true });
+  const locationProof = assertPassiveCapability({ request: locationConfig.request, operatorRoot: locationConfig.root });
+  assert.equal(locationProof.build.configuration['.cargo/config.toml'],
+    'b8dd15e21c8806fea2f61b457016d4e8a8a6154c9b3ff8823c9ccff8f54ee5f3');
+  assert.equal(locationProof.build.commit, locationConfig.plan.source.commit);
+  passed += 1;
+  const changedLocationConfig = join(scratch, 'changed-location-config');
+  cpSync(locationConfig.root, changedLocationConfig, { recursive: true });
+  write(changedLocationConfig, '.cargo/config.toml', '[build]\nrustflags = ["--cfg=changed"]\n');
+  refuses(() => assertPassiveCapability({ request: locationConfig.request, operatorRoot: changedLocationConfig }),
+    'passive_capability_input_unsealed', 'changed output-only configuration');
+  const unprovenLocationConfig = await sealedRepo('unproven-location-config', {
+    outputDirectoryConfig: true, sourceOverride: { commit: 'a'.repeat(40), tree: 'b'.repeat(64), state: 'clean' },
+  });
+  refuses(() => assertPassiveCapability({ request: unprovenLocationConfig.request, operatorRoot: unprovenLocationConfig.root }),
+    'passive_capability_input_unsealed', 'missing original build Source proof');
+  const untrackedLocationConfig = join(scratch, 'untracked-location-config');
+  cpSync(good.root, untrackedLocationConfig, { recursive: true });
+  write(untrackedLocationConfig, '.cargo/config.toml', '[build]\ntarget-dir = "cli/target"\n');
+  refuses(() => assertPassiveCapability({ request: good.request, operatorRoot: untrackedLocationConfig }),
+    'passive_capability_input_unsealed', 'output-only configuration must be committed');
 
   // 12. Complete request binding: a renamed completion with a consistent but foreign digest is refused.
   const rebound = await sealedRepo('rebound');
@@ -232,6 +287,18 @@ try {
   assert.deepEqual(calls, ['assertOriginal'], 'nothing after the gate ran');
   assert.ok(!existsSync(developmentDrainPath(descriptor)), 'no drain');
   assert.ok(!existsSync(join(descriptor.stateDir, 'runtime-adoption', 'dev-transitions', 'capability-refusal')), 'no journal');
+
+  // Positive normal entry reaches the next pre-effect step through the real helper.
+  calls.length = 0;
+  effects.pinStartPlan = () => { calls.push('pinStartPlan'); throw new Error('fixture_next_pre_effect'); };
+  assert.throws(() => transitionDevelopmentRuntime({
+    request: { ...request, transactionId: 'capability-positive', candidateSha256: good.request.candidateSha256,
+      candidateGenerationId: `0.28.0-${good.request.candidateSha256.slice(0, 12)}` }, env, effects,
+  }), /fixture_next_pre_effect/);
+  assert.deepEqual(calls, ['assertOriginal', 'pinStartPlan']);
+  assert.ok(!existsSync(developmentDrainPath(descriptor)), 'positive control writes no drain');
+  assert.ok(!existsSync(join(descriptor.stateDir, 'runtime-adoption', 'dev-transitions', 'capability-positive')), 'no journal');
+  passed += 1;
 
   console.log(`${passed} passive-capability cases passed; no candidate execution or runtime operation.`);
 } finally {
