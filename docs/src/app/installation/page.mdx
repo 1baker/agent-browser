@@ -70,6 +70,10 @@ host security boundary.
   journal keeps the original drain inode as release evidence. Owner and
   profile-child admission follow separately.
 
+Admission and broker revalidation resolve `profileId` from one named catalog
+entry or the native disposable allocation for the same owner lane. Conflicting
+sources and profile aliases refuse admission.
+
 The default strict mode fails closed until an installed-host holder excludes
 legacy handoff writers. Both modes require a successor that can start with
 autonomous writes held. The ordinary drain and stopped dashboard alone do not
