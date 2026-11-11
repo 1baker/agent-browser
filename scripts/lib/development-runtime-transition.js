@@ -200,6 +200,8 @@ export function finishDevelopmentTransition({ transactionId, env = process.env,
     checkpoint('SUCCESSOR_RELOAD_INTENT');
     effects.reloadUnits(descriptor);
     effects.assertStartable(request, descriptor, plan, published, true);
+    effects.waitForRetiredStreamPorts(plan);
+    effects.assertStartable(request, descriptor, plan, published, true);
     effects.assertRetained(request, descriptor);
     checkpoint('SUCCESSOR_START_INTENT');
     const start = effects.startHost(request, descriptor, drain, directory);
@@ -302,8 +304,8 @@ function systemctl(args, env) {
 }
 
 function unit(name, env) {
-  const fields = ['LoadState', 'ActiveState', 'MainPID', 'KillMode', 'ExecMainStatus', 'Result',
-    'ExitType', 'ControlGroup', 'ExecStart', 'FragmentPath', 'DropInPaths',
+  const fields = ['LoadState', 'ActiveState', 'MainPID', 'KillMode', 'ExecMainCode', 'ExecMainStatus',
+    'Result', 'Type', 'KillSignal', 'ExitType', 'ControlGroup', 'ExecStart', 'FragmentPath', 'DropInPaths',
     'NeedDaemonReload', 'Requires', 'Wants', 'InvocationID', 'NRestarts', 'Restart'];
   const text = systemctl(['show', '--all', name, `--property=${fields.join(',')}`], env);
   const values = Object.fromEntries(text.trim().split('\n').map((line) => {
@@ -323,18 +325,124 @@ function unitHasNoStopHooks(name, env) {
   return output.trim() === 'a(sasbttttuii) 0\na(sasbttttuii) 0';
 }
 
-function processIdentity(pid) {
+function processInstance(pid) {
   const path = `/proc/${pid}`;
   if (lstatSync(path).uid !== process.getuid()) fail('process_owner_mismatch');
   const stat = readFileSync(`${path}/stat`, 'utf8');
-  const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(/\s+/)[19];
+  const fields = stat.slice(stat.lastIndexOf(')') + 2).split(/\s+/);
   const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
-  return { pid, startToken: `linux:${boot}:${ticks}`, sha256: digest(readFileSync(`${path}/exe`)) };
+  return { pid, startToken: `linux:${boot}:${fields[19]}`, state: fields[0] };
 }
 
-function assertIdentity(expected) {
-  const actual = processIdentity(expected.pid);
+function processIdentity(pid) {
+  const { startToken } = processInstance(pid);
+  return { pid, startToken, sha256: digest(readFileSync(`/proc/${pid}/exe`)) };
+}
+
+function assertIdentity(expected, observe = processIdentity) {
+  const actual = observe(expected.pid);
   if (['pid', 'startToken', 'sha256'].some((key) => actual[key] !== expected[key])) fail('process_changed');
+}
+
+function processPathAbsent(pid) {
+  try { lstatSync(`/proc/${pid}`); return false; }
+  catch (error) { if (error.code === 'ENOENT') return true; throw error; }
+}
+
+function rereadRetiringInstance(pid) {
+  try { return processInstance(pid); }
+  catch (error) {
+    if (error.code === 'ENOENT' && processPathAbsent(pid)) return null;
+    throw error;
+  }
+}
+
+/** The retained host must finish its shutdown handler. Simple clients may die
+ * by their configured SIGTERM if the service manager records clean success.
+ */
+export function developmentUnitRetirementMatches(unit, isClient) {
+  if (unit.MainPID !== '0' || unit.ActiveState !== 'inactive' || unit.Result !== 'success') return false;
+  if (unit.ExecMainCode === '1' && unit.ExecMainStatus === '0') return true; // CLD_EXITED
+  if (!isClient) return false;
+  if (unit.ExecMainCode === '0' && unit.ExecMainStatus === '0') return true; // never started
+  return unit.Type === 'simple' && unit.KillSignal === '15' && unit.DropInPaths === ''
+    && unit.ExecMainCode === '2' && unit.ExecMainStatus === '15'; // CLD_KILLED by SIGTERM
+}
+
+/** A disappearing executable is expected only for the exact exiting instance. */
+export function originalHostStillPresent(expected, observe = processIdentity, reread = rereadRetiringInstance) {
+  try { assertIdentity(expected, observe); return true; }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    const current = reread(expected.pid);
+    if (!current) return false;
+    if (current.pid !== expected.pid || current.startToken !== expected.startToken) fail('process_changed');
+    if (current.state === 'Z' || current.state === 'X') return true;
+    throw error;
+  }
+}
+
+// Keep all successful binds open until the probe ends. Do not listen or set a
+// reuse option. Any ambiguous EADDRINUSE blocks the selected start.
+const PROBE_PASSIVE_STREAM_PORTS = `
+import errno, socket, sys
+
+ports = [int(port) for port in sys.argv[1:]]
+reserved = []
+busy = []
+try:
+    for port in ports:
+        endpoint = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            endpoint.bind(('127.0.0.1', port))
+        except OSError as error:
+            endpoint.close()
+            if error.errno != errno.EADDRINUSE:
+                raise
+            busy.append(port)
+        else:
+            reserved.append(endpoint)
+    if not busy:
+        print('available')
+    else:
+        rows = {port: [] for port in busy}
+        for family in ('tcp', 'tcp6'):
+            with open('/proc/net/' + family, encoding='ascii') as table:
+                next(table)
+                for line in table:
+                    fields = line.split()
+                    address, port = fields[1].split(':')
+                    port = int(port, 16)
+                    if port in rows:
+                        rows[port].append((family, address, fields[3]))
+        print('time_wait' if all(matches and all(
+            row == ('tcp', '0100007F', '06') for row in matches
+        ) for matches in rows.values()) else 'occupied')
+finally:
+    for endpoint in reserved:
+        endpoint.close()
+`;
+
+export function probePassiveStreamPorts(ports, env, timeout = 5000) {
+  if (!ports.length || new Set(ports).size !== ports.length
+      || ports.some((port) => !Number.isInteger(port) || port < 1 || port > 65535)) {
+    fail('successor_stream_ports_invalid');
+  }
+  return execFileSync('/usr/bin/python3', ['-I', '-S', '-c', PROBE_PASSIVE_STREAM_PORTS,
+    ...ports.map(String)], { env, encoding: 'utf8', timeout }).trim();
+}
+
+export function waitForRetiredStreamPorts(probe, pause, now = () => performance.now()) {
+  const deadline = now() + 65000;
+  for (;;) {
+    const remaining = Math.floor(deadline - now());
+    if (remaining < 1) fail('successor_stream_time_wait_expired');
+    const state = probe(Math.min(5000, remaining));
+    if (now() >= deadline) fail('successor_stream_time_wait_expired');
+    if (state === 'available') return;
+    if (state !== 'time_wait') fail('successor_stream_port_occupied');
+    pause(Math.min(250, deadline - now()));
+  }
 }
 
 /** Compare real systemd ControlGroup paths, including child cgroups. */
@@ -424,11 +532,11 @@ export function createDevelopmentTransitionEffects(env) {
     retained(request, descriptor);
   };
   const retired = (request, descriptor) => {
-    if (existsSync(`/proc/${request.host.pid}`)) fail('original_process_not_absent');
+    if (!processPathAbsent(request.host.pid)) fail('original_process_not_absent');
     for (const name of descriptor.units) {
-      const observed = unit(name, env);
-      if (observed.MainPID !== '0' || observed.ActiveState !== 'inactive'
-          || observed.ExecMainStatus !== '0' || observed.Result !== 'success') fail('retirement_not_clean');
+      if (!developmentUnitRetirementMatches(unit(name, env), clients(descriptor).includes(name))) {
+        fail('retirement_not_clean');
+      }
     }
   };
   const candidatePath = (request, descriptor) =>
@@ -566,6 +674,11 @@ export function createDevelopmentTransitionEffects(env) {
               dependencies.split(/\s+/).some((name) => clients(descriptor).includes(name)))) fail('loaded_unit_mismatch');
       }
     },
+    waitForRetiredStreamPorts(plan) {
+      const ports = plan.lanes.map(({ streamPort }) => streamPort);
+      waitForRetiredStreamPorts((timeout) => probePassiveStreamPorts(ports, env, timeout),
+        (ms) => execFileSync('sleep', [String(ms / 1000)], { timeout: 1000 }));
+    },
     reloadUnits() { systemctl(['daemon-reload'], env); },
     startHost(request, descriptor, drain, directory) {
       systemctl(['--job-mode=fail', 'start', descriptor.unitNames.runtimeHost], env);
@@ -624,9 +737,8 @@ export function createDevelopmentTransitionEffects(env) {
         String(request.host.pid), request.host.startToken, request.host.sha256,
         descriptor.unitNames.runtimeHost], { env, timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
       const deadline = Date.now() + 20000;
-      while (existsSync(`/proc/${request.host.pid}`) && Date.now() < deadline) {
+      while (Date.now() < deadline && originalHostStillPresent(request.host)) {
         assertHeld();
-        assertIdentity(request.host);
         execFileSync('sleep', ['0.05'], { timeout: 1000 });
       }
       retired(request, descriptor);

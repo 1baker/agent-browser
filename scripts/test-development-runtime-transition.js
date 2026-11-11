@@ -8,9 +8,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { developmentRuntimeDescriptor, installDevelopmentRuntime,
   publishDevelopmentRuntimeIngress, renderDevelopmentUnits } from './lib/development-runtime.js';
-import { assertOutsideClientCgroups, finishDevelopmentTransition, inspectDevelopmentTransition, passiveSocketOwnershipMatches,
+import { assertOutsideClientCgroups, developmentUnitRetirementMatches, finishDevelopmentTransition, inspectDevelopmentTransition, passiveSocketOwnershipMatches,
   transitionDevelopmentRuntime,
-  readDevelopmentTransitionRequest, validateDevelopmentTransitionRequest, waitForStartedPassiveSuccessor } from './lib/development-runtime-transition.js';
+  originalHostStillPresent, readDevelopmentTransitionRequest, validateDevelopmentTransitionRequest,
+  waitForRetiredStreamPorts, waitForStartedPassiveSuccessor } from './lib/development-runtime-transition.js';
 import { assertDevelopmentPublication, developmentDrainPath } from './lib/development-runtime-drain.js';
 
 const root = mkdtempSync(join(tmpdir(), 'ab-dev-transition-'));
@@ -44,6 +45,7 @@ try {
     const calls = [];
     const effects = Object.fromEntries(['validateCandidate', 'assertOriginal', 'stopClients',
       'retireOriginal', 'assertRetired', 'assertRetained', 'reloadUnits', 'startHost', 'assertStartable',
+      'waitForRetiredStreamPorts',
       'assertPassiveStartupSupported', 'assertSuccessorPassive'].map((key) => [key, () => calls.push(key)]));
     const previousIngress = JSON.stringify({ schemaVersion: 'agent-browser.runtime-host-ingress.v1', revision: 3,
       bootEpoch: 'linux:00000000-0000-0000-0000-000000000000', activeTransactionId: null,
@@ -162,13 +164,68 @@ try {
     const count = calls.length;
     assert.equal(finish().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
     assert.deepEqual(calls.slice(count), ['assertPassiveStartupSupported', 'assertStartable', 'assertRetained',
-      'reloadUnits', 'assertStartable', 'assertRetained', 'startHost', 'waitForSuccessor',
+      'reloadUnits', 'assertStartable', 'waitForRetiredStreamPorts', 'assertStartable', 'assertRetained',
+      'startHost', 'waitForSuccessor',
       'assertSuccessor', 'assertSuccessorPassive', 'assertRetained', 'publishSuccessorIngress',
       'assertSuccessor', 'assertSuccessorPassive', 'assertRetained', 'assertIngressSelected',
       'assertIngressSelected', 'assertSuccessor', 'assertSuccessorPassive', 'assertRetained']);
     assert(!existsSync(developmentDrainPath(descriptor)));
     assert.equal(inspect().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
     assert.throws(finish, /original_not_finishable/);
+  });
+  scenario('stream-occupancy-refuses-before-the-only-start-intent', ({ execute, finish, inspect, effects, calls }) => {
+    execute();
+    effects.waitForRetiredStreamPorts = () => { throw new Error('successor_stream_port_occupied'); };
+    assert.throws(finish, /successor_stream_port_occupied/);
+    assert.equal(inspect().state, 'SUCCESSOR_RELOAD_INTENT');
+    assert(!calls.includes('startHost'));
+  });
+  scenario('wait-only-for-selected-time-wait-before-the-start', () => {
+    let now = 0;
+    const probes = ['time_wait', 'time_wait', 'available'];
+    const pauses = [];
+    waitForRetiredStreamPorts((timeout) => {
+      assert.equal(timeout, 5000);
+      return probes.shift();
+    }, (ms) => { pauses.push(ms); now += ms; }, () => now);
+    assert.deepEqual(pauses, [250, 250]);
+    assert.equal(probes.length, 0);
+    assert.throws(() => waitForRetiredStreamPorts(() => 'occupied', assert.fail, () => now),
+      /successor_stream_port_occupied/);
+    assert.throws(() => waitForRetiredStreamPorts(() => 'time_wait', () => { now += 65000; }, () => now),
+      /successor_stream_time_wait_expired/);
+  });
+  scenario('retiring-original-enoent-requires-absence-or-exact-zombie', ({ request }) => {
+    const expected = request.host;
+    const missingExe = Object.assign(new Error('original exe gone'), { code: 'ENOENT' });
+    const gone = () => { throw missingExe; };
+    assert.equal(originalHostStillPresent(expected, () => expected, assert.fail), true);
+    assert.equal(originalHostStillPresent(expected, gone, () => null), false);
+    assert.equal(originalHostStillPresent(expected, gone, () => ({ ...expected, state: 'Z' })), true);
+    assert.throws(() => originalHostStillPresent(expected, gone,
+      () => ({ ...expected, startToken: expected.startToken + '0', state: 'Z' })), /process_changed/);
+    assert.throws(() => originalHostStillPresent(expected, gone, () => ({ ...expected, state: 'S' })),
+      /original exe gone/);
+    assert.throws(() => originalHostStillPresent(expected, () => ({ ...expected, sha256: 'wrong' }),
+      assert.fail), /process_changed/);
+    assert.throws(() => originalHostStillPresent(expected, gone, () => { throw new Error('permission denied'); }),
+      /permission denied/);
+  });
+  scenario('retired-host-requires-graceful-exit-and-only-clients-admit-clean-sigterm', () => {
+    const normal = { MainPID: '0', ActiveState: 'inactive', Result: 'success',
+      ExecMainCode: '1', ExecMainStatus: '0', Type: 'simple', KillSignal: '15', DropInPaths: '' };
+    const signaled = { ...normal, ExecMainCode: '2', ExecMainStatus: '15' };
+    const unstarted = { ...normal, ExecMainCode: '0' };
+    assert(developmentUnitRetirementMatches(normal, false));
+    assert(developmentUnitRetirementMatches(normal, true));
+    assert(!developmentUnitRetirementMatches(signaled, false));
+    assert(developmentUnitRetirementMatches(signaled, true));
+    assert(!developmentUnitRetirementMatches(unstarted, false));
+    assert(developmentUnitRetirementMatches(unstarted, true));
+    for (const changed of [{ Type: 'oneshot' }, { KillSignal: '9' }, { DropInPaths: '/unexpected' },
+      { ExecMainCode: '3' }, { ExecMainStatus: '9' }, { Result: 'signal' }, { MainPID: '42' }]) {
+      assert(!developmentUnitRetirementMatches({ ...signaled, ...changed }, true));
+    }
   });
   scenario('finish-needs-real-successor', ({ execute, finish, inspect, descriptor, effects }) => {
     execute();
