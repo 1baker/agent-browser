@@ -382,3 +382,90 @@ fn retained_owner_admission_private_file_rejects_public_permissions_and_symlink(
     assert!(read_request(&link).is_err());
     assert!(inspect(&temp.0, "../escape").is_err());
 }
+
+/// Move the fixture profile from the named catalog into the native disposable
+/// allocation table, the shape a disposable-launched retained owner actually has.
+fn disposable_fixture() -> (Request, BrowserSessionState, BrowserProfileCatalog) {
+    let (request, mut native, mut catalog) = fixture();
+    let profile = catalog.profiles.remove(&request.profile_id).unwrap();
+    native.disposable_profiles.insert(
+        request.profile_id.clone(),
+        agent_browser_service_model::ManagedDisposableProfile {
+            profile,
+            policy_id: "synthetic-policy".into(),
+            session_name: request.session_name.clone(),
+            user_data_root: "/synthetic".into(),
+            created_at_ms: 1,
+            cleanup_delay_ms: 0,
+            cleanup_eligible_at_ms: None,
+        },
+    );
+    (request, native, catalog)
+}
+
+#[test]
+fn retained_owner_admission_selects_disposable_allocation_without_catalog_entry() {
+    let (request, native, catalog) = disposable_fixture();
+    assert!(catalog.profiles.is_empty());
+    let selected = select(&native, &catalog, &request).unwrap();
+    assert_eq!(
+        selected.profile,
+        native.disposable_profiles[&request.profile_id].profile
+    );
+}
+
+#[test]
+fn retained_owner_admission_refuses_conflicting_or_mismatched_profile_sources() {
+    let (request, native, catalog) = fixture();
+    // Absent from both sources keeps the original refusal.
+    let mut empty = catalog.clone();
+    empty.profiles.clear();
+    assert_eq!(
+        select(&native, &empty, &request).err().as_deref(),
+        Some("retained_admission_profile_missing")
+    );
+    // The same ID in both the named catalog and a disposable allocation is ambiguous.
+    let (_, disposable, _) = disposable_fixture();
+    let mut both = native.clone();
+    both.disposable_profiles = disposable.disposable_profiles.clone();
+    assert!(select(&both, &catalog, &request).is_err());
+    // A disposable allocation recorded for another lane, kind, or ID is refused.
+    for mutate in [
+        |a: &mut agent_browser_service_model::ManagedDisposableProfile| {
+            a.session_name = "other-lane".into()
+        },
+        |a: &mut agent_browser_service_model::ManagedDisposableProfile| {
+            a.profile.kind = agent_browser_service_model::BrowserProfileKind::Named
+        },
+        |a: &mut agent_browser_service_model::ManagedDisposableProfile| {
+            a.profile.id = "other".into()
+        },
+        |a: &mut agent_browser_service_model::ManagedDisposableProfile| {
+            a.profile.user_data_dir = "relative".into()
+        },
+    ] {
+        let (request, mut native, catalog) = disposable_fixture();
+        mutate(
+            native
+                .disposable_profiles
+                .get_mut(&request.profile_id)
+                .unwrap(),
+        );
+        assert!(select(&native, &catalog, &request).is_err());
+    }
+    // Another profile, named or disposable, aliasing the same path is refused.
+    let (request, native, mut catalog) = disposable_fixture();
+    let mut alias = native.disposable_profiles[&request.profile_id]
+        .profile
+        .clone();
+    alias.id = "alias".into();
+    catalog.profiles.insert("alias".into(), alias.clone());
+    assert!(select(&native, &catalog, &request).is_err());
+    let (request, mut native, catalog) = disposable_fixture();
+    let mut allocation = native.disposable_profiles[&request.profile_id].clone();
+    allocation.profile = alias;
+    native
+        .disposable_profiles
+        .insert("alias".into(), allocation);
+    assert!(select(&native, &catalog, &request).is_err());
+}

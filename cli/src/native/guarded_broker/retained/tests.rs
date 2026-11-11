@@ -165,3 +165,50 @@ async fn native_broker_retained_missing_host_does_not_construct_one() {
     );
     assert!(shared.lock().unwrap().is_none());
 }
+
+fn disposable_fixture() -> (BrowserSessionState, BrowserProfileCatalog, Value) {
+    let (mut state, mut catalog, command) = fixture();
+    let mut profile = catalog.profiles.remove("profile").unwrap();
+    profile.kind = BrowserProfileKind::Disposable;
+    state.disposable_profiles.insert(
+        "profile".into(),
+        agent_browser_service_model::ManagedDisposableProfile {
+            profile,
+            policy_id: "synthetic-policy".into(),
+            session_name: "owned-pro".into(),
+            user_data_root: "/synthetic".into(),
+            created_at_ms: 10,
+            cleanup_delay_ms: 0,
+            cleanup_eligible_at_ms: None,
+        },
+    );
+    (state, catalog, command)
+}
+
+#[test]
+fn native_broker_retained_selection_reads_disposable_allocation_without_catalog_entry() {
+    let (state, catalog, command) = disposable_fixture();
+    assert!(catalog.profiles.is_empty());
+    let selected = Selection::from_state(&state, &catalog, "owned-pro", &command, 100).unwrap();
+    assert_eq!(selected.profile, PathBuf::from("/synthetic/not-opened"));
+}
+
+#[test]
+fn native_broker_retained_selection_refuses_conflicting_disposable_sources() {
+    let (state, catalog, command) = disposable_fixture();
+    let (_, named, _) = fixture();
+    // Same ID in both sources.
+    assert!(Selection::from_state(&state, &named, "owned-pro", &command, 100).is_err());
+    // Allocation recorded for another lane.
+    let mut other_lane = state.clone();
+    other_lane
+        .disposable_profiles
+        .get_mut("profile")
+        .unwrap()
+        .session_name = "other".into();
+    assert!(Selection::from_state(&other_lane, &catalog, "owned-pro", &command, 100).is_err());
+    // Missing from both sources.
+    let mut missing = state.clone();
+    missing.disposable_profiles.clear();
+    assert!(Selection::from_state(&missing, &catalog, "owned-pro", &command, 100).is_err());
+}

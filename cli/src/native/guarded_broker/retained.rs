@@ -69,7 +69,13 @@ impl Selection {
             .and_then(|id| state.tabs.get(id))
             .ok_or(INVALID)?;
         let browser = state.browsers.get(&session.browser_id).ok_or(INVALID)?;
-        let profile = catalog.profiles.get(&session.profile_id).ok_or(INVALID)?;
+        let profile = &crate::native::retained_owner_admission::retained_profile(
+            state,
+            catalog,
+            &session.profile_id,
+            &session.name,
+        )
+        .map_err(|_| INVALID)?;
         if handle.get("sessionName").and_then(Value::as_str) != Some(session.id.as_str())
             || handle.get("ownerSessionId").and_then(Value::as_str) != Some(session.id.as_str())
             || handle.get("browserId").and_then(Value::as_str) != Some(browser.id.as_str())
