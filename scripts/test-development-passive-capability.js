@@ -10,6 +10,10 @@ import { dirname, join } from 'node:path';
 import { createCandidateBuildPlan, executeCandidateBuildPlan } from './lib/candidate-build-executor.js';
 import { candidateBuildArtifactPaths, createCandidateBuildFilesystemAdapter } from './lib/candidate-build-filesystem-adapter.js';
 import { assertPassiveCapability, PASSIVE_START_V2_SCHEMA } from './lib/development-passive-capability.js';
+import { developmentRuntimeDescriptor } from './lib/development-runtime.js';
+import { transitionDevelopmentRuntime } from './lib/development-runtime-transition.js';
+import { developmentDrainPath } from './lib/development-runtime-drain.js';
+import { existsSync } from 'node:fs';
 
 const scratch = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'passive-capability-'));
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
@@ -24,7 +28,8 @@ const RUST = ['cli/src/main.rs', 'cli/src/native/daemon.rs', 'cli/src/native/dae
 const BASE = ['Cargo.toml', 'Cargo.lock', 'cli/Cargo.toml', 'package.json', 'packages/dashboard/package.json'];
 
 /** A committed repo with a real sealed candidate; returns the request the transition would carry. */
-async function sealedRepo(name, { marker = true, compiled = RUST, production = false } = {}) {
+async function sealedRepo(name, { marker = true, compiled = RUST, production = false, target = 'x86_64-unknown-linux-gnu',
+  features = [], envInputs = {}, gitInputs = false } = {}) {
   const root = join(scratch, name);
   write(root, 'Cargo.toml', '[workspace]\n');
   write(root, 'Cargo.lock', '# lock\n');
@@ -46,14 +51,15 @@ async function sealedRepo(name, { marker = true, compiled = RUST, production = f
   const plan = createCandidateBuildPlan({
     repoRoot: root, artifactClass: production ? 'production_shaped' : 'fast_iteration', apply: true,
     source: { commit: 'a'.repeat(40), tree: 'b'.repeat(64), state: 'clean' },
-    target: 'x86_64-unknown-linux-gnu', toolchain: 'rustc 1.90.0', features: [], reviewedEnvironmentInputs: {},
+    target, toolchain: 'rustc 1.90.0', features, reviewedEnvironmentInputs: envInputs,
   });
   const runner = async (command) => {
     if (command.program !== 'scripts/ci/cargo-safe.sh') return;
     const paths = candidateBuildArtifactPaths(plan);
     mkdirSync(dirname(paths.binary), { recursive: true });
     writeFileSync(paths.binary, `candidate-binary-${name}`);
-    const extra = production ? ['cli/assets/embedded.txt'] : [];
+    const branch = git(root, 'symbolic-ref', 'HEAD').replace(/^refs\//, '.git/refs/');
+    const extra = [...(production ? ['cli/assets/embedded.txt'] : []), ...(gitInputs ? ['.git/HEAD', branch] : [])];
     writeFileSync(paths.depInfo, `${paths.binary}: ${[...compiled, ...BASE, ...extra].join(' ')}\n`);
   };
   const result = await executeCandidateBuildPlan(plan, createCandidateBuildFilesystemAdapter({
@@ -61,7 +67,7 @@ async function sealedRepo(name, { marker = true, compiled = RUST, production = f
   }));
   assert.equal(result.outcome, 'artifact_sealed');
   const { binaryPath, binarySha256 } = result.candidate;
-  return { root, request: { candidateBinary: binaryPath, candidateSha256: binarySha256 } };
+  return { root, plan, request: { candidateBinary: binaryPath, candidateSha256: binarySha256 } };
 }
 
 function refuses(fn, code, label) {
@@ -158,6 +164,74 @@ try {
   write(prod.root, 'packages/dashboard/out/extra.js', 'new();\n');
   refuses(() => assertPassiveCapability({ request: prod.request, operatorRoot: prod.root }),
     'passive_capability_input_extra', 'extra dashboard file');
+
+  // 10. Supported native context only (target, features, reviewed environment).
+  for (const [label, opts] of [['windows target', { target: 'x86_64-pc-windows-msvc' }],
+    ['feature', { features: ['experimental'] }], ['rustflags', { envInputs: { RUSTFLAGS: 'e'.repeat(64) } }]]) {
+    const repo = await sealedRepo('ctx-' + label.replace(' ', '-'), opts);
+    refuses(() => assertPassiveCapability({ request: repo.request, operatorRoot: repo.root }),
+      'passive_capability_context_unsupported', label);
+  }
+
+  // 11. Newly committed build configuration absent from the sealed closure.
+  const config = join(scratch, 'config');
+  cpSync(good.root, config, { recursive: true });
+  write(config, '.cargo/config.toml', '[build]\nrustflags = ["-Ctarget-cpu=native"]\n');
+  git(config, '-c', 'user.email=t@t', '-c', 'user.name=t', 'add', '-A');
+  git(config, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'config');
+  refuses(() => assertPassiveCapability({ request: good.request, operatorRoot: config }),
+    'passive_capability_input_unsealed', 'new .cargo/config.toml');
+
+  // 12. Complete request binding: a renamed completion with a consistent but foreign digest is refused.
+  const rebound = await sealedRepo('rebound');
+  const doneDir = join(rebound.root, 'cli/target/candidate-build-state/completed');
+  const forged = rebound.plan.requestDigest.slice(0, 32) + 'f'.repeat(32);
+  const receipt = JSON.parse(readFileSync(join(doneDir, rebound.plan.requestDigest + '.json'), 'utf8'));
+  rmSync(join(doneDir, rebound.plan.requestDigest + '.json'));
+  writeFileSync(join(doneDir, forged + '.json'), JSON.stringify({ ...receipt, requestDigest: forged }));
+  refuses(() => assertPassiveCapability({ request: rebound.request, operatorRoot: rebound.root }),
+    'passive_capability_request_binding_invalid', 'forged request digest');
+
+  // 13. A closure from another sealed build swapped into this seal is refused (one verified snapshot).
+  const v1 = await sealedRepo('swap-v1', { marker: false });
+  const v2 = await sealedRepo('swap-v2');
+  cpSync(join(dirname(v2.request.candidateBinary), 'executable-input-closure.json'),
+    join(dirname(v1.request.candidateBinary), 'executable-input-closure.json'));
+  refuses(() => assertPassiveCapability({ request: v1.request, operatorRoot: v2.root }),
+    'passive_capability_seal_invalid', 'swapped closure');
+
+  // 14. Real layout: Cargo records .git/HEAD and the branch ref; an advanced ref is build provenance, not an input change.
+  const layout = await sealedRepo('git-layout', { gitInputs: true });
+  git(layout.root, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'advance', '--allow-empty');
+  const real = assertPassiveCapability({ request: layout.request, operatorRoot: layout.root });
+  assert.ok(Object.keys(real.build.sourceControl).includes('.git/HEAD'));
+  assert.equal(real.operatorCommit, git(layout.root, 'rev-parse', 'HEAD'));
+  passed += 1;
+
+  // 15. Normal entry: a capability refusal precedes the journal, drain, client stop and retirement.
+  const env = { PATH: '/usr/bin:/bin', AGENT_BROWSER_DEV_USER_HOME: join(scratch, 'home'),
+    AGENT_BROWSER_DEV_RUNTIME_DIR: join(scratch, 'run'), AGENT_BROWSER_DEV_OPERATOR_USER: 'fixture',
+    AGENT_BROWSER_DEV_BROWSER_EXECUTABLE: '/bin/true', AGENT_BROWSER_DEV_SKIP_SYSTEMD: '1' };
+  const descriptor = developmentRuntimeDescriptor(env);
+  const calls = [];
+  const effects = Object.fromEntries(['assertOriginal', 'pinStartPlan', 'validateCandidate', 'stopClients',
+    'retireOriginal', 'assertRetired', 'assertRetained', 'reloadUnits', 'startHost', 'assertStartable',
+    'waitForRetiredStreamPorts', 'assertSuccessorPassive'].map((key) => [key, () => { calls.push(key); }]));
+  effects.withLegacyWriterExclusion = (_, __, operation) => operation(() => {});
+  effects.assertPassiveStartupSupported = (selected) => assertPassiveCapability({ request: selected, operatorRoot: good.root });
+  const sha = 'f'.repeat(64); // not the sealed binary's digest
+  const request = { schemaVersion: 'agent-browser.dev-retained-transition.v1', transactionId: 'capability-refusal',
+    candidateBinary: good.request.candidateBinary, candidateSha256: sha,
+    candidateGenerationId: `0.28.0-${sha.slice(0, 12)}`, expectedGenerationId: 'old-generation',
+    expectedHostSourceCommit: 'b'.repeat(40),
+    host: { pid: 42, startToken: 'linux:00000000-0000-0000-0000-000000000000:42', sha256: 'b'.repeat(64) },
+    retained: [{ pid: 43, startToken: 'linux:00000000-0000-0000-0000-000000000000:43',
+      sha256: 'c'.repeat(64), profile: join(scratch, 'owned-profile') }] };
+  refuses(() => transitionDevelopmentRuntime({ request, env, effects }),
+    'passive_capability_binary_mismatch', 'normal entry');
+  assert.deepEqual(calls, ['assertOriginal'], 'nothing after the gate ran');
+  assert.ok(!existsSync(developmentDrainPath(descriptor)), 'no drain');
+  assert.ok(!existsSync(join(descriptor.stateDir, 'runtime-adoption', 'dev-transitions', 'capability-refusal')), 'no journal');
 
   console.log(`${passed} passive-capability cases passed; no candidate execution or runtime operation.`);
 } finally {

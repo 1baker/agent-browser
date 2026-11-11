@@ -1,23 +1,36 @@
 // Pre-start passive-start v2 capability consumer for the retained DEV transition (work-tracker #157).
 //
 // Proves, from Source records only, that the sealed candidate named by a transition
-// request was built from executable inputs equal to the current reviewed operator
-// Source, which declares passive-start v2. It executes no candidate, probes no
-// runtime and grants no owner, rights, writer hold or Send authority.
+// request was built for the supported native context from executable inputs equal to
+// the current committed operator Source, which declares passive-start v2. Every sealed
+// record is read ONCE; the verified in-memory snapshot is the only thing consumed.
+// It executes no candidate, probes no runtime and grants no owner, rights, writer hold
+// or Send authority.
 //
 // Limit: the seal is an unkeyed digest chain. This proves the sealed records, binary
-// and current Source agree with each other; it does not prove who compiled the binary.
+// and Source agree with each other; it does not prove who compiled the binary.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { candidateBuildProfile, candidateBuildRequestDigest } from './candidate-build-executor.js';
+import { candidateBuildArtifactPaths, verifySealedSnapshot } from './candidate-build-filesystem-adapter.js';
 
 export const PASSIVE_START_V2_SCHEMA = 'agent-browser.dev-passive-start.v2';
-const REQUIRED_INPUTS = ['cli/src/native/daemon/passive_start.rs', 'cli/src/native/daemon.rs'];
-const DIRECTORY_ROOTS = { production_shaped: ['packages/dashboard/out'] }; // matches the adapter's recursiveRoots
-const ADAPTER = fileURLToPath(new URL('./candidate-build-filesystem-adapter.js', import.meta.url));
+const PASSIVE_START = 'cli/src/native/daemon/passive_start.rs';
+const REQUIRED_INPUTS = [PASSIVE_START, 'cli/src/native/daemon.rs'];
+const DIRECTORY_ROOTS = { production_shaped: ['packages/dashboard/out'] }; // the adapter's recursiveRoots
+const SUPPORTED_CLASSES = new Set(['fast_iteration', 'production_shaped']);
 const SHA = /^[0-9a-f]{64}$/;
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+/** Build-time source-control provenance Cargo records via build.rs; never an operator input. */
+export const isSourceControlInput = (path) => path === '.git/HEAD' || path === '.git/packed-refs'
+  || path.startsWith('.git/refs/');
+const GENERATED = (path) => path.startsWith('packages/dashboard/out/'); // built output, never tracked
+/** Build configuration that can change a binary without appearing in Cargo dep-info. */
+const BUILD_CONFIGURATION = (path) => path.startsWith('.cargo/') || /^rust-toolchain(\.toml)?$/.test(path);
 
 function fail(code, detail) {
   const error = new Error(detail === undefined ? code : `${code}:${detail}`);
@@ -25,16 +38,16 @@ function fail(code, detail) {
   throw error;
 }
 
-function sha256File(path) {
-  return createHash('sha256').update(readFileSync(path)).digest('hex');
-}
-
-function readJson(path) {
-  return JSON.parse(readFileSync(path, 'utf8'));
-}
-
 function regularFile(path) {
   try { return lstatSync(path).isFile(); } catch { return false; }
+}
+
+/** The native target this DEV host can run. */
+export function supportedNativeTarget(platform = process.platform, arch = process.arch) {
+  if (platform !== 'linux') fail('passive_capability_context_unsupported', `platform ${platform}`);
+  const triple = { x64: 'x86_64-unknown-linux-gnu', arm64: 'aarch64-unknown-linux-gnu' }[arch];
+  if (!triple) fail('passive_capability_context_unsupported', `arch ${arch}`);
+  return triple;
 }
 
 /** candidateBinary must be the sealed copy: <buildRepo>/cli/target/candidate-builds/<d32>/sealed/<exe>. */
@@ -59,54 +72,94 @@ export function locateSealedCandidate(candidateBinary) {
   return { binary: real, sealedDirectory, outputDirectory, d32, buildRepo: dirname(dirname(dirname(builds))) };
 }
 
-/** Recover the full request digest from the build's unique matching completion receipt. */
-export function findCompletionDigest({ buildRepo, d32, sealedDirectory }) {
-  const completed = join(buildRepo, 'cli/target/candidate-build-state/completed');
-  const matches = (existsSync(completed) ? readdirSync(completed) : [])
-    .filter((name) => name.startsWith(d32) && /^[0-9a-f]{64}\.json$/.test(name))
-    .filter((name) => {
-      try { return readJson(join(completed, name)).sealedArtifactPath === join(sealedDirectory, 'sealed-artifact.json'); }
-      catch { return false; }
-    });
-  if (matches.length === 0) fail('passive_capability_completion_missing', d32);
-  if (matches.length > 1) fail('passive_capability_completion_ambiguous', d32);
-  return matches[0].slice(0, 64);
-}
-
-/** Run the unchanged async adapter verification in a child process so the transition stays synchronous. */
-export function lookupSealedSync(buildRepo, plan) {
-  const script = `
-    const [adapter, repoRoot, planJson] = process.argv.slice(1);
-    const { createCandidateBuildFilesystemAdapter } = await import(adapter);
-    const found = await createCandidateBuildFilesystemAdapter({ repoRoot }).lookupSealed(JSON.parse(planJson));
-    process.stdout.write(JSON.stringify(found));`;
-  let out;
+/** Read every sealed record exactly once. */
+function readSnapshot(located) {
+  const completedDir = join(located.buildRepo, 'cli/target/candidate-build-state/completed');
+  const sealedPath = join(located.sealedDirectory, 'sealed-artifact.json');
+  const receipts = (existsSync(completedDir) ? readdirSync(completedDir) : [])
+    .filter((name) => name.startsWith(located.d32) && /^[0-9a-f]{64}\.json$/.test(name))
+    .map((name) => {
+      try { return { name, receipt: JSON.parse(readFileSync(join(completedDir, name), 'utf8')) }; }
+      catch { return { name, receipt: null }; }
+    })
+    .filter(({ receipt }) => receipt?.sealedArtifactPath === sealedPath);
+  if (receipts.length === 0) fail('passive_capability_completion_missing', located.d32);
+  if (receipts.length > 1) fail('passive_capability_completion_ambiguous', located.d32);
+  const { name, receipt } = receipts[0];
+  const read = (file) => readFileSync(join(located.sealedDirectory, file));
   try {
-    out = execFileSync(process.execPath, ['--input-type=module', '-e', script, ADAPTER, buildRepo, JSON.stringify(plan)],
-      { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'] });
+    return {
+      completedPath: join(completedDir, name),
+      fileDigest: name.slice(0, 64),
+      receipt,
+      sealed: JSON.parse(read('sealed-artifact.json').toString('utf8')),
+      binaryBytes: readFileSync(located.binary),
+      manifestBytes: read('candidate-manifest.json'),
+      supportBytes: read('build-support-manifest.json'),
+      closure: JSON.parse(read('executable-input-closure.json').toString('utf8')),
+    };
   } catch (error) {
-    const reason = String(error.stderr || error.message).match(/candidate_build_[a-z_]+/)?.[0] ?? 'verification_failed';
-    fail('passive_capability_seal_invalid', reason);
+    fail('passive_capability_seal_invalid', error.code ?? 'unreadable');
   }
-  const found = JSON.parse(out || 'null');
-  if (!found) fail('passive_capability_seal_missing', plan.requestDigest.slice(0, 32));
-  return found;
 }
 
-/** Every sealed executable input must exist unchanged in the operator Source; embedded directories must match exactly. */
-export function compareExecutableInputs({ closure, operatorRoot, artifactClass }) {
+/** The supported native build context, from the same profile helper that creates build plans. */
+function assertSupportedContext(identity, context, target) {
+  const profile = SUPPORTED_CLASSES.has(identity.artifactClass) ? candidateBuildProfile(identity.artifactClass) : null;
+  if (!profile) fail('passive_capability_context_unsupported', `class ${identity.artifactClass}`);
+  const checks = [
+    ['target', identity.target === target && context.target === target],
+    ['toolchain', typeof identity.toolchain === 'string' && context.toolchain === identity.toolchain],
+    ['cargoProfile', identity.cargoProfile === profile.cargoProfile && context.cargoProfile === profile.cargoProfile],
+    ['resolvedBuildProfile', isDeepStrictEqual(identity.resolvedBuildProfile, profile.resolvedBuildProfile)
+      && isDeepStrictEqual(context.resolvedBuildProfile, profile.resolvedBuildProfile)],
+    ['features', isDeepStrictEqual(identity.features, []) && isDeepStrictEqual(context.features, [])],
+    ['reviewedEnvironmentInputs', Object.keys(context.reviewedEnvironmentInputs ?? {}).length === 0],
+  ];
+  for (const [field, ok] of checks) if (!ok) fail('passive_capability_context_unsupported', field);
+}
+
+/** Committed operator Source: tracked blobs at HEAD, read through git (not `git status`). */
+function committedSource(operatorRoot) {
+  const git = (args) => execFileSync('git', ['-C', operatorRoot, ...args], { maxBuffer: 1 << 30, timeout: 60000 });
+  let commit;
+  try { commit = git(['rev-parse', '--verify', 'HEAD^{commit}']).toString().trim(); }
+  catch { fail('passive_capability_operator_commit_unavailable'); }
+  const entries = new Map();
+  for (const line of git(['ls-tree', '-r', '-z', commit]).toString().split('\0')) {
+    const match = /^(\d+) (\w+) ([0-9a-f]+)\t(.+)$/.exec(line);
+    if (match) entries.set(match[4], { mode: match[1], type: match[2], blob: match[3] });
+  }
+  const blob = (path) => {
+    const entry = entries.get(path);
+    if (!entry || entry.type !== 'blob' || !['100644', '100755'].includes(entry.mode)) {
+      fail('passive_capability_operator_input_untracked', path);
+    }
+    return git(['cat-file', 'blob', entry.blob]);
+  };
+  return { commit, paths: [...entries.keys()], blob };
+}
+
+/** Every operator-comparable sealed input must equal both the committed blob and the working file. */
+export function compareExecutableInputs({ closure, operatorRoot, artifactClass, source = committedSource(operatorRoot) }) {
   const root = realpathSync(operatorRoot);
   const recorded = new Map();
+  const sourceControl = {};
   for (const input of closure.inputs ?? []) {
     if (typeof input?.path !== 'string' || !SHA.test(input.sha256 ?? '') || input.path.startsWith('/')
         || input.path.split('/').includes('..')) fail('passive_capability_closure_invalid', input?.path);
-    recorded.set(input.path, input.sha256);
+    if (isSourceControlInput(input.path)) sourceControl[input.path] = input.sha256;
+    else recorded.set(input.path, input.sha256);
   }
   for (const path of REQUIRED_INPUTS) if (!recorded.has(path)) fail('passive_capability_v2_absent', path);
   for (const [path, digest] of recorded) {
     const current = join(root, path);
     if (!regularFile(current)) fail('passive_capability_input_missing', path);
-    if (sha256File(current) !== digest) fail('passive_capability_input_mismatch', path);
+    if (sha256(readFileSync(current)) !== digest) fail('passive_capability_input_mismatch', path);
+    if (!GENERATED(path) && sha256(source.blob(path)) !== digest) fail('passive_capability_operator_commit_mismatch', path);
+  }
+  for (const path of source.paths) {
+    if (BUILD_CONFIGURATION(path) && !recorded.has(path)) fail('passive_capability_input_unsealed', path);
   }
   for (const directory of DIRECTORY_ROOTS[artifactClass] ?? []) {
     const base = join(root, directory);
@@ -116,71 +169,54 @@ export function compareExecutableInputs({ closure, operatorRoot, artifactClass }
       if (!recorded.has(path)) fail('passive_capability_input_extra', path);
     }
   }
-  if (!readFileSync(join(root, REQUIRED_INPUTS[0]), 'utf8').includes(PASSIVE_START_V2_SCHEMA)) {
-    fail('passive_capability_v2_absent', 'operator Source does not declare ' + PASSIVE_START_V2_SCHEMA);
+  if (!source.blob(PASSIVE_START).toString('utf8').includes(PASSIVE_START_V2_SCHEMA)) {
+    fail('passive_capability_v2_absent', 'committed Source does not declare ' + PASSIVE_START_V2_SCHEMA);
   }
-  return recorded;
-}
-
-const GENERATED = (path) => path.startsWith('packages/dashboard/out/'); // built output, never tracked
-
-/**
- * Compare committed bytes, not `git status`: assume-unchanged or skip-worktree flags
- * can hide edits from status. Every non-generated input must be a regular tracked
- * blob in HEAD whose bytes match the sealed digest, so operatorCommit is truthful.
- */
-function operatorProvenance(operatorRoot, recorded) {
-  const git = (args, input) => execFileSync('git', ['-C', operatorRoot, ...args],
-    { input, maxBuffer: 1 << 30, timeout: 60000 });
-  let commit;
-  try { commit = git(['rev-parse', '--verify', 'HEAD^{commit}']).toString().trim(); }
-  catch { fail('passive_capability_operator_commit_unavailable'); }
-  const tracked = [...recorded.keys()].filter((path) => !GENERATED(path));
-  const entries = new Map();
-  for (const line of git(['ls-tree', '-r', '-z', commit, '--', ...tracked]).toString().split('\0')) {
-    const match = /^(\d+) (\w+) ([0-9a-f]+)\t(.+)$/.exec(line);
-    if (match) entries.set(match[4], { mode: match[1], type: match[2], blob: match[3] });
-  }
-  for (const path of tracked) {
-    const entry = entries.get(path);
-    if (!entry || entry.type !== 'blob' || !['100644', '100755'].includes(entry.mode)) {
-      fail('passive_capability_operator_input_untracked', path);
-    }
-    const bytes = git(['cat-file', 'blob', entry.blob]);
-    if (createHash('sha256').update(bytes).digest('hex') !== recorded.get(path)) {
-      fail('passive_capability_operator_commit_mismatch', path);
-    }
-  }
-  return commit;
+  return { operatorCommit: source.commit, sourceControl };
 }
 
 /**
- * The pre-start gate. Throws a stable code before any effect unless the request's
- * sealed candidate is verified and its executable inputs equal the operator Source.
+ * The pre-start gate. Throws a stable code before any effect unless the request's sealed
+ * candidate verifies as one snapshot and matches the supported context and operator Source.
  */
-export function assertPassiveCapability({ request, operatorRoot, lookup = lookupSealedSync, provenance = operatorProvenance }) {
+export function assertPassiveCapability({ request, operatorRoot, target = supportedNativeTarget() }) {
   const located = locateSealedCandidate(request.candidateBinary);
-  const requestDigest = findCompletionDigest(located);
-  const sealed = readJson(join(located.sealedDirectory, 'sealed-artifact.json'));
-  const identity = sealed?.identity ?? {};
-  if (typeof identity.target !== 'string' || typeof identity.cargoProfile !== 'string') {
-    fail('passive_capability_seal_invalid', 'identity');
+  const snap = readSnapshot(located);
+  const identity = snap.sealed?.identity ?? {};
+  const plan = {
+    requestDigest: snap.fileDigest, outputDirectory: located.outputDirectory,
+    target: identity.target, cargoProfile: identity.cargoProfile,
+  };
+  let verified;
+  try {
+    verified = verifySealedSnapshot({ plan, ...snap });
+  } catch (error) {
+    fail('passive_capability_seal_invalid', String(error.message).match(/candidate_build_[a-z_]+/)?.[0] ?? 'verification_failed');
   }
-  const found = lookup(located.buildRepo, {
-    requestDigest, outputDirectory: located.outputDirectory, target: identity.target, cargoProfile: identity.cargoProfile,
+  if (candidateBuildArtifactPaths(plan).copiedBinary !== located.binary) {
+    fail('passive_capability_binary_mismatch', 'path');
+  }
+  if (verified.binarySha256 !== request.candidateSha256) fail('passive_capability_binary_mismatch', 'sha256');
+  const manifest = JSON.parse(snap.manifestBytes.toString('utf8'));
+  // The complete build-request binding, recomputed with the helper that created it.
+  const requestDigest = candidateBuildRequestDigest({
+    schemaVersion: 'agent-browser.candidate-build-request.v1', artifactClass: identity.artifactClass,
+    source: manifest.source, target: identity.target, toolchain: identity.toolchain,
+    cargoProfile: identity.cargoProfile, resolvedBuildProfile: identity.resolvedBuildProfile,
+    features: identity.features, reviewedEnvironmentInputs: snap.closure.context?.reviewedEnvironmentInputs ?? {},
   });
-  if (realpathSync(found.binaryPath) !== located.binary) fail('passive_capability_binary_mismatch', 'path');
-  if (found.binarySha256 !== request.candidateSha256 || sha256File(located.binary) !== request.candidateSha256) {
-    fail('passive_capability_binary_mismatch', 'sha256');
+  if (requestDigest !== snap.fileDigest || !requestDigest.startsWith(located.d32)) {
+    fail('passive_capability_request_binding_invalid', snap.fileDigest.slice(0, 12));
   }
-  const closure = readJson(found.inputClosurePath);
-  const paths = compareExecutableInputs({ closure, operatorRoot, artifactClass: identity.artifactClass });
-  const manifest = readJson(found.candidateManifestPath);
+  assertSupportedContext(identity, snap.closure.context ?? {}, target);
+  const { operatorCommit, sourceControl } = compareExecutableInputs({
+    closure: snap.closure, operatorRoot, artifactClass: identity.artifactClass,
+  });
   return {
-    candidateId: found.candidateId,
-    binarySha256: found.binarySha256,
+    candidateId: verified.candidateId,
+    binarySha256: verified.binarySha256,
     executableInputSha256: identity.executableInputSha256,
-    build: { commit: manifest.source?.commit, tree: manifest.source?.tree, state: manifest.source?.state },
-    operatorCommit: provenance(operatorRoot, paths),
+    build: { commit: manifest.source?.commit, tree: manifest.source?.tree, state: manifest.source?.state, sourceControl },
+    operatorCommit,
   };
 }

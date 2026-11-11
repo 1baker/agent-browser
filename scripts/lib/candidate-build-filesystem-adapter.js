@@ -155,6 +155,62 @@ function defaultCommandRunner(command) {
  * Filesystem and process adapter for the provider-free candidate build planner.
  * Claims and receipts live below cli/target, never in either installed runtime.
  */
+/**
+ * Pure verification of one in-memory snapshot of a sealed build. Callers that also
+ * consume these records must use the same snapshot, so the verified bytes are the
+ * consumed bytes.
+ */
+export function verifySealedSnapshot({
+  plan, completedPath, receipt, sealed, binaryBytes, manifestBytes, supportBytes, closure,
+}) {
+  if (receipt.requestDigest !== plan.requestDigest || !receipt.sealedArtifactPath) {
+    fail('candidate_build_completion_invalid', completedPath);
+  }
+  const paths = artifactPaths(plan);
+  const expectedPaths = {
+    binaryPath: paths.copiedBinary,
+    candidateManifestPath: paths.manifest,
+    inputClosurePath: paths.closure,
+    supportManifestPath: paths.support,
+    sealedArtifactPath: paths.sealed,
+  };
+  if (Object.entries(expectedPaths).some(([field, path]) => receipt[field] !== path)) {
+    fail('candidate_build_completion_path_mismatch', completedPath);
+  }
+  if (sealed.operationId !== receipt.operationId) {
+    fail('candidate_build_completion_operation_mismatch', completedPath);
+  }
+  if (sealed.sealSha256 !== sealDigest(
+    sealed.operationId,
+    sealed.identity,
+    sealed.binarySha256,
+    sealed.supportManifestSha256,
+    sealed.candidateManifestSha256,
+  )) {
+    fail('candidate_build_sealed_artifact_tampered', paths.sealed);
+  }
+  const manifest = JSON.parse(manifestBytes.toString('utf8'));
+  const support = JSON.parse(supportBytes.toString('utf8'));
+  if (
+    sha256(binaryBytes) !== sealed.binarySha256
+    || sha256(manifestBytes) !== sealed.candidateManifestSha256
+    || sha256(supportBytes) !== sealed.supportManifestSha256
+    || digestExecutableInputClosure(closure) !== sealed.identity.executableInputSha256
+    || manifest.candidateId !== receipt.candidateId
+    || manifest.binarySha256 !== sealed.binarySha256
+    || manifest.supportManifestSha256 !== sealed.supportManifestSha256
+    || manifest.executableInputSha256 !== sealed.identity.executableInputSha256
+    || support.executableInputSha256 !== sealed.identity.executableInputSha256
+  ) {
+    fail('candidate_build_reused_artifact_tampered', receipt.candidateId ?? completedPath);
+  }
+  return {
+    candidateId: receipt.candidateId,
+    ...expectedPaths,
+    binarySha256: sealed.binarySha256,
+  };
+}
+
 export function createCandidateBuildFilesystemAdapter({
   repoRoot,
   stateRoot = resolve(repoRoot, 'cli/target/candidate-build-state'),
@@ -236,58 +292,17 @@ export function createCandidateBuildFilesystemAdapter({
     async lookupSealed(plan) {
       const completed = completionPath(plan);
       if (!existsSync(completed)) return null;
-      const receipt = readJson(completed);
-      if (receipt.requestDigest !== plan.requestDigest || !receipt.sealedArtifactPath) {
-        fail('candidate_build_completion_invalid', completed);
-      }
       const paths = artifactPaths(plan);
-      const expectedPaths = {
-        binaryPath: paths.copiedBinary,
-        candidateManifestPath: paths.manifest,
-        inputClosurePath: paths.closure,
-        supportManifestPath: paths.support,
-        sealedArtifactPath: paths.sealed,
-      };
-      if (Object.entries(expectedPaths).some(([field, path]) => receipt[field] !== path)) {
-        fail('candidate_build_completion_path_mismatch', completed);
-      }
-      const sealed = readJson(paths.sealed);
-      if (sealed.operationId !== receipt.operationId) {
-        fail('candidate_build_completion_operation_mismatch', completed);
-      }
-      if (sealed.sealSha256 !== sealDigest(
-        sealed.operationId,
-        sealed.identity,
-        sealed.binarySha256,
-        sealed.supportManifestSha256,
-        sealed.candidateManifestSha256,
-      )) {
-        fail('candidate_build_sealed_artifact_tampered', paths.sealed);
-      }
-      const binaryBytes = readFileSync(paths.copiedBinary);
-      const manifestBytes = readFileSync(paths.manifest);
-      const supportBytes = readFileSync(paths.support);
-      const closure = readJson(paths.closure);
-      const manifest = JSON.parse(manifestBytes.toString('utf8'));
-      const support = JSON.parse(supportBytes.toString('utf8'));
-      if (
-        sha256(binaryBytes) !== sealed.binarySha256
-        || sha256(manifestBytes) !== sealed.candidateManifestSha256
-        || sha256(supportBytes) !== sealed.supportManifestSha256
-        || digestExecutableInputClosure(closure) !== sealed.identity.executableInputSha256
-        || manifest.candidateId !== receipt.candidateId
-        || manifest.binarySha256 !== sealed.binarySha256
-        || manifest.supportManifestSha256 !== sealed.supportManifestSha256
-        || manifest.executableInputSha256 !== sealed.identity.executableInputSha256
-        || support.executableInputSha256 !== sealed.identity.executableInputSha256
-      ) {
-        fail('candidate_build_reused_artifact_tampered', receipt.candidateId ?? completed);
-      }
-      return {
-        candidateId: receipt.candidateId,
-        ...expectedPaths,
-        binarySha256: sealed.binarySha256,
-      };
+      return verifySealedSnapshot({
+        plan,
+        completedPath: completed,
+        receipt: readJson(completed),
+        sealed: readJson(paths.sealed),
+        binaryBytes: readFileSync(paths.copiedBinary),
+        manifestBytes: readFileSync(paths.manifest),
+        supportBytes: readFileSync(paths.support),
+        closure: readJson(paths.closure),
+      });
     },
 
     async acquireClaim(plan) {
