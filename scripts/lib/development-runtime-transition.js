@@ -560,7 +560,7 @@ export function createDevelopmentTransitionEffects(env) {
         const command = host.ExecStart.match(/^\{\s*path=(\S+) ; argv\[\]=([^;]+?) ;/);
         if (host.LoadState !== 'loaded' || host.NeedDaemonReload !== 'no'
             || host.FragmentPath !== join(descriptor.systemdDir, descriptor.unitNames.runtimeHost)
-            || host.DropInPaths !== '' || host.Restart !== 'on-failure'
+            || host.DropInPaths !== '' || host.Restart !== 'no'
             || command?.[1] !== binary || command[2] !== binary + ' session supervisor run-host'
             || [host.Requires, host.Wants].some((dependencies) =>
               dependencies.split(/\s+/).some((name) => clients(descriptor).includes(name)))) fail('loaded_unit_mismatch');

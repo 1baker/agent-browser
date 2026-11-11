@@ -280,7 +280,7 @@ StartLimitBurst=5
 Type=simple
 ${common}
 ${transitionId === null ? '' : `Environment=AGENT_BROWSER_DEV_TRANSITION_ID=${transitionId}\n`}ExecStart=${generationBinary} session supervisor run-host
-Restart=on-failure
+Restart=${transitionId === null ? 'on-failure' : 'no'}
 RestartSec=2
 KillMode=process
 MemoryHigh=${memoryHigh ?? '25%'}

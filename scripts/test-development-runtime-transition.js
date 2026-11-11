@@ -346,6 +346,8 @@ try {
     const transition = renderDevelopmentUnits(descriptor, binary, selectedEnv, request.transactionId);
     assert(!ordinary[descriptor.unitNames.runtimeHost].includes('AGENT_BROWSER_DEV_TRANSITION_ID'));
     assert(transition[descriptor.unitNames.runtimeHost].includes(`AGENT_BROWSER_DEV_TRANSITION_ID=${request.transactionId}\n`));
+    assert.deepEqual(ordinary[descriptor.unitNames.runtimeHost].match(/^Restart=.*$/gm), ['Restart=on-failure']);
+    assert.deepEqual(transition[descriptor.unitNames.runtimeHost].match(/^Restart=.*$/gm), ['Restart=no']);
     assert.equal(ordinary[descriptor.unitNames.backend], transition[descriptor.unitNames.backend]);
     assert.equal(ordinary[descriptor.unitNames.dashboard], transition[descriptor.unitNames.dashboard]);
   });
