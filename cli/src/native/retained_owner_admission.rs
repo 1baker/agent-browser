@@ -187,10 +187,7 @@ pub(crate) fn select(
         .tabs
         .get(&request.tab_id)
         .ok_or("retained_admission_tab_missing")?;
-    let profile = catalog
-        .profiles
-        .get(&request.profile_id)
-        .ok_or("retained_admission_profile_missing")?;
+    let profile = &retained_profile(state, catalog, &request.profile_id, &session.name)?;
     if session.id != request.session_id
         || session.name != request.session_name
         || session.browser_id != browser.id
@@ -217,10 +214,6 @@ pub(crate) fn select(
             .count()
             != 1
         || state.idle_closed_browsers.contains_key(&browser.id)
-        || catalog.profiles.values().any(|other| {
-            other.id != profile.id
-                && same_profile_path(&other.user_data_dir, &profile.user_data_dir)
-        })
     {
         return Err("retained_admission_owner_binding_mismatch".into());
     }
@@ -360,6 +353,52 @@ fn admitted_child(
     }
     child.connection_state = ProfileConnectionState::Disconnected;
     Ok((policy, child))
+}
+
+/// The one profile reader shared by admission and broker revalidation. A retained
+/// owner's profile is either a named catalog entry or the authoritative native
+/// disposable allocation for that same lane, never both. Nothing is inserted,
+/// copied or substituted; any other profile aliasing the same path refuses.
+pub(crate) fn retained_profile(
+    state: &BrowserSessionState,
+    catalog: &BrowserProfileCatalog,
+    profile_id: &str,
+    session_name: &str,
+) -> Result<BrowserProfileCatalogEntry, String> {
+    let named = catalog.profiles.get(profile_id);
+    let disposable = state.disposable_profiles.get(profile_id);
+    let profile = match (named, disposable) {
+        (Some(_), Some(_)) => return Err("retained_admission_profile_ambiguous".into()),
+        (Some(profile), None) => profile,
+        (None, Some(allocation))
+            if allocation.profile.id == profile_id
+                && allocation.profile.kind
+                    == agent_browser_service_model::BrowserProfileKind::Disposable
+                && allocation.session_name == session_name =>
+        {
+            &allocation.profile
+        }
+        (None, Some(_)) => return Err("retained_admission_owner_binding_mismatch".into()),
+        (None, None) => return Err("retained_admission_profile_missing".into()),
+    };
+    if !Path::new(&profile.user_data_dir).is_absolute()
+        || catalog
+            .profiles
+            .values()
+            .chain(
+                state
+                    .disposable_profiles
+                    .values()
+                    .map(|allocation| &allocation.profile),
+            )
+            .any(|other| {
+                other.id != profile.id
+                    && same_profile_path(&other.user_data_dir, &profile.user_data_dir)
+            })
+    {
+        return Err("retained_admission_owner_binding_mismatch".into());
+    }
+    Ok(profile.clone())
 }
 
 fn same_profile_path(left: &str, right: &str) -> bool {
