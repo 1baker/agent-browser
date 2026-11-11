@@ -1559,7 +1559,15 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         let original = self.persisted_state.clone();
         let selected = admission::select(&original, &self.catalog, request)?;
         observe(&selected, request)?;
-        admission::preflight(&repository.load_snapshot()?, &selected, request)?;
+        let continuation = request
+            .is_continuation()
+            .then(|| admission::Continuation::load(receipt_root, request))
+            .transpose()?;
+        if let Some(continuation) = &continuation {
+            continuation.check(&repository.load_snapshot()?, &selected, clock())?;
+        } else {
+            admission::preflight(&repository.load_snapshot()?, &selected, request)?;
+        }
         let claim = admission::Claim::create(receipt_root, request)?;
         let result = (|| {
             self.effects.begin_operation(&original)?;
@@ -1574,16 +1582,18 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
             if self.persistence.load_session_state()? != original {
                 return Err("retained_admission_native_publication_conflict".into());
             }
-            // Only this explicit resource admission changes its idle expiry;
-            // no original task key, provenance or once/UNKNOWN journal changes.
-            let session = self
-                .state
-                .sessions
-                .get_mut(&request.session_id)
-                .ok_or("retained_admission_owner_missing")?;
-            session.last_activity_at_ms = clock();
-            session.expires_at_ms = request.expires_at_ms;
-            self.commit_state()?;
+            if continuation.is_none() {
+                // Only this explicit resource admission changes its idle expiry;
+                // no original task key, provenance or once/UNKNOWN journal changes.
+                let session = self
+                    .state
+                    .sessions
+                    .get_mut(&request.session_id)
+                    .ok_or("retained_admission_owner_missing")?;
+                session.last_activity_at_ms = clock();
+                session.expires_at_ms = request.expires_at_ms;
+                self.commit_state()?;
+            }
             let admitted_native = self.persisted_state.clone();
             // Repository retries can repeat only pure checks and publication,
             // never endpoint observation or native lease effects.
@@ -1593,7 +1603,14 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
                 }
                 observe(&selected, request)?;
                 request.check_lifetime(clock(), self.manager_config.session_idle_timeout_ms)?;
-                admission::publish(state, &selected, request, &url, clock())
+                if let Some(continuation) = &continuation {
+                    // Re-read the immutable predecessor before publication; a
+                    // changed receipt cannot be accepted after intent consumption.
+                    admission::Continuation::load(receipt_root, request)?;
+                    continuation.publish(state, &selected, request, &url, clock())
+                } else {
+                    admission::publish(state, &selected, request, &url, clock())
+                }
             })
         })();
         // A failed terminal write leaves the original durable claim uncertain.
@@ -3425,6 +3442,127 @@ mod tests {
         .unwrap();
         assert_eq!(readback["state"], "COMPLETED");
         assert_eq!(readback["freshAuthority"], false);
+    }
+
+    #[test]
+    fn retained_owner_admission_continuation_preserves_original_and_native_state() {
+        use super::super::{
+            retained_owner_admission as admission,
+            service_store::{
+                JsonServiceStateStore, LockedServiceStateRepository, ServiceStateRepository,
+            },
+        };
+        use sha2::{Digest, Sha256};
+        let directory = TempDirectory::new();
+        let (mut host, original) = retained_owner_admission_fixture(&directory);
+        let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
+            directory.0.join("service.json"),
+        ));
+        let root = directory.0.join("admissions");
+        host.admit_retained_service(&original, &repository, &root, |_, _| Ok(()), || 1000000)
+            .unwrap();
+        let old_files: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        let terminal =
+            std::fs::read(root.join(format!("{}.terminal.json", original.admission_id))).unwrap();
+        let mut value = serde_json::to_value(&original).unwrap();
+        value["schemaVersion"] = serde_json::json!(admission::CONTINUATION_SCHEMA);
+        value["admissionId"] = serde_json::json!("synthetic-continuation-001");
+        value["originalAdmissionId"] = serde_json::json!(original.admission_id);
+        value["originalTerminalSha256"] =
+            serde_json::json!(format!("{:x}", Sha256::digest(&terminal)));
+        value["expiresAtMs"] = serde_json::json!(1600000);
+        let request = admission::Request::parse(value).unwrap();
+        let native = host.persisted_state.clone();
+        let result = host
+            .admit_retained_service(&request, &repository, &root, |_, _| Ok(()), || 1300001)
+            .unwrap();
+        assert_eq!(
+            result["schemaVersion"],
+            "agent-browser.retained-owner-admission-continuation-result.v1"
+        );
+        assert_eq!(result["originalAdmissionId"], original.admission_id);
+        assert_eq!(
+            host.persisted_state, native,
+            "native idle clock and original task stay unchanged"
+        );
+        assert_eq!(host.state, native);
+        for (path, bytes) in old_files {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        let state = repository.load_snapshot().unwrap();
+        assert_eq!(state.sessions.len(), 1);
+        assert_eq!(state.browsers.len(), 1);
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(
+            state.sessions[&request.session_id].expires_at.as_deref(),
+            Some("1970-01-01T00:26:40+00:00")
+        );
+        assert!(host
+            .admit_retained_service(&request, &repository, &root, |_, _| Ok(()), || 1600001)
+            .is_err());
+        let readback = admission::inspect(&root, &request.admission_id).unwrap();
+        assert_eq!(readback["state"], "COMPLETED");
+        assert_eq!(readback["freshAuthority"], false);
+    }
+
+    #[test]
+    fn retained_owner_admission_continuation_physical_failure_is_consumed_without_state_changes() {
+        use super::super::{
+            retained_owner_admission as admission,
+            service_store::{
+                JsonServiceStateStore, LockedServiceStateRepository, ServiceStateRepository,
+            },
+        };
+        let directory = TempDirectory::new();
+        let (mut host, original) = retained_owner_admission_fixture(&directory);
+        let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
+            directory.0.join("service.json"),
+        ));
+        let root = directory.0.join("admissions");
+        host.admit_retained_service(&original, &repository, &root, |_, _| Ok(()), || 1000000)
+            .unwrap();
+        let receipt = admission::inspect(&root, &original.admission_id).unwrap();
+        let mut request = original.clone();
+        request.schema_version = admission::CONTINUATION_SCHEMA.into();
+        request.admission_id = "synthetic-failed-continuation".into();
+        request.original_admission_id = Some(original.admission_id.clone());
+        request.original_terminal_sha256 = Some(receipt["terminalSha256"].as_str().unwrap().into());
+        request.expires_at_ms = 1600000;
+        let native = host.persisted_state.clone();
+        let service = repository.load_snapshot().unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = host.admit_retained_service(
+            &request,
+            &repository,
+            &root,
+            |_, _| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    Ok(())
+                } else {
+                    Err("synthetic_physical_owner_changed".into())
+                }
+            },
+            || 1300001,
+        );
+        assert_eq!(result.unwrap_err(), "synthetic_physical_owner_changed");
+        assert_eq!(host.persisted_state, native);
+        assert_eq!(repository.load_snapshot().unwrap(), service);
+        assert_eq!(
+            admission::inspect(&root, &request.admission_id).unwrap()["state"],
+            "FAILED_OR_HELD"
+        );
+        request.admission_id = "synthetic-retry-continuation".into();
+        assert!(host
+            .admit_retained_service(&request, &repository, &root, |_, _| Ok(()), || 1300001)
+            .is_err());
     }
 
     #[test]
