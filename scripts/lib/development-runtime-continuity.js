@@ -2,8 +2,9 @@
 // Selectors identify the records to preserve; they grant no browser or task rights.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readFileSync, readlinkSync, readdirSync, realpathSync } from 'node:fs';
-import { isAbsolute, resolve, sep } from 'node:path';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, readdirSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, resolve, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 const fail = (code) => { throw new Error(`development_transition_${code}`); };
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -44,17 +45,41 @@ export function retainedTargetEvidence(targetIds, inventory) {
 function historyMetadata(file, readDigest) {
   // No profile databases, symlink aliases, state imports, SQLite writes or content parsing.
   if (realpathSync(file.path) !== file.path) fail('history_file_unproven');
+  const parentMetadata = () => {
+    const parent = lstatSync(dirname(file.path), { bigint: true });
+    if (!parent.isDirectory()) fail('history_parent_unproven');
+    return { device: String(parent.dev), inode: String(parent.ino), uid: String(parent.uid),
+      mode: Number(parent.mode & 0o7777n) };
+  };
+  const parent = parentMetadata();
+  // Main-file hashes cannot prove unchanged records with pending WAL contents.
+  // Inspect only this fixed sibling's metadata; never open or checkpoint it.
+  const assertNoPendingWal = () => {
+    let wal;
+    try { wal = lstatSync(file.path + '-wal', { bigint: true }); }
+    catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    const privateParent = parent.uid === String(process.getuid()) && (parent.mode & 0o077) === 0;
+    if (!wal.isFile() || wal.uid !== BigInt(process.getuid()) || wal.nlink !== 1n || wal.size !== 0n
+        || ((wal.mode & 0o077n) !== 0n && !privateParent)) fail('history_wal_unqualified');
+  };
   const fd = openSync(file.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd, { bigint: true });
-    if (!before.isFile() || before.uid !== BigInt(process.getuid()) || (before.mode & 0o077n) !== 0n
+    const privateLeaf = (before.mode & 0o077n) === 0n;
+    const privateParent = parent.uid === String(process.getuid()) && (parent.mode & 0o077) === 0;
+    if (!before.isFile() || before.uid !== BigInt(process.getuid())
+        || (!privateLeaf && (!privateParent || before.nlink !== 1n))
         || before.size > 67108864n) fail('history_file_unproven');
+    assertNoPendingWal();
     const digest = readDigest ? sha256(readFileSync(fd)) : file.sha256;
+    assertNoPendingWal();
     const after = fstatSync(fd, { bigint: true });
+    if (!isDeepStrictEqual(parent, parentMetadata())) fail('history_parent_changed');
     if (before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs
+        || before.nlink !== after.nlink
         || digest !== file.sha256) fail('history_file_changed');
     return { path: file.path, sha256: digest, device: String(before.dev), inode: String(before.ino),
-      bytes: String(before.size), mtimeNs: String(before.mtimeNs), ctimeNs: String(before.ctimeNs) };
+      bytes: String(before.size), mtimeNs: String(before.mtimeNs), ctimeNs: String(before.ctimeNs), parent };
   } finally { closeSync(fd); }
 }
 
@@ -152,6 +177,6 @@ export function assertRetainedContinuityCurrent(request, evidence) {
       })) fail('retained_target_unproven');
   for (const file of evidence.histories) {
     const current = historyMetadata(file, false);
-    if (Object.keys(current).some((key) => current[key] !== file[key])) fail('continuity_changed');
+    if (!isDeepStrictEqual(current, file)) fail('continuity_changed');
   }
 }

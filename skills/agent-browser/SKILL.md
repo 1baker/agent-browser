@@ -62,6 +62,13 @@ This permits shutdown work before normal host exit; it promises no pre-exit
 writer exclusion. The original Chrome/profile, live selected target identities
 and URL digests, and private history bytes must remain unchanged. The operator
 must qualify coverage of all relevant once/carry/UNKNOWN histories separately.
+History files must be owner-private or single-link, user-owned files directly
+inside a verified user-owned private directory. Unchanged atomic persistence
+may replace a file during shutdown; original path, contents and parent identity
+stay bound, and the latest file identity is rechecked during ingress commit.
+Do not select mutable observations or SQLite WAL files as immutable ledgers.
+Each selected file's fixed `-wal` sibling must be absent or an empty qualified
+regular file at observation and final commit; pending or unqualified WAL refuses.
 Missing evidence or changed state holds the same transaction without replay.
 Do not call these commands as a substitute for ordinary task continuation.
 A new ordinary task command refreshes stale clean session state before acting;

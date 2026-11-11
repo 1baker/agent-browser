@@ -162,7 +162,15 @@ function assertContinuity(request, descriptor, directory, effects) {
   if (request.retirementMode !== 'graceful-exit') return;
   const original = JSON.parse(readPrivateBytes(join(directory, 'retained-continuity.json'), 1048576));
   const current = captureContinuity(request, descriptor, effects);
-  if (!isDeepStrictEqual(original, current)) fail('continuity_changed');
+  // Atomic persistence may replace a ledger with the same bytes. Its original
+  // path/content and privacy parent remain bound across shutdown; the current
+  // leaf epoch is separately checked during the bounded ingress commit.
+  const stable = (record) => {
+    if (!Array.isArray(record?.evidence?.histories)) fail('continuity_changed');
+    return { ...record, evidence: { ...record.evidence,
+      histories: record.evidence.histories.map(({ path, sha256, parent }) => ({ path, sha256, parent })) } };
+  };
+  if (!isDeepStrictEqual(stable(original), stable(current))) fail('continuity_changed');
   return current.evidence;
 }
 

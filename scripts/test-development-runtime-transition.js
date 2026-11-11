@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync,
+import { appendFileSync, chmodSync, existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync,
   renameSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -241,7 +241,13 @@ try {
     assert.throws(() => captureRetainedContinuity(request, observation), /history_file_changed/);
     writeFileSync(path, bytes);
     chmodSync(path, 0o644);
-    assert.throws(() => captureRetainedContinuity(request, observation), /history_file_unproven/);
+    const publicParent = join(root, 'public-history-parent');
+    mkdirSync(publicParent, { mode: 0o755 });
+    const publicFile = join(publicParent, 'not-private.json');
+    writeFileSync(publicFile, bytes, { mode: 0o644 });
+    assert.throws(() => captureRetainedContinuity({ ...request,
+      continuity: { ...request.continuity, historyFiles: [{ path: publicFile,
+        sha256: request.continuity.historyFiles[0].sha256 }] } }, observation), /history_file_unproven/);
     chmodSync(path, 0o600);
     const original = captureRetainedContinuity(request, observation);
     renameSync(path, path + '.saved');
@@ -250,6 +256,90 @@ try {
       'replaced inode with identical bytes is distinct continuity');
     const changed = retainedTargetEvidence(['original-target'], [{ ...inventory[0], url: 'https://example.test/other' }]);
     assert.notDeepEqual(changed, original.targets);
+  });
+  scenario('private-parent-allows-unchanged-atomic-ledger-replacement', (fixture) => {
+    graceful(fixture);
+    const { request, effects, execute, calls } = fixture;
+    const path = join(root, 'atomic-once-ledger.json');
+    const bytes = '{"used":2,"pending":"UNKNOWN"}\n';
+    writeFileSync(path, bytes, { mode: 0o664 });
+    request.continuity.historyFiles = [{ path, sha256: createHash('sha256').update(bytes).digest('hex') }];
+    effects.captureContinuity = () => captureRetainedContinuity(request, () => ({
+      inventory: [{ id: 'original-target', type: 'page', url: 'https://example.test' }],
+      endpoint: { port: 54321, browserPath: '/devtools/browser/fixture', inode: '42' },
+    }));
+    effects.retireOriginal = () => {
+      calls.push('retireOriginal');
+      renameSync(path, path + '.original');
+      writeFileSync(path, bytes, { mode: 0o664 });
+    };
+    assert.equal(execute().state, 'PUBLISHED_DRAIN_HELD');
+    assert.equal(calls.filter((name) => name === 'retireOriginal').length, 1);
+  });
+  scenario('private-parent-refuses-public-mode-hardlink-and-symlink', (fixture) => {
+    graceful(fixture);
+    const { request } = fixture;
+    const directory = join(root, 'private-history-boundaries');
+    mkdirSync(directory, { mode: 0o700 });
+    const path = join(directory, 'ledger.json'), bytes = '{"used":2}';
+    writeFileSync(path, bytes, { mode: 0o664 });
+    const observe = () => ({ inventory: [{ id: 'original-target', type: 'page', url: 'https://example.test' }],
+      endpoint: { port: 54321, browserPath: '/devtools/browser/fixture', inode: '42' } });
+    const selected = (file) => ({ ...request, continuity: { ...request.continuity,
+      historyFiles: [{ path: file, sha256: createHash('sha256').update(bytes).digest('hex') }] } });
+    captureRetainedContinuity(selected(path), observe);
+    chmodSync(directory, 0o755);
+    assert.throws(() => captureRetainedContinuity(selected(path), observe), /history_file_unproven/);
+    chmodSync(directory, 0o700);
+    linkSync(path, join(directory, 'public-alias.json'));
+    assert.throws(() => captureRetainedContinuity(selected(path), observe), /history_file_unproven/);
+    const symlink = join(root, 'history-parent-alias');
+    symlinkSync(directory, symlink);
+    assert.throws(() => captureRetainedContinuity(selected(join(symlink, 'ledger.json')), observe), /history_file_unproven/);
+  });
+  for (const change of ['parent', 'content', 'special-mode']) {
+    scenario(`atomic-ledger-replacement-refuses-${change}-drift`, (fixture) => {
+      graceful(fixture);
+      const { request, effects, execute, calls, inspect } = fixture;
+      const parent = join(root, 'ledger-' + change);
+      mkdirSync(parent, { mode: 0o700 });
+      const path = join(parent, 'ledger.json'), bytes = '{"once":"UNKNOWN"}';
+      writeFileSync(path, bytes, { mode: 0o664 });
+      request.continuity.historyFiles = [{ path, sha256: createHash('sha256').update(bytes).digest('hex') }];
+      effects.captureContinuity = () => captureRetainedContinuity(request, () => ({
+        inventory: [{ id: 'original-target', type: 'page', url: 'https://example.test' }],
+        endpoint: { port: 54321, browserPath: '/devtools/browser/fixture', inode: '42' },
+      }));
+      effects.retireOriginal = () => {
+        calls.push('retireOriginal');
+        if (change === 'parent') { renameSync(parent, parent + '.original'); mkdirSync(parent, { mode: 0o700 }); }
+        else if (change === 'special-mode') chmodSync(parent, 0o1700);
+        else renameSync(path, path + '.original');
+        writeFileSync(path, change === 'content' ? '{"once":"unused"}' : bytes, { mode: 0o664 });
+      };
+      assert.throws(execute, /continuity_changed|history_file_changed/);
+      assert(!calls.includes('publish'));
+      assert.equal(inspect().state, 'RECOVERY_REQUIRED');
+    });
+  }
+  scenario('native-history-refuses-nonempty-or-unqualified-wal', (fixture) => {
+    graceful(fixture);
+    const { request } = fixture;
+    const parent = join(root, 'sqlite-history');
+    mkdirSync(parent, { mode: 0o700 });
+    const path = join(parent, 'runtime.sqlite3'), bytes = 'selected main bytes';
+    writeFileSync(path, bytes, { mode: 0o600 });
+    request.continuity.historyFiles = [{ path, sha256: createHash('sha256').update(bytes).digest('hex') }];
+    const observe = () => ({ inventory: [{ id: 'original-target', type: 'page', url: 'https://example.test' }],
+      endpoint: { port: 54321, browserPath: '/devtools/browser/fixture', inode: '42' } });
+    captureRetainedContinuity(request, observe); // no WAL
+    writeFileSync(path + '-wal', '', { mode: 0o600 });
+    captureRetainedContinuity(request, observe); // empty WAL
+    writeFileSync(path + '-wal', 'committed record');
+    assert.throws(() => captureRetainedContinuity(request, observe), /history_wal_unqualified/);
+    rmSync(path + '-wal');
+    symlinkSync(path, path + '-wal');
+    assert.throws(() => captureRetainedContinuity(request, observe), /history_wal_unqualified/);
   });
   scenario('closed-target-observer-uses-only-original-owned-listener', () => {
     // A Python HTTP fixture owns its own listener and synthetic profile marker.
@@ -290,6 +380,8 @@ request = {'retained':[{'pid':os.getpid(),'profile':str(profile),'startToken':'l
     'continuity':{'targetIds':['original-target'],'historyFiles':[{'path':str(history),
         'sha256':hashlib.sha256(history.read_bytes()).hexdigest()}]}}
 success = "const {captureRetainedContinuity,assertRetainedContinuityCurrent}=await import(process.argv[1]); const request=JSON.parse(process.argv[2]); const evidence=captureRetainedContinuity(request); assertRetainedContinuityCurrent(request,evidence); console.log(JSON.stringify(evidence));"
+epoch = "const {renameSync,writeFileSync,readFileSync}=await import('node:fs'); const {captureRetainedContinuity,assertRetainedContinuityCurrent}=await import(process.argv[1]); const request=JSON.parse(process.argv[2]); const evidence=captureRetainedContinuity(request); const path=request.continuity.historyFiles[0].path; const bytes=readFileSync(path); renameSync(path,path+'.previous'); writeFileSync(path,bytes,{mode:0o600}); try {assertRetainedContinuityCurrent(request,evidence);process.exit(1);} catch(e) {if(!e.message.includes('continuity_changed'))throw e;}"
+wal = "const {writeFileSync,unlinkSync}=await import('node:fs'); const {captureRetainedContinuity,assertRetainedContinuityCurrent}=await import(process.argv[1]); const request=JSON.parse(process.argv[2]); const evidence=captureRetainedContinuity(request); const path=request.continuity.historyFiles[0].path+'-wal'; writeFileSync(path,'committed record',{mode:0o600}); try {assertRetainedContinuityCurrent(request,evidence);process.exit(1);} catch(e) {if(!e.message.includes('history_wal_unqualified'))throw e;} finally {unlinkSync(path);}"
 refusal = "const {captureRetainedContinuity}=await import(process.argv[1]); try {captureRetainedContinuity(JSON.parse(process.argv[2])); process.exit(1);} catch(e) {if(!e.message.includes('retained_target_unproven')) throw e;}"
 def run(code, value):
     return subprocess.run([sys.argv[1],'--input-type=module','-e',code,sys.argv[2],json.dumps(value)],capture_output=True,text=True,timeout=8)
@@ -302,11 +394,13 @@ try:
     wrong['retained'][0]['startToken'] += '0'
     assert run(refusal,wrong).returncode == 0
     assert seen == ['/json/list']
+    assert run(epoch,request).returncode == 0
+    assert run(wal,request).returncode == 0
     mode[0] = 'changed'
     assert run(refusal,request).returncode == 0
     mode[0] = 'redirect'
     assert run(refusal,request).returncode == 0
-    assert seen == ['/json/list'] * 3, seen
+    assert seen == ['/json/list'] * 5, seen
 finally:
     server.shutdown()
     server.server_close()

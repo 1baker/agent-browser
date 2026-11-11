@@ -89,8 +89,15 @@ It sends no WebSocket or CDP command, follows no redirect, and has no retry or
 fallback. The private checkpoint retains selected target IDs and URL hashes,
 plus the selected files' digests and filesystem identities, without their
 contents. Retained-profile databases cannot be supplied as history files; profile
-aliases are refused before these observations. Loss, drift,
-replacement or uncertainty holds before publication; finish rechecks the
+aliases are refused before these observations. History files must be owner-private,
+or single-link, user-owned files directly inside a verified user-owned private
+directory. Shutdown may atomically replace a ledger only with unchanged original
+contents at the same canonical path and parent identity. Mutable observation
+snapshots and SQLite WAL files are not immutable once/carry ledgers.
+Each selected file's fixed `-wal` sibling must be absent or an empty qualified
+regular file at observation and final commit. Pending or unqualified WAL refuses
+without reading its contents or performing a SQLite checkpoint.
+Loss, content or parent drift, or uncertainty holds before publication; finish rechecks the
 original checkpoint before start and before ingress release. One graceful
 termination is the only selected retirement effect. There is no force-kill,
 browser/profile replacement, authority renewal or automatic replay.
