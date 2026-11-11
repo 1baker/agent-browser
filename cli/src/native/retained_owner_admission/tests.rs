@@ -469,3 +469,248 @@ fn retained_owner_admission_refuses_conflicting_or_mismatched_profile_sources() 
         .insert("alias".into(), allocation);
     assert!(select(&native, &catalog, &request).is_err());
 }
+
+#[test]
+fn retained_owner_admission_explicit_continuation_request_is_closed_and_versioned() {
+    let (request, _, _) = fixture();
+    let mut value = serde_json::to_value(&request).unwrap();
+    value["schemaVersion"] =
+        json!("agent-browser.retained-owner-admission-continuation-request.v1");
+    value["admissionId"] = json!("synthetic-continuation-001");
+    value["originalAdmissionId"] = json!(request.admission_id);
+    value["originalTerminalSha256"] = json!("b".repeat(64));
+    assert!(
+        Request::parse(value.clone()).is_ok(),
+        "explicit continuation must be supported"
+    );
+    value["schemaVersion"] = json!(REQUEST_SCHEMA);
+    assert!(
+        Request::parse(value).is_err(),
+        "legacy admission cannot carry continuation authority"
+    );
+}
+
+fn continuation_fixture() -> (Temp, Request, Selected, ServiceState) {
+    let temp = Temp::new();
+    let root = temp.0.join("journal");
+    let (original, native, catalog) = fixture();
+    let selected = select(&native, &catalog, &original).unwrap();
+    let mut state = ServiceState::default();
+    let claim = Claim::create(&root, &original).unwrap();
+    let result = publish(
+        &mut state,
+        &selected,
+        &original,
+        "https://example.test/original",
+        1000000,
+    )
+    .unwrap();
+    claim.finish(&Ok(result)).unwrap();
+    let terminal = fs::read(root.join(format!("{}.terminal.json", original.admission_id))).unwrap();
+    let mut value = serde_json::to_value(&original).unwrap();
+    value["schemaVersion"] = json!(CONTINUATION_SCHEMA);
+    value["admissionId"] = json!("synthetic-continuation-001");
+    value["originalAdmissionId"] = json!(original.admission_id);
+    value["originalTerminalSha256"] = json!(format!("{:x}", Sha256::digest(&terminal)));
+    value["expiresAtMs"] = json!(1600000);
+    (temp, Request::parse(value).unwrap(), selected, state)
+}
+
+#[test]
+fn retained_owner_admission_continuation_refuses_changed_original_and_subject() {
+    for case in [
+        "missing",
+        "pending",
+        "failed",
+        "changed-terminal",
+        "changed-request",
+        "foreign-subject",
+        "foreign-resource",
+        "resource-once",
+    ] {
+        let (temp, mut request, _, _) = continuation_fixture();
+        let root = temp.0.join("journal");
+        let id = request.original_admission_id.as_deref().unwrap();
+        let terminal = root.join(format!("{id}.terminal.json"));
+        let pending = root.join(format!("{id}.json"));
+        match case {
+            "missing" => fs::remove_file(pending).unwrap(),
+            "pending" => fs::remove_file(terminal).unwrap(),
+            "failed" => {
+                let mut value: Value =
+                    serde_json::from_slice(&fs::read(&terminal).unwrap()).unwrap();
+                value["state"] = json!("FAILED_OR_HELD");
+                let bytes = serde_json::to_vec(&value).unwrap();
+                request.original_terminal_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
+                fs::write(terminal, bytes).unwrap();
+            }
+            "changed-terminal" => {
+                let mut bytes = fs::read(&terminal).unwrap();
+                bytes.push(b' ');
+                fs::write(terminal, bytes).unwrap();
+            }
+            "changed-request" => {
+                let mut value: Value =
+                    serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
+                value["request"]["taskName"] = json!("foreign");
+                fs::write(pending, serde_json::to_vec(&value).unwrap()).unwrap();
+            }
+            "foreign-subject" => request.task_name = "foreign".into(),
+            "foreign-resource" => request.target_id = "FOREIGN".into(),
+            "resource-once" => {
+                let path = fs::read_dir(&root)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| p.extension().is_some_and(|x| x == "once"))
+                    .unwrap();
+                fs::write(path, b"foreign-admission").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(Continuation::load(&root, &request).is_err(), "{case}");
+    }
+}
+
+#[test]
+fn retained_owner_admission_continuation_refuses_drift_policy_and_conflicting_records() {
+    for case in [
+        "unexpired",
+        "expiry",
+        "subject",
+        "target",
+        "assurance",
+        "policy",
+        "extra-tab",
+        "missing-profile",
+    ] {
+        let (temp, request, selected, mut state) = continuation_fixture();
+        let continuation = Continuation::load(&temp.0.join("journal"), &request).unwrap();
+        match case {
+            "missing-profile" => {
+                state.profiles.remove(&request.profile_id);
+            }
+            "expiry" => {
+                state
+                    .sessions
+                    .get_mut(&request.session_id)
+                    .unwrap()
+                    .expires_at = None
+            }
+            "subject" => {
+                state
+                    .sessions
+                    .get_mut(&request.session_id)
+                    .unwrap()
+                    .task_name = Some("foreign".into())
+            }
+            "target" => {
+                state.tabs.get_mut(&request.tab_id).unwrap().target_id = Some("FOREIGN".into())
+            }
+            "assurance" => {
+                state
+                    .tabs
+                    .get_mut(&request.tab_id)
+                    .unwrap()
+                    .profile_access
+                    .as_mut()
+                    .unwrap()
+                    .identity_assurance = ProfileIdentityAssurance::Unknown
+            }
+            "policy" => {
+                state
+                    .profiles
+                    .get_mut(&request.profile_id)
+                    .unwrap()
+                    .access_policy
+                    .as_mut()
+                    .unwrap()
+                    .state = ProfileAccessPolicyState::Draining
+            }
+            "extra-tab" => {
+                let mut other = state.tabs[&request.tab_id].clone();
+                other.id = "foreign-tab".into();
+                state.tabs.insert(other.id.clone(), other);
+            }
+            _ => (),
+        }
+        let before = state.clone();
+        assert!(
+            continuation
+                .check(
+                    &state,
+                    &selected,
+                    if case == "unexpired" {
+                        1000000
+                    } else {
+                        1300001
+                    }
+                )
+                .is_err(),
+            "{case}"
+        );
+        assert_eq!(state, before);
+    }
+}
+
+#[test]
+fn retained_owner_admission_continuation_once_survives_failure_and_competing_ids() {
+    let (temp, request, _, _) = continuation_fixture();
+    let root = temp.0.join("journal");
+    let originals: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| {
+            let p = e.unwrap().path();
+            let b = fs::read(&p).unwrap();
+            (p, b)
+        })
+        .collect();
+    let competitors: Vec<_> = (0..4)
+        .map(|i| {
+            let mut request = request.clone();
+            request.admission_id = format!("continuation-{i}");
+            let root = root.clone();
+            std::thread::spawn(move || Claim::create(&root, &request))
+        })
+        .collect();
+    let mut claims = Vec::new();
+    for contender in competitors {
+        if let Ok(claim) = contender.join().unwrap() {
+            claims.push(claim);
+        }
+    }
+    assert_eq!(
+        claims.len(),
+        1,
+        "one original resource permits only one continuation intent"
+    );
+    claims[0]
+        .finish(&Err("synthetic observation failure".into()))
+        .unwrap();
+    assert!(
+        Claim::create(&root, &request).is_err(),
+        "failed selected continuation cannot be refunded"
+    );
+    for (path, bytes) in originals {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn retained_owner_admission_continuation_partial_intent_cannot_refund_resource() {
+    let (temp, request, _, _) = continuation_fixture();
+    let root = temp.0.join("journal");
+    // A per-request receipt collision/failure after selecting a continuation
+    // must not make the original resource eligible under another request ID.
+    create_private(
+        &root.join(format!("{}.json", request.admission_id)),
+        &json!({"synthetic":"occupied"}),
+    )
+    .unwrap();
+    assert!(Claim::create(&root, &request).is_err());
+    let mut another = request.clone();
+    another.admission_id = "different-continuation".into();
+    assert!(
+        Claim::create(&root, &another).is_err(),
+        "a failed selected intent is not refundable"
+    );
+}

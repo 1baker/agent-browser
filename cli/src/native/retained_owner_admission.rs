@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+pub(crate) const CONTINUATION_SCHEMA: &str =
+    "agent-browser.retained-owner-admission-continuation-request.v1";
+
 pub(crate) const REQUEST_SCHEMA: &str = "agent-browser.retained-owner-admission-request.v1";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -26,6 +29,10 @@ pub(crate) const REQUEST_SCHEMA: &str = "agent-browser.retained-owner-admission-
 pub(crate) struct Request {
     pub schema_version: String,
     pub admission_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_admission_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_terminal_sha256: Option<String>,
     pub session_name: String,
     pub session_id: String,
     pub browser_id: String,
@@ -51,10 +58,36 @@ pub(crate) fn valid_id(id: &str) -> bool {
 }
 
 impl Request {
+    pub(crate) fn is_continuation(&self) -> bool {
+        self.schema_version == CONTINUATION_SCHEMA
+    }
+
     pub(crate) fn parse(value: Value) -> Result<Self, String> {
         let request: Self =
             serde_json::from_value(value).map_err(|_| "retained_admission_request_invalid")?;
-        if request.schema_version != REQUEST_SCHEMA
+        let version_valid = match request.schema_version.as_str() {
+            REQUEST_SCHEMA => {
+                request.original_admission_id.is_none()
+                    && request.original_terminal_sha256.is_none()
+            }
+            CONTINUATION_SCHEMA => {
+                request
+                    .original_admission_id
+                    .as_deref()
+                    .is_some_and(|id| valid_id(id) && id != request.admission_id)
+                    && request
+                        .original_terminal_sha256
+                        .as_deref()
+                        .is_some_and(|digest| {
+                            digest.len() == 64
+                                && digest
+                                    .bytes()
+                                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                        })
+            }
+            _ => false,
+        };
+        if !version_valid
             || !valid_id(&request.admission_id)
             || !crate::validation::is_valid_session_name(&request.session_name)
             || request.expected_pid == 0
@@ -162,11 +195,17 @@ pub(crate) fn require_existing_owner(request: &Request) -> Result<(), String> {
     let native = store.load_session_state()?;
     let catalog = store.load_profile_catalog()?.catalog;
     let selected = select(&native, &catalog, request)?;
-    preflight(
-        &super::service_store::load_default_service_state_snapshot()?,
-        &selected,
-        request,
-    )?;
+    let state = super::service_store::load_default_service_state_snapshot()?;
+    if request.is_continuation() {
+        Continuation::load(&default_receipt_root()?, request)?.check(
+            &state,
+            &selected,
+            u64::try_from(chrono::Utc::now().timestamp_millis())
+                .map_err(|_| "retained_admission_clock_invalid")?,
+        )?;
+    } else {
+        preflight(&state, &selected, request)?;
+    }
     observe(&selected, request)
 }
 
@@ -519,6 +558,189 @@ pub(crate) fn default_receipt_root() -> Result<PathBuf, String> {
         .join("retained-owner-admissions"))
 }
 
+/// One explicit successor to a completed V1 admission, never a replay or an
+/// automatic renewal. Original journal bytes and native identity/history stay
+/// intact; the host coherently advances only selected finite lease bookkeeping.
+/// Root/provider non-use is an external release gate, not a native assertion.
+pub(crate) struct Continuation {
+    original: Request,
+    result: Value,
+    terminal_digest: String,
+}
+
+impl Continuation {
+    pub(crate) fn load(root: &Path, request: &Request) -> Result<Self, String> {
+        if !request.is_continuation() {
+            return Err("retained_continuation_request_required".into());
+        }
+        let id = request
+            .original_admission_id
+            .as_deref()
+            .ok_or("retained_continuation_original_missing")?;
+        let pending: Value = serde_json::from_slice(&read_private_bytes(
+            &root.join(format!("{id}.json")),
+            1_048_576,
+        )?)
+        .map_err(|_| "retained_continuation_original_invalid")?;
+        let original = Request::parse(pending["request"].clone())?;
+        let original_digest = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&original)
+                    .map_err(|_| "retained_continuation_original_invalid")?
+            )
+        );
+        let terminal_bytes =
+            read_private_bytes(&root.join(format!("{id}.terminal.json")), 1_048_576)?;
+        let terminal_digest = format!("{:x}", Sha256::digest(&terminal_bytes));
+        let terminal: Value = serde_json::from_slice(&terminal_bytes)
+            .map_err(|_| "retained_continuation_original_invalid")?;
+        if original.is_continuation()
+            || original.admission_id != id
+            || pending["state"] != "PENDING_OR_UNCERTAIN"
+            || pending["admissionId"] != id
+            || pending["requestSha256"] != original_digest
+            || terminal["state"] != "COMPLETED"
+            || terminal["admissionId"] != id
+            || terminal["requestSha256"] != original_digest
+            || request.original_terminal_sha256.as_deref() != Some(terminal_digest.as_str())
+            || terminal["result"]["schemaVersion"]
+                != "agent-browser.retained-owner-admission-result.v1"
+            || terminal["result"]["state"] != "ADMITTED_AT_RECORDED_TIME"
+            || terminal["result"]["admissionId"] != id
+            || terminal["result"]["expiresAtMs"] != original.expires_at_ms
+        {
+            return Err("retained_continuation_original_mismatch".into());
+        }
+        let mut comparable = request.clone();
+        comparable.schema_version = original.schema_version.clone();
+        comparable.admission_id = original.admission_id.clone();
+        comparable.original_admission_id = None;
+        comparable.original_terminal_sha256 = None;
+        comparable.expires_at_ms = original.expires_at_ms;
+        comparable.minimum_remaining_ms = original.minimum_remaining_ms;
+        if serde_json::to_value(&comparable).ok() != serde_json::to_value(&original).ok() {
+            return Err("retained_continuation_binding_mismatch".into());
+        }
+        let resource =
+            serde_json::to_vec(&(&original.session_id, &original.browser_id, &original.tab_id))
+                .map_err(|_| "retained_continuation_original_invalid")?;
+        let resource_path = root.join(format!("resource-{:x}.once", Sha256::digest(resource)));
+        if read_private_bytes(&resource_path, 256)? != id.as_bytes() {
+            return Err("retained_continuation_resource_mismatch".into());
+        }
+        Ok(Self {
+            original,
+            result: terminal["result"].clone(),
+            terminal_digest,
+        })
+    }
+
+    pub(crate) fn check(
+        &self,
+        state: &ServiceState,
+        selected: &Selected,
+        now_ms: u64,
+    ) -> Result<ProfileChildAccess, String> {
+        let old = &self.original;
+        // Continuation cannot bootstrap a deleted profile through the original
+        // admission's new-profile path, even in the validation projection.
+        if !state.profiles.contains_key(&old.profile_id) {
+            return Err("retained_continuation_record_missing".into());
+        }
+        if old.expires_at_ms > now_ms {
+            return Err("retained_continuation_original_not_expired".into());
+        }
+        let url = self.result["serviceTabHandle"]["url"]
+            .as_str()
+            .ok_or("retained_continuation_original_invalid")?;
+        let original_child: ProfileChildAccess =
+            serde_json::from_value(self.result["serviceTabHandle"]["profileAccess"].clone())
+                .map_err(|_| "retained_continuation_original_invalid")?;
+        // Remove only from a disposable validation copy, never the live store.
+        // Reuse original admission's alias/occupancy/policy checks and shapes.
+        let mut expected = state.clone();
+        expected.sessions.remove(&old.session_id);
+        expected.browsers.remove(&old.browser_id);
+        expected.tabs.remove(&old.tab_id);
+        publish(&mut expected, selected, old, url, now_ms)?;
+        let child = expected.tabs[&old.tab_id]
+            .profile_access
+            .clone()
+            .ok_or("retained_continuation_original_invalid")?;
+        if child.subject_id != original_child.subject_id
+            || child.identity_assurance != original_child.identity_assurance
+            || !child
+                .permissions
+                .iter()
+                .all(|p| original_child.permissions.contains(p))
+        {
+            return Err("retained_continuation_policy_broadened".into());
+        }
+        expected.tabs.get_mut(&old.tab_id).unwrap().profile_access = Some(original_child);
+        let session = state
+            .sessions
+            .get(&old.session_id)
+            .ok_or("retained_continuation_record_missing")?;
+        if !matches!(session.lease, LeaseState::Shared | LeaseState::Expired) {
+            return Err("retained_continuation_record_changed".into());
+        }
+        expected.sessions.get_mut(&old.session_id).unwrap().lease = session.lease;
+        if expected.sessions.get(&old.session_id) != Some(session)
+            || expected.browsers.get(&old.browser_id) != state.browsers.get(&old.browser_id)
+            || expected.tabs.get(&old.tab_id) != state.tabs.get(&old.tab_id)
+        {
+            return Err("retained_continuation_record_changed".into());
+        }
+        Ok(child)
+    }
+
+    pub(crate) fn publish(
+        &self,
+        state: &mut ServiceState,
+        selected: &Selected,
+        request: &Request,
+        url: &str,
+        now_ms: u64,
+    ) -> Result<Value, String> {
+        let child = self.check(state, selected, now_ms)?;
+        if self.result["serviceTabHandle"]["url"].as_str() != Some(url) {
+            return Err("retained_continuation_target_url_changed".into());
+        }
+        let expiry = chrono::DateTime::from_timestamp_millis(
+            i64::try_from(request.expires_at_ms)
+                .map_err(|_| "retained_admission_expiry_invalid")?,
+        )
+        .ok_or("retained_admission_expiry_invalid")?
+        .to_rfc3339();
+        let session = state
+            .sessions
+            .get_mut(&request.session_id)
+            .ok_or("retained_continuation_record_missing")?;
+        session.expires_at = Some(expiry);
+        session.lease = LeaseState::Shared;
+        state
+            .tabs
+            .get_mut(&request.tab_id)
+            .ok_or("retained_continuation_record_missing")?
+            .profile_access = Some(child);
+        state.refresh_service_tab_handles();
+        let mut handle = serde_json::to_value(
+            state
+                .service_tab_handle(&request.tab_id)
+                .ok_or("retained_admission_handle_missing")?,
+        )
+        .map_err(|_| "retained_admission_handle_invalid")?;
+        handle["logicalSessionName"] = json!(selected.session.name);
+        Ok(
+            json!({"schemaVersion":"agent-browser.retained-owner-admission-continuation-result.v1",
+            "admissionId": request.admission_id, "originalAdmissionId": self.original.admission_id,
+            "originalTerminalSha256": self.terminal_digest, "state":"ADMITTED_AT_RECORDED_TIME",
+            "admittedAtMs":now_ms,"expiresAtMs":request.expires_at_ms,"serviceTabHandle":handle}),
+        )
+    }
+}
+
 pub(crate) struct Claim {
     path: PathBuf,
     admission_id: String,
@@ -547,6 +769,11 @@ impl Claim {
         {
             return Err("retained_admission_journal_not_private".into());
         }
+        // An explicit continuation consumes a separate once record linked to
+        // the original admission. It never rewrites or refunds resource.once.
+        if request.is_continuation() {
+            Continuation::load(root, request)?;
+        }
         let path = root.join(format!("{}.json", request.admission_id));
         let request_sha256 = format!(
             "{:x}",
@@ -554,14 +781,21 @@ impl Claim {
                 serde_json::to_vec(request).map_err(|_| "retained_admission_request_invalid")?
             )
         );
-        create_private(
-            &path,
-            &json!({"state":"PENDING_OR_UNCERTAIN","admissionId":request.admission_id,"requestSha256":request_sha256,"request":request}),
-        )?;
+        let intent = json!({"state":"PENDING_OR_UNCERTAIN","admissionId":request.admission_id,"requestSha256":request_sha256,"request":request});
+        if !request.is_continuation() {
+            create_private(&path, &intent)?;
+        }
         let resource =
             serde_json::to_vec(&(&request.session_id, &request.browser_id, &request.tab_id))
                 .map_err(|_| "retained_admission_resource_invalid")?;
-        let resource = root.join(format!("resource-{:x}.once", Sha256::digest(resource)));
+        let resource = if request.is_continuation() {
+            root.join(format!(
+                "resource-{:x}.continuation.once",
+                Sha256::digest(resource)
+            ))
+        } else {
+            root.join(format!("resource-{:x}.once", Sha256::digest(resource)))
+        };
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -573,6 +807,11 @@ impl Claim {
             .and_then(|_| file.sync_all())
             .map_err(|_| "retained_admission_journal_uncertain")?;
         sync_directory(root)?;
+        // Reserve the continuation resource BEFORE its secondary request file.
+        // A partial/failed request write must not permit a different-ID refund.
+        if request.is_continuation() {
+            create_private(&path, &intent)?;
+        }
         Ok(Self {
             path,
             admission_id: request.admission_id.clone(),
@@ -646,8 +885,10 @@ pub(crate) fn inspect(root: &Path, id: &str) -> Result<Value, String> {
     // Readback is historical evidence, never current live authority.
     let terminal = root.join(format!("{id}.terminal.json"));
     if terminal.exists() {
-        value = serde_json::from_slice(&read_private_bytes(&terminal, 1_048_576)?)
+        let terminal_bytes = read_private_bytes(&terminal, 1_048_576)?;
+        value = serde_json::from_slice(&terminal_bytes)
             .map_err(|_| "retained_admission_terminal_invalid")?;
+        value["terminalSha256"] = json!(format!("{:x}", Sha256::digest(&terminal_bytes)));
         if value["admissionId"] != id
             || value["requestSha256"] != digest
             || !matches!(
