@@ -2646,11 +2646,15 @@ fn service_collection_contents(path: &str, query: Option<&str>) -> Option<Value>
             // logical daemon name from a read-only native snapshot.
             use crate::native::browser_navigation::managed_observation;
             let native = managed_observation::native_snapshot_read_only();
-            Some(managed_observation::service_browsers_response(
-                &service_state,
-                native.as_ref(),
-                managed_observation::unix_now_ms(),
-            ))
+            // Qualified rows also carry response-time live build evidence.
+            Some(
+                managed_observation::service_browsers_response_with_build_evidence(
+                    &service_state,
+                    native.as_ref(),
+                    managed_observation::unix_now_ms(),
+                    &managed_observation::LiveRetainedBuildEvidence,
+                ),
+            )
         }
         "/api/service/display-allocations" => {
             let display_allocations = service_state
