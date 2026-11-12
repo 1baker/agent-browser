@@ -20,21 +20,23 @@ In plain English: when the service can tie a retained browser to its live native
 
 - **Evidence origin:** the live process executable from the namespace-neutral process observer, as the launch-time proof uses. The comparison targets come from `browser_build_executable`, the same resolver the launch path uses (stock Chrome discovery and the ready Chromium Stealth manifest).
 - **Never used:** profile build labels, the service default build, caller JSON or stored Service State fields.
-- **Freshness:** the proof is computed per response and never persisted, so it can't go stale in storage.
+- **Freshness:** the proof is computed per response and never persisted, so it can't go stale in storage. The process is observed before and after build resolution, and the proof is published only if the same instance (same start token and executable) is still running.
+- **Endpoint:** the row's `cdpEndpoint`, pid and profile must equal the native owner's record for that browser, so the proof never echoes an endpoint the native owner doesn't hold.
 - **The field is omitted when:**
   - there's no native snapshot or no qualified handle;
   - the row has no pid, `cdpEndpoint` or `profileId`;
-  - the process is gone or unobservable;
+  - the row's endpoint, pid or profile differs from the native owner's record;
+  - the process is gone, unobservable, has no start token, or is replaced or changes executable during resolution;
   - the executable matches no build, or more than one;
   - a recorded `profile_executables` entry for the profile differs from the live executable;
   - the row's `bootEpoch` is present but isn't the current boot.
   Consumers then keep refusing.
 - **Everything else is unchanged:** every stored field, formal handle, session and lease identifier, and `logicalSessionName` keep their meaning. The read launches nothing, reads no page content and writes nothing.
-- **Residual limit:** native browsers have no recorded process start token. A pid reused by another process of the same binary, while the lease is current and the native tuple still agrees, would be reported with that binary's true build. Consumers attach through the row's CDP endpoint.
+- **Residual limit:** native browsers have no *recorded* launch start token, so currentness is bound within the response (before/after observation of one instance), not back to launch. A pid reused by another process of the same binary before the response, while the lease is current and the native tuple and endpoint still agree, would be reported with that binary's true build.
 - **What it isn't:** the field is a factual projection. It grants no custody, lease, admission or task authority.
 
 ## Source
 
 - `cli/src/native/browser_navigation/managed_observation.rs`: the `RetainedBuildEvidence` input, the live adapter, the projector and synthetic tests (prefix `retained_build_proof`).
-- `cli/src/native/browser_session_host.rs`: the launch resolver was extracted to `browser_build_executable` without behaviour change, and `shared_browser_executable` is now crate-visible.
+- `cli/src/native/browser_session_host.rs`: the launch resolver was extracted to `browser_build_executable` without behaviour change.
 - `cli/src/native/stream/http.rs`: the `/api/service/browsers` arm only.

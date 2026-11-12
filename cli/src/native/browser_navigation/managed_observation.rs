@@ -260,11 +260,18 @@ pub(crate) fn service_browsers_response(
 /// Response field added to a browser row whose handle passed the qualified join.
 pub(crate) const BROWSER_BUILD_PROOF_FIELD: &str = "browserBuildProof";
 
+/// One live observation of a browser process instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObservedBrowserProcess {
+    pub(crate) executable: std::path::PathBuf,
+    pub(crate) start_token: String,
+}
+
 /// Live, read-only evidence used to attest a retained browser's build.
 pub(crate) trait RetainedBuildEvidence {
-    /// The executable of the live process at `pid`, or `None` when the process
-    /// is gone or cannot be observed.
-    fn observed_executable(&self, pid: u32) -> Option<std::path::PathBuf>;
+    /// The live process at `pid` with its executable and instance start
+    /// token, or `None` when it is gone or not fully observable.
+    fn observed_process(&self, pid: u32) -> Option<ObservedBrowserProcess>;
     /// The executable of every currently resolvable build. Unavailable builds
     /// are omitted; no default is substituted.
     fn build_executables(
@@ -327,12 +334,19 @@ fn retained_build_proof(
         .profile_id
         .as_deref()
         .filter(|value| !value.is_empty())?;
+    // The proof echoes only an endpoint the native owner itself records for
+    // this browser, PID and profile.
+    let native = snapshot.browsers.get(&browser.id)?;
+    if native.cdp_endpoint != cdp_endpoint || native.pid != pid || native.profile_id != profile_id {
+        return None;
+    }
     if let Some(recorded_boot) = browser.boot_epoch.as_deref() {
         if evidence.current_boot_epoch().as_deref() != Some(recorded_boot) {
             return None;
         }
     }
-    let actual = evidence.observed_executable(pid)?;
+    let observed = evidence.observed_process(pid)?;
+    let actual = observed.executable.clone();
     if let Some(recorded) = snapshot.profile_executables.get(profile_id) {
         if std::path::Path::new(recorded) != actual {
             return None;
@@ -345,6 +359,11 @@ fn retained_build_proof(
         .map(|(build, _)| build);
     let build = builds.next()?;
     if builds.next().is_some() {
+        return None;
+    }
+    // Build resolution takes time; publish only if the same process instance
+    // with the same executable is still there afterwards.
+    if evidence.observed_process(pid).as_ref() != Some(&observed) {
         return None;
     }
     Some(json!({
@@ -365,10 +384,19 @@ fn retained_build_proof(
 pub(crate) struct LiveRetainedBuildEvidence;
 
 impl RetainedBuildEvidence for LiveRetainedBuildEvidence {
-    fn observed_executable(&self, pid: u32) -> Option<std::path::PathBuf> {
-        crate::native::browser_session_host::shared_browser_executable(pid)
-            .ok()
-            .flatten()
+    fn observed_process(&self, pid: u32) -> Option<ObservedBrowserProcess> {
+        // The same namespace-neutral observer the launch-time proof uses.
+        match crate::process_identity::observe_process(pid) {
+            crate::process_identity::ProcessObservation::Observed(observation)
+                if observation.pid == pid =>
+            {
+                Some(ObservedBrowserProcess {
+                    executable: std::path::PathBuf::from(observation.executable_path?),
+                    start_token: observation.start_token.filter(|token| !token.is_empty())?,
+                })
+            }
+            _ => None,
+        }
     }
 
     fn build_executables(
@@ -838,11 +866,29 @@ mod tests {
         executable: Option<std::path::PathBuf>,
         builds: Vec<(BrowserBuild, std::path::PathBuf)>,
         boot: Option<String>,
+        /// What every observation after the first returns; `None` repeats the first.
+        later: Option<Option<ObservedBrowserProcess>>,
+        observations: std::cell::Cell<u32>,
     }
 
     impl RetainedBuildEvidence for FakeEvidence {
-        fn observed_executable(&self, pid: u32) -> Option<std::path::PathBuf> {
-            (pid == 4242).then(|| self.executable.clone()).flatten()
+        fn observed_process(&self, pid: u32) -> Option<ObservedBrowserProcess> {
+            let count = self.observations.get();
+            self.observations.set(count + 1);
+            if pid != 4242 {
+                return None;
+            }
+            if count > 0 {
+                if let Some(later) = &self.later {
+                    return later.clone();
+                }
+            }
+            self.executable
+                .clone()
+                .map(|executable| ObservedBrowserProcess {
+                    executable,
+                    start_token: "linux:boot-1:100".into(),
+                })
         }
         fn build_executables(&self) -> Vec<(BrowserBuild, std::path::PathBuf)> {
             self.builds.clone()
@@ -863,6 +909,8 @@ mod tests {
                 (BrowserBuild::StealthcdpChromium, STEALTH.into()),
             ],
             boot: Some("boot-1".into()),
+            later: None,
+            observations: std::cell::Cell::new(0),
         }
     }
 
@@ -1067,5 +1115,65 @@ mod tests {
             unrelated,
             serde_json::to_value(&state.browsers["browser-2"]).unwrap()
         );
+    }
+
+    #[test]
+    fn retained_build_proof_requires_the_native_owner_cdp_endpoint() {
+        // Same browser, pid, profile, lease and handles; only the Service row's
+        // endpoint differs from the native owner's endpoint.
+        let mut state = retained_state();
+        state.browsers.get_mut("browser-1").unwrap().cdp_endpoint =
+            Some("ws://127.0.0.1:9333/devtools/browser/unrelated".into());
+        assert_eq!(proof_of(&state, &snapshot(), &evidence(STOCK)), Value::Null);
+        // Native owner missing its endpoint agreement entirely.
+        let mut native = snapshot();
+        native.browsers.get_mut("browser-1").unwrap().cdp_endpoint = String::new();
+        assert_eq!(
+            proof_of(&retained_state(), &native, &evidence(STOCK)),
+            Value::Null
+        );
+        // Control: agreeing endpoints keep the proof and echo the agreed value.
+        let proof = proof_of(&retained_state(), &snapshot(), &evidence(STOCK));
+        assert_eq!(
+            proof["cdpEndpoint"],
+            "ws://127.0.0.1:9222/devtools/browser/browser-1"
+        );
+    }
+
+    #[test]
+    fn retained_build_proof_requires_the_same_process_across_build_resolution() {
+        let state = retained_state();
+        let native = snapshot();
+        // Process disappears while builds are being resolved.
+        let vanished = FakeEvidence {
+            later: Some(None),
+            ..evidence(STOCK)
+        };
+        assert_eq!(proof_of(&state, &native, &vanished), Value::Null);
+        // A different process instance (new start token) takes the pid.
+        let replaced = FakeEvidence {
+            later: Some(Some(ObservedBrowserProcess {
+                executable: STOCK.into(),
+                start_token: "linux:boot-1:999".into(),
+            })),
+            ..evidence(STOCK)
+        };
+        assert_eq!(proof_of(&state, &native, &replaced), Value::Null);
+        // The executable changes between observations.
+        let swapped = FakeEvidence {
+            later: Some(Some(ObservedBrowserProcess {
+                executable: STEALTH.into(),
+                start_token: "linux:boot-1:100".into(),
+            })),
+            ..evidence(STOCK)
+        };
+        assert_eq!(proof_of(&state, &native, &swapped), Value::Null);
+        // Control: a steady process keeps the proof, observed before and after.
+        let steady = evidence(STOCK);
+        assert_eq!(
+            proof_of(&state, &native, &steady)["browserBuild"],
+            "stock_chrome"
+        );
+        assert!(steady.observations.get() >= 2);
     }
 }

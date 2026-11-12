@@ -271,7 +271,7 @@ pub(crate) fn browser_build_executable(build: &str) -> Result<PathBuf, String> {
 
 /// Observe an executable through the existing cross-namespace process adapter.
 /// Retained browsers can outlive the runtime host that launched them.
-pub(crate) fn shared_browser_executable(pid: u32) -> Result<Option<PathBuf>, String> {
+fn shared_browser_executable(pid: u32) -> Result<Option<PathBuf>, String> {
     match crate::process_identity::observe_process(pid) {
         crate::process_identity::ProcessObservation::Missing => Ok(None),
         crate::process_identity::ProcessObservation::Observed(observation) => observation
