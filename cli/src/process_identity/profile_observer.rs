@@ -178,10 +178,11 @@ impl Probe for Local {
     }
 }
 
-/// Hash only the selected kernel image, with bounded reads. The digest remains
-/// inside this context; the request supplies a comparison target, not proof.
+/// Hash only the selected kernel image, with a 640 MiB limit and 64 KiB buffer.
+/// The digest remains inside this context; the request supplies a comparison
+/// target, not proof. Transport deadlines remain independent and unchanged.
 fn executable_matches(reader: &mut impl std::io::Read, expected: &str) -> Result<bool, Failure> {
-    const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_IMAGE_BYTES: u64 = 640 * 1024 * 1024;
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 65536];
     let mut total = 0_u64;
@@ -477,6 +478,7 @@ mod tests {
         hash_reads: Cell<usize>,
         image_partial: bool,
         image_changed: bool,
+        image_length: Option<u64>,
     }
 
     impl Fixture {
@@ -499,6 +501,7 @@ mod tests {
                 hash_reads: Cell::new(0),
                 image_partial: false,
                 image_changed: false,
+                image_length: None,
             }
         }
     }
@@ -544,6 +547,12 @@ mod tests {
             }
             if self.image_changed {
                 return executable_matches(&mut std::io::Cursor::new(b"changed-image"), expected);
+            }
+            if let Some(length) = self.image_length {
+                return executable_matches(
+                    &mut std::io::Read::take(std::io::repeat(0), length),
+                    expected,
+                );
             }
             executable_matches(&mut std::io::Cursor::new(b"abc"), expected)
         }
@@ -862,6 +871,44 @@ mod tests {
             assert_eq!(local.hash_reads.get(), usize::from(mode == "local"));
             assert_eq!(host.hash_reads.get(), usize::from(mode != "local"));
         }
+    }
+
+    #[test]
+    fn profile_observer_receiving_admission_streams_supported_renderer_image() {
+        let mut local = admission_fixture();
+        local.image_denied = true;
+        let mut host = admission_fixture();
+        // Public synthetic zero stream with the selected renderer's byte size.
+        // Its literal oracle was computed independently with Python hashlib.
+        host.image_length = Some(541_222_336);
+        assert_eq!(
+            receive(&local, &host, |request| {
+                request.expected_executable_sha256 =
+                    "400f82530f61a0aa1c29ec52cec6c7a8ba4e4b8bf6f27de9e502fb32ce6608ad".into();
+            }),
+            Ok(())
+        );
+        assert_eq!(host.hash_reads.get(), 1);
+    }
+
+    #[test]
+    fn profile_observer_image_stream_accepts_exact_bound_and_refuses_next_byte() {
+        let bound = 640 * 1024 * 1024;
+        let expected = "152c359a60cc8f22238a15018e40fef383829dac2472e80da6d35cbd5ff6c4e7";
+        assert_eq!(
+            executable_matches(
+                &mut std::io::Read::take(std::io::repeat(0), bound),
+                expected
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            executable_matches(
+                &mut std::io::Read::take(std::io::repeat(0), bound + 1),
+                expected
+            ),
+            Err(Failure::ExecutableUnavailable)
+        );
     }
 
     #[test]
