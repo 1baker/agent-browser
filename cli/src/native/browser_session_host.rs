@@ -230,9 +230,48 @@ pub(crate) async fn shared_managed_request_selected(
     .map_err(|_| "browser_session_host_join_failed")?
 }
 
+/// The executable that launches `build`, as the launch path selects it.
+/// Shared with response-time retained build evidence so both bind builds to
+/// executables the same way. Unsupported or unavailable builds are errors.
+pub(crate) fn browser_build_executable(build: &str) -> Result<PathBuf, String> {
+    match build {
+        "stock_chrome" => {
+            let launcher = super::cdp::chrome::find_chrome()
+                .ok_or("browser_build_executable_unavailable:stock_chrome")?
+                .canonicalize()
+                .map_err(|_| "browser_build_executable_unavailable:stock_chrome")?;
+            // Linux Google Chrome discovery can return its shell wrapper.
+            // Launch the sibling browser binary so the process proof binds
+            // the executable itself rather than the wrapper script.
+            let binary = launcher.parent().map(|parent| parent.join("chrome"));
+            Ok(
+                if launcher
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("google-chrome"))
+                    && binary.as_ref().is_some_and(|path| path.is_file())
+                {
+                    binary.ok_or("browser_build_executable_unavailable:stock_chrome")?
+                } else {
+                    launcher
+                },
+            )
+        }
+        "stealthcdp_chromium" => {
+            let flags = crate::flags::parse_flags(&["agent-browser".into()]);
+            let manifest = flags
+                .browser_build_manifest_status
+                .get("stealthcdp_chromium")
+                .filter(|status| status["ready"] == true)
+                .ok_or("browser_build_manifest_unavailable:stealthcdp_chromium")?;
+            Ok(PathBuf::from(required_string(manifest, "executablePath")?))
+        }
+        _ => Err("browser_build_selector_unsupported".into()),
+    }
+}
+
 /// Observe an executable through the existing cross-namespace process adapter.
 /// Retained browsers can outlive the runtime host that launched them.
-fn shared_browser_executable(pid: u32) -> Result<Option<PathBuf>, String> {
+pub(crate) fn shared_browser_executable(pid: u32) -> Result<Option<PathBuf>, String> {
     match crate::process_identity::observe_process(pid) {
         crate::process_identity::ProcessObservation::Missing => Ok(None),
         crate::process_identity::ProcessObservation::Observed(observation) => observation
@@ -289,40 +328,9 @@ pub(crate) async fn execute_shared_remote_view_open(
         require_managed_runtime_admission("launch", &command)?;
         validate_handoff_ttl(&command, current_unix_ms(), &agent_browser_service_model::BrowserRetentionPolicy::default())?;
         let selected_build = optional_string(&command, "browserBuild");
-        let selected_executable = match selected_build {
-            None => None,
-            Some("stock_chrome") => {
-                let launcher = super::cdp::chrome::find_chrome()
-                    .ok_or("browser_build_executable_unavailable:stock_chrome")?
-                    .canonicalize()
-                    .map_err(|_| "browser_build_executable_unavailable:stock_chrome")?;
-                // Linux Google Chrome discovery can return its shell wrapper.
-                // Launch the sibling browser binary so the process proof binds
-                // the executable itself rather than the wrapper script.
-                let binary = launcher.parent().map(|parent| parent.join("chrome"));
-                Some(
-                    if launcher
-                        .file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with("google-chrome"))
-                        && binary.as_ref().is_some_and(|path| path.is_file())
-                    {
-                        binary.ok_or("browser_build_executable_unavailable:stock_chrome")?
-                    } else {
-                        launcher
-                    },
-                )
-            }
-            Some("stealthcdp_chromium") => {
-                let flags = crate::flags::parse_flags(&["agent-browser".into()]);
-                let manifest = flags
-                    .browser_build_manifest_status
-                    .get("stealthcdp_chromium")
-                    .filter(|status| status["ready"] == true)
-                    .ok_or("browser_build_manifest_unavailable:stealthcdp_chromium")?;
-                Some(PathBuf::from(required_string(manifest, "executablePath")?))
-            }
-            Some(_) => return Err("browser_build_selector_unsupported".into()),
-        };
+        let selected_executable = selected_build
+            .map(browser_build_executable)
+            .transpose()?;
         if let Some(path) = &selected_executable {
             let expected = path
                 .canonicalize()

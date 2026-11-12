@@ -257,6 +257,146 @@ pub(crate) fn service_browsers_response(
     })
 }
 
+/// Response field added to a browser row whose handle passed the qualified join.
+pub(crate) const BROWSER_BUILD_PROOF_FIELD: &str = "browserBuildProof";
+
+/// Live, read-only evidence used to attest a retained browser's build.
+pub(crate) trait RetainedBuildEvidence {
+    /// The executable of the live process at `pid`, or `None` when the process
+    /// is gone or cannot be observed.
+    fn observed_executable(&self, pid: u32) -> Option<std::path::PathBuf>;
+    /// The executable of every currently resolvable build. Unavailable builds
+    /// are omitted; no default is substituted.
+    fn build_executables(
+        &self,
+    ) -> Vec<(
+        agent_browser_service_model::BrowserBuild,
+        std::path::PathBuf,
+    )>;
+    /// The current host boot epoch, when the platform exposes one.
+    fn current_boot_epoch(&self) -> Option<String>;
+}
+
+/// `GET /api/service/browsers` with response-time retained build evidence.
+///
+/// A browser row gains `browserBuildProof` only when one of its handles passed
+/// the same qualified join that yields `logicalSessionName`, and the live
+/// process executable resolves to exactly one configured build. Every other
+/// case omits the field, so strict consumers keep refusing.
+pub(crate) fn service_browsers_response_with_build_evidence(
+    service_state: &ServiceState,
+    snapshot: Option<&BrowserSessionState>,
+    now_ms: u64,
+    evidence: &dyn RetainedBuildEvidence,
+) -> Value {
+    let mut body = service_browsers_response(service_state, snapshot, now_ms);
+    let Some(snapshot) = snapshot else {
+        return body;
+    };
+    let Some(rows) = body.get_mut("browsers").and_then(Value::as_array_mut) else {
+        return body;
+    };
+    for (browser, rendered) in service_state.browsers.values().zip(rows.iter_mut()) {
+        let qualified = browser.tab_handles.iter().any(|handle| {
+            qualified_logical_name(service_state, browser, handle, snapshot, now_ms).is_some()
+        });
+        if !qualified {
+            continue;
+        }
+        if let (Some(proof), Some(object)) = (
+            retained_build_proof(browser, snapshot, evidence),
+            rendered.as_object_mut(),
+        ) {
+            object.insert(BROWSER_BUILD_PROOF_FIELD.to_owned(), proof);
+        }
+    }
+    body
+}
+
+fn retained_build_proof(
+    browser: &BrowserProcess,
+    snapshot: &BrowserSessionState,
+    evidence: &dyn RetainedBuildEvidence,
+) -> Option<Value> {
+    let pid = browser.pid?;
+    let cdp_endpoint = browser
+        .cdp_endpoint
+        .as_deref()
+        .filter(|value| !value.is_empty())?;
+    let profile_id = browser
+        .profile_id
+        .as_deref()
+        .filter(|value| !value.is_empty())?;
+    if let Some(recorded_boot) = browser.boot_epoch.as_deref() {
+        if evidence.current_boot_epoch().as_deref() != Some(recorded_boot) {
+            return None;
+        }
+    }
+    let actual = evidence.observed_executable(pid)?;
+    if let Some(recorded) = snapshot.profile_executables.get(profile_id) {
+        if std::path::Path::new(recorded) != actual {
+            return None;
+        }
+    }
+    let mut builds = evidence
+        .build_executables()
+        .into_iter()
+        .filter(|(_, executable)| *executable == actual)
+        .map(|(build, _)| build);
+    let build = builds.next()?;
+    if builds.next().is_some() {
+        return None;
+    }
+    Some(json!({
+        "applied": true,
+        "state": "matched",
+        "source": "live_process_executable",
+        "browserBuild": build,
+        "browserPid": pid,
+        "cdpEndpoint": cdp_endpoint,
+        "profileId": profile_id,
+        "actualExecutablePath": actual,
+    }))
+}
+
+/// Production evidence: the live process executable, as the launch-time
+/// `browserBuildProof` observes it, resolved against each build's executable
+/// through the launch path's own resolver. Read-only; launches nothing.
+pub(crate) struct LiveRetainedBuildEvidence;
+
+impl RetainedBuildEvidence for LiveRetainedBuildEvidence {
+    fn observed_executable(&self, pid: u32) -> Option<std::path::PathBuf> {
+        crate::native::browser_session_host::shared_browser_executable(pid)
+            .ok()
+            .flatten()
+    }
+
+    fn build_executables(
+        &self,
+    ) -> Vec<(
+        agent_browser_service_model::BrowserBuild,
+        std::path::PathBuf,
+    )> {
+        use agent_browser_service_model::BrowserBuild;
+        [
+            (BrowserBuild::StockChrome, "stock_chrome"),
+            (BrowserBuild::StealthcdpChromium, "stealthcdp_chromium"),
+        ]
+        .into_iter()
+        .filter_map(|(build, name)| {
+            crate::native::browser_session_host::browser_build_executable(name)
+                .ok()
+                .and_then(|path| path.canonicalize().ok())
+                .map(|path| (build, path))
+        })
+        .collect()
+    }
+
+    fn current_boot_epoch(&self) -> Option<String> {
+        crate::process_identity::current_boot_epoch()
+    }
+}
+
 /// Production read adapter: the current native snapshot, opened read-only.
 /// An absent or unreadable store yields `None`, which projects no names.
 pub(crate) fn native_snapshot_read_only() -> Option<BrowserSessionState> {
@@ -276,7 +416,7 @@ pub(crate) fn unix_now_ms() -> u64 {
 mod tests {
     use super::*;
     use agent_browser_service_model::{
-        BrowserSession, LeaseState, ManagedBrowserInstance, ManagedBrowserSession,
+        BrowserBuild, BrowserSession, LeaseState, ManagedBrowserInstance, ManagedBrowserSession,
         ManagedBrowserTab, ServiceTabHandleTraceFilter,
     };
 
@@ -679,6 +819,243 @@ mod tests {
         let state = service_state();
         let body = service_browsers_response(&state, Some(&snapshot()), NOW);
         assert_eq!(body["count"], 2);
+        let unrelated = body["browsers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["id"] == "browser-2")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            unrelated,
+            serde_json::to_value(&state.browsers["browser-2"]).unwrap()
+        );
+    }
+
+    // --- #173: response-time retained-browser build evidence ---------------
+
+    struct FakeEvidence {
+        executable: Option<std::path::PathBuf>,
+        builds: Vec<(BrowserBuild, std::path::PathBuf)>,
+        boot: Option<String>,
+    }
+
+    impl RetainedBuildEvidence for FakeEvidence {
+        fn observed_executable(&self, pid: u32) -> Option<std::path::PathBuf> {
+            (pid == 4242).then(|| self.executable.clone()).flatten()
+        }
+        fn build_executables(&self) -> Vec<(BrowserBuild, std::path::PathBuf)> {
+            self.builds.clone()
+        }
+        fn current_boot_epoch(&self) -> Option<String> {
+            self.boot.clone()
+        }
+    }
+
+    const STOCK: &str = "/opt/google/chrome/chrome";
+    const STEALTH: &str = "/opt/stealthcdp/chrome";
+
+    fn evidence(executable: &str) -> FakeEvidence {
+        FakeEvidence {
+            executable: Some(executable.into()),
+            builds: vec![
+                (BrowserBuild::StockChrome, STOCK.into()),
+                (BrowserBuild::StealthcdpChromium, STEALTH.into()),
+            ],
+            boot: Some("boot-1".into()),
+        }
+    }
+
+    fn retained_state() -> ServiceState {
+        let mut state = service_state();
+        let browser = state.browsers.get_mut("browser-1").unwrap();
+        browser.cdp_endpoint = Some("ws://127.0.0.1:9222/devtools/browser/browser-1".into());
+        browser.boot_epoch = Some("boot-1".into());
+        state
+    }
+
+    fn proof_of(
+        state: &ServiceState,
+        native: &BrowserSessionState,
+        evidence: &FakeEvidence,
+    ) -> Value {
+        let body =
+            service_browsers_response_with_build_evidence(state, Some(native), NOW, evidence);
+        body["browsers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["id"] == "browser-1")
+            .unwrap()
+            .get(BROWSER_BUILD_PROOF_FIELD)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn retained_build_proof_projects_the_live_executable_build_in_the_consumer_shape() {
+        let state = retained_state();
+        let native = snapshot();
+        let state_before = serde_json::to_vec(&state).unwrap();
+        let body = service_browsers_response_with_build_evidence(
+            &state,
+            Some(&native),
+            NOW,
+            &evidence(STOCK),
+        );
+        let browser = body["browsers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["id"] == "browser-1")
+            .unwrap()
+            .clone();
+        let proof = &browser[BROWSER_BUILD_PROOF_FIELD];
+        assert_eq!(proof["applied"], true);
+        assert_eq!(proof["state"], "matched");
+        assert_eq!(proof["source"], "live_process_executable");
+        assert_eq!(proof["browserBuild"], "stock_chrome");
+        assert_eq!(proof["browserPid"], 4242);
+        assert_eq!(proof["cdpEndpoint"], browser["cdpEndpoint"]);
+        assert_eq!(proof["profileId"], browser["profileId"]);
+        assert_eq!(proof["actualExecutablePath"], STOCK);
+        // The same row still carries the qualified logical name.
+        assert_eq!(
+            browser["tabHandles"][0][LOGICAL_SESSION_NAME_FIELD],
+            LOGICAL
+        );
+        // Removing only the added fields yields the previous response exactly.
+        let mut stripped = body.clone();
+        for browser in stripped["browsers"].as_array_mut().unwrap() {
+            browser
+                .as_object_mut()
+                .unwrap()
+                .remove(BROWSER_BUILD_PROOF_FIELD);
+            for handle in browser["tabHandles"].as_array_mut().unwrap() {
+                handle
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(LOGICAL_SESSION_NAME_FIELD);
+            }
+        }
+        assert_eq!(stripped, previous_body(&state));
+        assert_eq!(serde_json::to_vec(&state).unwrap(), state_before);
+        // Stealth is reported as stealth, from the executable, not a label.
+        assert_eq!(
+            proof_of(&state, &native, &evidence(STEALTH))["browserBuild"],
+            "stealthcdp_chromium"
+        );
+    }
+
+    #[test]
+    fn retained_build_proof_is_absent_for_missing_or_unmatched_live_evidence() {
+        let state = retained_state();
+        let native = snapshot();
+        // Process gone or unobservable.
+        let gone = FakeEvidence {
+            executable: None,
+            ..evidence(STOCK)
+        };
+        assert_eq!(proof_of(&state, &native, &gone), Value::Null);
+        // Executable is no configured build.
+        assert_eq!(
+            proof_of(&state, &native, &evidence("/usr/bin/other")),
+            Value::Null
+        );
+        // Ambiguous: two builds resolve to the same executable.
+        let ambiguous = FakeEvidence {
+            builds: vec![
+                (BrowserBuild::StockChrome, STOCK.into()),
+                (BrowserBuild::StealthcdpChromium, STOCK.into()),
+            ],
+            ..evidence(STOCK)
+        };
+        assert_eq!(proof_of(&state, &native, &ambiguous), Value::Null);
+        // No configured build is available at all (no default is guessed).
+        let none = FakeEvidence {
+            builds: vec![],
+            ..evidence(STOCK)
+        };
+        assert_eq!(proof_of(&state, &native, &none), Value::Null);
+    }
+
+    #[test]
+    fn retained_build_proof_is_absent_for_stale_or_mismatched_identity() {
+        let native = snapshot();
+        // Row recorded on a prior boot.
+        let mut state = retained_state();
+        state.browsers.get_mut("browser-1").unwrap().boot_epoch = Some("boot-0".into());
+        assert_eq!(proof_of(&state, &native, &evidence(STOCK)), Value::Null);
+        // Current boot unknown while the row claims one.
+        let unknown = FakeEvidence {
+            boot: None,
+            ..evidence(STOCK)
+        };
+        assert_eq!(proof_of(&retained_state(), &native, &unknown), Value::Null);
+        // Missing endpoint on the row.
+        let mut state = retained_state();
+        state.browsers.get_mut("browser-1").unwrap().cdp_endpoint = None;
+        assert_eq!(proof_of(&state, &native, &evidence(STOCK)), Value::Null);
+        // Recorded profile executable disagrees with the live executable.
+        let mut recorded = snapshot();
+        recorded
+            .profile_executables
+            .insert("profile-1".into(), STEALTH.into());
+        assert_eq!(
+            proof_of(&retained_state(), &recorded, &evidence(STOCK)),
+            Value::Null
+        );
+        // ...and agreeing record keeps the proof.
+        let mut agreeing = snapshot();
+        agreeing
+            .profile_executables
+            .insert("profile-1".into(), STOCK.into());
+        assert_eq!(
+            proof_of(&retained_state(), &agreeing, &evidence(STOCK))["browserBuild"],
+            "stock_chrome"
+        );
+    }
+
+    #[test]
+    fn retained_build_proof_requires_the_same_qualified_join_as_the_logical_name() {
+        // Native pid disagrees: no logical name and no build proof.
+        let mut native = snapshot();
+        native.browsers.get_mut("browser-1").unwrap().pid = 9999;
+        assert_eq!(
+            proof_of(&retained_state(), &native, &evidence(STOCK)),
+            Value::Null
+        );
+        // No native snapshot: response equals the previous body.
+        let state = retained_state();
+        assert_eq!(
+            service_browsers_response_with_build_evidence(&state, None, NOW, &evidence(STOCK)),
+            previous_body(&state)
+        );
+        // Owner expired: no proof.
+        let mut expired = retained_state();
+        expired.sessions.get_mut(FORMAL).unwrap().expires_at = Some(OWNER_PAST.into());
+        assert_eq!(
+            proof_of(&expired, &snapshot(), &evidence(STOCK)),
+            Value::Null
+        );
+        // A forged stored proof is not trusted or echoed as qualified evidence.
+        let mut forged = serde_json::to_value(retained_state()).unwrap();
+        forged["browsers"]["browser-1"][BROWSER_BUILD_PROOF_FIELD] =
+            json!({"applied": true, "browserBuild": "stock_chrome"});
+        let reparsed: ServiceState = serde_json::from_value(forged).unwrap();
+        let empty = BrowserSessionState::default();
+        assert_eq!(proof_of(&reparsed, &empty, &evidence(STOCK)), Value::Null);
+    }
+
+    #[test]
+    fn retained_build_proof_leaves_unrelated_browsers_unchanged() {
+        let state = retained_state();
+        let body = service_browsers_response_with_build_evidence(
+            &state,
+            Some(&snapshot()),
+            NOW,
+            &evidence(STOCK),
+        );
         let unrelated = body["browsers"]
             .as_array()
             .unwrap()
