@@ -1,6 +1,22 @@
 schema_version: 1
 work_item_tracking: required
 lanes:
+  - id: AU81-RS
+    product_lane: PL-PLATFORM
+    objective: Support one explicit parent-linked retained-owner successor without resetting consumed history
+    plan: docs/dev/retained-owner-successor-admission-20261112.md
+    branch: platform/retained-successor-admission-20261112
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#167, 1baker/work-tracker#81]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: [AU81-GB]
+    overlaps: [AU81-GB, AU81-CO]
+    reconciled_overlaps: ["Browser owns only retained admission/parser and focused tests/docs; Root caller/consumer, secret-input and existing-connector hunks remain excluded. Original candidate checkout and dirty overlays stay untouched."]
+    validation_status: Predecessor RED, 37 focused admission tests, format check and workspace Clippy pass; exact-head native/Claude review pending; no runtime/admission/Send selected
+    updated_at: 2026-11-12
+
   - id: AU81-CO
     product_lane: PL-PLATFORM
     objective: Prepare the original retained managed cache through a restrictive read-only owner route

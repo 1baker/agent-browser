@@ -4049,10 +4049,10 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
             }
             Some("access-plan") => parse_service_access_plan(id, &rest, flags),
             Some("owner-admission") => {
-                if rest.len() != 3 || !matches!(rest[1], "admit" | "continue" | "inspect") {
+                if rest.len() != 3 || !matches!(rest[1], "admit" | "continue" | "successor" | "inspect") {
                     return Err(ParseError::InvalidValue {
-                        message: "Expected owner-admission admit|continue <private-request.json> or inspect <admission-id>".into(),
-                        usage: "service owner-admission <admit|continue private-request.json|inspect admission-id>",
+                        message: "Expected owner-admission admit|continue|successor <private-request.json> or inspect <admission-id>".into(),
+                        usage: "service owner-admission <admit|continue|successor private-request.json|inspect admission-id>",
                     });
                 }
                 if rest[1] == "inspect" {
@@ -4060,10 +4060,16 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
                 }
                 let request = crate::native::retained_owner_admission::read_request(std::path::Path::new(rest[2]))
                     .map_err(|message| ParseError::InvalidValue { message, usage: "service owner-admission admit <private-request.json>" })?;
-                if request.is_continuation() != (rest[1] == "continue") {
+                let schema_matches_verb = match rest[1] {
+                    "admit" => request.schema_version == crate::native::retained_owner_admission::REQUEST_SCHEMA,
+                    "continue" => request.is_continuation(),
+                    "successor" => request.is_successor(),
+                    _ => false,
+                };
+                if !schema_matches_verb {
                     return Err(ParseError::InvalidValue {
-                        message: "Use continue only with the explicit continuation request schema; admit requires V1".into(),
-                        usage: "service owner-admission <admit|continue> <private-request.json>",
+                        message: "Owner admission verb must match the explicit admit, continuation or successor request schema".into(),
+                        usage: "service owner-admission <admit|continue|successor> <private-request.json>",
                     });
                 }
                 if request.session_name != flags.session {
@@ -6845,6 +6851,42 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
         assert!(parse_command(&command("continue"), &flags).is_err());
         assert!(parse_command(&command("admit"), &flags).is_ok());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_owner_admission_successor_cli_requires_its_verb_and_original_lane() {
+        use std::os::unix::fs::PermissionsExt;
+        let (original, _, _) = crate::native::retained_owner_admission::tests::fixture();
+        let mut flags = default_flags();
+        flags.session = original.session_name.clone();
+        let mut value = serde_json::to_value(&original).unwrap();
+        value["schemaVersion"] = json!(crate::native::retained_owner_admission::SUCCESSOR_SCHEMA);
+        value["admissionId"] = json!("synthetic-successor");
+        value["originalAdmissionId"] = json!(original.admission_id);
+        value["originalTerminalSha256"] = json!("a".repeat(64));
+        value["successor"] = json!({"parentAdmissionId":"synthetic-continuation",
+            "parentTerminalSha256":"b".repeat(64),"nextUseId":"synthetic-next-use"});
+        let path =
+            std::env::temp_dir().join(format!("successor-cli-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let command = |verb: &str| {
+            vec![
+                "service".into(),
+                "owner-admission".into(),
+                verb.into(),
+                path.to_string_lossy().into_owned(),
+            ]
+        };
+        let parsed = parse_command(&command("successor"), &flags).unwrap();
+        assert_eq!(parsed["action"], "browser_session_admit_service");
+        assert_eq!(parsed["request"], value);
+        assert!(parse_command(&command("admit"), &flags).is_err());
+        assert!(parse_command(&command("continue"), &flags).is_err());
+        flags.session = "foreign-owner".into();
+        assert!(parse_command(&command("successor"), &flags).is_err());
         std::fs::remove_file(path).unwrap();
     }
 

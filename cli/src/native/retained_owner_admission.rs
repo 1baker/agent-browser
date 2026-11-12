@@ -21,8 +21,19 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const CONTINUATION_SCHEMA: &str =
     "agent-browser.retained-owner-admission-continuation-request.v1";
+pub(crate) const SUCCESSOR_SCHEMA: &str =
+    "agent-browser.retained-owner-admission-successor-request.v1";
 
 pub(crate) const REQUEST_SCHEMA: &str = "agent-browser.retained-owner-admission-request.v1";
+
+/// Parent selectors and one receiving-use correlation, never an assurance claim.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SuccessorBinding {
+    pub parent_admission_id: String,
+    pub parent_terminal_sha256: String,
+    pub next_use_id: String,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -33,6 +44,8 @@ pub(crate) struct Request {
     pub original_admission_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_terminal_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<SuccessorBinding>,
     pub session_name: String,
     pub session_id: String,
     pub browser_id: String,
@@ -62,28 +75,46 @@ impl Request {
         self.schema_version == CONTINUATION_SCHEMA
     }
 
+    pub(crate) fn is_successor(&self) -> bool {
+        self.schema_version == SUCCESSOR_SCHEMA
+    }
+
+    pub(crate) fn is_parent_linked(&self) -> bool {
+        self.is_continuation() || self.is_successor()
+    }
+
     pub(crate) fn parse(value: Value) -> Result<Self, String> {
         let request: Self =
             serde_json::from_value(value).map_err(|_| "retained_admission_request_invalid")?;
+        let root_link_valid = request
+            .original_admission_id
+            .as_deref()
+            .is_some_and(|id| valid_id(id) && id != request.admission_id)
+            && request
+                .original_terminal_sha256
+                .as_deref()
+                .is_some_and(valid_terminal_digest);
         let version_valid = match request.schema_version.as_str() {
             REQUEST_SCHEMA => {
                 request.original_admission_id.is_none()
                     && request.original_terminal_sha256.is_none()
+                    && request.successor.is_none()
             }
-            CONTINUATION_SCHEMA => {
-                request
-                    .original_admission_id
-                    .as_deref()
-                    .is_some_and(|id| valid_id(id) && id != request.admission_id)
-                    && request
-                        .original_terminal_sha256
-                        .as_deref()
-                        .is_some_and(|digest| {
-                            digest.len() == 64
-                                && digest
-                                    .bytes()
-                                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                        })
+            CONTINUATION_SCHEMA => root_link_valid && request.successor.is_none(),
+            SUCCESSOR_SCHEMA => {
+                root_link_valid
+                    && request.successor.as_ref().is_some_and(|link| {
+                        valid_id(&link.parent_admission_id)
+                            && link.parent_admission_id != request.admission_id
+                            && Some(link.parent_admission_id.as_str())
+                                != request.original_admission_id.as_deref()
+                            && valid_terminal_digest(&link.parent_terminal_sha256)
+                            && valid_id(&link.next_use_id)
+                            && link.next_use_id != request.admission_id
+                            && link.next_use_id != link.parent_admission_id
+                            && Some(link.next_use_id.as_str())
+                                != request.original_admission_id.as_deref()
+                    })
             }
             _ => false,
         };
@@ -136,6 +167,13 @@ impl Request {
         }
         Ok(())
     }
+}
+
+fn valid_terminal_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// A bounded private request file is an explicit local operator input. Its JSON
@@ -196,7 +234,7 @@ pub(crate) fn require_existing_owner(request: &Request) -> Result<(), String> {
     let catalog = store.load_profile_catalog()?.catalog;
     let selected = select(&native, &catalog, request)?;
     let state = super::service_store::load_default_service_state_snapshot()?;
-    if request.is_continuation() {
+    if request.is_parent_linked() {
         Continuation::load(&default_receipt_root()?, request)?.check(
             &state,
             &selected,
@@ -573,6 +611,9 @@ pub(crate) struct Continuation {
 
 impl Continuation {
     pub(crate) fn load(root: &Path, request: &Request) -> Result<Self, String> {
+        if request.is_successor() {
+            return Self::load_successor(root, request);
+        }
         if !request.is_continuation() {
             return Err("retained_continuation_request_required".into());
         }
@@ -639,6 +680,80 @@ impl Continuation {
         })
     }
 
+    fn load_successor(root: &Path, request: &Request) -> Result<Self, String> {
+        let link = request
+            .successor
+            .as_ref()
+            .ok_or("retained_successor_parent_required")?;
+        let pending: Value = serde_json::from_slice(&read_private_bytes(
+            &root.join(format!("{}.json", link.parent_admission_id)),
+            1_048_576,
+        )?)
+        .map_err(|_| "retained_successor_parent_invalid")?;
+        let parent = Request::parse(pending["request"].clone())?;
+        if !parent.is_continuation() || parent.admission_id != link.parent_admission_id {
+            return Err("retained_successor_parent_must_be_continuation".into());
+        }
+        // Reuse the original continuation's complete root/resource validation.
+        // A successor is not a recursive continuation or a new resource alias.
+        Self::load(root, &parent)?;
+        let request_digest = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&parent).map_err(|_| "retained_successor_parent_invalid")?
+            )
+        );
+        let terminal_bytes = read_private_bytes(
+            &root.join(format!("{}.terminal.json", parent.admission_id)),
+            1_048_576,
+        )?;
+        let terminal_digest = format!("{:x}", Sha256::digest(&terminal_bytes));
+        let terminal: Value = serde_json::from_slice(&terminal_bytes)
+            .map_err(|_| "retained_successor_parent_invalid")?;
+        if terminal_digest != link.parent_terminal_sha256
+            || pending["state"] != "PENDING_OR_UNCERTAIN"
+            || pending["admissionId"] != parent.admission_id
+            || pending["requestSha256"] != request_digest
+            || terminal["state"] != "COMPLETED"
+            || terminal["admissionId"] != parent.admission_id
+            || terminal["requestSha256"] != request_digest
+            || terminal["result"]["schemaVersion"]
+                != "agent-browser.retained-owner-admission-continuation-result.v1"
+            || terminal["result"]["state"] != "ADMITTED_AT_RECORDED_TIME"
+            || terminal["result"]["admissionId"] != parent.admission_id
+            || terminal["result"]["originalAdmissionId"] != json!(parent.original_admission_id)
+            || terminal["result"]["originalTerminalSha256"]
+                != json!(parent.original_terminal_sha256)
+            || terminal["result"]["expiresAtMs"] != parent.expires_at_ms
+        {
+            return Err("retained_successor_parent_mismatch".into());
+        }
+        let mut comparable = request.clone();
+        comparable.schema_version = parent.schema_version.clone();
+        comparable.admission_id = parent.admission_id.clone();
+        comparable.expires_at_ms = parent.expires_at_ms;
+        comparable.minimum_remaining_ms = parent.minimum_remaining_ms;
+        comparable.successor = None;
+        if serde_json::to_value(&comparable).ok() != serde_json::to_value(&parent).ok() {
+            return Err("retained_successor_binding_mismatch".into());
+        }
+        let resource =
+            serde_json::to_vec(&(&parent.session_id, &parent.browser_id, &parent.tab_id))
+                .map_err(|_| "retained_successor_parent_invalid")?;
+        let marker = root.join(format!(
+            "resource-{:x}.continuation.once",
+            Sha256::digest(resource)
+        ));
+        if read_private_bytes(&marker, 256)? != parent.admission_id.as_bytes() {
+            return Err("retained_successor_resource_mismatch".into());
+        }
+        Ok(Self {
+            original: parent,
+            result: terminal["result"].clone(),
+            terminal_digest,
+        })
+    }
+
     pub(crate) fn check(
         &self,
         state: &ServiceState,
@@ -646,6 +761,9 @@ impl Continuation {
         now_ms: u64,
     ) -> Result<ProfileChildAccess, String> {
         let old = &self.original;
+        if old.is_continuation() && selected.session.expires_at_ms != old.expires_at_ms {
+            return Err("retained_successor_native_lease_changed".into());
+        }
         // Continuation cannot bootstrap a deleted profile through the original
         // admission's new-profile path, even in the validation projection.
         if !state.profiles.contains_key(&old.profile_id) {
@@ -735,12 +853,22 @@ impl Continuation {
         )
         .map_err(|_| "retained_admission_handle_invalid")?;
         handle["logicalSessionName"] = json!(selected.session.name);
-        Ok(
-            json!({"schemaVersion":"agent-browser.retained-owner-admission-continuation-result.v1",
-            "admissionId": request.admission_id, "originalAdmissionId": self.original.admission_id,
-            "originalTerminalSha256": self.terminal_digest, "state":"ADMITTED_AT_RECORDED_TIME",
-            "admittedAtMs":now_ms,"expiresAtMs":request.expires_at_ms,"serviceTabHandle":handle}),
-        )
+        let mut result = json!({
+            "schemaVersion": if request.is_successor() {
+                "agent-browser.retained-owner-admission-successor-result.v1"
+            } else {
+                "agent-browser.retained-owner-admission-continuation-result.v1"
+            },
+            "admissionId":request.admission_id,"originalAdmissionId":request.original_admission_id,
+            "originalTerminalSha256":request.original_terminal_sha256,"state":"ADMITTED_AT_RECORDED_TIME",
+            "admittedAtMs":now_ms,"expiresAtMs":request.expires_at_ms,"serviceTabHandle":handle
+        });
+        if let Some(link) = &request.successor {
+            result["parentAdmissionId"] = json!(self.original.admission_id);
+            result["parentTerminalSha256"] = json!(self.terminal_digest);
+            result["nextUseId"] = json!(link.next_use_id);
+        }
+        Ok(result)
     }
 }
 
@@ -772,9 +900,9 @@ impl Claim {
         {
             return Err("retained_admission_journal_not_private".into());
         }
-        // An explicit continuation consumes a separate once record linked to
-        // the original admission. It never rewrites or refunds resource.once.
-        if request.is_continuation() {
+        // Each explicit parent-linked kind has one fixed resource reservation.
+        // New request/use IDs never rewrite, refund or alias a prior kind's once.
+        if request.is_parent_linked() {
             Continuation::load(root, request)?;
         }
         let path = root.join(format!("{}.json", request.admission_id));
@@ -785,13 +913,18 @@ impl Claim {
             )
         );
         let intent = json!({"state":"PENDING_OR_UNCERTAIN","admissionId":request.admission_id,"requestSha256":request_sha256,"request":request});
-        if !request.is_continuation() {
+        if !request.is_parent_linked() {
             create_private(&path, &intent)?;
         }
         let resource =
             serde_json::to_vec(&(&request.session_id, &request.browser_id, &request.tab_id))
                 .map_err(|_| "retained_admission_resource_invalid")?;
-        let resource = if request.is_continuation() {
+        let resource = if request.is_successor() {
+            root.join(format!(
+                "resource-{:x}.successor.once",
+                Sha256::digest(resource)
+            ))
+        } else if request.is_continuation() {
             root.join(format!(
                 "resource-{:x}.continuation.once",
                 Sha256::digest(resource)
@@ -812,7 +945,7 @@ impl Claim {
         sync_directory(root)?;
         // Reserve the continuation resource BEFORE its secondary request file.
         // A partial/failed request write must not permit a different-ID refund.
-        if request.is_continuation() {
+        if request.is_parent_linked() {
             create_private(&path, &intent)?;
         }
         Ok(Self {
