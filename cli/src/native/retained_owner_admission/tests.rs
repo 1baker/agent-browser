@@ -516,6 +516,251 @@ fn continuation_fixture() -> (Temp, Request, Selected, ServiceState) {
     (temp, Request::parse(value).unwrap(), selected, state)
 }
 
+fn successor_fixture() -> (Temp, Request, Selected, ServiceState) {
+    let (temp, continuation, mut selected, mut state) = continuation_fixture();
+    let root = temp.0.join("journal");
+    let parent = Continuation::load(&root, &continuation).unwrap();
+    let claim = Claim::create(&root, &continuation).unwrap();
+    let result = parent
+        .publish(
+            &mut state,
+            &selected,
+            &continuation,
+            "https://example.test/original",
+            1300001,
+        )
+        .unwrap();
+    claim.finish(&Ok(result)).unwrap();
+    selected.session.expires_at_ms = continuation.expires_at_ms;
+    let terminal =
+        fs::read(root.join(format!("{}.terminal.json", continuation.admission_id))).unwrap();
+    let mut value = serde_json::to_value(&continuation).unwrap();
+    value["schemaVersion"] = json!(SUCCESSOR_SCHEMA);
+    value["admissionId"] = json!("synthetic-successor-001");
+    value["expiresAtMs"] = json!(1900000);
+    value["successor"] = json!({
+        "parentAdmissionId":continuation.admission_id,
+        "parentTerminalSha256":format!("{:x}", Sha256::digest(terminal)),
+        "nextUseId":"synthetic-receiving-use-001"
+    });
+    (temp, Request::parse(value).unwrap(), selected, state)
+}
+
+#[test]
+fn retained_owner_admission_successor_request_is_closed_and_not_a_legacy_renewal() {
+    let (_temp, request, _, _) = successor_fixture();
+    let valid = serde_json::to_value(request).unwrap();
+    assert_eq!(valid.as_object().unwrap().len(), 19);
+    for case in [
+        "missing-link",
+        "unknown-field",
+        "approval-flag",
+        "same-id",
+        "legacy",
+    ] {
+        let mut value = valid.clone();
+        match case {
+            "missing-link" => {
+                value.as_object_mut().unwrap().remove("successor");
+            }
+            "unknown-field" => value["successor"]["role"] = json!("owner"),
+            "approval-flag" => value["approved"] = json!(true),
+            "same-id" => value["successor"]["nextUseId"] = value["admissionId"].clone(),
+            "legacy" => value["schemaVersion"] = json!(CONTINUATION_SCHEMA),
+            _ => unreachable!(),
+        }
+        assert!(Request::parse(value).is_err(), "{case}");
+    }
+}
+
+#[test]
+fn retained_owner_admission_successor_refuses_missing_changed_or_noncompleted_parent() {
+    for case in [
+        "missing",
+        "pending",
+        "failed",
+        "changed-bytes",
+        "changed-request",
+        "wrong-result",
+        "wrong-resource",
+        "wrong-root",
+        "missing-root",
+        "parent-kind",
+        "subject",
+        "target",
+    ] {
+        let (temp, mut request, _, _) = successor_fixture();
+        let root = temp.0.join("journal");
+        let link = request.successor.as_mut().unwrap();
+        let terminal = root.join(format!("{}.terminal.json", link.parent_admission_id));
+        match case {
+            "missing" => {
+                fs::remove_file(root.join(format!("{}.json", link.parent_admission_id))).unwrap()
+            }
+            "pending" => fs::remove_file(&terminal).unwrap(),
+            "failed" | "wrong-result" => {
+                let mut value: Value =
+                    serde_json::from_slice(&fs::read(&terminal).unwrap()).unwrap();
+                if case == "failed" {
+                    value["state"] = json!("FAILED_OR_HELD");
+                } else {
+                    value["result"]["schemaVersion"] = json!("unrecognized-result.v1");
+                }
+                let bytes = serde_json::to_vec(&value).unwrap();
+                link.parent_terminal_sha256 = format!("{:x}", Sha256::digest(&bytes));
+                fs::write(&terminal, bytes).unwrap();
+            }
+            "changed-bytes" => {
+                let mut bytes = fs::read(&terminal).unwrap();
+                bytes.push(b' ');
+                fs::write(&terminal, bytes).unwrap();
+            }
+            "changed-request" => {
+                let path = root.join(format!("{}.json", link.parent_admission_id));
+                let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                value["request"]["taskName"] = json!("foreign-task");
+                fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+            }
+            "wrong-resource" => {
+                let resource = serde_json::to_vec(&(
+                    &request.session_id,
+                    &request.browser_id,
+                    &request.tab_id,
+                ))
+                .unwrap();
+                fs::write(
+                    root.join(format!(
+                        "resource-{:x}.continuation.once",
+                        Sha256::digest(resource)
+                    )),
+                    b"different-continuation",
+                )
+                .unwrap();
+            }
+            "wrong-root" => request.original_terminal_sha256 = Some("f".repeat(64)),
+            "missing-root" => {
+                fs::remove_file(root.join(format!(
+                    "{}.json",
+                    request.original_admission_id.as_ref().unwrap()
+                )))
+                .unwrap();
+            }
+            "parent-kind" => {
+                let path = root.join(format!("{}.json", link.parent_admission_id));
+                let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                value["request"]["schemaVersion"] = json!(SUCCESSOR_SCHEMA);
+                value["request"]["successor"] = json!({"parentAdmissionId":"another-parent","parentTerminalSha256":"d".repeat(64),"nextUseId":"another-use"});
+                fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+            }
+            "subject" => request.task_name = "foreign-task".into(),
+            "target" => request.target_id = "FOREIGN".into(),
+            _ => unreachable!(),
+        }
+        assert!(Continuation::load(&root, &request).is_err(), "{case}");
+        assert!(!root.join(format!("{}.json", request.admission_id)).exists());
+    }
+}
+
+#[test]
+fn retained_owner_admission_successor_requires_expired_unchanged_lease_and_current_policy() {
+    for case in ["unexpired", "native-expiry", "policy", "formal-expiry"] {
+        let (temp, request, mut selected, mut state) = successor_fixture();
+        let parent = Continuation::load(&temp.0.join("journal"), &request).unwrap();
+        match case {
+            "native-expiry" => selected.session.expires_at_ms += 1,
+            "policy" => {
+                state
+                    .profiles
+                    .get_mut(&request.profile_id)
+                    .unwrap()
+                    .access_policy
+                    .as_mut()
+                    .unwrap()
+                    .state = ProfileAccessPolicyState::Draining
+            }
+            "formal-expiry" => {
+                state
+                    .sessions
+                    .get_mut(&request.session_id)
+                    .unwrap()
+                    .expires_at = Some("1970-01-01T00:30:00+00:00".into())
+            }
+            _ => (),
+        }
+        let before = state.clone();
+        assert!(
+            parent
+                .check(
+                    &state,
+                    &selected,
+                    if case == "unexpired" {
+                        1500000
+                    } else {
+                        1600001
+                    }
+                )
+                .is_err(),
+            "{case}"
+        );
+        assert_eq!(state, before);
+    }
+}
+
+#[test]
+fn retained_owner_admission_successor_once_is_shared_by_all_use_and_request_ids() {
+    let (temp, request, _, _) = successor_fixture();
+    let root = temp.0.join("journal");
+    let parents: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect();
+    let competitors: Vec<_> = (0..4)
+        .map(|i| {
+            let mut request = request.clone();
+            request.admission_id = format!("successor-{i}");
+            request.successor.as_mut().unwrap().next_use_id = format!("next-use-{i}");
+            let root = root.clone();
+            std::thread::spawn(move || Claim::create(&root, &request))
+        })
+        .collect();
+    let winners: Vec<_> = competitors
+        .into_iter()
+        .filter_map(|t| t.join().unwrap().ok())
+        .collect();
+    assert_eq!(winners.len(), 1);
+    winners[0]
+        .finish(&Err("synthetic-publication-failure".into()))
+        .unwrap();
+    assert!(Claim::create(&root, &request).is_err());
+    for (path, bytes) in parents {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn retained_owner_admission_successor_secondary_intent_failure_cannot_refund_once() {
+    let (temp, request, _, _) = successor_fixture();
+    let root = temp.0.join("journal");
+    create_private(
+        &root.join(format!("{}.json", request.admission_id)),
+        &json!({"collision":true}),
+    )
+    .unwrap();
+    assert!(Claim::create(&root, &request).is_err());
+    let mut other = request.clone();
+    other.admission_id = "different-successor".into();
+    other.successor.as_mut().unwrap().next_use_id = "different-use".into();
+    assert_eq!(
+        Claim::create(&root, &other).err().as_deref(),
+        Some("retained_admission_resource_consumed_inspect_original")
+    );
+    assert!(!root.join(format!("{}.json", other.admission_id)).exists());
+}
+
 #[test]
 fn retained_owner_admission_continuation_refuses_changed_original_and_subject() {
     for case in [

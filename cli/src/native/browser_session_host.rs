@@ -1568,7 +1568,7 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         let selected = admission::select(&original, &self.catalog, request)?;
         observe(&selected, request)?;
         let continuation = request
-            .is_continuation()
+            .is_parent_linked()
             .then(|| admission::Continuation::load(receipt_root, request))
             .transpose()?;
         if let Some(continuation) = &continuation {
@@ -3556,6 +3556,208 @@ mod tests {
         let readback = admission::inspect(&root, &request.admission_id).unwrap();
         assert_eq!(readback["state"], "COMPLETED");
         assert_eq!(readback["freshAuthority"], false);
+    }
+
+    #[test]
+    fn retained_owner_admission_successor_preserves_parent_and_is_receivable() {
+        use super::super::{
+            guarded_broker::retained::Selection,
+            retained_owner_admission as admission,
+            service_store::{
+                JsonServiceStateStore, LockedServiceStateRepository, ServiceStateRepository,
+            },
+        };
+        use sha2::{Digest, Sha256};
+        let directory = TempDirectory::new();
+        let (mut host, original) = retained_owner_admission_fixture(&directory);
+        let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
+            directory.0.join("service.json"),
+        ));
+        let root = directory.0.join("admissions");
+        host.admit_retained_service(&original, &repository, &root, |_, _| Ok(()), || 1000000)
+            .unwrap();
+        let original_terminal =
+            std::fs::read(root.join(format!("{}.terminal.json", original.admission_id))).unwrap();
+        let mut value = serde_json::to_value(&original).unwrap();
+        value["schemaVersion"] = serde_json::json!(admission::CONTINUATION_SCHEMA);
+        value["admissionId"] = serde_json::json!("synthetic-continuation-001");
+        value["originalAdmissionId"] = serde_json::json!(original.admission_id);
+        value["originalTerminalSha256"] =
+            serde_json::json!(format!("{:x}", Sha256::digest(&original_terminal)));
+        value["expiresAtMs"] = serde_json::json!(1600000);
+        let continuation = admission::Request::parse(value.clone()).unwrap();
+        host.admit_retained_service(&continuation, &repository, &root, |_, _| Ok(()), || 1300001)
+            .unwrap();
+        let parent_terminal =
+            std::fs::read(root.join(format!("{}.terminal.json", continuation.admission_id)))
+                .unwrap();
+        let parent_digest = format!("{:x}", Sha256::digest(&parent_terminal));
+        let parent_files: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        let mut expected_native = host.persisted_state.clone();
+        let expired_native = expected_native.clone();
+        value["schemaVersion"] =
+            serde_json::json!("agent-browser.retained-owner-admission-successor-request.v1");
+        value["admissionId"] = serde_json::json!("synthetic-successor-001");
+        value["expiresAtMs"] = serde_json::json!(1900000);
+        value["successor"] = serde_json::json!({
+            "parentAdmissionId":continuation.admission_id,
+            "parentTerminalSha256":parent_digest,
+            "nextUseId":"synthetic-receiving-use-001"
+        });
+        let request = admission::Request::parse(value).unwrap();
+        let result = host
+            .admit_retained_service(&request, &repository, &root, |_, _| Ok(()), || 1600001)
+            .unwrap();
+        assert_eq!(
+            result["schemaVersion"],
+            "agent-browser.retained-owner-admission-successor-result.v1"
+        );
+        assert_eq!(result["originalAdmissionId"], original.admission_id);
+        assert_eq!(result["parentAdmissionId"], continuation.admission_id);
+        assert_eq!(result["parentTerminalSha256"], parent_digest);
+        assert_eq!(result["nextUseId"], "synthetic-receiving-use-001");
+        let command = serde_json::json!({"serviceTabHandle":result["serviceTabHandle"]});
+        assert!(Selection::from_state(
+            &expired_native,
+            &host.catalog,
+            &request.session_name,
+            &command,
+            1600001,
+        )
+        .is_err());
+        Selection::from_state(
+            &host.state,
+            &host.catalog,
+            &request.session_name,
+            &command,
+            1600001,
+        )
+        .expect("successor must pass the unchanged native broker selector");
+        assert!(Selection::from_state(
+            &host.state,
+            &host.catalog,
+            &request.session_name,
+            &command,
+            1900000,
+        )
+        .is_err());
+        let session = expected_native
+            .sessions
+            .get_mut(&request.session_id)
+            .unwrap();
+        session.last_activity_at_ms = 1600001;
+        session.expires_at_ms = 1900000;
+        assert_eq!(host.persisted_state, expected_native);
+        let service = repository.load_snapshot().unwrap();
+        assert_eq!(
+            service.sessions[&request.session_id].expires_at.as_deref(),
+            Some("1970-01-01T00:31:40+00:00")
+        );
+        for (path, bytes) in parent_files {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        let readback = admission::inspect(&root, &request.admission_id).unwrap();
+        assert_eq!(readback["state"], "COMPLETED");
+        assert_eq!(readback["freshAuthority"], false);
+    }
+
+    #[test]
+    fn retained_owner_admission_successor_partial_publication_is_consumed_and_inspect_only() {
+        use super::super::{
+            retained_owner_admission as admission,
+            service_store::{
+                JsonServiceStateStore, LockedServiceStateRepository, ServiceStateRepository,
+            },
+        };
+        for failure_call in [2, 3] {
+            let directory = TempDirectory::new();
+            let (mut host, original) = retained_owner_admission_fixture(&directory);
+            let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
+                directory.0.join("service.json"),
+            ));
+            let root = directory.0.join("admissions");
+            host.admit_retained_service(&original, &repository, &root, |_, _| Ok(()), || 1000000)
+                .unwrap();
+            let original_receipt = admission::inspect(&root, &original.admission_id).unwrap();
+            let mut value = serde_json::to_value(&original).unwrap();
+            value["schemaVersion"] = serde_json::json!(admission::CONTINUATION_SCHEMA);
+            value["admissionId"] = serde_json::json!("synthetic-parent");
+            value["originalAdmissionId"] = serde_json::json!(original.admission_id);
+            value["originalTerminalSha256"] = original_receipt["terminalSha256"].clone();
+            value["expiresAtMs"] = serde_json::json!(1600000);
+            let parent = admission::Request::parse(value.clone()).unwrap();
+            host.admit_retained_service(&parent, &repository, &root, |_, _| Ok(()), || 1300001)
+                .unwrap();
+            let parent_receipt = admission::inspect(&root, &parent.admission_id).unwrap();
+            value["schemaVersion"] = serde_json::json!(admission::SUCCESSOR_SCHEMA);
+            value["admissionId"] = serde_json::json!("synthetic-failed-successor");
+            value["expiresAtMs"] = serde_json::json!(1900000);
+            value["successor"] = serde_json::json!({"parentAdmissionId":parent.admission_id,
+                "parentTerminalSha256":parent_receipt["terminalSha256"],"nextUseId":"synthetic-next-use"});
+            let request = admission::Request::parse(value).unwrap();
+            let service_before = repository.load_snapshot().unwrap();
+            let mut native_before = host.persisted_state.clone();
+            let calls = std::cell::Cell::new(0);
+            let error = host
+                .admit_retained_service(
+                    &request,
+                    &repository,
+                    &root,
+                    |_, _| {
+                        calls.set(calls.get() + 1);
+                        if calls.get() == failure_call {
+                            Err("synthetic_physical_owner_changed".into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || 1600001,
+                )
+                .unwrap_err();
+            assert_eq!(error, "synthetic_physical_owner_changed");
+            if failure_call == 3 {
+                let session = native_before.sessions.get_mut(&request.session_id).unwrap();
+                session.last_activity_at_ms = 1600001;
+                session.expires_at_ms = 1900000;
+            }
+            assert_eq!(host.persisted_state, native_before);
+            assert_eq!(repository.load_snapshot().unwrap(), service_before);
+            assert_eq!(
+                admission::inspect(&root, &original.admission_id).unwrap(),
+                original_receipt
+            );
+            assert_eq!(
+                admission::inspect(&root, &parent.admission_id).unwrap(),
+                parent_receipt
+            );
+            assert_eq!(
+                admission::inspect(&root, &request.admission_id).unwrap()["state"],
+                "FAILED_OR_HELD"
+            );
+            let resource =
+                serde_json::to_vec(&(&request.session_id, &request.browser_id, &request.tab_id))
+                    .unwrap();
+            use sha2::{Digest, Sha256};
+            assert!(root
+                .join(format!(
+                    "resource-{:x}.successor.once",
+                    Sha256::digest(resource)
+                ))
+                .is_file());
+            let mut retry = request.clone();
+            retry.admission_id = "synthetic-other-successor".into();
+            retry.successor.as_mut().unwrap().next_use_id = "synthetic-other-use".into();
+            assert!(host
+                .admit_retained_service(&retry, &repository, &root, |_, _| Ok(()), || 1600001)
+                .is_err());
+        }
     }
 
     #[test]
