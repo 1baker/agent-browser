@@ -45,7 +45,8 @@ before returning it.
 
 The response identifies the exact request/scope, generation values,
 observation time and scoped decisions from **both** actual policy layers:
-the committed lane and retained browser worker. Policy rules are reloaded from
+the committed lane and retained browser worker. The request fingerprint hashes
+the typed request serialized by the server (not the input file whitespace). Policy rules are reloaded from
 their actual selected source with bounded reads. Confirmation and domain
 decisions remain separate. `task_authority_issue` may require its existing
 staged confirmation; that never authorizes the subsequent `confirm` action.

@@ -407,6 +407,24 @@ pub(crate) fn inspect_worker(state: &DaemonState, request: &Request) -> Result<W
 mod tests {
     use super::*;
 
+    fn isolated_worker() -> DaemonState {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_ACTION_POLICY",
+            "AGENT_BROWSER_POLICY",
+            "AGENT_BROWSER_CONFIRM_ACTIONS",
+            "AGENT_BROWSER_ALLOWED_DOMAINS",
+        ]);
+        for key in [
+            "AGENT_BROWSER_ACTION_POLICY",
+            "AGENT_BROWSER_POLICY",
+            "AGENT_BROWSER_CONFIRM_ACTIONS",
+            "AGENT_BROWSER_ALLOWED_DOMAINS",
+        ] {
+            guard.remove(key);
+        }
+        DaemonState::new()
+    }
+
     pub(crate) fn request() -> Request {
         Request::parse(serde_json::json!({
             "schemaVersion":REQUEST_SCHEMA,"sessionName":"fixture-lane","sessionId":"fixture-owner",
@@ -486,7 +504,7 @@ mod tests {
     fn manager_effect_policy_uses_worker_policy_not_permissive_caller_configuration() {
         let path = std::env::temp_dir().join(format!("policy-{}.json", uuid::Uuid::new_v4()));
         std::fs::write(&path, r#"{"default":"allow","deny":["evaluate"]}"#).unwrap();
-        let mut state = DaemonState::new();
+        let mut state = isolated_worker();
         state.browser_session_manager_owned = true;
         state.policy = Some(ActionPolicy::load(path.to_str().unwrap()).unwrap());
         let request = request();
@@ -507,7 +525,7 @@ mod tests {
             r#"{"default":"allow","confirm":["evaluate","task_authority_issue"]}"#,
         )
         .unwrap();
-        let mut state = DaemonState::new();
+        let mut state = isolated_worker();
         state.browser_session_manager_owned = true;
         state.policy = Some(ActionPolicy::load(path.to_str().unwrap()).unwrap());
         let request = request();
@@ -542,7 +560,7 @@ mod tests {
     #[test]
     fn manager_effect_policy_refuses_bad_scope_and_changed_worker_without_grant() {
         let request = request();
-        let mut state = DaemonState::new();
+        let mut state = isolated_worker();
         assert!(inspect_worker(&state, &request).is_err());
         state.browser_session_manager_owned = true;
         let mut changed = request.clone();

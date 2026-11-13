@@ -2020,6 +2020,7 @@ mod tests {
             "AGENT_BROWSER_SOCKET_DIR",
             "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
             "AGENT_BROWSER_ACTION_POLICY",
+            "AGENT_BROWSER_POLICY",
             "AGENT_BROWSER_CONFIRM_ACTIONS",
             "AGENT_BROWSER_ALLOWED_DOMAINS",
         ]);
@@ -2036,6 +2037,7 @@ mod tests {
         }
         for key in [
             "AGENT_BROWSER_ACTION_POLICY",
+            "AGENT_BROWSER_POLICY",
             "AGENT_BROWSER_CONFIRM_ACTIONS",
             "AGENT_BROWSER_ALLOWED_DOMAINS",
         ] {
