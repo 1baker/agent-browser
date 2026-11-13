@@ -1326,6 +1326,72 @@ fn is_command_response_read_timeout(error: &str) -> bool {
             || error.contains("Resource temporarily unavailable"))
 }
 
+/// One bounded metadata exchange with the already-running runtime host. Never
+/// ensure, register caller configuration, reconnect or retry an endpoint.
+pub(crate) fn inspect_manager_effect_policy(
+    cmd: &Value,
+    session: &str,
+) -> Result<Response, String> {
+    if !crate::runtime_host::admission_enabled()
+        || cmd["action"] != "retained_manager_effect_policy"
+    {
+        return Err("manager_effect_policy_existing_runtime_host_required".into());
+    }
+    let mut stream = connect(session).map_err(|_| "manager_effect_policy_endpoint_unavailable")?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(12)))
+        .map_err(|_| "manager_effect_policy_transport_unavailable")?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|_| "manager_effect_policy_transport_unavailable")?;
+    let mut authenticated = attach_daemon_auth_token(cmd, session)
+        .map_err(|_| "manager_effect_policy_authentication_unavailable")?;
+    // Inspection uses only the existing server configuration, even when this
+    // process has a cached configuration for another ordinary command.
+    if let Some(object) = authenticated.as_object_mut() {
+        object.remove(crate::runtime_host::RUNTIME_HOST_LANE_CONFIG_FIELD);
+    }
+    let mut bytes =
+        serde_json::to_vec(&authenticated).map_err(|_| "manager_effect_policy_encoding_failed")?;
+    if bytes.len() > crate::native::manager_effect_policy::MAX_BYTES {
+        return Err("manager_effect_policy_request_too_large".into());
+    }
+    bytes.push(b'\n');
+    stream
+        .write_all(&bytes)
+        .map_err(|_| "manager_effect_policy_transport_unavailable")?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut line = Vec::new();
+    while line.len() <= crate::native::manager_effect_policy::MAX_BYTES {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or("manager_effect_policy_transport_unavailable")?;
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|_| "manager_effect_policy_transport_unavailable")?;
+        let mut chunk = [0_u8; 4096];
+        let count = stream
+            .read(&mut chunk)
+            .map_err(|_| "manager_effect_policy_transport_unavailable")?;
+        if count == 0 {
+            break;
+        }
+        line.extend_from_slice(&chunk[..count]);
+        if line.contains(&b'\n') {
+            break;
+        }
+    }
+    if line.len() > crate::native::manager_effect_policy::MAX_BYTES || line.last() != Some(&b'\n') {
+        return Err("manager_effect_policy_response_invalid".into());
+    }
+    let response: Response =
+        serde_json::from_slice(&line).map_err(|_| "manager_effect_policy_response_invalid")?;
+    if response.id.as_deref() != cmd["id"].as_str() {
+        return Err("manager_effect_policy_response_mismatch".into());
+    }
+    Ok(response)
+}
+
 pub(crate) fn send_command_once(cmd: &Value, session: &str) -> Result<Response, String> {
     let mut stream = connect(session)?;
 
@@ -1353,6 +1419,69 @@ pub(crate) fn send_command_once(cmd: &Value, session: &str) -> Result<Response, 
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
+
+    #[cfg(unix)]
+    #[test]
+    fn manager_effect_policy_connector_is_existing_only_bounded_and_correlated() {
+        use std::os::unix::net::UnixListener;
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            crate::runtime_host::RUNTIME_HOST_ENV,
+        ]);
+        let root = env::temp_dir().join(format!("policy-wire-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "1");
+        let session = "fixture-policy-lane";
+        let command = serde_json::json!({"id":"fixture-correlation","action":"retained_manager_effect_policy"});
+        assert!(inspect_manager_effect_policy(&command, session).is_err());
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            0,
+            "no bootstrap or token creation"
+        );
+        register_runtime_lane_config(
+            session,
+            crate::runtime_host::RuntimeLaneConfig {
+                action_policy: Some("caller-config-must-not-be-exported".into()),
+                ..crate::runtime_host::RuntimeLaneConfig::default()
+            },
+        );
+        write_daemon_auth_token(session, "public-fixture-token").unwrap();
+        for response in [
+            b"{\"id\":\"fixture-correlation\",\"success\":true,\"data\":{}}\n".to_vec(),
+            b"{\"id\":\"wrong\",\"success\":true,\"data\":{}}\n".to_vec(),
+            b"{\"id\":\"fixture-correlation\",\"success\":true}".to_vec(),
+            vec![b'x'; crate::native::manager_effect_policy::MAX_BYTES + 1],
+        ] {
+            let listener = UnixListener::bind(get_socket_path(session)).unwrap();
+            let expected_success = response
+                .starts_with(b"{\"id\":\"fixture-correlation\",\"success\":true,\"data\":{}");
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut stream).read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request[DAEMON_AUTH_FIELD], "public-fixture-token");
+                assert_eq!(
+                    request[crate::runtime_host::RUNTIME_HOST_LANE_FIELD],
+                    session
+                );
+                assert!(request
+                    .get(crate::runtime_host::RUNTIME_HOST_LANE_CONFIG_FIELD)
+                    .is_none());
+                stream.write_all(&response).unwrap();
+            });
+            assert_eq!(
+                inspect_manager_effect_policy(&command, session).is_ok(),
+                expected_success
+            );
+            server.join().unwrap();
+            fs::remove_file(get_socket_path(session)).unwrap();
+        }
+        runtime_lane_configs().lock().unwrap().remove(session);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

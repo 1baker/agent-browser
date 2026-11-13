@@ -7,8 +7,9 @@ use agent_browser_service_model::{
     BrowserDisposableProfilePolicy, BrowserLaunchCustodyStore, BrowserLaunchIntent,
     BrowserProfileCatalog, BrowserSessionEffects, BrowserSessionManager,
     BrowserSessionManagerConfig, BrowserSessionState, CloseBrowserSessionResult,
-    CloseBrowserTabResult, OpenBrowserSession, OpenBrowserSessionResult, ReapBrowserSessionsResult,
-    RemoteViewDesktopCandidate, SessionEndReason,
+    CloseBrowserTabResult, ManagedBrowserInstance, ManagedBrowserTab, OpenBrowserSession,
+    OpenBrowserSessionResult, ReapBrowserSessionsResult, RemoteViewDesktopCandidate,
+    SessionEndReason,
 };
 
 use super::browser_session_runtime::{
@@ -30,6 +31,97 @@ pub(crate) type DefaultBrowserSessionHost = BrowserSessionHost<
 
 pub(crate) type SharedBrowserSessionHost =
     std::sync::Arc<std::sync::Mutex<Option<DefaultBrowserSessionHost>>>;
+
+#[cfg(test)]
+pub(crate) fn effect_policy_fixture_host(
+    state: BrowserSessionState,
+    catalog: BrowserProfileCatalog,
+) -> DefaultBrowserSessionHost {
+    let runtime = BrowserManagerRuntime::start(BrowserManagerRuntimeConfig::default()).unwrap();
+    let retained_broker_runtime = Some(runtime.retained_broker_runtime());
+    BrowserSessionHost {
+        persistence: BrowserSessionSqliteStore::launch_custody_fixture(
+            rusqlite::Connection::open_in_memory().unwrap(),
+            true,
+        )
+        .unwrap(),
+        effects: super::browser_session_remote_view::RuntimeSessionEffects::Local(
+            BrowserSessionEffectAdapter::new(runtime),
+        ),
+        catalog,
+        state: state.clone(),
+        persisted_state: state,
+        manager_config: BrowserSessionManagerConfig::default(),
+        exact_url_history_maximum_bytes: 1024,
+        native_use_cursor: 0,
+        retained_broker_runtime,
+    }
+}
+
+/// Metadata lookup only: do not load a missing host, refresh durable state,
+/// select a command, acquire a tab or renew an expired owner's activity.
+pub(crate) fn existing_effect_policy_context(
+    shared: &SharedBrowserSessionHost,
+    request: &super::manager_effect_policy::Request,
+) -> Result<
+    (
+        super::browser_session_runtime::RetainedBrokerRuntime,
+        ManagedBrowserInstance,
+        ManagedBrowserTab,
+        String,
+    ),
+    String,
+> {
+    let shared = shared
+        .try_lock()
+        .map_err(|_| "manager_effect_policy_host_busy")?;
+    let host = shared
+        .as_ref()
+        .ok_or("manager_effect_policy_host_unavailable")?;
+    if host.state != host.persisted_state {
+        return Err("manager_effect_policy_host_unsettled".into());
+    }
+    let owner = host
+        .state
+        .sessions
+        .get(&request.session_id)
+        .ok_or("manager_effect_policy_scope_unavailable")?;
+    let browser = host
+        .state
+        .browsers
+        .get(&request.browser_id)
+        .ok_or("manager_effect_policy_scope_unavailable")?;
+    let tab = host
+        .state
+        .tabs
+        .get(&request.tab_id)
+        .ok_or("manager_effect_policy_scope_unavailable")?;
+    if owner.name != request.session_name
+        || owner.browser_id != browser.id
+        || owner.profile_id != request.profile_id
+        || browser.profile_id != request.profile_id
+        || tab.browser_id != browser.id
+        || tab.session_id != owner.id
+        || tab.target_id != request.target_id
+        || !browser.active_session_ids.contains(&owner.id)
+        || host.state.idle_closed_browsers.contains_key(&browser.id)
+        || host
+            .state
+            .sessions
+            .values()
+            .filter(|session| session.name == owner.name)
+            .count()
+            != 1
+    {
+        return Err("manager_effect_policy_scope_changed".into());
+    }
+    let stamp = super::manager_effect_policy::fingerprint(&(owner, browser, tab))?;
+    let runtime = host
+        .retained_broker_runtime
+        .clone()
+        .ok_or("manager_effect_policy_worker_unavailable")?;
+    Ok((runtime, browser.clone(), tab.clone(), stamp))
+}
 
 /// Load metadata and its original worker only; this route never runs ordinary
 /// command selection, recovery, activity renewal or tab acquisition.

@@ -2520,6 +2520,29 @@ fn main() {
     }
     apply_browser_session_manager_route(&mut cmd, &flags);
 
+    if cmd["action"] == "retained_manager_effect_policy" {
+        let result =
+            connection::inspect_manager_effect_policy(&cmd, &flags.session).and_then(|response| {
+                if response.success {
+                    response
+                        .data
+                        .ok_or_else(|| "manager_effect_policy_result_missing".to_string())
+                } else {
+                    Err(response
+                        .error
+                        .unwrap_or_else(|| "manager_effect_policy_failed".into()))
+                }
+            });
+        match result {
+            Ok(data) => print_json_value(json!({"success":true,"data":data})),
+            Err(error) => {
+                print_json_error(&error);
+                exit(1);
+            }
+        }
+        return;
+    }
+
     // Owner admission never starts/reconnects a daemon or enters the legacy
     // close/force/retry paths. An uncertain response is original-readback only.
     if matches!(

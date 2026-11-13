@@ -1,6 +1,22 @@
 schema_version: 1
 work_item_tracking: required
 lanes:
+  - id: AU81-MP
+    product_lane: PL-PLATFORM
+    objective: Export actual retained-manager effective policy evidence without consuming an admission
+    plan: docs/dev/native-manager-effect-policy-20261113.md
+    branch: platform/manager-effect-policy-81-20261113
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#81]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: [AU81-RS]
+    overlaps: [AU81-RS, AU81-CO]
+    reconciled_overlaps: ["Browser owns only current manager-policy inspection and matching CLI/tests/docs; Root owns full-caller accounting. Native admission/once and consumer/enrollment bodies are reuse-only; sealed candidates and foreign dirty trees remain unchanged."]
+    validation_status: Predecessor CLI RED retained; eight focused public synthetic tests, formatting, strict workspace Clippy and architecture/docs checks pass; exact-head native and actual Claude review pending; no runtime query/admission selected
+    updated_at: 2026-11-13
+
   - id: AU81-RS
     product_lane: PL-PLATFORM
     objective: Support one explicit parent-linked retained-owner successor without resetting consumed history
