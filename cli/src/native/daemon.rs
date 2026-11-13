@@ -1503,7 +1503,10 @@ async fn handle_connection<S>(
         let _ = disconnect_tx.send(true);
     });
     let connection_instance_id = super::service_connection_lifetime::new_connection_id();
-    let _disconnect_guard = ProfileConnectionDisconnectGuard(&connection_instance_id);
+    let mut disconnect_guard = ProfileConnectionDisconnectGuard {
+        connection_id: &connection_instance_id,
+        ordinary_seen: false,
+    };
 
     'connection: loop {
         match line_rx.recv().await {
@@ -1604,6 +1607,9 @@ async fn handle_connection<S>(
                     }
                     continue;
                 }
+                // A connection that also used any ordinary route retains the
+                // original profile-child disconnect cleanup, even after metadata.
+                disconnect_guard.ordinary_seen = true;
                 if action.as_deref() == Some("browser_session_admit_service") {
                     let source_request = cmd["request"].clone();
                     let existing = tokio::task::spawn_blocking(move || {
@@ -1907,15 +1913,27 @@ async fn serialize_daemon_response(response: Value) -> String {
         })
 }
 
-struct ProfileConnectionDisconnectGuard<'a>(&'a str);
+struct ProfileConnectionDisconnectGuard<'a> {
+    connection_id: &'a str,
+    ordinary_seen: bool,
+}
 
 impl Drop for ProfileConnectionDisconnectGuard<'_> {
     fn drop(&mut self) {
-        if let Err(error) = super::control_plane::persist_profile_connection_disconnected(self.0) {
+        // Policy-only, unauthenticated and empty transports never register
+        // children. Even a no-op
+        // repository mutation can recover unrelated pending transactions, so
+        // this read-only transport must not enter that persistence path.
+        if !self.ordinary_seen {
+            return;
+        }
+        if let Err(error) =
+            super::control_plane::persist_profile_connection_disconnected(self.connection_id)
+        {
             let _ = writeln!(
                 std::io::stderr(),
                 "Could not mark service connection {} disconnected: {error}",
-                self.0
+                self.connection_id
             );
         }
     }
@@ -2225,6 +2243,195 @@ mod tests {
             "manager_effect_policy_policy_unavailable"
         );
         assert_eq!(fs::read(&state_path).unwrap(), before);
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manager_effect_policy_disconnect_never_recovers_an_unrelated_pending_transaction() {
+        use super::super::manager_effect_policy as policy;
+        use super::super::service_store::{JsonServiceStateStore, ServiceStateStore};
+        use sha2::{Digest, Sha256};
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "HOME",
+            "AGENT_BROWSER_HOME",
+            "AGENT_BROWSER_RUNTIME_HOST",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            "AGENT_BROWSER_ACTION_POLICY",
+            "AGENT_BROWSER_POLICY",
+        ]);
+        let home =
+            std::env::temp_dir().join(format!("policy-no-recovery-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        for key in [
+            "HOME",
+            "AGENT_BROWSER_HOME",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+        ] {
+            guard.set(key, home.to_str().unwrap());
+        }
+        for key in ["AGENT_BROWSER_ACTION_POLICY", "AGENT_BROWSER_POLICY"] {
+            guard.remove(key);
+        }
+        guard.set("AGENT_BROWSER_RUNTIME_HOST", "1");
+        let (admission, native, catalog) = super::super::retained_owner_admission::tests::fixture();
+        let request = policy::Request::parse(serde_json::json!({
+            "schemaVersion":policy::REQUEST_SCHEMA,"sessionName":admission.session_name,
+            "sessionId":admission.session_id,"browserId":admission.browser_id,"profileId":admission.profile_id,
+            "tabId":admission.tab_id,"targetId":admission.target_id,"serviceName":admission.service_name,
+            "agentName":admission.agent_name,"taskName":admission.task_name,
+            "actions":["evaluate"],"origins":["https://example.test"]
+        })).unwrap();
+        let router = RuntimeHostRouter::new(
+            home.clone(),
+            &request.session_name,
+            None,
+            None,
+            None,
+            RuntimeHostWorkerOptions {
+                service_reconcile_interval_ms: Some(0),
+                service_job_timeout_ms: None,
+                service_monitor_interval_ms: Some(0),
+            },
+        )
+        .unwrap();
+        let mut lane = router.lanes.remove(&request.session_name).unwrap();
+        lane.configuration_committed = true;
+        lane.config.runtime_profile = Some(request.profile_id.clone());
+        lane.config.session_name = Some(request.session_name.clone());
+        router
+            .lanes
+            .insert(request.session_name.clone(), lane)
+            .unwrap();
+        *router.browser_sessions.lock().unwrap() = Some(
+            super::super::browser_session_host::effect_policy_fixture_host(
+                native.clone(),
+                catalog.clone(),
+            ),
+        );
+        let state_path = super::super::service_store::default_service_state_path().unwrap();
+        JsonServiceStateStore::new(&state_path)
+            .save(&super::super::service_model::ServiceState::default())
+            .unwrap();
+        let pending_path = state_path.with_file_name(format!(
+            "{}.transaction.json",
+            state_path.file_name().unwrap().to_str().unwrap()
+        ));
+        let pending = serde_json::to_vec(
+            &JsonServiceStateStore::new(&state_path)
+                .prepare_save(&super::super::service_model::ServiceState::default())
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        fs::write(&pending_path, &pending).unwrap();
+        let snapshot = || {
+            fs::read_dir(state_path.parent().unwrap())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().is_file())
+                .map(|entry| {
+                    (
+                        entry.file_name(),
+                        format!("{:x}", Sha256::digest(fs::read(entry.path()).unwrap())),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = snapshot();
+        for token in [None, Some("wrong-token"), Some("public-fixture-token")] {
+            let (mut client, server) = tokio::io::duplex(65536);
+            let server_router = router.clone();
+            let task = tokio::spawn(async move {
+                handle_connection(
+                    server,
+                    server_router,
+                    "unused",
+                    None,
+                    None,
+                    Arc::new(Notify::new()),
+                    Arc::new("public-fixture-token".into()),
+                )
+                .await;
+            });
+            if let Some(token) = token {
+                let wire = crate::runtime_host::attach_lane(
+                    serde_json::json!({
+                        "id":"policy-no-recovery", "action":"retained_manager_effect_policy", "request":request,
+                        "_agentBrowserAuthToken":token
+                    }),
+                    &request.session_name,
+                );
+                client
+                    .write_all(format!("{wire}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let mut response = String::new();
+                tokio::io::BufReader::new(&mut client)
+                    .read_line(&mut response)
+                    .await
+                    .unwrap();
+                let response: Value = serde_json::from_str(&response).unwrap();
+                assert_eq!(
+                    response["error"],
+                    if token == "public-fixture-token" {
+                        "manager_effect_policy_formal_state_unsettled"
+                    } else {
+                        "Unauthorized daemon command"
+                    }
+                );
+            }
+            drop(client);
+            task.await.unwrap();
+            assert_eq!(
+                snapshot(),
+                before,
+                "metadata/auth-failed/empty disconnect must not recover pending records"
+            );
+        }
+        fs::remove_file(pending_path).unwrap();
+        // An ordinary/mixed connection still disconnects its actual child.
+        let selected =
+            super::super::retained_owner_admission::select(&native, &catalog, &admission).unwrap();
+        let mut formal = super::super::service_model::ServiceState::default();
+        super::super::retained_owner_admission::publish(
+            &mut formal,
+            &selected,
+            &admission,
+            "https://example.test/original",
+            1000000,
+        )
+        .unwrap();
+        let access = formal
+            .tabs
+            .get_mut(&admission.tab_id)
+            .unwrap()
+            .profile_access
+            .as_mut()
+            .unwrap();
+        access.connection_instance_id = Some("public-mixed-connection".into());
+        access.connection_state =
+            super::super::service_profile_access_policy::ProfileConnectionState::Active;
+        JsonServiceStateStore::new(&state_path)
+            .save(&formal)
+            .unwrap();
+        drop(ProfileConnectionDisconnectGuard {
+            connection_id: "public-mixed-connection",
+            ordinary_seen: true,
+        });
+        let after = JsonServiceStateStore::new(&state_path)
+            .load_without_recovery()
+            .unwrap();
+        assert_eq!(
+            after.tabs[&admission.tab_id]
+                .profile_access
+                .as_ref()
+                .unwrap()
+                .connection_state,
+            super::super::service_profile_access_policy::ProfileConnectionState::Disconnected
+        );
         router.shutdown().await;
         fs::remove_dir_all(home).unwrap();
     }

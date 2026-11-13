@@ -94,7 +94,7 @@ per-use guards.
 
 ## Source validation
 
-The predecessor CLI rejects the new metadata verb (saved RED). Eight focused
+The predecessor CLI rejects the new metadata verb (saved RED). Nine focused
 public synthetic tests pass, including the authenticated production dispatcher
 through the existing host and actual worker actor, worker-versus-caller policy
 disagreement, unchanged formal records, confirmation/domain/drift refusals,
@@ -108,3 +108,13 @@ workstation and installer suites from broad file filters; their behavior and
 files are unchanged here. The docs change uses only static paragraphs and inline
 code; a docs-site dependency installation/build is not part of this slice.
 Exact-head native Standards/Spec and actual Claude review remain required.
+
+A native Spec review at predecessor `5c734980` found that generic disconnect
+cleanup could recover an unrelated pending Service transaction after inspection
+refused it. The new authenticated pending-transaction regression reproduced
+that write (RED). Policy-only transports and their empty/authentication-failed prefixes now skip
+recovery-capable disconnect persistence because they cannot own children.
+Authenticated ordinary/mixed transports retain their original child cleanup.
+The regression uses the genuine pure prepared-transaction constructor and
+checks untouched pending/store/registry bytes and genuine
+ordinary/mixed child disconnection. The predecessor failure remains recorded.
