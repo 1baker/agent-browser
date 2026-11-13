@@ -4049,10 +4049,21 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
             }
             Some("access-plan") => parse_service_access_plan(id, &rest, flags),
             Some("owner-admission") => {
+                if rest.len() == 3 && rest[1] == "effect-policy" {
+                    let request = crate::native::manager_effect_policy::read_request(std::path::Path::new(rest[2]))
+                        .map_err(|message| ParseError::InvalidValue { message, usage: "service owner-admission effect-policy <private-request.json>" })?;
+                    if request.session_name != flags.session {
+                        return Err(ParseError::InvalidValue {
+                            message: "Manager policy inspection requires the exact existing --session".into(),
+                            usage: "--session <existing-name> service owner-admission effect-policy <private-request.json>",
+                        });
+                    }
+                    return Ok(json!({"id":id,"action":"retained_manager_effect_policy","request":request}));
+                }
                 if rest.len() != 3 || !matches!(rest[1], "admit" | "continue" | "successor" | "inspect") {
                     return Err(ParseError::InvalidValue {
-                        message: "Expected owner-admission admit|continue|successor <private-request.json> or inspect <admission-id>".into(),
-                        usage: "service owner-admission <admit|continue|successor private-request.json|inspect admission-id>",
+                        message: "Expected owner-admission admit|continue|successor|effect-policy <private-request.json> or inspect <admission-id>".into(),
+                        usage: "service owner-admission <admit|continue|successor|effect-policy private-request.json|inspect admission-id>",
                     });
                 }
                 if rest[1] == "inspect" {
@@ -6888,6 +6899,44 @@ mod tests {
         flags.session = "foreign-owner".into();
         assert!(parse_command(&command("successor"), &flags).is_err());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manager_effect_policy_cli_is_a_distinct_private_metadata_request() {
+        use std::os::unix::fs::PermissionsExt;
+        let (owner, _, _) = crate::native::retained_owner_admission::tests::fixture();
+        let mut flags = default_flags();
+        flags.session = owner.session_name.clone();
+        let value = json!({
+            "schemaVersion":"agent-browser.retained-manager-effect-policy-request.v1",
+            "sessionName":owner.session_name,"sessionId":owner.session_id,
+            "browserId":owner.browser_id,"profileId":owner.profile_id,
+            "tabId":owner.tab_id,"targetId":owner.target_id,
+            "serviceName":owner.service_name,"agentName":owner.agent_name,
+            "taskName":owner.task_name,
+            "actions":["evaluate","task_authority_issue","confirm","tab_handle_refresh","broker_attach"],
+            "origins":["https://example.test"]
+        });
+        let path =
+            std::env::temp_dir().join(format!("manager-policy-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let parsed = parse_command(
+            &[
+                "service".into(),
+                "owner-admission".into(),
+                "effect-policy".into(),
+                path.to_string_lossy().into_owned(),
+            ],
+            &flags,
+        );
+        std::fs::remove_file(path).unwrap();
+        let parsed =
+            parsed.expect("owner can request policy evidence without an admission request");
+        assert_eq!(parsed["action"], "retained_manager_effect_policy");
+        assert_eq!(parsed["request"], value);
+        assert!(parsed.get("expiresAtMs").is_none());
     }
 
     fn default_flags() -> Flags {

@@ -60,6 +60,47 @@ impl ConfirmActions {
 }
 
 impl ActionPolicy {
+    /// Bounded inspection of the actual selected policy. Never substitutes a
+    /// default policy when the configured source is unreadable or malformed.
+    pub(crate) fn load_metadata_snapshot(path: &str) -> Result<Self, String> {
+        use std::io::Read;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = options
+            .open(path)
+            .map_err(|_| "manager_effect_policy_policy_unavailable")?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| "manager_effect_policy_policy_unavailable")?;
+        if !metadata.is_file() || metadata.len() > 65_536 {
+            return Err("manager_effect_policy_policy_unavailable".into());
+        }
+        let mut bytes = Vec::new();
+        file.take(65_537)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "manager_effect_policy_policy_unavailable")?;
+        if bytes.len() > 65_536 {
+            return Err("manager_effect_policy_policy_unavailable".into());
+        }
+        let mut policy: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| "manager_effect_policy_policy_unavailable")?;
+        policy.path = PathBuf::from(path);
+        Ok(policy)
+    }
+
+    pub(crate) fn metadata_snapshot(&self) -> Result<Self, String> {
+        Self::load_metadata_snapshot(
+            self.path
+                .to_str()
+                .ok_or("manager_effect_policy_policy_unavailable")?,
+        )
+    }
+
     /// Load policy from a JSON file at the given path.
     pub fn load(path: &str) -> Result<Self, String> {
         let path_buf = PathBuf::from(path);

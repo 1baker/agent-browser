@@ -492,6 +492,12 @@ fn create_private_directory(path: &Path) -> Result<(), String> {
 }
 
 enum BrowserRuntimeCommand {
+    InspectEffectPolicy {
+        browser: ManagedBrowserInstance,
+        tab: ManagedBrowserTab,
+        request: super::manager_effect_policy::Request,
+        reply: mpsc::Sender<Result<super::manager_effect_policy::WorkerView, String>>,
+    },
     ObserveOwnedTargetUrl {
         browser: ManagedBrowserInstance,
         tab: ManagedBrowserTab,
@@ -681,6 +687,24 @@ pub(crate) struct RetainedBrokerRuntime {
 }
 
 impl RetainedBrokerRuntime {
+    pub(crate) fn inspect_effect_policy(
+        &self,
+        browser: ManagedBrowserInstance,
+        tab: ManagedBrowserTab,
+        request: super::manager_effect_policy::Request,
+    ) -> Result<super::manager_effect_policy::WorkerView, String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::InspectEffectPolicy {
+                browser,
+                tab,
+                request,
+                reply,
+            },
+            receiver,
+        )
+    }
+
     pub(crate) fn prepare_cache(
         &self,
         selection: super::guarded_broker::retained::Selection,
@@ -737,6 +761,30 @@ impl RetainedBrokerRuntime {
                 browser_id,
                 state: Box::new(state),
                 process,
+                reply,
+            },
+            receiver,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_effect_policy_fixture(
+        &self,
+        browser_id: String,
+        state: DaemonState,
+    ) -> Result<(), String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::InstallGuardedFixtureCache {
+                browser_id,
+                state: Box::new(state),
+                process: crate::process_identity::ObservedProcessIdentity {
+                    pid: 4242,
+                    start_token: Some("synthetic-start".into()),
+                    executable_path: None,
+                    browser_family: None,
+                    command_line: None,
+                },
                 reply,
             },
             receiver,
@@ -1301,6 +1349,33 @@ fn run_browser_worker(
     let mut fixture_profile_processes = HashMap::new();
     while let Ok(command) = receiver.recv() {
         match command {
+            BrowserRuntimeCommand::InspectEffectPolicy {
+                browser,
+                tab,
+                request,
+                reply,
+            } => {
+                let result = (|| {
+                    if tab.browser_id != browser.id || tab.target_id != request.target_id {
+                        return Err("manager_effect_policy_scope_changed".into());
+                    }
+                    if let Some(prepared) = cache_preparations.get(&browser.id) {
+                        prepared.marker.require_ready()?;
+                    }
+                    let state = browsers
+                        .get(&browser.id)
+                        .ok_or("manager_effect_policy_worker_unavailable")?;
+                    if let Some(manager) = state.browser.as_ref() {
+                        if manager.browser_pid().is_some_and(|pid| pid != browser.pid)
+                            || manager.get_cdp_url() != browser.cdp_endpoint
+                        {
+                            return Err("manager_effect_policy_scope_changed".into());
+                        }
+                    }
+                    super::manager_effect_policy::inspect_worker(state, &request)
+                })();
+                let _ = reply.send(result);
+            }
             BrowserRuntimeCommand::ObserveOwnedTargetUrl {
                 browser,
                 tab,

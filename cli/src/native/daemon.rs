@@ -535,6 +535,7 @@ fn write_executable_sha_in_background(executable_sha_path: PathBuf, startup_star
 #[derive(Clone)]
 struct RuntimeLane {
     broker_generation: Arc<()>,
+    effect_policy_generation: String,
     control_plane: ControlPlaneHandle,
     stream_client: Option<Arc<RwLock<Option<Arc<CdpClient>>>>>,
     stream_server: Option<Arc<StreamServer>>,
@@ -550,6 +551,7 @@ pub(crate) struct RetainedBrokerLane {
     lanes: Arc<crate::runtime_host::RuntimeLaneRegistry<RuntimeLane>>,
     name: String,
     generation: Arc<()>,
+    effect_policy_generation: String,
     config: crate::runtime_host::RuntimeLaneConfig,
 }
 
@@ -559,6 +561,10 @@ impl RetainedBrokerLane {
     }
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+    pub(crate) fn effect_policy_generation(&self) -> Result<&str, String> {
+        self.current_config()?;
+        Ok(&self.effect_policy_generation)
     }
     pub(crate) fn current_config(&self) -> Result<&crate::runtime_host::RuntimeLaneConfig, String> {
         let current = self
@@ -674,12 +680,108 @@ struct RuntimeHostWorkerOptions {
 }
 
 impl RuntimeHostRouter {
+    /// Inspect only existing Source-owned state. Never call lane(), load a
+    /// missing host, acquire a cached client, or dispatch a browser command.
+    fn inspect_effect_policy(&self, lane: &str, command: &Value) -> Result<Value, String> {
+        use super::manager_effect_policy as policy;
+        let request = policy::Request::parse(command["request"].clone())?;
+        if request.session_name != lane {
+            return Err("manager_effect_policy_lane_mismatch".into());
+        }
+        let registered = self
+            .lanes
+            .get(lane)
+            .ok_or("manager_effect_policy_lane_unavailable")?;
+        if !registered.configuration_committed {
+            return Err("manager_effect_policy_lane_uncommitted".into());
+        }
+        if registered.config.runtime_profile.as_deref() != Some(request.profile_id.as_str())
+            || registered.config.session_name.as_deref() != Some(request.session_name.as_str())
+        {
+            return Err("manager_effect_policy_lane_scope_changed".into());
+        }
+        // Bind the same snapshot whose commitment/profile/name were checked.
+        // A replacement must fail current_config(), never supply a new default.
+        let witness = RetainedBrokerLane {
+            lanes: self.lanes.clone(),
+            name: lane.into(),
+            generation: registered.broker_generation,
+            effect_policy_generation: registered.effect_policy_generation,
+            config: registered.config,
+        };
+        let generation = witness.effect_policy_generation()?.to_string();
+        if request
+            .expected_lane_generation
+            .as_ref()
+            .is_some_and(|expected| expected != &generation)
+        {
+            return Err("manager_effect_policy_lane_changed".into());
+        }
+        let lane_view = policy::inspect_lane(witness.current_config()?, &request)?;
+        let (runtime, browser, tab, native_stamp) =
+            super::browser_session_host::existing_effect_policy_context(
+                &self.browser_sessions,
+                &request,
+            )?;
+        let formal_stamp = policy::formal_scope_stamp(&request)?;
+        let worker = runtime.inspect_effect_policy(browser, tab, request.clone())?;
+
+        let (current_runtime, browser, tab, current_stamp) =
+            super::browser_session_host::existing_effect_policy_context(
+                &self.browser_sessions,
+                &request,
+            )?;
+        if current_stamp != native_stamp {
+            return Err("manager_effect_policy_scope_changed".into());
+        }
+        let mut expected = request.clone();
+        expected.expected_worker_generation = Some(worker.generation.clone());
+        if current_runtime.inspect_effect_policy(browser, tab, expected)? != worker
+            || policy::inspect_lane(witness.current_config()?, &request)? != lane_view
+            || policy::formal_scope_stamp(&request)? != formal_stamp
+            || super::browser_session_host::existing_effect_policy_context(
+                &self.browser_sessions,
+                &request,
+            )?
+            .3 != native_stamp
+        {
+            return Err("manager_effect_policy_changed".into());
+        }
+        witness.current_config()?;
+        let result = policy::Evidence {
+            schema_version: policy::RESPONSE_SCHEMA,
+            request_sha256: policy::fingerprint(&request)?,
+            scope: request,
+            host_pid: std::process::id(),
+            observed_at_ms: chrono::Utc::now().timestamp_millis(),
+            lane_generation: generation,
+            policy_allows_scope: lane_view.policy_allows_scope && worker.policy.policy_allows_scope,
+            lane: lane_view,
+            worker,
+            metadata_only: true,
+            admission_granted: false,
+            browser_currentness_qualified: false,
+            aggregate_allowance_granted: false,
+        };
+        let result =
+            serde_json::to_value(result).map_err(|_| "manager_effect_policy_encoding_failed")?;
+        if serde_json::to_vec(&result)
+            .map_err(|_| "manager_effect_policy_encoding_failed")?
+            .len()
+            > policy::MAX_BYTES - 1024
+        {
+            return Err("manager_effect_policy_response_too_large".into());
+        }
+        Ok(result)
+    }
+
     fn retained_broker_lane(&self, name: &str) -> Option<RetainedBrokerLane> {
         let current = self.lanes.get(name)?;
         Some(RetainedBrokerLane {
             lanes: self.lanes.clone(),
             name: name.into(),
             generation: current.broker_generation,
+            effect_policy_generation: current.effect_policy_generation,
             config: current.config,
         })
     }
@@ -726,6 +828,7 @@ impl RuntimeHostRouter {
             initial_session.to_string(),
             RuntimeLane {
                 broker_generation: Arc::new(()),
+                effect_policy_generation: uuid::Uuid::new_v4().to_string(),
                 control_plane,
                 stream_client,
                 stream_server,
@@ -801,6 +904,7 @@ impl RuntimeHostRouter {
                         session.to_string(),
                         RuntimeLane {
                             broker_generation: Arc::new(()),
+                            effect_policy_generation: uuid::Uuid::new_v4().to_string(),
                             control_plane,
                             stream_client: old.stream_client,
                             stream_server: old.stream_server,
@@ -844,6 +948,7 @@ impl RuntimeHostRouter {
         };
         let lane = RuntimeLane {
             broker_generation: Arc::new(()),
+            effect_policy_generation: uuid::Uuid::new_v4().to_string(),
             control_plane: ControlPlaneWorker::start_with_options(
                 DaemonState::new_for_runtime_lane_with_stream(
                     session,
@@ -1404,7 +1509,10 @@ async fn handle_connection<S>(
         let _ = disconnect_tx.send(true);
     });
     let connection_instance_id = super::service_connection_lifetime::new_connection_id();
-    let _disconnect_guard = ProfileConnectionDisconnectGuard(&connection_instance_id);
+    let mut disconnect_guard = ProfileConnectionDisconnectGuard {
+        connection_id: &connection_instance_id,
+        ordinary_seen: false,
+    };
 
     'connection: loop {
         match line_rx.recv().await {
@@ -1482,6 +1590,32 @@ async fn handle_connection<S>(
                     .get("action")
                     .and_then(|value| value.as_str())
                     .map(str::to_owned);
+                if action.as_deref() == Some("retained_manager_effect_policy") {
+                    let current = router.clone();
+                    let selected_lane = lane_session.clone();
+                    let source_command = cmd.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        current.inspect_effect_policy(&selected_lane, &source_command)
+                    })
+                    .await
+                    .map_err(|_| "manager_effect_policy_worker_unavailable".to_string())
+                    .and_then(|value| value);
+                    let response = match result {
+                        Ok(data) => serde_json::json!({"id":cmd["id"],"success":true,"data":data}),
+                        Err(error) => {
+                            serde_json::json!({"id":cmd["id"],"success":false,"error":error})
+                        }
+                    };
+                    let mut response = serialize_daemon_response(response).await;
+                    response.push('\n');
+                    if writer.write_all(response.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                // A connection that also used any ordinary route retains the
+                // original profile-child disconnect cleanup, even after metadata.
+                disconnect_guard.ordinary_seen = true;
                 if action.as_deref() == Some("browser_session_admit_service") {
                     let source_request = cmd["request"].clone();
                     let existing = tokio::task::spawn_blocking(move || {
@@ -1785,15 +1919,27 @@ async fn serialize_daemon_response(response: Value) -> String {
         })
 }
 
-struct ProfileConnectionDisconnectGuard<'a>(&'a str);
+struct ProfileConnectionDisconnectGuard<'a> {
+    connection_id: &'a str,
+    ordinary_seen: bool,
+}
 
 impl Drop for ProfileConnectionDisconnectGuard<'_> {
     fn drop(&mut self) {
-        if let Err(error) = super::control_plane::persist_profile_connection_disconnected(self.0) {
+        // Policy-only, unauthenticated and empty transports never register
+        // children. Even a no-op
+        // repository mutation can recover unrelated pending transactions, so
+        // this read-only transport must not enter that persistence path.
+        if !self.ordinary_seen {
+            return;
+        }
+        if let Err(error) =
+            super::control_plane::persist_profile_connection_disconnected(self.connection_id)
+        {
             let _ = writeln!(
                 std::io::stderr(),
                 "Could not mark service connection {} disconnected: {error}",
-                self.0
+                self.connection_id
             );
         }
     }
@@ -1885,6 +2031,416 @@ mod tests {
     use super::super::service_store::{LockedServiceStateRepository, ServiceStateRepository};
     #[allow(unused_imports)]
     use super::*;
+
+    #[tokio::test]
+    async fn manager_effect_policy_authenticated_production_route_uses_existing_worker_without_writes(
+    ) {
+        use super::super::manager_effect_policy as policy;
+        use super::super::service_store::{JsonServiceStateStore, ServiceStateStore};
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "HOME",
+            "AGENT_BROWSER_HOME",
+            "AGENT_BROWSER_RUNTIME_HOST",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            "AGENT_BROWSER_ACTION_POLICY",
+            "AGENT_BROWSER_POLICY",
+            "AGENT_BROWSER_CONFIRM_ACTIONS",
+            "AGENT_BROWSER_ALLOWED_DOMAINS",
+        ]);
+        let home =
+            std::env::temp_dir().join(format!("manager-effect-policy-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        for key in [
+            "HOME",
+            "AGENT_BROWSER_HOME",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+        ] {
+            guard.set(key, home.to_str().unwrap());
+        }
+        for key in [
+            "AGENT_BROWSER_ACTION_POLICY",
+            "AGENT_BROWSER_POLICY",
+            "AGENT_BROWSER_CONFIRM_ACTIONS",
+            "AGENT_BROWSER_ALLOWED_DOMAINS",
+        ] {
+            guard.remove(key);
+        }
+        guard.set("AGENT_BROWSER_RUNTIME_HOST", "1");
+        let (admission, native, catalog) = super::super::retained_owner_admission::tests::fixture();
+        let request = policy::Request::parse(serde_json::json!({
+            "schemaVersion":policy::REQUEST_SCHEMA,"sessionName":admission.session_name,
+            "sessionId":admission.session_id,"browserId":admission.browser_id,
+            "profileId":admission.profile_id,"tabId":admission.tab_id,"targetId":admission.target_id,
+            "serviceName":admission.service_name,"agentName":admission.agent_name,"taskName":admission.task_name,
+            "actions":["evaluate","task_authority_issue","confirm","tab_handle_refresh"],"origins":["https://example.test"]
+        })).unwrap();
+        let selected =
+            super::super::retained_owner_admission::select(&native, &catalog, &admission).unwrap();
+        let mut formal = super::super::service_model::ServiceState::default();
+        super::super::retained_owner_admission::publish(
+            &mut formal,
+            &selected,
+            &admission,
+            "https://example.test/original",
+            1000000,
+        )
+        .unwrap();
+        let state_path = super::super::service_store::default_service_state_path().unwrap();
+        let store = JsonServiceStateStore::new(&state_path);
+        store.save(&formal).unwrap();
+        let before = fs::read(&state_path).unwrap();
+        let policy_path = home.join("actual-worker-policy.json");
+        fs::write(&policy_path, r#"{"default":"allow","deny":["evaluate"]}"#).unwrap();
+        let router = RuntimeHostRouter::new(
+            home.clone(),
+            &request.session_name,
+            None,
+            None,
+            None,
+            RuntimeHostWorkerOptions {
+                service_reconcile_interval_ms: Some(0),
+                service_job_timeout_ms: None,
+                service_monitor_interval_ms: Some(0),
+            },
+        )
+        .unwrap();
+        let command = serde_json::json!({"id":"policy-fixture","action":"retained_manager_effect_policy","request":request});
+        assert_eq!(
+            router
+                .inspect_effect_policy("missing-lane", &command)
+                .unwrap_err(),
+            "manager_effect_policy_lane_mismatch"
+        );
+        assert_eq!(
+            router
+                .inspect_effect_policy(&request.session_name, &command)
+                .unwrap_err(),
+            "manager_effect_policy_lane_uncommitted"
+        );
+        let mut lane = router.lanes.remove(&request.session_name).unwrap();
+        lane.configuration_committed = true;
+        lane.config.runtime_profile = Some(request.profile_id.clone());
+        lane.config.session_name = Some(request.session_name.clone());
+        router
+            .lanes
+            .insert(request.session_name.clone(), lane)
+            .unwrap();
+        assert_eq!(
+            router
+                .inspect_effect_policy(&request.session_name, &command)
+                .unwrap_err(),
+            "manager_effect_policy_host_unavailable"
+        );
+        assert!(router.browser_sessions.lock().unwrap().is_none());
+        let host =
+            super::super::browser_session_host::effect_policy_fixture_host(native.clone(), catalog);
+        let runtime = host.retained_runtime_for_fixture();
+        let mut worker = DaemonState::new();
+        worker.browser_session_manager_owned = true;
+        worker.policy =
+            Some(super::super::policy::ActionPolicy::load(policy_path.to_str().unwrap()).unwrap());
+        runtime
+            .install_effect_policy_fixture(request.browser_id.clone(), worker)
+            .unwrap();
+        *router.browser_sessions.lock().unwrap() = Some(host);
+
+        // Use the authenticated production dispatcher, not a direct pure-policy fixture.
+        let (mut client, server) = tokio::io::duplex(65536);
+        let server_router = router.clone();
+        let task = tokio::spawn(async move {
+            handle_connection(
+                server,
+                server_router,
+                "unused-fallback",
+                None,
+                None,
+                Arc::new(Notify::new()),
+                Arc::new("public-fixture-token".into()),
+            )
+            .await;
+        });
+        let mut wire = crate::runtime_host::attach_lane(command.clone(), &request.session_name);
+        wire["_agentBrowserAuthToken"] = serde_json::json!("public-fixture-token");
+        // A forged permissive caller configuration must be ignored by inspection.
+        wire = crate::runtime_host::attach_lane_config(
+            wire,
+            &crate::runtime_host::RuntimeLaneConfig::default(),
+        );
+        client
+            .write_all(format!("{wire}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut response = String::new();
+        tokio::io::BufReader::new(&mut client)
+            .read_line(&mut response)
+            .await
+            .unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(response["data"]["lane"]["policyAllowsScope"], true);
+        assert_eq!(
+            response["data"]["worker"]["policy"]["actions"][0]["decision"],
+            "deny"
+        );
+        assert_eq!(response["data"]["policyAllowsScope"], false);
+        for key in [
+            "admissionGranted",
+            "browserCurrentnessQualified",
+            "aggregateAllowanceGranted",
+        ] {
+            assert_eq!(response["data"][key], false);
+        }
+        assert!(!response.to_string().contains(policy_path.to_str().unwrap()));
+        assert_eq!(
+            fs::read(&state_path).unwrap(),
+            before,
+            "formal expiry/activity/records unchanged"
+        );
+        assert_eq!(router.lanes.snapshot(), vec![request.session_name.clone()]);
+        assert!(!home.join("retained-owner-admissions").exists());
+        drop(client);
+        task.await.unwrap();
+
+        let mut changed = request.clone();
+        changed.expected_lane_generation = Some(uuid::Uuid::new_v4().to_string());
+        assert_eq!(
+            router
+                .inspect_effect_policy(
+                    &request.session_name,
+                    &serde_json::json!({"request":changed})
+                )
+                .unwrap_err(),
+            "manager_effect_policy_lane_changed"
+        );
+        changed = request.clone();
+        changed.expected_worker_generation = Some(uuid::Uuid::new_v4().to_string());
+        assert_eq!(
+            router
+                .inspect_effect_policy(
+                    &request.session_name,
+                    &serde_json::json!({"request":changed})
+                )
+                .unwrap_err(),
+            "manager_effect_policy_worker_changed"
+        );
+        changed = request.clone();
+        changed.task_name = "different-subject".into();
+        assert!(router
+            .inspect_effect_policy(
+                &request.session_name,
+                &serde_json::json!({"request":changed})
+            )
+            .is_err());
+        changed = request.clone();
+        changed.target_id = "different-target".into();
+        assert!(router
+            .inspect_effect_policy(
+                &request.session_name,
+                &serde_json::json!({"request":changed})
+            )
+            .is_err());
+        fs::remove_file(policy_path).unwrap();
+        assert_eq!(
+            router
+                .inspect_effect_policy(&request.session_name, &command)
+                .unwrap_err(),
+            "manager_effect_policy_policy_unavailable"
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), before);
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manager_effect_policy_disconnect_never_recovers_an_unrelated_pending_transaction() {
+        use super::super::manager_effect_policy as policy;
+        use super::super::service_store::{JsonServiceStateStore, ServiceStateStore};
+        use sha2::{Digest, Sha256};
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "HOME",
+            "AGENT_BROWSER_HOME",
+            "AGENT_BROWSER_RUNTIME_HOST",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            "AGENT_BROWSER_ACTION_POLICY",
+            "AGENT_BROWSER_POLICY",
+        ]);
+        let home =
+            std::env::temp_dir().join(format!("policy-no-recovery-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        for key in [
+            "HOME",
+            "AGENT_BROWSER_HOME",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+        ] {
+            guard.set(key, home.to_str().unwrap());
+        }
+        for key in ["AGENT_BROWSER_ACTION_POLICY", "AGENT_BROWSER_POLICY"] {
+            guard.remove(key);
+        }
+        guard.set("AGENT_BROWSER_RUNTIME_HOST", "1");
+        let (admission, native, catalog) = super::super::retained_owner_admission::tests::fixture();
+        let request = policy::Request::parse(serde_json::json!({
+            "schemaVersion":policy::REQUEST_SCHEMA,"sessionName":admission.session_name,
+            "sessionId":admission.session_id,"browserId":admission.browser_id,"profileId":admission.profile_id,
+            "tabId":admission.tab_id,"targetId":admission.target_id,"serviceName":admission.service_name,
+            "agentName":admission.agent_name,"taskName":admission.task_name,
+            "actions":["evaluate"],"origins":["https://example.test"]
+        })).unwrap();
+        let router = RuntimeHostRouter::new(
+            home.clone(),
+            &request.session_name,
+            None,
+            None,
+            None,
+            RuntimeHostWorkerOptions {
+                service_reconcile_interval_ms: Some(0),
+                service_job_timeout_ms: None,
+                service_monitor_interval_ms: Some(0),
+            },
+        )
+        .unwrap();
+        let mut lane = router.lanes.remove(&request.session_name).unwrap();
+        lane.configuration_committed = true;
+        lane.config.runtime_profile = Some(request.profile_id.clone());
+        lane.config.session_name = Some(request.session_name.clone());
+        router
+            .lanes
+            .insert(request.session_name.clone(), lane)
+            .unwrap();
+        *router.browser_sessions.lock().unwrap() = Some(
+            super::super::browser_session_host::effect_policy_fixture_host(
+                native.clone(),
+                catalog.clone(),
+            ),
+        );
+        let state_path = super::super::service_store::default_service_state_path().unwrap();
+        JsonServiceStateStore::new(&state_path)
+            .save(&super::super::service_model::ServiceState::default())
+            .unwrap();
+        let pending_path = state_path.with_file_name(format!(
+            "{}.transaction.json",
+            state_path.file_name().unwrap().to_str().unwrap()
+        ));
+        let pending = serde_json::to_vec(
+            &JsonServiceStateStore::new(&state_path)
+                .prepare_save(&super::super::service_model::ServiceState::default())
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        fs::write(&pending_path, &pending).unwrap();
+        let snapshot = || {
+            fs::read_dir(state_path.parent().unwrap())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().is_file())
+                .map(|entry| {
+                    (
+                        entry.file_name(),
+                        format!("{:x}", Sha256::digest(fs::read(entry.path()).unwrap())),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = snapshot();
+        for token in [None, Some("wrong-token"), Some("public-fixture-token")] {
+            let (mut client, server) = tokio::io::duplex(65536);
+            let server_router = router.clone();
+            let task = tokio::spawn(async move {
+                handle_connection(
+                    server,
+                    server_router,
+                    "unused",
+                    None,
+                    None,
+                    Arc::new(Notify::new()),
+                    Arc::new("public-fixture-token".into()),
+                )
+                .await;
+            });
+            if let Some(token) = token {
+                let wire = crate::runtime_host::attach_lane(
+                    serde_json::json!({
+                        "id":"policy-no-recovery", "action":"retained_manager_effect_policy", "request":request,
+                        "_agentBrowserAuthToken":token
+                    }),
+                    &request.session_name,
+                );
+                client
+                    .write_all(format!("{wire}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let mut response = String::new();
+                tokio::io::BufReader::new(&mut client)
+                    .read_line(&mut response)
+                    .await
+                    .unwrap();
+                let response: Value = serde_json::from_str(&response).unwrap();
+                assert_eq!(
+                    response["error"],
+                    if token == "public-fixture-token" {
+                        "manager_effect_policy_formal_state_unsettled"
+                    } else {
+                        "Unauthorized daemon command"
+                    }
+                );
+            }
+            drop(client);
+            task.await.unwrap();
+            assert_eq!(
+                snapshot(),
+                before,
+                "metadata/auth-failed/empty disconnect must not recover pending records"
+            );
+        }
+        fs::remove_file(pending_path).unwrap();
+        // An ordinary/mixed connection still disconnects its actual child.
+        let selected =
+            super::super::retained_owner_admission::select(&native, &catalog, &admission).unwrap();
+        let mut formal = super::super::service_model::ServiceState::default();
+        super::super::retained_owner_admission::publish(
+            &mut formal,
+            &selected,
+            &admission,
+            "https://example.test/original",
+            1000000,
+        )
+        .unwrap();
+        let access = formal
+            .tabs
+            .get_mut(&admission.tab_id)
+            .unwrap()
+            .profile_access
+            .as_mut()
+            .unwrap();
+        access.connection_instance_id = Some("public-mixed-connection".into());
+        access.connection_state =
+            super::super::service_profile_access_policy::ProfileConnectionState::Active;
+        JsonServiceStateStore::new(&state_path)
+            .save(&formal)
+            .unwrap();
+        drop(ProfileConnectionDisconnectGuard {
+            connection_id: "public-mixed-connection",
+            ordinary_seen: true,
+        });
+        let after = JsonServiceStateStore::new(&state_path)
+            .load_without_recovery()
+            .unwrap();
+        assert_eq!(
+            after.tabs[&admission.tab_id]
+                .profile_access
+                .as_ref()
+                .unwrap()
+                .connection_state,
+            super::super::service_profile_access_policy::ProfileConnectionState::Disconnected
+        );
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn auth_token_cleanup_preserves_replacement_and_unknown_metadata() {
