@@ -27,6 +27,9 @@ command group:
 
 The CLI sends one bounded existing-endpoint exchange before ordinary daemon
 startup. It does not retry, ensure/start a host, or install a transport.
+This contract covers the standalone private command. Root's selected operation
+must not wrap it in generic batch, whose ordinary startup behavior is outside
+this metadata-only path.
 
 The versioned closed request contains `schemaVersion`, the exact `sessionName`,
 `sessionId`, `browserId`, `profileId`, `tabId`, `targetId`, the existing
@@ -42,6 +45,9 @@ The real browser runtime actor reads its own manager state; it must not build
 a replacement state from the request. Its opaque worker generation and the
 lane's generation bind the answer. The router rechecks the source selection
 before returning it.
+The lane witness is constructed from the same registry snapshot whose
+commitment/profile/name were checked; a replacement fails its existing
+generation/current-configuration checks instead of supplying another snapshot.
 
 The response identifies the exact request/scope, generation values,
 observation time and scoped decisions from **both** actual policy layers:

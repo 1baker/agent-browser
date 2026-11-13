@@ -700,9 +700,15 @@ impl RuntimeHostRouter {
         {
             return Err("manager_effect_policy_lane_scope_changed".into());
         }
-        let witness = self
-            .retained_broker_lane(lane)
-            .ok_or("manager_effect_policy_lane_unavailable")?;
+        // Bind the same snapshot whose commitment/profile/name were checked.
+        // A replacement must fail current_config(), never supply a new default.
+        let witness = RetainedBrokerLane {
+            lanes: self.lanes.clone(),
+            name: lane.into(),
+            generation: registered.broker_generation,
+            effect_policy_generation: registered.effect_policy_generation,
+            config: registered.config,
+        };
         let generation = witness.effect_policy_generation()?.to_string();
         if request
             .expected_lane_generation

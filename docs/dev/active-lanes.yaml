@@ -14,7 +14,7 @@ lanes:
     dependencies: [AU81-RS]
     overlaps: [AU81-RS, AU81-CO]
     reconciled_overlaps: ["Browser owns only current manager-policy inspection and matching CLI/tests/docs; Root owns full-caller accounting. Native admission/once and consumer/enrollment bodies are reuse-only; sealed candidates and foreign dirty trees remain unchanged."]
-    validation_status: Predecessor CLI RED retained; nine focused public synthetic tests, formatting, strict workspace Clippy and architecture/docs checks pass; exact-head native and actual Claude review pending; no runtime query/admission selected
+    validation_status: Predecessor CLI RED retained; nine focused public synthetic tests, formatting, strict workspace Clippy and architecture/docs checks pass; same-snapshot lane binding correction; exact-head native and actual Claude delta review pending; no runtime query/admission selected
     updated_at: 2026-11-13
 
   - id: AU81-RS
