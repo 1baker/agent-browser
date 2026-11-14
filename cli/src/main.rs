@@ -73,6 +73,29 @@ fn serialize_json_value(value: &serde_json::Value) -> String {
     })
 }
 
+/// Original-name retained-owner routing preserves the actual parsed CLI
+/// restrictions. It never substitutes an app profile alias for native policy.
+fn retained_owner_lane_config(
+    flags: &Flags,
+    profile_id: Option<&str>,
+) -> runtime_host::RuntimeLaneConfig {
+    runtime_host::RuntimeLaneConfig {
+        runtime_profile: profile_id.map(str::to_owned),
+        session_name: Some(flags.session.clone()),
+        allowed_domains: flags
+            .allowed_domains
+            .as_ref()
+            .map(|domains| domains.join(",")),
+        action_policy: flags.action_policy.clone(),
+        confirm_actions: flags.confirm_actions.clone(),
+        no_auto_dialog: flags.no_auto_dialog,
+        engine: flags.engine.clone(),
+        service_reconcile_interval_ms: Some(0),
+        service_monitor_interval_ms: Some(0),
+        ..runtime_host::RuntimeLaneConfig::default()
+    }
+}
+
 fn print_json_value(value: serde_json::Value) {
     println!("{}", serialize_json_value(&value));
 }
@@ -2543,6 +2566,36 @@ fn main() {
         return;
     }
 
+    if cmd["action"] == "retained_owner_prepare" {
+        connection::register_runtime_lane_config(
+            &flags.session,
+            retained_owner_lane_config(&flags, cmd["request"]["scope"]["profileId"].as_str()),
+        );
+        match connection::prepare_retained_owner(&cmd, &flags.session) {
+            Ok(response) => {
+                let succeeded = response.success;
+                // Preserve the server's partial-stage data even on refusal.
+                print_json_value(json!({"id":response.id,"success":response.success,
+                    "data":response.data,"error":response.error}));
+                if !succeeded {
+                    exit(1);
+                }
+            }
+            Err(error) => {
+                // A missing/uncertain reply cannot undo construction that the
+                // host may already have completed. Never invite a retry.
+                print_json_value(json!({"success":false,"error":error,"data":{
+                    "schemaVersion":native::retained_owner_prepare::RESULT_SCHEMA,
+                    "stage":"transport","partialStatePossible":true,
+                    "responseUncertain":true,"rollbackPerformed":false,
+                    "admissionGranted":false
+                }}));
+                exit(1);
+            }
+        }
+        return;
+    }
+
     // Owner admission never starts/reconnects a daemon or enters the legacy
     // close/force/retry paths. An uncertain response is original-readback only.
     if matches!(
@@ -2564,21 +2617,7 @@ fn main() {
             // Preserve CLI policy restrictions and keep background work off.
             connection::register_runtime_lane_config(
                 &flags.session,
-                runtime_host::RuntimeLaneConfig {
-                    runtime_profile: cmd["request"]["profileId"].as_str().map(str::to_owned),
-                    session_name: Some(flags.session.clone()),
-                    allowed_domains: flags
-                        .allowed_domains
-                        .as_ref()
-                        .map(|domains| domains.join(",")),
-                    action_policy: flags.action_policy.clone(),
-                    confirm_actions: flags.confirm_actions.clone(),
-                    no_auto_dialog: flags.no_auto_dialog,
-                    engine: flags.engine.clone(),
-                    service_reconcile_interval_ms: Some(0),
-                    service_monitor_interval_ms: Some(0),
-                    ..runtime_host::RuntimeLaneConfig::default()
-                },
+                retained_owner_lane_config(&flags, cmd["request"]["profileId"].as_str()),
             );
             connection::send_command_once(&cmd, &flags.session).and_then(|response| {
                 if response.success {

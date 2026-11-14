@@ -1,6 +1,22 @@
 schema_version: 1
 work_item_tracking: required
 lanes:
+  - id: AU81-PI
+    product_lane: PL-PLATFORM
+    objective: Stop same-owner lane initialization before admission and report same-instance stored lifetime
+    plan: docs/dev/retained-owner-prepare-20261114.md
+    branch: platform/preclaim-owner-prepare-81-20261114
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#81]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: [AU81-MP]
+    overlaps: [AU81-MP, AU81-RS]
+    reconciled_overlaps: ["Browser is sole writer for explicit prepare-only constructor, scoped ownership stamp, transport/parser, shared-host witness and matching docs/tests. Root R7 and admission/once semantics are excluded. Sealed predecessor Source checkouts remain unchanged."]
+    validation_status: Parser and actual-worker predecessor RED retained; 53 focused retained-owner tests (including 12 prepare tests), separate 9 manager-policy tests and affected checks pass; final exact-head independent grades tracked on personal PR22; no live runtime initialization or admission selected
+    updated_at: 2026-11-14
+
   - id: AU81-MP
     product_lane: PL-PLATFORM
     objective: Export actual retained-manager effective policy evidence without consuming an admission

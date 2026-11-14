@@ -6986,6 +6986,46 @@ Retained browser recovery reconciles an unobserved launch claim after proving th
 Configure the native Remote View origin, pool, application and public origin in `~/.agent-browser/.env` or the process environment. When native Remote View settings are present, workstation installation and reconciliation verify the native application inventory, admitted pool, and existing protected lease authority. They do not provision RDP users, the RDP privileged helper, XRDP, Docker, or Guacamole. Partial native settings fail validation. Missing authority readiness requires a separate authority repair; a native upgrade does not install or replace that service. Live-browser upgrades prepare retained source owners before verifying that source writers are quiet. Candidate startup remains blocked until that stability check passes.
 
 
+## Explicit preparation before owner admission
+
+`agent-browser-dev --session existing-owner --json service owner-admission prepare /private/prepare-request.json`
+
+Use a matching reviewed CLI/runtime-host generation within an owner-qualified
+operation. An older host is not a preparation endpoint.
+
+This private command is explicitly effectful. It requires an existing authenticated
+runtime host and matching native/formal owner records. Its closed
+`agent-browser.retained-owner-prepare-request.v1` contains `scope` (the strict
+retained-manager scope request) and required boolean `constructSharedHost`.
+The file must be owner-only, single-link, no-follow and at most 64 KiB.
+Scope actions/origins describe context, not permission. Do not supply an expiry,
+admission ID, lifetime, script or allow flag. An expected browser-worker generation
+is refused because this path does not qualify that actor.
+
+The actual native CLI policy/confirmation/domain inputs are preserved. The exact
+original session/profile config commits through the existing guarded constructor,
+with no local-launch profile and reconciliation/monitoring disabled. Conflicting
+or uncommitted lanes refuse. Construction may start a control worker and local
+stream listener and write stream metadata. It never starts a daemon, retries,
+attaches a browser, prepares a retained cache, observes a URL, consumes a Native
+once or issues admission.
+
+When `constructSharedHost` is true, an absent shared host may initialize/migrate
+store/catalog metadata and start its runtime thread. That separate construction
+is not metadata-only. When false, absence stays absent. A present host returns
+its Source-generated instance identity and actual stored `sessionIdleTimeoutMs`,
+bound to the runtime-host process, lane generation and config fingerprint. It is
+not a default inferred by the caller or a requested lifetime. A runtime thread is
+not a qualified retained browser worker. Policy-allow, browser currentness,
+aggregate allowance and admission remain unqualified.
+
+The result reports its stage and possible partial construction effects. A later
+error or lost response does not undo earlier work: do not automatically retry,
+reset once records, replace another lane or claim rollback. The existing
+`effect-policy` inspection remains non-constructing; preparation does not select
+another policy query or any provider submission. See
+`docs/dev/retained-owner-prepare-20261114.md` for the Source contract.
+
 ## Explicit admission of a retained native owner
 
 Use the existing native owner when its browser is running but has no service-owned tab binding. After installing a matching reviewed DEV candidate, the owner can explicitly admit that exact process, profile, session and tab:
