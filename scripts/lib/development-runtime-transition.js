@@ -1,4 +1,5 @@
 import { developmentDeadlineChildOptions, developmentDeadline, checkDevelopmentDeadline, developmentDeadlineTimeout } from './development-runtime-deadline.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync,
@@ -16,6 +17,27 @@ import { assertDevelopmentIngressHeld, assertDevelopmentPublication, beginDevelo
   finishDevelopmentAdmissionDrain, syncDirectory, withDevelopmentIngressLock,
   withDevelopmentPublicationLock, writeExclusivePrivate } from './development-runtime-drain.js';
 import { assertRetainedContinuityCurrent, captureRetainedContinuity, validateRetainedContinuity } from './development-runtime-continuity.js';
+
+// Selected context follows callbacks created during orchestration, including
+// deferred/forwarding calls. Direct method use outside a selection retains its
+// own bound context; a nested selection cannot replace an active deadline.
+const selectedOrchestration = new AsyncLocalStorage();
+function inSelectedOrchestration(options, operation) {
+  const deadline = developmentDeadline(options.deadline, true);
+  const env = Object.freeze({ ...(options.env ?? process.env) });
+  assertSelectedMethodContext(deadline, env);
+  deadline.check();
+  return selectedOrchestration.run(Object.freeze({ deadline, env }),
+    () => operation({ ...options, deadline }));
+}
+
+function assertSelectedMethodContext(deadline, env) {
+  const active = selectedOrchestration.getStore();
+  if (!active) return;
+  if (active.deadline !== deadline) fail('effect_deadline_context_changed');
+  if (!isDeepStrictEqual(active.env, env)) fail('effect_environment_context_changed');
+  active.deadline.check();
+}
 
 // Factory adapters carry an opaque, immutable context. A caller cannot pass a
 // real adapter whose internal children use a later deadline than orchestration.
@@ -238,7 +260,11 @@ export function waitForStartedPassiveSuccessor(start, observe, checkPassive, pau
 /** Start the exact successor once and complete the original ingress selection.
  * Native owner/profile-child admission is a later operation.
  */
-export function finishDevelopmentTransition({ transactionId, env = process.env,
+export function finishDevelopmentTransition(options) {
+  return inSelectedOrchestration(options, finishSelectedDevelopmentTransition);
+}
+
+function finishSelectedDevelopmentTransition({ transactionId, env = process.env,
   deadline, effects }) {
   deadline = developmentDeadline(deadline, true);
   deadline.check();
@@ -330,7 +356,11 @@ export function finishDevelopmentTransition({ transactionId, env = process.env,
 /** Drain native effects, retire only the original owner, and publish stopped units.
  * Success deliberately retains the drain. Starting/admitting a successor is a separate act.
  */
-export function transitionDevelopmentRuntime({ request, env = process.env,
+export function transitionDevelopmentRuntime(options) {
+  return inSelectedOrchestration(options, transitionSelectedDevelopmentRuntime);
+}
+
+function transitionSelectedDevelopmentRuntime({ request, env = process.env,
   deadline, effects }) {
   deadline = developmentDeadline(deadline, true);
   deadline.check();
@@ -908,6 +938,7 @@ export function createDevelopmentTransitionEffects(env, deadline) {
   };
   const effects = Object.freeze(Object.fromEntries(Object.entries(operations).map(([name, operation]) =>
     [name, (...args) => {
+      assertSelectedMethodContext(deadline, env);
       deadline.check();
       qualifyRealm();
       deadline.check();

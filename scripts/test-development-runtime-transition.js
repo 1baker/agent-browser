@@ -190,6 +190,57 @@ try {
       /effect_environment_context_changed/);
   });
 
+  for (const entry of ['transition', 'finish']) {
+    for (const shape of ['inherited', 'forwarded']) {
+      scenario(`${shape}-real-method-checks-active-${entry}-context`, ({ request, selectedEnv, execute, deadline, descriptor }) => {
+        if (entry === 'finish') execute();
+        let armed = false;
+        const real = createDevelopmentTransitionEffects({ ...selectedEnv, AGENT_BROWSER_DEV_SKIP_SYSTEMD: '0' }, {
+          expiresAt: deadline.expiresAt + 60000,
+          now: () => { if (armed) throw new Error('fixture_real_method_reached'); return Date.now(); },
+        });
+        const effects = shape === 'inherited' ? Object.create(real)
+          : Object.fromEntries(Object.entries(real).map(([name, method]) => [name, (...args) => method(...args)]));
+        armed = true; // Sentinel stops the predecessor before realm inspection or real work.
+        assert.throws(() => entry === 'transition'
+          ? transitionDevelopmentRuntime({ request, env: selectedEnv, effects, deadline })
+          : finishDevelopmentTransition({ transactionId: request.transactionId, env: selectedEnv, effects, deadline }),
+        /effect_deadline_context_changed/);
+        assert(!existsSync(join(descriptor.stateDir, 'convergence', 'workstation.lock')));
+        // Outside orchestration, direct use retains the adapter's own context;
+        // the sentinel proves entry without allowing any real qualification.
+        assert.throws(() => real.assertOriginal(), /fixture_real_method_reached/);
+      });
+    }
+  }
+
+  scenario('nested-orchestration-cannot-replace-active-deadline', ({ request, selectedEnv, effects, execute, deadline, descriptor }) => {
+    effects.assertOriginal = () => transitionDevelopmentRuntime({ request, env: selectedEnv,
+      deadline: { expiresAt: deadline.expiresAt + 60000 }, effects: {} });
+    assert.throws(execute, /effect_deadline_context_changed/);
+    assert(!existsSync(developmentDrainPath(descriptor)));
+  });
+
+  let deferredContextCheck;
+  scenario('deferred-forwarding-retains-selected-context-after-return', ({ selectedEnv, effects, execute, deadline }) => {
+    let armed = false;
+    const real = createDevelopmentTransitionEffects({ ...selectedEnv, AGENT_BROWSER_DEV_SKIP_SYSTEMD: '0' }, {
+      expiresAt: deadline.expiresAt + 60000,
+      now: () => { if (armed) throw new Error('fixture_real_method_reached'); return Date.now(); },
+    });
+    armed = true;
+    effects.assertOriginal = () => {
+      deferredContextCheck = Promise.resolve().then(() => {
+        assert.throws(() => real.assertOriginal(), /effect_deadline_context_changed/);
+      });
+      throw new Error('fixture_orchestration_stopped');
+    };
+    assert.throws(execute, /fixture_orchestration_stopped/);
+    assert.throws(() => real.assertOriginal(), /fixture_real_method_reached/,
+      'unrelated direct use must not inherit a completed orchestration');
+  });
+  await deferredContextCheck;
+
   scenario('ordered-drain-held', ({ execute, calls, descriptor, inspect }) => {
     assert.equal(execute().state, 'PUBLISHED_DRAIN_HELD');
     assert.deepEqual(calls, ['assertOriginal', 'assertPassiveStartupSupported', 'validateCandidate',

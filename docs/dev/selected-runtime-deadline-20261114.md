@@ -59,6 +59,14 @@ any adapter call. Construction is data-only; entry qualifies the realm only afte
 validation and still before publication locking. Direct method use also qualifies. Unbound adapters are accepted only in the explicit disposable fixture mode,
 and copied real methods cannot masquerade as that fixture seam.
 
+The selected orchestration context is additionally enforced at every real-method
+invocation, before checking the adapter's own deadline or qualifying its realm.
+Inheritance and forwarding closures therefore do not evade the context binding.
+Async-local propagation keeps callbacks created within orchestration bound after
+its synchronous return; nested orchestration cannot replace that context. Direct
+method calls outside orchestration retain their own captured deadline/environment.
+This is a supported call-chain contract, not a sandbox for arbitrary callbacks.
+
 A selected process census must not omit a positively identified relevant process
 when its stat metadata is unreadable or invalid. Only an ENOENT/ESRCH read followed
 by confirmed process-directory absence counts as an exit. Permission/I/O errors,
