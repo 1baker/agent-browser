@@ -1,3 +1,4 @@
+import { developmentDeadlineChildOptions, developmentDeadline, checkDevelopmentDeadline } from './development-runtime-deadline.js';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -31,7 +32,7 @@ import {
   synchronizeDevelopmentAgentSkill,
 } from './development-presentation-provider.js';
 import { probeDevelopmentPresentationProvider } from './development-presentation-provider-deployment.js';
-import { assertDevelopmentIngressHeld, assertDevelopmentPublication, syncDirectory, withDevelopmentPublicationLock,
+import { ingressDeadline, publicationDeadline, assertDevelopmentIngressHeld, assertDevelopmentPublication, syncDirectory, withDevelopmentPublicationLock,
   writeExclusivePrivate } from './development-runtime-drain.js';
 
 export const DEVELOPMENT_RUNTIME_SCHEMA = 'agent-browser.development-runtime.v1';
@@ -335,7 +336,9 @@ WantedBy=default.target
 }
 
 /** Seal the selected bytes before any retirement or generation publication. */
-export function prepareDevelopmentCandidate(binary, env, expectedCandidate = null) {
+export function prepareDevelopmentCandidate(binary, env, expectedCandidate = null, deadline = null) {
+  deadline = developmentDeadline(deadline);
+  deadline?.check();
   const sourceBinary = resolve(binary);
   if (!existsSync(sourceBinary)) throw new Error(`Development candidate does not exist: ${sourceBinary}`);
   const bytes = readFileSync(sourceBinary);
@@ -355,7 +358,7 @@ export function prepareDevelopmentCandidate(binary, env, expectedCandidate = nul
       throw new Error('Development candidate source binding mismatch');
     }
     const treeBytes = execFileSync('git', ['cat-file', 'tree', `${candidate.source.commit}^{tree}`], {
-      timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'],
+      ...developmentDeadlineChildOptions(deadline, 5000), stdio: ['ignore', 'pipe', 'ignore'],
     });
     const tree = createHash('sha256').update(treeBytes).digest('hex');
     if (tree !== candidate.source.tree) throw new Error('Development candidate source binding mismatch');
@@ -367,13 +370,15 @@ export function prepareDevelopmentCandidate(binary, env, expectedCandidate = nul
   }
   // The caller's pathname is mutable. Version and installation use this one
   // verified image, which stays private throughout inspection.
+  deadline?.check();
   const staging = mkdtempSync(join(tmpdir(), 'agent-browser-dev-image-'));
   let version;
   try {
     const image = join(staging, 'agent-browser');
     writeExclusivePrivate(image, bytes);
     chmodSync(image, 0o500);
-    version = binaryVersion(image, env);
+    version = binaryVersion(image, env, deadline);
+    deadline?.check();
     if (!readFileSync(image).equals(bytes)) throw new Error('development_transition_image_changed');
   } finally {
     rmSync(staging, { recursive: true, force: true });
@@ -388,9 +393,15 @@ export function prepareDevelopmentCandidate(binary, env, expectedCandidate = nul
 }
 
 export function installDevelopmentRuntime(options) {
+  const selectedDeadline = developmentDeadline(options.deadline, options.transitionId != null);
+  selectedDeadline?.check();
+  if (options.transitionId != null && (typeof options.transitionId !== 'string'
+      || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/.test(options.transitionId))) {
+    throw new Error('development_transition_transaction_id_invalid');
+  }
   const descriptor = developmentRuntimeDescriptor(options.env || process.env);
   return withDevelopmentPublicationLock(descriptor, options.publicationGuard, (publicationGuard) =>
-    installDevelopmentRuntimeLocked({ ...options, publicationGuard }));
+    installDevelopmentRuntimeLocked({ ...options, publicationGuard, deadline: selectedDeadline }), null, selectedDeadline);
 }
 
 function installDevelopmentRuntimeLocked({
@@ -401,18 +412,25 @@ function installDevelopmentRuntimeLocked({
   expectedCandidate = null,
   preparedCandidate = null,
   transitionId = null,
+  deadline = null,
   observeStatus = developmentRuntimeStatus,
   snapshotProduction = productionSnapshot,
   verifyProduction = assertProductionUnchanged,
   observeUnit = unitStatus,
 }) {
   const descriptor = developmentRuntimeDescriptor(env);
-  assertDevelopmentPublication(descriptor, publicationGuard);
+  deadline = publicationDeadline(descriptor, publicationGuard, deadline);
+  deadline?.check();
+  // Selected preserving publication never activates or enters ordinary rollback.
+  if (deadline && (activate || transitionId == null)) {
+    throw new Error('development_transition_selected_publication_required');
+  }
+  const preserving = transitionId != null;
   // A non-activating install changes selected manifests, launchers and units.
   // Refuse before any publication write if the old process group can still use them.
   if (!activate) {
     const unsafeUnits = descriptor.units.filter((name) => {
-      const unit = observeUnit(name, env);
+      const unit = observeUnit(name, env, deadline);
       return unit.mainPid != null ||
         !['inactive', 'failed', 'fixture'].includes(unit.activeState);
     });
@@ -420,7 +438,7 @@ function installDevelopmentRuntimeLocked({
       throw new Error(`Non-activating publication requires stopped development units: ${unsafeUnits.join(', ')}. Use install with activation to update the complete host/dashboard group.`);
     }
   }
-  const token = preparedCandidate ?? prepareDevelopmentCandidate(binary, env, expectedCandidate);
+  const token = preparedCandidate ?? prepareDevelopmentCandidate(binary, env, expectedCandidate, deadline);
   const image = preparedCandidates.get(token);
   if (!image || image.sourceBinary !== resolve(binary) || (expectedCandidate &&
       (!image.source || image.generationId !== expectedCandidate.generationId || image.sha256 !== expectedCandidate.sha256))) {
@@ -429,8 +447,8 @@ function installDevelopmentRuntimeLocked({
   const { sourceBinary, bytes, sha256, source, sourceManifestSha256, version, generationId } = image;
   const generationDir = join(descriptor.generations, generationId);
   const generationBinary = join(generationDir, 'bin', 'agent-browser');
-  const before = snapshotProduction(env);
-  const defaultDevelopmentBefore = descriptor.namespace ? defaultDevelopmentSnapshot(env) : null;
+  const before = snapshotProduction(env, deadline);
+  const defaultDevelopmentBefore = descriptor.namespace ? defaultDevelopmentSnapshot(env, deadline) : null;
   const previousCurrent = resolvedLink(descriptor.current);
   const previousExecutable = captureStableExecutable(descriptor.executable);
   const previousLaneManifests = captureDevelopmentLaneManifests(dirname(descriptor.laneManifest));
@@ -440,14 +458,22 @@ function installDevelopmentRuntimeLocked({
   const previousUnits = new Map();
 
   assertDevelopmentPublication(descriptor, publicationGuard);
+  deadline?.check();
   mkdirSync(join(generationDir, 'bin'), { recursive: true, mode: 0o700 });
+  deadline?.check();
   mkdirSync(descriptor.stateDir, { recursive: true, mode: 0o700 });
+  deadline?.check();
   mkdirSync(descriptor.authDir, { recursive: true, mode: 0o700 });
+  deadline?.check();
   mkdirSync(descriptor.socketDir, { recursive: true, mode: 0o700 });
+  deadline?.check();
   mkdirSync(descriptor.systemdDir, { recursive: true, mode: 0o700 });
+  deadline?.check();
   mkdirSync(dirname(descriptor.executable), { recursive: true, mode: 0o755 });
   if (!existsSync(generationBinary)) {
+    deadline?.check();
     writeExclusivePrivate(generationBinary, bytes);
+    deadline?.check();
     chmodSync(generationBinary, 0o755);
   }
   const verifyInstalledImage = () => {
@@ -460,6 +486,7 @@ function installDevelopmentRuntimeLocked({
     }
   };
   verifyInstalledImage();
+  deadline?.check();
   writeJsonAtomic(join(generationDir, 'generation.json'), {
     schemaVersion: DEVELOPMENT_RUNTIME_SCHEMA,
     environment: descriptor.environment,
@@ -488,8 +515,10 @@ function installDevelopmentRuntimeLocked({
       recipeIds: ['p131-controlled-x11-v1', 'cloudflare-turnstile-v1', 'hcaptcha-checkbox-v1'],
     },
     installedAt: new Date().toISOString(),
-  });
+  }, deadline);
+  deadline?.check();
   mkdirSync(dirname(descriptor.laneManifest), { recursive: true, mode: 0o700 });
+  deadline?.check();
   writeJsonAtomic(descriptor.laneManifest, {
     schemaVersion: 'agent-browser.session-supervisor.v1',
     session: descriptor.laneSession,
@@ -503,13 +532,14 @@ function installDevelopmentRuntimeLocked({
       installedAt: new Date().toISOString(),
       installedBy: 'agent-browser development-runtime installer',
     },
-  });
+  }, deadline);
   for (const [path, content] of previousLaneManifests) {
     if (path === descriptor.laneManifest) continue;
     const manifest = JSON.parse(content);
     if (manifest.schemaVersion !== 'agent-browser.session-supervisor.v1') {
       throw new Error(`Unsupported development lane manifest schema: ${path}`);
     }
+    deadline?.check();
     writeJsonAtomic(path, {
       ...manifest,
       executablePath: generationBinary,
@@ -519,7 +549,7 @@ function installDevelopmentRuntimeLocked({
         installedAt: new Date().toISOString(),
         installedBy: 'agent-browser development-runtime installer',
       },
-    });
+    }, deadline);
   }
 
   // An optional provider with no staged manifest has no admitted routes. Keep
@@ -534,12 +564,14 @@ function installDevelopmentRuntimeLocked({
       ? JSON.parse(readFileSync(serviceStatePath, 'utf8')) : {};
     if (Object.keys(serviceState.remoteViewRoutes ?? {}).length === 0 &&
         Object.keys(serviceState.routePool ?? {}).length === 0) {
+      deadline?.check();
       mkdirSync(dirname(provider.inventoryPath), { recursive: true, mode: 0o700 });
+      deadline?.check();
       writeJsonAtomic(provider.inventoryPath, {
         schemaVersion: 'agent-browser.development-presentation-inventory.v1',
         environment: 'development',
         routes: [],
-      });
+      }, deadline);
     }
   }
 
@@ -548,14 +580,17 @@ function installDevelopmentRuntimeLocked({
   for (const [name, content] of Object.entries(units)) {
     const path = join(descriptor.systemdDir, name);
     previousUnits.set(path, existsSync(path) ? readFileSync(path, 'utf8') : null);
-    writeFileAtomic(path, content, 0o644);
+    deadline?.check();
+    writeFileAtomic(path, content, 0o644, deadline);
   }
   verifyInstalledImage();
-  replaceSymlink(descriptor.current, generationDir);
+  deadline?.check();
+  replaceSymlink(descriptor.current, generationDir, deadline);
+  deadline?.check();
   writeFileAtomic(
     descriptor.executable,
     renderDevelopmentLauncher(descriptor, generationBinary),
-    0o755,
+    0o755, deadline,
   );
 
   try {
@@ -563,10 +598,12 @@ function installDevelopmentRuntimeLocked({
       activateDevelopmentRuntime({ descriptor, generationId, generationBinary, sha256, env, publicationGuard });
     }
     assertDevelopmentPublication(descriptor, publicationGuard);
-    synchronizeDevelopmentAgentSkill({ env });
-    const after = snapshotProduction(env);
+    if (!preserving) synchronizeDevelopmentAgentSkill({ env });
+    const after = snapshotProduction(env, deadline);
+    deadline?.check();
     verifyProduction(before, after);
-    const defaultDevelopmentAfter = descriptor.namespace ? defaultDevelopmentSnapshot(env) : null;
+    deadline?.check();
+    const defaultDevelopmentAfter = descriptor.namespace ? defaultDevelopmentSnapshot(env, deadline) : null;
     if (descriptor.namespace) assertDefaultDevelopmentUnchanged(defaultDevelopmentBefore, defaultDevelopmentAfter);
     return {
       success: true,
@@ -576,9 +613,14 @@ function installDevelopmentRuntimeLocked({
       ...(descriptor.namespace ? { defaultDevelopment: {
         before: defaultDevelopmentBefore, after: defaultDevelopmentAfter, unchanged: true,
       } } : {}),
-      status: observeStatus({ env }),
+      status: preserving ? null : observeStatus({ env }),
+      ...(preserving ? { deferred: {
+        skillSynchronization: 'not performed during selected preserving publication',
+        broadRuntimeStatus: 'not performed during selected preserving publication; no provider probes',
+      } } : {}),
     };
   } catch (error) {
+    if (deadline) throw error; // Preserve partial publication; timeout is not rollback authority.
     // Do not restore selectors or units after losing the publication fence.
     assertDevelopmentPublication(descriptor, publicationGuard);
     if (activate && env.AGENT_BROWSER_DEV_SKIP_SYSTEMD !== '1' && !previousCurrent) {
@@ -895,7 +937,10 @@ export function publishDevelopmentRuntimeIngress({
   successor = null,
   expectedPrevious = null,
   ingressGuard = null,
+  deadline = null,
 }) {
+  deadline = successor ? ingressDeadline(descriptor, ingressGuard, deadline) : developmentDeadline(deadline);
+  deadline?.check();
   if (successor) assertDevelopmentIngressHeld(descriptor, ingressGuard);
   const host = successor ? { ...successor, executableGeneration: successor.sha256 }
     : readJson(join(descriptor.socketDir, 'runtime-host.json'));
@@ -943,12 +988,14 @@ export function publishDevelopmentRuntimeIngress({
     fallbackBackend: null,
   };
   if (successor) {
+    deadline?.check();
     const directory = mkdtempSync(join(dirname(descriptor.runtimeHostIngressState), '.dev-ingress-'));
     try {
       const staged = join(directory, 'registry.json');
       const bytes = JSON.stringify(registry, null, 2) + '\n';
       writeExclusivePrivate(staged, bytes);
       assertDevelopmentIngressHeld(descriptor, ingressGuard);
+      deadline?.check();
       renameSync(staged, descriptor.runtimeHostIngressState);
       syncDirectory(dirname(descriptor.runtimeHostIngressState));
       if (readFileSync(descriptor.runtimeHostIngressState, 'utf8') !== bytes) {
@@ -956,7 +1003,7 @@ export function publishDevelopmentRuntimeIngress({
       }
     } finally { rmSync(directory, { recursive: true, force: true }); }
   } else {
-    writeJsonAtomic(descriptor.runtimeHostIngressState, registry);
+    writeJsonAtomic(descriptor.runtimeHostIngressState, registry, deadline);
   }
   return registry;
 }
@@ -1024,24 +1071,25 @@ function garbageCollectDevelopmentRuntimeLocked({ env = process.env, retain = 2 
 }
 
 /** Snapshot default-development custody and attached identities during an isolated namespace install. */
-export function defaultDevelopmentSnapshot(env = process.env) {
+export function defaultDevelopmentSnapshot(env = process.env, deadline = null) {
+  checkDevelopmentDeadline(deadline);
   const baselineEnv = Object.fromEntries(Object.entries(env).filter(([key]) =>
     !key.startsWith('AGENT_BROWSER_DEV_') ||
     ['AGENT_BROWSER_DEV_USER_HOME', 'AGENT_BROWSER_DEV_SKIP_SYSTEMD', 'AGENT_BROWSER_DEV_BROWSER_EXECUTABLE',
       'AGENT_BROWSER_DEV_OPERATOR_USER'].includes(key)));
   const descriptor = developmentRuntimeDescriptor(baselineEnv);
   return {
-    selectedGeneration: resolvedLink(descriptor.current),
-    processes: env.AGENT_BROWSER_DEV_SKIP_SYSTEMD === '1' ? [] : processCensusUnder(descriptor.generations),
+    selectedGeneration: resolvedLink(descriptor.current, deadline),
+    processes: env.AGENT_BROWSER_DEV_SKIP_SYSTEMD === '1' ? [] : processCensusUnder(descriptor.generations, deadline),
     custody: {
-      executable: fileIdentity(descriptor.executable),
-      laneManifest: fileIdentity(descriptor.laneManifest),
-      ingress: fileIdentity(descriptor.runtimeHostIngressState),
-      remoteViewHandoffs: fileIdentity(join(descriptor.stateDir, 'service/remote-view-handoffs.json')),
-      ...Object.fromEntries(descriptor.units.map((name) => [name, fileIdentity(join(descriptor.systemdDir, name))])),
+      executable: fileIdentity(descriptor.executable, deadline),
+      laneManifest: fileIdentity(descriptor.laneManifest, deadline),
+      ingress: fileIdentity(descriptor.runtimeHostIngressState, deadline),
+      remoteViewHandoffs: fileIdentity(join(descriptor.stateDir, 'service/remote-view-handoffs.json'), deadline),
+      ...Object.fromEntries(descriptor.units.map((name) => [name, fileIdentity(join(descriptor.systemdDir, name), deadline)])),
     },
-    units: Object.fromEntries(descriptor.units.map((name) => [name, unitStatus(name, baselineEnv)])),
-    serviceIdentities: serviceIdentityProjection(join(descriptor.stateDir, 'service/state.json')),
+    units: Object.fromEntries(descriptor.units.map((name) => [name, unitStatus(name, baselineEnv, deadline)])),
+    serviceIdentities: serviceIdentityProjection(join(descriptor.stateDir, 'service/state.json'), deadline),
   };
 }
 
@@ -1054,7 +1102,8 @@ export function assertDefaultDevelopmentUnchanged(before, after) {
   assertIdentityProjectionPreserved(before.serviceIdentities, after.serviceIdentities);
 }
 
-export function productionSnapshot(env = process.env) {
+export function productionSnapshot(env = process.env, deadline = null) {
+  checkDevelopmentDeadline(deadline);
   if (env.AGENT_BROWSER_DEV_SKIP_SYSTEMD === '1') return { fixture: true };
   const productionCurrent = resolve(
     env.AGENT_BROWSER_PRODUCTION_CURRENT || join(homedir(), '.local', 'lib', 'agent-browser', 'current'),
@@ -1063,24 +1112,22 @@ export function productionSnapshot(env = process.env) {
     env.AGENT_BROWSER_PRODUCTION_STATE || join(homedir(), '.agent-browser'),
   );
   return {
-    selectedGeneration: resolvedLink(productionCurrent),
-    processes: processCensusUnder(join(dirname(productionCurrent), 'generations')),
-    dashboardManifest: fetchJson('http://127.0.0.1:4848/api/runtime/manifest'),
+    selectedGeneration: resolvedLink(productionCurrent, deadline),
+    processes: processCensusUnder(join(dirname(productionCurrent), 'generations'), deadline),
+    dashboardManifest: fetchJson('http://127.0.0.1:4848/api/runtime/manifest', [], deadline),
     stateFiles: {
-      serviceState: fileIdentity(join(productionState, 'service', 'state.json')),
+      serviceState: fileIdentity(join(productionState, 'service', 'state.json'), deadline),
       remoteViewHandoffs: fileIdentity(
-        join(productionState, 'service', 'remote-view-handoffs.json'),
-      ),
+        join(productionState, 'service', 'remote-view-handoffs.json'), deadline),
     },
     serviceIdentities: serviceIdentityProjection(
-      join(productionState, 'service', 'state.json'),
-    ),
+      join(productionState, 'service', 'state.json'), deadline),
     units: Object.fromEntries(
       [
         'agent-browser-runtime-host.service',
         'agent-browser-dashboard-backend.service',
         'agent-browser-dashboard.service',
-      ].map((unit) => [unit, unitStatus(unit, env)]),
+      ].map((unit) => [unit, unitStatus(unit, env, deadline)]),
     ),
   };
 }
@@ -1106,28 +1153,33 @@ export function assertProductionUnchanged(before, after) {
   assertIdentityProjectionPreserved(before.serviceIdentities, after.serviceIdentities);
 }
 
-function binaryVersion(binary, env) {
-  const output = execFileSync(binary, ['--version'], { env, encoding: 'utf8', timeout: 5000 }).trim();
+function binaryVersion(binary, env, deadline) {
+  const output = execFileSync(binary, ['--version'], { env, encoding: 'utf8', ...developmentDeadlineChildOptions(deadline, 5000) }).trim();
   return output.replace(/^agent-browser\s+/i, '').replace(/[^0-9A-Za-z.+-]/g, '_') || 'unknown';
 }
 
-function systemctl(args, env) {
-  return execFileSync('systemctl', ['--user', ...args], { env, encoding: 'utf8' });
+function systemctl(args, env, deadline = null) {
+  return execFileSync('systemctl', ['--user', ...args], { env, encoding: 'utf8', ...(deadline ? developmentDeadlineChildOptions(deadline, 5000) : {}) });
 }
 
-function unitStatus(unit, env) {
+function unitStatus(unit, env, deadline = null) {
+  checkDevelopmentDeadline(deadline);
   if (env.AGENT_BROWSER_DEV_SKIP_SYSTEMD === '1') {
     return { loadState: 'fixture', activeState: 'fixture', mainPid: null, activeEnterTimestamp: null };
   }
   try {
     const output = systemctl(
       ['show', unit, '--property=LoadState', '--property=ActiveState', '--property=MainPID', '--property=ActiveEnterTimestamp'],
-      env,
+      env, deadline,
     );
     const values = Object.fromEntries(output.trim().split(/\r?\n/).map((line) => {
       const index = line.indexOf('=');
       return [line.slice(0, index), line.slice(index + 1)];
     }));
+    if (deadline && (!values.LoadState || !values.ActiveState || values.LoadState === 'unknown'
+        || values.ActiveState === 'unknown' || !/^\d+$/.test(values.MainPID ?? ''))) {
+      throw new Error('development_transition_required_unit_observation_unqualified');
+    }
     const mainPid = Number(values.MainPID || 0) || null;
     return {
       loadState: values.LoadState || 'unknown',
@@ -1138,6 +1190,8 @@ function unitStatus(unit, env) {
       activeEnterTimestamp: values.ActiveEnterTimestamp || null,
     };
   } catch (error) {
+    checkDevelopmentDeadline(deadline);
+    if (deadline) throw error;
     return { loadState: 'unknown', activeState: 'unknown', mainPid: null, error: String(error.message || error) };
   }
 }
@@ -1275,17 +1329,24 @@ function waitForDevelopmentManifest(descriptor, generationBinary, env) {
   throw new Error(`Development dashboard did not publish the selected environment and executable: ${JSON.stringify(last)}`);
 }
 
-function fetchJson(url, headers = []) {
+function fetchJson(url, headers = [], deadline = null) {
   try {
     const args = ['--fail', '--silent', '--show-error'];
     for (const header of headers) args.push('--header', header);
     args.push(url);
-    return JSON.parse(execFileSync('curl', args, {
+    const result = JSON.parse(execFileSync('curl', args, {
       encoding: 'utf8',
-      timeout: 2500,
+      ...developmentDeadlineChildOptions(deadline, 2500),
       stdio: ['ignore', 'pipe', 'ignore'],
     }));
-  } catch {
+    checkDevelopmentDeadline(deadline);
+    if (deadline && (!result || typeof result !== 'object' || Array.isArray(result))) {
+      throw new Error('development_transition_required_http_observation_unqualified');
+    }
+    return result;
+  } catch (error) {
+    checkDevelopmentDeadline(deadline);
+    if (deadline) throw error;
     return null;
   }
 }
@@ -1319,7 +1380,8 @@ function privateFileStatus(path) {
   }
 }
 
-function fileIdentity(path) {
+function fileIdentity(path, deadline = null) {
+  checkDevelopmentDeadline(deadline);
   try {
     const bytes = readFileSync(path);
     return {
@@ -1327,12 +1389,15 @@ function fileIdentity(path) {
       bytes: bytes.length,
       sha256: createHash('sha256').update(bytes).digest('hex'),
     };
-  } catch {
+  } catch (error) {
+    checkDevelopmentDeadline(deadline);
+    if (deadline && error.code !== 'ENOENT') throw error;
     return null;
   }
 }
 
-function serviceIdentityProjection(path) {
+function serviceIdentityProjection(path, deadline = null) {
+  checkDevelopmentDeadline(deadline);
   try {
     const state = JSON.parse(readFileSync(path, 'utf8'));
     return {
@@ -1351,7 +1416,9 @@ function serviceIdentityProjection(path) {
         browserIds: [...(session.browserIds || [])].sort(),
       })).sort((left, right) => left.key.localeCompare(right.key)),
     };
-  } catch {
+  } catch (error) {
+    checkDevelopmentDeadline(deadline);
+    if (deadline && error.code !== 'ENOENT') throw error;
     return null;
   }
 }
@@ -1405,23 +1472,59 @@ function liveDevelopmentExecutables(generationsRoot) {
   return [...live];
 }
 
-function processCensusUnder(generationsRoot) {
+// Public data-reader seam for disposable observations; real snapshots use defaults.
+export function processCensusUnder(generationsRoot, deadline = null, {
+  exists = existsSync, readFile = readFileSync, readLink = readlinkSync,
+  readDirectory = readdirSync, stat = lstatSync,
+  getClockTicks = () => Number(execFileSync('getconf', ['CLK_TCK'], {
+    encoding: 'utf8', ...(deadline ? developmentDeadlineChildOptions(deadline, 5000) : {}),
+  }).trim()),
+} = {}) {
+  checkDevelopmentDeadline(deadline);
   const processes = [];
-  if (!existsSync('/proc')) return processes;
-  const uptimeSeconds = Number(readFileSync('/proc/uptime', 'utf8').split(/\s+/)[0] || 0);
+  if (!exists('/proc')) {
+    if (deadline) throw new Error('development_transition_required_process_observation_unqualified');
+    return processes;
+  }
+  const uptimeSeconds = Number(readFile('/proc/uptime', 'utf8').split(/\s+/)[0] || 0);
+  if (deadline && (!Number.isFinite(uptimeSeconds) || uptimeSeconds < 0)) {
+    throw new Error('development_transition_required_process_observation_unqualified');
+  }
   let clockTicks = 100;
   try {
-    clockTicks = Number(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).trim()) || 100;
-  } catch {
+    const observedTicks = getClockTicks();
+    if (deadline && (!Number.isSafeInteger(observedTicks) || observedTicks <= 0)) {
+      throw new Error('development_transition_required_process_observation_unqualified');
+    }
+    clockTicks = observedTicks || 100;
+  } catch (error) {
+    checkDevelopmentDeadline(deadline);
+    if (deadline) throw error;
     // Linux defaults to 100 ticks on the supported workstation when getconf is unavailable.
   }
-  for (const entry of readdirSync('/proc')) {
+  for (const entry of readDirectory('/proc')) {
+    checkDevelopmentDeadline(deadline);
     if (!/^\d+$/.test(entry)) continue;
+    let identified = false;
     try {
-      const executable = readlinkSync(join('/proc', entry, 'exe'));
+      const executable = readLink(join('/proc', entry, 'exe'));
       if (!executable.startsWith(`${generationsRoot}/`)) continue;
-      const stat = readFileSync(join('/proc', entry, 'stat'), 'utf8').trim().split(/\s+/);
-      const startToken = stat[21] || null;
+      identified = true;
+      const metadata = readFile(join('/proc', entry, 'stat'), 'utf8').trim();
+      let startToken = metadata.split(/\s+/)[21] || null;
+      if (deadline) {
+        // comm may itself contain spaces or parentheses; fields after the final
+        // ')' start at state (field 3), hence starttime (field 22) is index 19.
+        const close = metadata.lastIndexOf(')');
+        const fields = metadata.slice(close + 2).split(/\s+/);
+        if (!metadata.startsWith(`${entry} (`) || close < entry.length + 2
+            || metadata[close + 1] !== ' ' || !/^[A-Za-z]$/.test(fields[0] ?? '')
+            || !/^\d+$/.test(fields[19] ?? '') || !Number.isSafeInteger(Number(fields[19]))) {
+          throw new Error('development_transition_required_process_observation_unqualified');
+        }
+        startToken = fields[19];
+      }
+      checkDevelopmentDeadline(deadline);
       const ageSeconds = startToken === null
         ? null
         : Math.max(0, uptimeSeconds - Number(startToken) / clockTicks);
@@ -1431,17 +1534,33 @@ function processCensusUnder(generationsRoot) {
         executable,
         stable: ageSeconds !== null && ageSeconds >= 30,
       });
-    } catch {
-      // Processes can exit while the census is being read.
+    } catch (error) {
+      checkDevelopmentDeadline(deadline);
+      if (deadline && identified) {
+        // Only disappearance of this process directory qualifies an ENOENT/
+        // ESRCH read as an exit. Permission/I/O errors or a still-present PID
+        // remain unknown; two omitted snapshots cannot establish preservation.
+        if (['ENOENT', 'ESRCH'].includes(error.code)) {
+          try { stat(join('/proc', entry)); }
+          catch (absence) { if (absence.code === 'ENOENT') continue; }
+        }
+        throw new Error('development_transition_required_process_observation_unqualified', { cause: error });
+      }
+      // Ordinary callers and processes not identified under this root keep the
+      // original tolerant census behavior. This is not global quiet evidence.
     }
   }
+  checkDevelopmentDeadline(deadline);
   return processes.sort((left, right) => left.pid - right.pid);
 }
 
-function replaceSymlink(path, target) {
+function replaceSymlink(path, target, deadline = null) {
+  checkDevelopmentDeadline(deadline);
   const temporary = `${path}.next-${process.pid}`;
   rmSync(temporary, { force: true, recursive: true });
+  checkDevelopmentDeadline(deadline);
   symlinkSync(target, temporary);
+  checkDevelopmentDeadline(deadline);
   renameSync(temporary, path);
 }
 
@@ -1472,22 +1591,27 @@ function removeLink(path) {
   }
 }
 
-function resolvedLink(path) {
+function resolvedLink(path, deadline = null) {
+  checkDevelopmentDeadline(deadline);
   try {
     return resolve(dirname(path), readlinkSync(path));
-  } catch {
+  } catch (error) {
+    checkDevelopmentDeadline(deadline);
+    if (deadline && error.code !== 'ENOENT') throw error;
     return null;
   }
 }
 
-function writeFileAtomic(path, content, mode) {
+function writeFileAtomic(path, content, mode, deadline = null) {
+  checkDevelopmentDeadline(deadline);
   const temporary = `${path}.next-${process.pid}`;
   writeFileSync(temporary, content, { mode });
+  checkDevelopmentDeadline(deadline);
   renameSync(temporary, path);
 }
 
-function writeJsonAtomic(path, value) {
-  writeFileAtomic(path, `${JSON.stringify(value, null, 2)}\n`, 0o600);
+function writeJsonAtomic(path, value, deadline = null) {
+  writeFileAtomic(path, `${JSON.stringify(value, null, 2)}\n`, 0o600, deadline);
 }
 
 function captureDevelopmentLaneManifests(directory) {

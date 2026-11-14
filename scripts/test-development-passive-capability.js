@@ -107,6 +107,39 @@ try {
   assert.equal(proof.operatorCommit, git(good.root, 'rev-parse', 'HEAD'));
   passed += 1;
 
+  // Selected entry expiry must win even before invalid candidate input is inspected.
+  assert.throws(() => assertPassiveCapability({ request: {}, operatorRoot: good.root,
+    deadline: { expiresAt: Date.now() - 1 },
+    runGit: () => assert.fail('expired entry launched Git') }), /selected_deadline_expired/);
+  passed++;
+
+  const deadlineNested = await sealedRepo('deadline-nested', { outputDirectoryConfig: true, generatedCdp: true });
+  let clock = Date.now();
+  const deadline = { expiresAt: clock + 10000, now: () => clock };
+  const observedTimeouts = [];
+  const selectedProof = assertPassiveCapability({ request: deadlineNested.request, operatorRoot: deadlineNested.root, deadline,
+    runGit: (program, args, options) => {
+      observedTimeouts.push(options.timeout);
+      return execFileSync(program, args, options);
+    } });
+  assert.equal(selectedProof.binarySha256, deadlineNested.request.candidateSha256);
+  assert(observedTimeouts.length > 5);
+  assert(observedTimeouts.every((ms) => ms > 0 && ms <= 10000 && ms < 60000));
+  passed++;
+  // Expiry inside the original-build Source lookup cannot be hidden by its catch.
+  let nestedObserved = false;
+  assert.throws(() => assertPassiveCapability({ request: deadlineNested.request, operatorRoot: deadlineNested.root, deadline,
+    runGit: (program, args, options) => {
+      const result = execFileSync(program, args, options);
+      if (args.some((arg) => /^[a-f0-9]{40}\^\{commit\}$/.test(arg))) {
+        nestedObserved = true;
+        clock += 10001;
+      }
+      return result;
+    } }), /selected_deadline_expired/);
+  assert(nestedObserved);
+  passed++;
+
   // 2. The request's sha must match the sealed binary.
   refuses(() => assertPassiveCapability({ request: { ...good.request, candidateSha256: 'f'.repeat(64) }, operatorRoot: good.root }),
     'passive_capability_binary_mismatch', 'wrong sha');
@@ -327,7 +360,7 @@ try {
     host: { pid: 42, startToken: 'linux:00000000-0000-0000-0000-000000000000:42', sha256: 'b'.repeat(64) },
     retained: [{ pid: 43, startToken: 'linux:00000000-0000-0000-0000-000000000000:43',
       sha256: 'c'.repeat(64), profile: join(scratch, 'owned-profile') }] };
-  refuses(() => transitionDevelopmentRuntime({ request, env, effects }),
+  refuses(() => transitionDevelopmentRuntime({ request, env, effects, deadline: { expiresAt: Date.now() + 30000 } }),
     'passive_capability_binary_mismatch', 'normal entry');
   assert.deepEqual(calls, ['assertOriginal'], 'nothing after the gate ran');
   assert.ok(!existsSync(developmentDrainPath(descriptor)), 'no drain');
@@ -338,7 +371,7 @@ try {
   effects.pinStartPlan = () => { calls.push('pinStartPlan'); throw new Error('fixture_next_pre_effect'); };
   assert.throws(() => transitionDevelopmentRuntime({
     request: { ...request, transactionId: 'capability-positive', candidateSha256: good.request.candidateSha256,
-      candidateGenerationId: `0.28.0-${good.request.candidateSha256.slice(0, 12)}` }, env, effects,
+      candidateGenerationId: `0.28.0-${good.request.candidateSha256.slice(0, 12)}` }, env, effects, deadline: { expiresAt: Date.now() + 30000 },
   }), /fixture_next_pre_effect/);
   assert.deepEqual(calls, ['assertOriginal', 'pinStartPlan']);
   assert.ok(!existsSync(developmentDrainPath(descriptor)), 'positive control writes no drain');

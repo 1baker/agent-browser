@@ -1,3 +1,5 @@
+import { developmentDeadlineChildOptions, developmentDeadline, checkDevelopmentDeadline, developmentDeadlineTimeout } from './development-runtime-deadline.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync,
@@ -16,6 +18,47 @@ import { assertDevelopmentIngressHeld, assertDevelopmentPublication, beginDevelo
   withDevelopmentPublicationLock, writeExclusivePrivate } from './development-runtime-drain.js';
 import { assertRetainedContinuityCurrent, captureRetainedContinuity, validateRetainedContinuity } from './development-runtime-continuity.js';
 
+// Selected context follows callbacks created during orchestration, including
+// deferred/forwarding calls. Direct method use outside a selection retains its
+// own bound context; a nested selection cannot replace an active deadline.
+const selectedOrchestration = new AsyncLocalStorage();
+function inSelectedOrchestration(options, operation) {
+  const deadline = developmentDeadline(options.deadline, true);
+  const env = Object.freeze({ ...(options.env ?? process.env) });
+  assertSelectedMethodContext(deadline, env);
+  deadline.check();
+  return selectedOrchestration.run(Object.freeze({ deadline, env }),
+    () => operation({ ...options, deadline }));
+}
+
+function assertSelectedMethodContext(deadline, env) {
+  const active = selectedOrchestration.getStore();
+  if (!active) return;
+  if (active.deadline !== deadline) fail('effect_deadline_context_changed');
+  if (!isDeepStrictEqual(active.env, env)) fail('effect_environment_context_changed');
+  active.deadline.check();
+}
+
+// Factory adapters carry an opaque, immutable context. A caller cannot pass a
+// real adapter whose internal children use a later deadline than orchestration.
+const realEffectContexts = new WeakMap();
+const realEffectMethods = new WeakSet();
+function selectedTransitionEffects(env, deadline, supplied) {
+  const effects = supplied ?? createDevelopmentTransitionEffects(env, deadline);
+  const bound = realEffectContexts.get(effects);
+  if (bound) {
+    if (bound.deadline !== deadline) fail('effect_deadline_context_changed');
+    if (!isDeepStrictEqual(bound.env, { ...env })) fail('effect_environment_context_changed');
+    deadline.check();
+    bound.qualifyRealm(); // Still before the publication lock, after context validation.
+    deadline.check();
+  } else if (env.AGENT_BROWSER_DEV_SKIP_SYSTEMD !== '1'
+      || Object.values(effects).some((method) => realEffectMethods.has(method))) {
+    fail('effect_deadline_context_unbound');
+  }
+  return effects;
+}
+
 const SCHEMA = 'agent-browser.dev-retained-transition.v1';
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/;
 const SHA = /^[a-f0-9]{64}$/;
@@ -27,7 +70,7 @@ const fail = (code) => { throw new Error(`development_transition_${code}`); };
 // pidfd pins the process while checking kernel identity. Unit-name or numeric-PID
 // signals alone could hit a replacement between the check and the signal.
 const SIGNAL_ORIGINAL = `
-import hashlib, os, signal, sys
+import hashlib, os, signal, sys, time
 pid, token, sha, unit = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 fd = os.pidfd_open(pid, 0)
 try:
@@ -40,6 +83,7 @@ try:
     with open(root + '/exe', 'rb') as f:
         assert hashlib.file_digest(f, 'sha256').hexdigest() == sha, 'executable changed'
     assert any(x.endswith('/' + unit) for x in open(root + '/cgroup').read().splitlines()), 'unit changed'
+    assert time.time() * 1000 < int(sys.argv[5]), 'selected deadline expired'
     signal.pidfd_send_signal(fd, signal.SIGTERM)
 finally:
     os.close(fd)
@@ -150,18 +194,22 @@ export function inspectDevelopmentTransition({ transactionId, env = process.env 
 }
 
 // An observation is retained privately, not accepted from the request as authority.
-function captureContinuity(request, descriptor, effects) {
+function captureContinuity(request, descriptor, effects, deadline) {
+  deadline.check();
   effects.assertRetained(request, descriptor);
+  deadline.check();
   const evidence = effects.captureContinuity(request, descriptor);
+  deadline.check();
   effects.assertRetained(request, descriptor);
   if (!evidence || typeof evidence !== 'object') fail('continuity_unproven');
   return { transactionId: request.transactionId, retained: request.retained, evidence };
 }
 
-function assertContinuity(request, descriptor, directory, effects) {
+function assertContinuity(request, descriptor, directory, effects, deadline) {
+  deadline.check();
   if (request.retirementMode !== 'graceful-exit') return;
   const original = JSON.parse(readPrivateBytes(join(directory, 'retained-continuity.json'), 1048576));
-  const current = captureContinuity(request, descriptor, effects);
+  const current = captureContinuity(request, descriptor, effects, deadline);
   // Atomic persistence may replace a ledger with the same bytes. Its original
   // path/content and privacy parent remain bound across shutdown; the current
   // leaf epoch is separately checked during the bounded ingress commit.
@@ -189,34 +237,46 @@ export function passiveSocketOwnershipMatches(evidence, socketPath, unixTable, o
 }
 
 /** Wait for both kernel readiness and the process-owned passive record. */
-export function waitForStartedPassiveSuccessor(start, observe, checkPassive, pause, now = Date.now) {
+export function waitForStartedPassiveSuccessor(start, observe, checkPassive, pause, now = Date.now, selectedDeadline = null) {
   const deadline = now() + 20000;
   for (;;) {
+    checkDevelopmentDeadline(selectedDeadline);
     try {
       const successor = observe();
       if (START_KEYS.some((key) => start[key] !== successor[key])) fail('successor_changed');
       checkPassive(successor);
+      checkDevelopmentDeadline(selectedDeadline);
+      if (now() >= deadline) fail('successor_not_ready');
       return successor;
     } catch (error) {
       const pending = error.message === 'development_transition_successor_not_ready'
         || error.code === 'ENOENT' || error instanceof SyntaxError;
       if (!pending || now() >= deadline) throw error;
     }
-    pause();
+    pause(developmentDeadlineTimeout(selectedDeadline, Math.max(1, Math.min(50, deadline - now()))));
   }
 }
 
 /** Start the exact successor once and complete the original ingress selection.
  * Native owner/profile-child admission is a later operation.
  */
-export function finishDevelopmentTransition({ transactionId, env = process.env,
-  effects = createDevelopmentTransitionEffects(env) }) {
+export function finishDevelopmentTransition(options) {
+  return inSelectedOrchestration(options, finishSelectedDevelopmentTransition);
+}
+
+function finishSelectedDevelopmentTransition({ transactionId, env = process.env,
+  deadline, effects }) {
+  deadline = developmentDeadline(deadline, true);
+  deadline.check();
+  effects = selectedTransitionEffects(env, deadline, effects);
   const descriptor = developmentRuntimeDescriptor(env);
   const directory = transactionDirectory(descriptor.stateDir, transactionId);
   const original = inspectDevelopmentTransition({ transactionId, env });
   if (original.state !== 'PUBLISHED_DRAIN_HELD') fail('original_not_finishable');
   const request = readDevelopmentTransitionRequest(join(directory, 'request.json'));
   const drain = readDrainBinding(directory, request);
+  const originalDeadline = JSON.parse(readPrivateBytes(join(directory, 'selected-deadline.json'), 1024));
+  if (originalDeadline.expiresAt !== deadline.expiresAt) fail('deadline_context_changed');
   return withDevelopmentPublicationLock(descriptor, null, (guard) => {
     // Re-read under the same lock; an earlier finish intent is never replayed.
     if (inspectDevelopmentTransition({ transactionId, env }).state !== 'PUBLISHED_DRAIN_HELD') {
@@ -226,19 +286,29 @@ export function finishDevelopmentTransition({ transactionId, env = process.env,
     const published = JSON.parse(readPrivateBytes(join(directory, 'published-plan.json'), 1048576));
     const checkpoint = (state, data = {}) => {
       assertDevelopmentPublication(descriptor, guard);
+      deadline.check();
       appendEvent(directory, { state, ...data });
     };
+    deadline.check();
     effects.assertPassiveStartupSupported(request, descriptor);
+    deadline.check();
     effects.assertStartable(request, descriptor, plan, published);
-    assertContinuity(request, descriptor, directory, effects);
+    assertContinuity(request, descriptor, directory, effects, deadline);
+    deadline.check();
     effects.assertRetained(request, descriptor);
     checkpoint('SUCCESSOR_RELOAD_INTENT');
+    deadline.check();
     effects.reloadUnits(descriptor);
+    deadline.check();
     effects.assertStartable(request, descriptor, plan, published, true);
+    deadline.check();
     effects.waitForRetiredStreamPorts(plan);
+    deadline.check();
     effects.assertStartable(request, descriptor, plan, published, true);
+    deadline.check();
     effects.assertRetained(request, descriptor);
     checkpoint('SUCCESSOR_START_INTENT');
+    deadline.check();
     const start = effects.startHost(request, descriptor, drain, directory);
     if (!start || !Number.isSafeInteger(start.pid) || start.pid <= 1
         || !/^linux:[0-9a-f-]{36}:\d+$/.test(start.startToken)
@@ -247,13 +317,17 @@ export function finishDevelopmentTransition({ transactionId, env = process.env,
         || start.executablePath !== join(descriptor.generations, request.candidateGenerationId, 'bin', 'agent-browser')) {
       fail('selected_start_unproven');
     }
+    deadline.check();
     const successor = effects.waitForSuccessor(request, descriptor, drain, plan, start);
     if (START_KEYS.some((key) => start[key] !== successor[key])) fail('successor_changed');
     // Observe network metadata before taking the physical ingress mutex.
-    const continuity = assertContinuity(request, descriptor, directory, effects);
+    const continuity = assertContinuity(request, descriptor, directory, effects, deadline);
     const assertSuccessor = () => {
+      deadline.check();
       if (!isDeepStrictEqual(effects.assertSuccessor(request, descriptor), successor)) fail('successor_changed');
+      deadline.check();
       effects.assertSuccessorPassive(request, descriptor, successor, drain, plan);
+      deadline.check();
       effects.assertRetained(request, descriptor);
       if (continuity) effects.assertContinuityCurrent(request, descriptor, continuity);
     };
@@ -261,30 +335,41 @@ export function finishDevelopmentTransition({ transactionId, env = process.env,
     withDevelopmentIngressLock(descriptor, guard, (ingressGuard) => {
       assertSuccessor();
       checkpoint('INGRESS_PUBLICATION_INTENT');
+      deadline.check();
       const ingress = effects.publishSuccessorIngress(request, descriptor, successor, plan, ingressGuard);
       assertSuccessor();
+      deadline.check();
       effects.assertIngressSelected(request, descriptor, successor, ingress);
       checkpoint('RELEASE_COMMIT_INTENT', { successor, ingressRevision: ingress.revision });
+      deadline.check();
       effects.assertIngressSelected(request, descriptor, successor, ingress);
       assertSuccessor();
       assertDevelopmentIngressHeld(descriptor, ingressGuard);
-      finishDevelopmentAdmissionDrain(descriptor, guard, join(directory, RELEASE_RECEIPT));
+      finishDevelopmentAdmissionDrain(descriptor, guard, join(directory, RELEASE_RECEIPT), deadline);
       appendEvent(directory, { state: 'PUBLISHED_OWNER_ADMISSION_REQUIRED' });
-    });
+    }, deadline);
     return { state: 'PUBLISHED_OWNER_ADMISSION_REQUIRED', transactionId,
       journal: directory, browserAuthorityQualified: false, clientsStarted: false };
-  }, drain);
+  }, drain, deadline);
 }
 
 /** Drain native effects, retire only the original owner, and publish stopped units.
  * Success deliberately retains the drain. Starting/admitting a successor is a separate act.
  */
-export function transitionDevelopmentRuntime({ request, env = process.env,
-  effects = createDevelopmentTransitionEffects(env) }) {
+export function transitionDevelopmentRuntime(options) {
+  return inSelectedOrchestration(options, transitionSelectedDevelopmentRuntime);
+}
+
+function transitionSelectedDevelopmentRuntime({ request, env = process.env,
+  deadline, effects }) {
+  deadline = developmentDeadline(deadline, true);
+  deadline.check();
+  effects = selectedTransitionEffects(env, deadline, effects);
   const selected = validateDevelopmentTransitionRequest(request);
   const descriptor = developmentRuntimeDescriptor(env);
   const directory = transactionDirectory(descriptor.stateDir, selected.transactionId);
   return withDevelopmentPublicationLock(descriptor, null, (guard) => {
+    deadline.check();
     effects.assertOriginal(selected, descriptor);
     // Graceful mode explicitly permits already-admitted/background work until
     // exact normal exit. Its lock assertion is never a legacy-writer assertion.
@@ -293,47 +378,62 @@ export function transitionDevelopmentRuntime({ request, env = process.env,
       : (operation) => effects.withLegacyWriterExclusion(selected, descriptor, operation);
     return withRetirementGuard((assertHeld) => {
       assertHeld();
+      deadline.check();
       effects.assertPassiveStartupSupported(selected, descriptor);
+      deadline.check();
       const startPlan = effects.pinStartPlan(selected, descriptor);
       validatePassiveStreamPorts(plannedStreamPorts(startPlan));
+      deadline.check();
       const candidate = effects.validateCandidate(selected, descriptor);
+      deadline.check();
       mkdirSync(dirname(directory), { recursive: true, mode: 0o700 });
       mkdirSync(directory, { mode: 0o700 }); // O_EXCL-like original operation claim: never join by replay.
       writeExclusivePrivate(join(directory, 'request.json'), JSON.stringify(selected));
+      writeExclusivePrivate(join(directory, 'selected-deadline.json'), JSON.stringify({ expiresAt: deadline.expiresAt }));
       writeExclusivePrivate(join(directory, 'start-plan.json'), JSON.stringify(startPlan));
       appendEvent(directory, { state: 'CLAIMED' });
       const checkpoint = (state) => {
         assertDevelopmentPublication(descriptor, guard);
+        deadline.check();
         appendEvent(directory, { state });
       };
       try {
         const drain = beginDevelopmentAdmissionDrain(descriptor, guard,
-          selected.transactionId, selected.candidateGenerationId);
+          selected.transactionId, selected.candidateGenerationId, deadline);
         writeExclusivePrivate(join(directory, 'drain-binding.json'), JSON.stringify(drain));
         checkpoint('ADMISSION_DRAINING');
         // Revalidate after publishing the guard; observations never create a browser/client.
+        deadline.check();
         effects.assertOriginal(selected, descriptor);
         assertHeld();
         checkpoint('CLIENT_STOP_INTENT');
+        deadline.check();
         effects.stopClients(descriptor, selected);
+        deadline.check();
         effects.assertOriginal(selected, descriptor);
         assertHeld();
         if (selected.retirementMode === 'graceful-exit') {
           writeExclusivePrivate(join(directory, 'retained-continuity.json'),
-            JSON.stringify(captureContinuity(selected, descriptor, effects)));
+            JSON.stringify(captureContinuity(selected, descriptor, effects, deadline)));
           checkpoint('RETIREMENT_CONTINUITY_CAPTURED');
         }
         checkpoint('ORIGINAL_RETIRE_INTENT');
+        deadline.check();
         effects.retireOriginal(selected, descriptor, assertHeld);
+        deadline.check();
         effects.assertRetired(selected, descriptor);
+        deadline.check();
         effects.assertRetained(selected, descriptor);
-        assertContinuity(selected, descriptor, directory, effects);
+        assertContinuity(selected, descriptor, directory, effects, deadline);
         checkpoint('ORIGINAL_RETIRED');
         checkpoint('PUBLICATION_INTENT');
+        deadline.check();
         const published = effects.publish(selected, descriptor, guard, candidate);
+        deadline.check();
         effects.assertRetired(selected, descriptor);
+        deadline.check();
         effects.assertRetained(selected, descriptor);
-        assertContinuity(selected, descriptor, directory, effects);
+        assertContinuity(selected, descriptor, directory, effects, deadline);
         if (published.generation.generationId !== selected.candidateGenerationId
             || published.generation.sha256 !== selected.candidateSha256) fail('publication_mismatch');
         writeExclusivePrivate(join(directory, 'published-plan.json'),
@@ -347,18 +447,18 @@ export function transitionDevelopmentRuntime({ request, env = process.env,
         throw error;
       }
     });
-  });
+  }, null, deadline);
 }
 
-function systemctl(args, env) {
-  return execFileSync('systemctl', ['--user', ...args], { env, encoding: 'utf8', timeout: 5000 });
+function systemctl(args, env, deadline) {
+  return execFileSync('systemctl', ['--user', ...args], { env, encoding: 'utf8', ...developmentDeadlineChildOptions(deadline, 5000) });
 }
 
-function unit(name, env) {
+function unit(name, env, deadline) {
   const fields = ['LoadState', 'ActiveState', 'MainPID', 'KillMode', 'ExecMainCode', 'ExecMainStatus',
     'Result', 'Type', 'KillSignal', 'ExitType', 'ControlGroup', 'ExecStart', 'FragmentPath', 'DropInPaths',
     'NeedDaemonReload', 'Requires', 'Wants', 'InvocationID', 'NRestarts', 'Restart'];
-  const text = systemctl(['show', '--all', name, `--property=${fields.join(',')}`], env);
+  const text = systemctl(['show', '--all', name, `--property=${fields.join(',')}`], env, deadline);
   const values = Object.fromEntries(text.trim().split('\n').map((line) => {
     const index = line.indexOf('='); return [line.slice(0, index), line.slice(index + 1)];
   }));
@@ -366,13 +466,13 @@ function unit(name, env) {
   return values;
 }
 
-function unitHasNoStopHooks(name, env) {
+function unitHasNoStopHooks(name, env, deadline) {
   // systemctl's text rendering omits empty arrays even with --all.
   const object = '/org/freedesktop/systemd1/unit/' + name.replace(/[^a-zA-Z0-9]/g,
     (character) => '_' + character.charCodeAt(0).toString(16).padStart(2, '0'));
   const output = execFileSync('busctl', ['--user', 'get-property', 'org.freedesktop.systemd1',
     object, 'org.freedesktop.systemd1.Service', 'ExecStop', 'ExecStopPost'],
-  { env, encoding: 'utf8', timeout: 5000 });
+  { env, encoding: 'utf8', ...developmentDeadlineChildOptions(deadline, 5000) });
   return output.trim() === 'a(sasbttttuii) 0\na(sasbttttuii) 0';
 }
 
@@ -489,22 +589,23 @@ function validatePassiveStreamPorts(ports) {
   }
 }
 
-export function probePassiveStreamPorts(ports, env, timeout = 5000) {
+export function probePassiveStreamPorts(ports, env, timeout = 5000, deadline = null) {
   validatePassiveStreamPorts(ports);
   return execFileSync('/usr/bin/python3', ['-I', '-S', '-c', PROBE_PASSIVE_STREAM_PORTS,
-    ...ports.map(String)], { env, encoding: 'utf8', timeout }).trim();
+    ...ports.map(String)], { env, encoding: 'utf8', ...developmentDeadlineChildOptions(deadline, timeout) }).trim();
 }
 
-export function waitForRetiredStreamPorts(probe, pause, now = () => performance.now()) {
+export function waitForRetiredStreamPorts(probe, pause, now = () => performance.now(), selectedDeadline = null) {
   const deadline = now() + 65000;
   for (;;) {
     const remaining = Math.floor(deadline - now());
     if (remaining < 1) fail('successor_stream_time_wait_expired');
-    const state = probe(Math.min(5000, remaining));
+    const state = probe(developmentDeadlineTimeout(selectedDeadline, Math.min(5000, remaining)));
+    checkDevelopmentDeadline(selectedDeadline);
     if (now() >= deadline) fail('successor_stream_time_wait_expired');
     if (state === 'available') return;
     if (state !== 'time_wait') fail('successor_stream_port_occupied');
-    pause(Math.min(250, deadline - now()));
+    pause(developmentDeadlineTimeout(selectedDeadline, Math.max(1, Math.min(250, deadline - now()))));
   }
 }
 
@@ -529,22 +630,32 @@ export function retainedProfileDatabaseMatches(profile, descriptorPath) {
 }
 
 /** Real user-systemd and kernel adapter; no ensure-daemon, SDK, CDP or browser action. */
-export function createDevelopmentTransitionEffects(env) {
+export function createDevelopmentTransitionEffects(env, deadline) {
+  env = Object.freeze({ ...env });
+  deadline = developmentDeadline(deadline, true);
+  deadline.check();
   if (process.platform !== 'linux') fail('linux_required');
   if (env.AGENT_BROWSER_DEV_SKIP_SYSTEMD === '1') fail('real_systemd_required');
-  // Default DEV only; refuse production and arbitrary realm overrides before locking.
-  const home = realpathSync(userInfo().homedir);
-  const descriptor = developmentRuntimeDescriptor(env);
-  const expectedPaths = {
-    pseudoHome: join(home, '.local/share/agent-browser-dev/home'),
-    stateDir: join(home, '.local/share/agent-browser-dev/home/.agent-browser'),
-    installRoot: join(home, '.local/lib/agent-browser-dev'),
-    executable: join(home, '.local/bin/agent-browser-dev'),
-    systemdDir: join(home, '.config/systemd/user'),
-    socketDir: `/run/user/${process.getuid()}/agent-browser-dev`,
+  // Construction is data-only. Qualify the realm on first use, AFTER entry has
+  // validated this adapter's context, never while accepting a supplied adapter.
+  let qualified = false;
+  const qualifyRealm = () => {
+    if (qualified) return;
+    // Default DEV only; refuse production and arbitrary realm overrides before locking.
+    const home = realpathSync(userInfo().homedir);
+    const descriptor = developmentRuntimeDescriptor(env);
+    const expectedPaths = {
+      pseudoHome: join(home, '.local/share/agent-browser-dev/home'),
+      stateDir: join(home, '.local/share/agent-browser-dev/home/.agent-browser'),
+      installRoot: join(home, '.local/lib/agent-browser-dev'),
+      executable: join(home, '.local/bin/agent-browser-dev'),
+      systemdDir: join(home, '.config/systemd/user'),
+      socketDir: `/run/user/${process.getuid()}/agent-browser-dev`,
+    };
+    if (!process.getuid() || descriptor.namespace || Object.entries(expectedPaths).some(([key, path]) =>
+      descriptor[key] !== path || realpathSync(path) !== path)) fail('default_dev_realm_mismatch');
+    qualified = true;
   };
-  if (!process.getuid() || descriptor.namespace || Object.entries(expectedPaths).some(([key, path]) =>
-    descriptor[key] !== path || realpathSync(path) !== path)) fail('default_dev_realm_mismatch');
   const namespace = (pid, descriptor, controlGroup, transactionId = null) => {
     const environment = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
     for (const value of [`HOME=${descriptor.pseudoHome}`, `AGENT_BROWSER_SOCKET_DIR=${descriptor.socketDir}`,
@@ -591,11 +702,11 @@ export function createDevelopmentTransitionEffects(env) {
         || manifest.source?.state !== 'clean'
         || digest(readFileSync(currentBinary)) !== request.host.sha256
         || realpathSync(`/proc/${request.host.pid}/exe`) !== realpathSync(currentBinary)) fail('host_source_mismatch');
-    const host = unit(descriptor.unitNames.runtimeHost, env);
+    const host = unit(descriptor.unitNames.runtimeHost, env, deadline);
     if (host.LoadState !== 'loaded' || host.ActiveState !== 'active'
         || Number(host.MainPID) !== request.host.pid || host.KillMode !== 'process'
         || host.ExitType !== 'main'
-        || !unitHasNoStopHooks(descriptor.unitNames.runtimeHost, env)) fail('host_unit_mismatch');
+        || !unitHasNoStopHooks(descriptor.unitNames.runtimeHost, env, deadline)) fail('host_unit_mismatch');
     assertIdentity(request.host);
     namespace(request.host.pid, descriptor, host.ControlGroup);
     retained(request, descriptor);
@@ -603,7 +714,7 @@ export function createDevelopmentTransitionEffects(env) {
   const retired = (request, descriptor) => {
     if (!processPathAbsent(request.host.pid)) fail('original_process_not_absent');
     for (const name of descriptor.units) {
-      if (!developmentUnitRetirementMatches(unit(name, env), clients(descriptor).includes(name))) {
+      if (!developmentUnitRetirementMatches(unit(name, env, deadline), clients(descriptor).includes(name))) {
         fail('retirement_not_clean');
       }
     }
@@ -613,7 +724,7 @@ export function createDevelopmentTransitionEffects(env) {
   const clients = (descriptor) => [descriptor.unitNames.dashboard, descriptor.unitNames.backend];
   const assertClientsStopped = (descriptor) => {
     for (const name of clients(descriptor)) {
-      const client = unit(name, env);
+      const client = unit(name, env, deadline);
       if (client.ActiveState !== 'inactive' || client.MainPID !== '0') fail('client_unit_running');
     }
   };
@@ -649,7 +760,7 @@ export function createDevelopmentTransitionEffects(env) {
       fail('generation_changed');
     }
     assertClientsStopped(descriptor);
-    const observed = unit(descriptor.unitNames.runtimeHost, env);
+    const observed = unit(descriptor.unitNames.runtimeHost, env, deadline);
     if (observed.NRestarts !== '0') fail('successor_restarted');
     if (observed.LoadState !== 'loaded' || observed.ActiveState !== 'active'
         || !(Number(observed.MainPID) > 1) || !/^[0-9a-f]{32}$/.test(observed.InvocationID)) fail('successor_not_ready');
@@ -691,22 +802,22 @@ export function createDevelopmentTransitionEffects(env) {
       fail('successor_passive_sockets_unproven');
     }
   };
-  return {
+  const operations = {
     // Neither gate can be inferred from a caller's request or the original
     // ordinary drain. Bind the actual holders before enabling systemd effects.
     withLegacyWriterExclusion() { fail('legacy_ingress_holder_unavailable'); },
     // Compiled passive-start v2 support is proven from the sealed build records and
     // current operator Source (#157); it grants no owner, rights, writer hold or Send.
     assertPassiveStartupSupported(request) {
-      return assertPassiveCapability({ request, operatorRoot: fileURLToPath(new URL('../../', import.meta.url)) });
+      return assertPassiveCapability({ request, operatorRoot: fileURLToPath(new URL('../../', import.meta.url)), deadline });
     },
     assertSuccessorPassive,
     validateCandidate(request) {
       return prepareDevelopmentCandidate(request.candidateBinary, env,
-        { generationId: request.candidateGenerationId, sha256: request.candidateSha256 });
+        { generationId: request.candidateGenerationId, sha256: request.candidateSha256 }, deadline);
     },
     assertOriginal: original, assertRetained: retained, assertRetired: retired,
-    captureContinuity(request) { return captureRetainedContinuity(request); },
+    captureContinuity(request) { return captureRetainedContinuity(request, undefined, deadline); },
     assertContinuityCurrent(request, _, evidence) { assertRetainedContinuityCurrent(request, evidence); },
     pinStartPlan(request, descriptor) {
       const previousIngress = readPrivateBytes(descriptor.runtimeHostIngressState, 1048576);
@@ -735,10 +846,10 @@ export function createDevelopmentTransitionEffects(env) {
           || readPrivateBytes(descriptor.runtimeHostIngressState, 1048576) !== plan.previousIngress) {
         fail('start_plan_changed');
       }
-      if (systemctl(['list-jobs', '--no-legend', '--plain'], env).split('\n').some((line) =>
+      if (systemctl(['list-jobs', '--no-legend', '--plain'], env, deadline).split('\n').some((line) =>
         descriptor.units.includes(line.trim().split(/\s+/)[1]))) fail('conflicting_unit_job');
       if (reloaded) {
-        const host = unit(descriptor.unitNames.runtimeHost, env);
+        const host = unit(descriptor.unitNames.runtimeHost, env, deadline);
         const binary = candidatePath(request, descriptor);
         const command = host.ExecStart.match(/^\{\s*path=(\S+) ; argv\[\]=([^;]+?) ;/);
         if (host.LoadState !== 'loaded' || host.NeedDaemonReload !== 'no'
@@ -751,25 +862,26 @@ export function createDevelopmentTransitionEffects(env) {
     },
     waitForRetiredStreamPorts(plan) {
       const ports = plannedStreamPorts(plan);
-      waitForRetiredStreamPorts((timeout) => probePassiveStreamPorts(ports, env, timeout),
-        (ms) => execFileSync('sleep', [String(ms / 1000)], { timeout: 1000 }));
+      waitForRetiredStreamPorts((timeout) => probePassiveStreamPorts(ports, env, timeout, deadline),
+        (ms) => execFileSync('sleep', [String(ms / 1000)], { ...developmentDeadlineChildOptions(deadline, 1000) }), undefined, deadline);
     },
-    reloadUnits() { systemctl(['daemon-reload'], env); },
+    reloadUnits() { systemctl(['daemon-reload'], env, deadline); },
     startHost(request, descriptor, drain, directory) {
-      systemctl(['--job-mode=fail', 'start', descriptor.unitNames.runtimeHost], env);
+      systemctl(['--job-mode=fail', 'start', descriptor.unitNames.runtimeHost], env, deadline);
       const path = join(directory, 'successor-started.json');
-      const deadline = Date.now() + 20000;
+      const localDeadline = Date.now() + 20000;
       let claim;
       for (;;) {
+        deadline.check();
         try { claim = JSON.parse(readPrivateBytes(path, 65536)); break; }
         catch (error) {
-          if ((error.code !== 'ENOENT' && !(error instanceof SyntaxError)) || Date.now() >= deadline) throw error;
+          if ((error.code !== 'ENOENT' && !(error instanceof SyntaxError)) || Date.now() >= localDeadline) throw error;
         }
-        execFileSync('sleep', ['0.05'], { timeout: 1000 });
+        execFileSync('sleep', [String(Math.min(50, deadline.timeout(1000), Math.max(1, localDeadline - Date.now())) / 1000)], { ...developmentDeadlineChildOptions(deadline, 1000) });
       }
       if (claim.schemaVersion !== 'agent-browser.dev-selected-start.v1'
           || !matchesOriginal(claim, request, drain)) fail('selected_start_unproven');
-      const host = unit(descriptor.unitNames.runtimeHost, env);
+      const host = unit(descriptor.unitNames.runtimeHost, env, deadline);
       if (host.NRestarts !== '0' || host.InvocationID !== claim.start?.invocationId
           || Number(host.MainPID) !== claim.start.pid) fail('successor_changed');
       return claim.start;
@@ -779,12 +891,12 @@ export function createDevelopmentTransitionEffects(env) {
       return waitForStartedPassiveSuccessor(start,
         () => assertSuccessor(request, descriptor),
         (successor) => assertSuccessorPassive(request, descriptor, successor, drain, plan),
-        () => execFileSync('sleep', ['0.05'], { timeout: 1000 }));
+        (ms) => execFileSync('sleep', [String(ms / 1000)], { ...developmentDeadlineChildOptions(deadline, 1000) }), undefined, deadline);
     },
     publishSuccessorIngress(request, descriptor, successor, plan, ingressGuard) {
       return publishDevelopmentRuntimeIngress({ descriptor, generationId: request.candidateGenerationId,
         generationBinary: candidatePath(request, descriptor), sha256: request.candidateSha256,
-        successor, expectedPrevious: plan.previousIngress, ingressGuard });
+        successor, expectedPrevious: plan.previousIngress, ingressGuard, deadline });
     },
     assertIngressSelected(request, descriptor, successor, ingress) {
       const actual = JSON.parse(readPrivateBytes(descriptor.runtimeHostIngressState, 1048576));
@@ -796,13 +908,13 @@ export function createDevelopmentTransitionEffects(env) {
     },
     stopClients(descriptor, request) {
       const groups = clients(descriptor).flatMap((name) => {
-        const client = unit(name, env);
+        const client = unit(name, env, deadline);
         if (client.ControlGroup) return [client.ControlGroup];
         if (client.ActiveState !== 'inactive' || client.MainPID !== '0') fail('client_cgroup_unproven');
         return [];
       });
       retained(request, descriptor, groups);
-      systemctl(['stop', descriptor.unitNames.dashboard, descriptor.unitNames.backend], env);
+      systemctl(['stop', descriptor.unitNames.dashboard, descriptor.unitNames.backend], env, deadline);
     },
     retireOriginal(request, descriptor, assertHeld) {
       original(request, descriptor);
@@ -810,18 +922,29 @@ export function createDevelopmentTransitionEffects(env) {
       // Real kernel handle, no numeric-PID signal, unit-name race, stop-job timer or fallback.
       execFileSync('/usr/bin/python3', ['-I', '-S', '-c', SIGNAL_ORIGINAL,
         String(request.host.pid), request.host.startToken, request.host.sha256,
-        descriptor.unitNames.runtimeHost], { env, timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
-      const deadline = Date.now() + 20000;
-      while (Date.now() < deadline && originalHostStillPresent(request.host)) {
+        descriptor.unitNames.runtimeHost, String(deadline.childExpiry())], { env, ...developmentDeadlineChildOptions(deadline, 5000), stdio: ['ignore', 'pipe', 'pipe'] });
+      const localDeadline = Date.now() + 20000;
+      while (Date.now() < localDeadline && originalHostStillPresent(request.host)) {
         assertHeld();
-        execFileSync('sleep', ['0.05'], { timeout: 1000 });
+        execFileSync('sleep', [String(Math.min(50, deadline.timeout(1000), Math.max(1, localDeadline - Date.now())) / 1000)], { ...developmentDeadlineChildOptions(deadline, 1000) });
       }
       retired(request, descriptor);
     },
     publish(request, descriptor, publicationGuard, preparedCandidate) {
       retired(request, descriptor);
       return installDevelopmentRuntime({ binary: request.candidateBinary, activate: false, env, publicationGuard, preparedCandidate,
-        transitionId: request.transactionId, expectedCandidate: { generationId: request.candidateGenerationId, sha256: request.candidateSha256 } });
+        deadline, transitionId: request.transactionId, expectedCandidate: { generationId: request.candidateGenerationId, sha256: request.candidateSha256 } });
     },
   };
+  const effects = Object.freeze(Object.fromEntries(Object.entries(operations).map(([name, operation]) =>
+    [name, (...args) => {
+      assertSelectedMethodContext(deadline, env);
+      deadline.check();
+      qualifyRealm();
+      deadline.check();
+      return operation(...args);
+    }])));
+  realEffectContexts.set(effects, { deadline, env, qualifyRealm });
+  for (const method of Object.values(effects)) realEffectMethods.add(method);
+  return effects;
 }

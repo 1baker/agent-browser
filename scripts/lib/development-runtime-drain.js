@@ -1,12 +1,15 @@
+import { developmentDeadlineChildOptions, developmentDeadline } from './development-runtime-deadline.js';
 import { execFileSync } from 'node:child_process';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
   readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const RENAME_DRAIN = `
-import ctypes, os, sys
+import ctypes, os, sys, time
 AT_FDCWD, RENAME_NOREPLACE = -100, 1
 libc = ctypes.CDLL(None, use_errno=True)
+if sys.argv[3] != 'none':
+    assert time.time() * 1000 < int(sys.argv[3]), 'selected deadline expired'
 if libc.renameat2(AT_FDCWD, os.fsencode(sys.argv[1]), AT_FDCWD,
                   os.fsencode(sys.argv[2]), RENAME_NOREPLACE):
     error = ctypes.get_errno()
@@ -14,6 +17,7 @@ if libc.renameat2(AT_FDCWD, os.fsencode(sys.argv[1]), AT_FDCWD,
 `;
 
 const held = new WeakSet();
+const deadlines = new WeakMap();
 const heldIngress = new WeakMap();
 export const developmentDrainPath = (descriptor) =>
   join(descriptor.stateDir, 'runtime-adoption', 'admission-drain.json');
@@ -52,28 +56,36 @@ function sameFile(path, identity, bytes) {
 }
 
 /** A held process lock coordinates supported publishers; the native drain fences effects. */
-export function withDevelopmentPublicationLock(descriptor, guard, operation, originalDrain = null) {
+export function withDevelopmentPublicationLock(descriptor, guard, operation, originalDrain = null, deadline = null) {
+  deadline = developmentDeadline(deadline);
+  deadline?.check();
   if (guard) {
-    assertDevelopmentPublication(descriptor, guard);
+    deadline = publicationDeadline(descriptor, guard, deadline);
+    deadline?.check();
     return operation(guard);
   }
   const drain = developmentDrainPath(descriptor);
   if (metadata(drain) && !originalDrain) throw new Error('development_transition_drain_held');
   const path = join(descriptor.stateDir, 'convergence', 'workstation.lock');
+  deadline?.check();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   // Same path/format as WorkstationLock. Never reclaim another or stale operation here.
   const bytes = `${process.pid}\n`;
+  deadline?.check();
   const identity = writeExclusivePrivate(path, bytes);
   const context = { stateDir: descriptor.stateDir, path, bytes, identity, drain, drainBinding: null };
   held.add(context);
+  deadlines.set(context, deadline);
   try {
     if (originalDrain) {
       context.drainBinding = { bytes: originalDrain.bytes, identity: originalDrain.identity };
     }
     assertDevelopmentPublication(descriptor, context);
+    deadline?.check();
     return operation(context);
   } finally {
     held.delete(context);
+    deadlines.delete(context);
     if (sameFile(path, identity, bytes)) { unlinkSync(path); syncDirectory(dirname(path)); }
   }
 }
@@ -91,13 +103,32 @@ export function assertDevelopmentPublication(descriptor, guard) {
   } else if (metadata(guard.drain)) throw new Error('development_transition_drain_held');
 }
 
-/** Emit the already-installed Rust RuntimeAdmissionDrain codec, without claiming task rights. */
-export function beginDevelopmentAdmissionDrain(descriptor, guard, transactionId, generationId) {
+/** A nested selected publisher inherits its held lock's deadline, never an unbounded default. */
+export function publicationDeadline(descriptor, guard, deadline = null) {
   assertDevelopmentPublication(descriptor, guard);
+  const bound = deadlines.get(guard);
+  const supplied = developmentDeadline(deadline);
+  if (supplied && supplied !== bound) throw new Error('development_transition_deadline_context_changed');
+  return bound;
+}
+
+export function ingressDeadline(descriptor, token, deadline = null) {
+  assertDevelopmentIngressHeld(descriptor, token);
+  const bound = heldIngress.get(token).deadline;
+  const supplied = developmentDeadline(deadline);
+  if (supplied && supplied !== bound) throw new Error('development_transition_deadline_context_changed');
+  return bound;
+}
+
+/** Emit the already-installed Rust RuntimeAdmissionDrain codec, without claiming task rights. */
+export function beginDevelopmentAdmissionDrain(descriptor, guard, transactionId, generationId, deadline = null) {
+  deadline = publicationDeadline(descriptor, guard, deadline);
+  deadline?.check();
   mkdirSync(dirname(guard.drain), { recursive: true, mode: 0o700 });
   const bytes = JSON.stringify({ schemaVersion: 'agent-browser.runtime-adoption.v1',
     transactionId, candidateGenerationId: generationId, transactionRevision: 1,
     recordedAt: new Date().toISOString() });
+  deadline?.check();
   const identity = writeExclusivePrivate(guard.drain, bytes);
   guard.drainBinding = { bytes, identity };
   assertDevelopmentPublication(descriptor, guard);
@@ -113,11 +144,12 @@ export function developmentDrainWasReleased(descriptor, originalDrain, receiptPa
  * can exist before the release. An occupied destination or unsupported rename
  * leaves the original operation held for inspection.
  */
-export function finishDevelopmentAdmissionDrain(descriptor, guard, receiptPath) {
-  assertDevelopmentPublication(descriptor, guard);
+export function finishDevelopmentAdmissionDrain(descriptor, guard, receiptPath, deadline = null) {
+  deadline = publicationDeadline(descriptor, guard, deadline);
+  deadline?.check();
   if (!guard.drainBinding) throw new Error('development_transition_drain_missing');
-  execFileSync('/usr/bin/python3', ['-I', '-S', '-c', RENAME_DRAIN, guard.drain, receiptPath],
-    { timeout: 2000, stdio: ['ignore', 'ignore', 'pipe'] });
+  execFileSync('/usr/bin/python3', ['-I', '-S', '-c', RENAME_DRAIN, guard.drain, receiptPath, String(deadline?.childExpiry() ?? 'none')],
+    { ...developmentDeadlineChildOptions(deadline, 2000), stdio: ['ignore', 'ignore', 'pipe'] });
   if (!developmentDrainWasReleased(descriptor, guard.drainBinding, receiptPath)) {
     throw new Error('development_transition_release_currentness_lost');
   }
@@ -129,8 +161,9 @@ export function finishDevelopmentAdmissionDrain(descriptor, guard, receiptPath) 
 /** Use the same Linux flock inode as RuntimeHostIngressRepository. The parent
  * retains the inherited open file description after the lock command exits.
  */
-export function withDevelopmentIngressLock(descriptor, guard, operation) {
-  assertDevelopmentPublication(descriptor, guard);
+export function withDevelopmentIngressLock(descriptor, guard, operation, deadline = null) {
+  deadline = publicationDeadline(descriptor, guard, deadline);
+  deadline?.check();
   const path = descriptor.runtimeHostIngressState + '.lock';
   const fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
   try {
@@ -139,8 +172,9 @@ export function withDevelopmentIngressLock(descriptor, guard, operation) {
       throw new Error('development_transition_ingress_lock_invalid');
     }
     execFileSync('/usr/bin/python3', ['-I', '-S', '-c',
-      'import fcntl; fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)'],
-    { stdio: ['ignore', 'ignore', 'pipe', fd], timeout: 2000 });
+      "import fcntl, sys, time; assert sys.argv[1] == 'none' or time.time() * 1000 < int(sys.argv[1]); fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+      String(deadline?.childExpiry() ?? 'none')],
+    { stdio: ['ignore', 'ignore', 'pipe', fd], ...developmentDeadlineChildOptions(deadline, 2000) });
     const assertHeld = () => {
       assertDevelopmentPublication(descriptor, guard);
       const current = metadata(path);
@@ -150,9 +184,10 @@ export function withDevelopmentIngressLock(descriptor, guard, operation) {
       }
     };
     const token = {};
-    heldIngress.set(token, { descriptor, assertHeld });
+    heldIngress.set(token, { descriptor, assertHeld, deadline });
     try {
       assertHeld();
+      deadline?.check();
       return operation(token);
     } finally { heldIngress.delete(token); }
   } finally { closeSync(fd); }

@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { developmentRuntimeDescriptor, installDevelopmentRuntime,
   publishDevelopmentRuntimeIngress, renderDevelopmentUnits } from './lib/development-runtime.js';
 import { assertOutsideClientCgroups, developmentUnitRetirementMatches, finishDevelopmentTransition, inspectDevelopmentTransition, passiveSocketOwnershipMatches,
-  transitionDevelopmentRuntime,
+  transitionDevelopmentRuntime, createDevelopmentTransitionEffects,
   originalHostStillPresent, probePassiveStreamPorts, readDevelopmentTransitionRequest, validateDevelopmentTransitionRequest,
   retainedProfileDatabaseMatches, waitForRetiredStreamPorts, waitForStartedPassiveSuccessor } from './lib/development-runtime-transition.js';
 import { assertDevelopmentPublication, developmentDrainPath } from './lib/development-runtime-drain.js';
@@ -86,13 +86,160 @@ try {
       assert.equal(codec.transactionRevision, 1);
       return { generation: { generationId: request.candidateGenerationId, sha256: request.candidateSha256 } };
     };
-    const execute = () => transitionDevelopmentRuntime({ request, env: selectedEnv, effects });
+    const deadline = { expiresAt: Date.now() + 300000, now: Date.now };
+    const execute = () => transitionDevelopmentRuntime({ request, env: selectedEnv, effects, deadline });
     const inspect = () => inspectDevelopmentTransition({ transactionId: name, env: selectedEnv });
-    const finish = () => finishDevelopmentTransition({ transactionId: name, env: selectedEnv, effects });
-    run({ request, descriptor, effects, calls, execute, inspect, finish, selectedEnv, successor });
+    const finish = () => finishDevelopmentTransition({ transactionId: name, env: selectedEnv, effects, deadline });
+    run({ request, descriptor, effects, calls, execute, inspect, finish, selectedEnv, successor, deadline });
     cases++;
     console.log(`PASS: ${name}`);
   };
+
+  scenario('selected-deadline-crossed-by-retired-port-wait', ({ execute, finish, effects, calls, descriptor, deadline, inspect }) => {
+    let now = 1000;
+    deadline.expiresAt = 2000;
+    deadline.now = () => now;
+    execute();
+    effects.waitForRetiredStreamPorts = () => { now += 10000; };
+    assert.throws(finish, /selected_deadline_expired/);
+    assert(!calls.includes('startHost'));
+    assert(!calls.includes('publishSuccessorIngress'));
+    assert(existsSync(developmentDrainPath(descriptor)));
+    assert.notEqual(inspect().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
+    assert(!existsSync(join(descriptor.stateDir, 'convergence', 'workstation.lock')));
+  });
+
+  for (const boundary of ['validateCandidate', 'stopClients', 'retireOriginal', 'publish']) {
+    scenario(`expiry-after-${boundary}-never-continues`, ({ execute, effects, calls, descriptor, deadline }) => {
+      let now = Date.now();
+      deadline.expiresAt = now + 10000;
+      deadline.now = () => now;
+      const original = effects[boundary];
+      effects[boundary] = (...args) => { const result = original(...args); now += 10001; return result; };
+      assert.throws(execute, /selected_deadline_expired/);
+      const order = ['stopClients', 'retireOriginal', 'publish'];
+      const index = boundary === 'validateCandidate' ? -1 : order.indexOf(boundary);
+      for (const later of order.slice(index + 1)) assert(!calls.includes(later), later);
+      if (boundary !== 'validateCandidate') assert(existsSync(developmentDrainPath(descriptor)));
+      assert(!existsSync(join(descriptor.stateDir, 'convergence', 'workstation.lock')));
+    });
+  }
+  for (const boundary of ['assertStartable', 'reloadUnits', 'startHost', 'waitForSuccessor', 'publishSuccessorIngress']) {
+    scenario(`finish-expiry-after-${boundary}-keeps-partial-journal`, ({ execute, finish, effects, calls, descriptor, deadline, inspect }) => {
+      let now = Date.now();
+      deadline.expiresAt = now + 10000;
+      deadline.now = () => now;
+      execute();
+      const original = effects[boundary];
+      effects[boundary] = (...args) => { const result = original(...args); now += 10001; return result; };
+      assert.throws(finish, /selected_deadline_expired/);
+      const order = ['reloadUnits', 'startHost', 'waitForSuccessor', 'publishSuccessorIngress'];
+      const index = boundary === 'assertStartable' ? -1 : order.indexOf(boundary);
+      for (const later of order.slice(index + 1)) assert(!calls.includes(later), later);
+      assert(existsSync(developmentDrainPath(descriptor)));
+      assert.notEqual(inspect().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
+      assert(!existsSync(join(descriptor.stateDir, 'convergence', 'workstation.lock')));
+    });
+  }
+  scenario('missing-deadline-refuses-before-effects', ({ request, selectedEnv, effects, calls }) => {
+    assert.throws(() => transitionDevelopmentRuntime({ request, env: selectedEnv, effects }), /selected_deadline_required/);
+    assert.deepEqual(calls, []);
+  });
+  scenario('finish-cannot-extend-selected-deadline', ({ execute, request, selectedEnv, effects, deadline }) => {
+    execute();
+    assert.throws(() => finishDevelopmentTransition({ transactionId: request.transactionId, env: selectedEnv, effects,
+      deadline: { expiresAt: deadline.expiresAt + 1000 } }), /deadline_context_changed/);
+  });
+
+  for (const entry of ['transition', 'finish']) {
+    scenario(`unbound-adapter-refused-before-${entry}-qualification`, ({ request, selectedEnv, effects, calls, execute, deadline }) => {
+      if (entry === 'finish') execute();
+      calls.length = 0;
+      // Disposable functions simulate a supplied adapter whose closure has its
+      // own later deadline. Real mode must not accept an unbound adapter.
+      const realModeEnv = { ...selectedEnv, AGENT_BROWSER_DEV_SKIP_SYSTEMD: '0' };
+      assert.throws(() => entry === 'transition'
+        ? transitionDevelopmentRuntime({ request, env: realModeEnv, effects, deadline })
+        : finishDevelopmentTransition({ transactionId: request.transactionId, env: realModeEnv, effects, deadline }),
+      /effect_deadline_context_unbound/);
+      assert.deepEqual(calls, []);
+    });
+  }
+
+  for (const entry of ['transition', 'finish']) {
+    scenario(`real-adapter-later-deadline-refused-before-${entry}`, ({ request, selectedEnv, execute, deadline, descriptor }) => {
+      if (entry === 'finish') execute();
+      const realModeEnv = { ...selectedEnv, AGENT_BROWSER_DEV_SKIP_SYSTEMD: '0' };
+      // Factory construction is pure: no realm/process inspection or real method
+      // invocation. Its opaque binding must fail before those can be reached.
+      const effects = createDevelopmentTransitionEffects(realModeEnv, { expiresAt: deadline.expiresAt + 60000 });
+      assert(Object.isFrozen(effects));
+      assert.throws(() => entry === 'transition'
+        ? transitionDevelopmentRuntime({ request, env: realModeEnv, effects, deadline })
+        : finishDevelopmentTransition({ transactionId: request.transactionId, env: realModeEnv, effects, deadline }),
+      /effect_deadline_context_changed/);
+      if (entry === 'transition') assert(!existsSync(developmentDrainPath(descriptor)));
+    });
+  }
+
+  scenario('real-methods-cannot-be-relabelled-as-disposable-effects', ({ request, selectedEnv, deadline }) => {
+    const effects = createDevelopmentTransitionEffects({ ...selectedEnv, AGENT_BROWSER_DEV_SKIP_SYSTEMD: '0' }, deadline);
+    assert.throws(() => transitionDevelopmentRuntime({ request, env: selectedEnv, effects: { ...effects }, deadline }),
+      /effect_deadline_context_unbound/);
+    assert.throws(() => transitionDevelopmentRuntime({ request, env: selectedEnv, effects, deadline }),
+      /effect_environment_context_changed/);
+  });
+
+  for (const entry of ['transition', 'finish']) {
+    for (const shape of ['inherited', 'forwarded']) {
+      scenario(`${shape}-real-method-checks-active-${entry}-context`, ({ request, selectedEnv, execute, deadline, descriptor }) => {
+        if (entry === 'finish') execute();
+        let armed = false;
+        const real = createDevelopmentTransitionEffects({ ...selectedEnv, AGENT_BROWSER_DEV_SKIP_SYSTEMD: '0' }, {
+          expiresAt: deadline.expiresAt + 60000,
+          now: () => { if (armed) throw new Error('fixture_real_method_reached'); return Date.now(); },
+        });
+        const effects = shape === 'inherited' ? Object.create(real)
+          : Object.fromEntries(Object.entries(real).map(([name, method]) => [name, (...args) => method(...args)]));
+        armed = true; // Sentinel stops the predecessor before realm inspection or real work.
+        assert.throws(() => entry === 'transition'
+          ? transitionDevelopmentRuntime({ request, env: selectedEnv, effects, deadline })
+          : finishDevelopmentTransition({ transactionId: request.transactionId, env: selectedEnv, effects, deadline }),
+        /effect_deadline_context_changed/);
+        assert(!existsSync(join(descriptor.stateDir, 'convergence', 'workstation.lock')));
+        // Outside orchestration, direct use retains the adapter's own context;
+        // the sentinel proves entry without allowing any real qualification.
+        assert.throws(() => real.assertOriginal(), /fixture_real_method_reached/);
+      });
+    }
+  }
+
+  scenario('nested-orchestration-cannot-replace-active-deadline', ({ request, selectedEnv, effects, execute, deadline, descriptor }) => {
+    effects.assertOriginal = () => transitionDevelopmentRuntime({ request, env: selectedEnv,
+      deadline: { expiresAt: deadline.expiresAt + 60000 }, effects: {} });
+    assert.throws(execute, /effect_deadline_context_changed/);
+    assert(!existsSync(developmentDrainPath(descriptor)));
+  });
+
+  let deferredContextCheck;
+  scenario('deferred-forwarding-retains-selected-context-after-return', ({ selectedEnv, effects, execute, deadline }) => {
+    let armed = false;
+    const real = createDevelopmentTransitionEffects({ ...selectedEnv, AGENT_BROWSER_DEV_SKIP_SYSTEMD: '0' }, {
+      expiresAt: deadline.expiresAt + 60000,
+      now: () => { if (armed) throw new Error('fixture_real_method_reached'); return Date.now(); },
+    });
+    armed = true;
+    effects.assertOriginal = () => {
+      deferredContextCheck = Promise.resolve().then(() => {
+        assert.throws(() => real.assertOriginal(), /effect_deadline_context_changed/);
+      });
+      throw new Error('fixture_orchestration_stopped');
+    };
+    assert.throws(execute, /fixture_orchestration_stopped/);
+    assert.throws(() => real.assertOriginal(), /fixture_real_method_reached/,
+      'unrelated direct use must not inherit a completed orchestration');
+  });
+  await deferredContextCheck;
 
   scenario('ordered-drain-held', ({ execute, calls, descriptor, inspect }) => {
     assert.equal(execute().state, 'PUBLISHED_DRAIN_HELD');
