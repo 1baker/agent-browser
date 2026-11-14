@@ -1,3 +1,4 @@
+import { developmentDeadlineChildOptions, developmentDeadline } from './development-runtime-deadline.js';
 // Closed, read-only lifecycle observations for the explicit DEV graceful-exit mode.
 // Selectors identify the records to preserve; they grant no browser or task rights.
 import { execFileSync } from 'node:child_process';
@@ -86,7 +87,7 @@ function historyMetadata(file, readDigest) {
 // Exactly one GET, fixed loopback path, no redirects/proxies/WebSocket/CDP commands.
 // Both sides of that read must identify the original process and its actual listener.
 const TARGET_INVENTORY = `
-import hashlib, http.client, json, os, re, stat as file_stat, sys
+import hashlib, http.client, json, os, re, stat as file_stat, sys, time
 browser = json.loads(sys.argv[1])
 pid, profile = browser['pid'], browser['profile']
 root = '/proc/' + str(pid)
@@ -120,7 +121,9 @@ def current():
     assert 'socket:[' + inode + ']' in owned
     return (port, lines[1], inode)
 before = current()
-connection = http.client.HTTPConnection('127.0.0.1', before[0], timeout=2)
+remaining = 2 if sys.argv[2] == 'none' else min(2, (int(sys.argv[2]) - time.time() * 1000) / 1000)
+assert remaining > 0, 'selected deadline expired'
+connection = http.client.HTTPConnection('127.0.0.1', before[0], timeout=remaining)
 try:
     connection.request('GET', '/json/list', headers={'Connection': 'close'})
     response = connection.getresponse()
@@ -136,19 +139,32 @@ finally:
 `;
 
 /** Lifecycle-only observation; callers must establish retained custody before and after it. */
-export function captureRetainedContinuity(request, readInventory = (browser) => {
-  try {
-    return JSON.parse(execFileSync('/usr/bin/python3', ['-I', '-S', '-c', TARGET_INVENTORY,
-      JSON.stringify(browser)], { encoding: 'utf8', timeout: 5000, maxBuffer: 1048576,
-      stdio: ['ignore', 'pipe', 'pipe'] }));
-  } catch { fail('retained_target_unproven'); }
-}) {
+export function captureRetainedContinuity(request, readInventory, deadline = null) {
+  deadline = developmentDeadline(deadline);
+  deadline?.check();
+  readInventory ??= (browser) => {
+    try {
+      return JSON.parse(execFileSync('/usr/bin/python3', ['-I', '-S', '-c', TARGET_INVENTORY,
+        JSON.stringify(browser), String(deadline?.childExpiry() ?? 'none')], { encoding: 'utf8', ...developmentDeadlineChildOptions(deadline, 5000), maxBuffer: 1048576,
+        stdio: ['ignore', 'pipe', 'pipe'] }));
+    } catch (error) {
+      deadline?.check();
+      fail('retained_target_unproven');
+    }
+  };
   validateRetainedContinuity(request.continuity, request.retained[0].profile);
   if (realpathSync(request.retained[0].profile) !== request.retained[0].profile) fail('retained_profile_unproven');
+  deadline?.check();
   const { inventory, endpoint } = readInventory(request.retained[0]);
+  deadline?.check();
   return {
     targets: retainedTargetEvidence(request.continuity.targetIds, inventory), endpoint,
-    histories: request.continuity.historyFiles.map((file) => historyMetadata(file, true)),
+    histories: request.continuity.historyFiles.map((file) => {
+      deadline?.check();
+      const metadata = historyMetadata(file, true);
+      deadline?.check();
+      return metadata;
+    }),
   };
 }
 

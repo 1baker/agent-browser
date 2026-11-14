@@ -86,13 +86,70 @@ try {
       assert.equal(codec.transactionRevision, 1);
       return { generation: { generationId: request.candidateGenerationId, sha256: request.candidateSha256 } };
     };
-    const execute = () => transitionDevelopmentRuntime({ request, env: selectedEnv, effects });
+    const deadline = { expiresAt: Date.now() + 300000, now: Date.now };
+    const execute = () => transitionDevelopmentRuntime({ request, env: selectedEnv, effects, deadline });
     const inspect = () => inspectDevelopmentTransition({ transactionId: name, env: selectedEnv });
-    const finish = () => finishDevelopmentTransition({ transactionId: name, env: selectedEnv, effects });
-    run({ request, descriptor, effects, calls, execute, inspect, finish, selectedEnv, successor });
+    const finish = () => finishDevelopmentTransition({ transactionId: name, env: selectedEnv, effects, deadline });
+    run({ request, descriptor, effects, calls, execute, inspect, finish, selectedEnv, successor, deadline });
     cases++;
     console.log(`PASS: ${name}`);
   };
+
+  scenario('selected-deadline-crossed-by-retired-port-wait', ({ execute, finish, effects, calls, descriptor, deadline, inspect }) => {
+    let now = 1000;
+    deadline.expiresAt = 2000;
+    deadline.now = () => now;
+    execute();
+    effects.waitForRetiredStreamPorts = () => { now += 10000; };
+    assert.throws(finish, /selected_deadline_expired/);
+    assert(!calls.includes('startHost'));
+    assert(!calls.includes('publishSuccessorIngress'));
+    assert(existsSync(developmentDrainPath(descriptor)));
+    assert.notEqual(inspect().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
+    assert(!existsSync(join(descriptor.stateDir, 'convergence', 'workstation.lock')));
+  });
+
+  for (const boundary of ['validateCandidate', 'stopClients', 'retireOriginal', 'publish']) {
+    scenario(`expiry-after-${boundary}-never-continues`, ({ execute, effects, calls, descriptor, deadline }) => {
+      let now = Date.now();
+      deadline.expiresAt = now + 10000;
+      deadline.now = () => now;
+      const original = effects[boundary];
+      effects[boundary] = (...args) => { const result = original(...args); now += 10001; return result; };
+      assert.throws(execute, /selected_deadline_expired/);
+      const order = ['stopClients', 'retireOriginal', 'publish'];
+      const index = boundary === 'validateCandidate' ? -1 : order.indexOf(boundary);
+      for (const later of order.slice(index + 1)) assert(!calls.includes(later), later);
+      if (boundary !== 'validateCandidate') assert(existsSync(developmentDrainPath(descriptor)));
+      assert(!existsSync(join(descriptor.stateDir, 'convergence', 'workstation.lock')));
+    });
+  }
+  for (const boundary of ['assertStartable', 'reloadUnits', 'startHost', 'waitForSuccessor', 'publishSuccessorIngress']) {
+    scenario(`finish-expiry-after-${boundary}-keeps-partial-journal`, ({ execute, finish, effects, calls, descriptor, deadline, inspect }) => {
+      let now = Date.now();
+      deadline.expiresAt = now + 10000;
+      deadline.now = () => now;
+      execute();
+      const original = effects[boundary];
+      effects[boundary] = (...args) => { const result = original(...args); now += 10001; return result; };
+      assert.throws(finish, /selected_deadline_expired/);
+      const order = ['reloadUnits', 'startHost', 'waitForSuccessor', 'publishSuccessorIngress'];
+      const index = boundary === 'assertStartable' ? -1 : order.indexOf(boundary);
+      for (const later of order.slice(index + 1)) assert(!calls.includes(later), later);
+      assert(existsSync(developmentDrainPath(descriptor)));
+      assert.notEqual(inspect().state, 'PUBLISHED_OWNER_ADMISSION_REQUIRED');
+      assert(!existsSync(join(descriptor.stateDir, 'convergence', 'workstation.lock')));
+    });
+  }
+  scenario('missing-deadline-refuses-before-effects', ({ request, selectedEnv, effects, calls }) => {
+    assert.throws(() => transitionDevelopmentRuntime({ request, env: selectedEnv, effects }), /selected_deadline_required/);
+    assert.deepEqual(calls, []);
+  });
+  scenario('finish-cannot-extend-selected-deadline', ({ execute, request, selectedEnv, effects, deadline }) => {
+    execute();
+    assert.throws(() => finishDevelopmentTransition({ transactionId: request.transactionId, env: selectedEnv, effects,
+      deadline: { expiresAt: deadline.expiresAt + 1000 } }), /deadline_context_changed/);
+  });
 
   scenario('ordered-drain-held', ({ execute, calls, descriptor, inspect }) => {
     assert.equal(execute().state, 'PUBLISHED_DRAIN_HELD');
