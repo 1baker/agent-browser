@@ -47,6 +47,8 @@ zero, and sends one bounded authenticated existing-endpoint exchange. It does
 not ensure/start a daemon, retry, or choose a policy or lifetime. The router
 reuses the existing conflict-refusing constructor. A conflicting or uncommitted
 lane is held. Concurrent requests cannot silently replace the committed config.
+The committed zero values remain unchanged; the daemon maps zero to an absent
+worker timer so disabling background work cannot create a zero-period interval.
 
 Before construction, read the existing native database/catalog and formal
 owner records without migrations. Match the original resource/subject and
@@ -93,11 +95,15 @@ qualifies this Source change.
 
 Author evidence: the predecessor parser assertion failed semantically and the
 same assertion passes after implementation. The final retained-owner selection
-passes 52 tests, including 11 preparation tests; the separate manager-policy
+passes 53 tests, including 12 preparation tests; the separate manager-policy
 selection passes 9 tests. Formatting, strict workspace Clippy, architecture and
 documentation checks, and the documentation production build pass. Disposable
 fixtures create local stores, workers and listeners; no owned runtime, browser
 or provider is touched. Repeated runs are not additional distinct test cases.
+An independent Spec review identified a zero-timer constructor failure at the
+first candidate. The actual prepared-worker metadata regression reproduced it
+before the correction and now passes, preserving prior once records and the
+explicit disabled configuration. The original failed candidate remains retained.
 
 ## Out of scope
 

@@ -14,7 +14,7 @@ lanes:
     dependencies: [AU81-MP]
     overlaps: [AU81-MP, AU81-RS]
     reconciled_overlaps: ["Browser is sole writer for explicit prepare-only constructor, scoped ownership stamp, transport/parser, shared-host witness and matching docs/tests. Root R7 and admission/once semantics are excluded. Sealed predecessor Source checkouts remain unchanged."]
-    validation_status: Predecessor public parser RED and corrected GREEN retained; 52 focused retained-owner tests (including 11 prepare tests), separate 9 manager-policy tests, formatting, strict workspace Clippy and docs build pass; final exact-head native/Claude grades pending; no live runtime initialization or admission selected
+    validation_status: Parser and actual-worker predecessor RED retained; 53 focused retained-owner tests (including 12 prepare tests), separate 9 manager-policy tests and affected checks pass; final exact-head independent grades tracked on personal PR22; no live runtime initialization or admission selected
     updated_at: 2026-11-14
 
   - id: AU81-MP

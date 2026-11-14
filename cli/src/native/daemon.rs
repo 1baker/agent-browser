@@ -820,9 +820,11 @@ impl RuntimeHostRouter {
         };
         let control_plane = ControlPlaneWorker::start_with_options(
             initial_state.with_managed_session_host(browser_sessions.clone()),
-            options.service_reconcile_interval_ms,
+            // The committed lane config retains zero as explicitly disabled;
+            // the worker represents a disabled timer with None.
+            options.service_reconcile_interval_ms.filter(|ms| *ms > 0),
             options.service_job_timeout_ms,
-            options.service_monitor_interval_ms,
+            options.service_monitor_interval_ms.filter(|ms| *ms > 0),
         );
         lanes.insert(
             initial_session.to_string(),
@@ -896,9 +898,9 @@ impl RuntimeHostRouter {
                             config,
                         )?
                         .with_managed_session_host(self.browser_sessions.clone()),
-                        config.service_reconcile_interval_ms,
+                        config.service_reconcile_interval_ms.filter(|ms| *ms > 0),
                         config.service_job_timeout_ms,
-                        config.service_monitor_interval_ms,
+                        config.service_monitor_interval_ms.filter(|ms| *ms > 0),
                     );
                     return self.lanes.insert(
                         session.to_string(),
@@ -957,9 +959,9 @@ impl RuntimeHostRouter {
                     &config,
                 )?
                 .with_managed_session_host(self.browser_sessions.clone()),
-                config.service_reconcile_interval_ms,
+                config.service_reconcile_interval_ms.filter(|ms| *ms > 0),
                 config.service_job_timeout_ms,
-                config.service_monitor_interval_ms,
+                config.service_monitor_interval_ms.filter(|ms| *ms > 0),
             ),
             stream_client,
             stream_server,
@@ -2353,6 +2355,49 @@ mod tests {
         drop(reader);
         task.await.unwrap();
         serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn retained_owner_prepare_disabled_timers_keep_constructed_control_worker_alive() {
+        let (_guard, home, mut request) = owner_prepare_fixture();
+        request.construct_shared_host = false;
+        let router = owner_prepare_router(&home, "bootstrap");
+        let config = owner_prepare_config(&request.scope);
+        let receipts = super::super::retained_owner_admission::default_receipt_root().unwrap();
+        let snapshot = || {
+            receipts.exists().then(|| {
+                fs::read_dir(&receipts)
+                    .unwrap()
+                    .map(|entry| {
+                        let entry = entry.unwrap();
+                        (entry.file_name(), fs::read(entry.path()).unwrap())
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            })
+        };
+        let before = snapshot();
+        let result = owner_prepare_exchange(router.clone(), &request, config.clone()).await;
+        assert_eq!(result["success"], true, "{result}");
+        let lane = router.lanes.get(&request.scope.session_name).unwrap();
+        assert_eq!(lane.config, config);
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            lane.control_plane.submit_from_connection(
+                serde_json::json!({"id":"prepared-worker-metadata","action":"state_list"}),
+                "public-prepare-worker-check",
+            ),
+        )
+        .await
+        .expect("prepared control worker must process local metadata");
+        assert_eq!(response["success"], true, "{response}");
+        let status = lane.control_plane.status_response("prepared-worker-state");
+        assert_eq!(status["data"]["worker_state"], "Ready");
+        assert!(status["data"]["service_monitor_interval_ms"].is_null());
+        assert!(router.browser_sessions.lock().unwrap().is_none());
+        // Earlier public cases may already have immutable once records.
+        assert_eq!(snapshot(), before);
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[tokio::test]
