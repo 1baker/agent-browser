@@ -53,6 +53,20 @@ old callers, including the unchanged CLI transition commands, fail closed until
 an explicitly selected caller supplies it. The fake `now` seam supports offline
 tests; the real operator supplies only its originally selected absolute expiry.
 
+The real effect factory returns an immutable adapter bound to the exact deadline
+and a captured environment. Entry validates both before realm qualification or
+any adapter call. Construction is data-only; entry qualifies the realm only after context
+validation and still before publication locking. Direct method use also qualifies. Unbound adapters are accepted only in the explicit disposable fixture mode,
+and copied real methods cannot masquerade as that fixture seam.
+
+A selected process census must not omit a positively identified relevant process
+when its stat metadata is unreadable or invalid. Only an ENOENT/ESRCH read followed
+by confirmed process-directory absence counts as an exit. Permission/I/O errors,
+a still-present PID and failed absence checks refuse. Ordinary census callers keep
+their prior tolerant behavior. This is a required observation rule, not global
+quiet or exclusion evidence. The public census reader accepts disposable I/O
+observations for focused tests; runtime snapshots retain the real defaults.
+
 ## Testing decisions
 
 Retain actual predecessor RED for D-1s plus ten-second port wait, then corrected

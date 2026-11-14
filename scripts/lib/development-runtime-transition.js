@@ -17,6 +17,26 @@ import { assertDevelopmentIngressHeld, assertDevelopmentPublication, beginDevelo
   withDevelopmentPublicationLock, writeExclusivePrivate } from './development-runtime-drain.js';
 import { assertRetainedContinuityCurrent, captureRetainedContinuity, validateRetainedContinuity } from './development-runtime-continuity.js';
 
+// Factory adapters carry an opaque, immutable context. A caller cannot pass a
+// real adapter whose internal children use a later deadline than orchestration.
+const realEffectContexts = new WeakMap();
+const realEffectMethods = new WeakSet();
+function selectedTransitionEffects(env, deadline, supplied) {
+  const effects = supplied ?? createDevelopmentTransitionEffects(env, deadline);
+  const bound = realEffectContexts.get(effects);
+  if (bound) {
+    if (bound.deadline !== deadline) fail('effect_deadline_context_changed');
+    if (!isDeepStrictEqual(bound.env, { ...env })) fail('effect_environment_context_changed');
+    deadline.check();
+    bound.qualifyRealm(); // Still before the publication lock, after context validation.
+    deadline.check();
+  } else if (env.AGENT_BROWSER_DEV_SKIP_SYSTEMD !== '1'
+      || Object.values(effects).some((method) => realEffectMethods.has(method))) {
+    fail('effect_deadline_context_unbound');
+  }
+  return effects;
+}
+
 const SCHEMA = 'agent-browser.dev-retained-transition.v1';
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/;
 const SHA = /^[a-f0-9]{64}$/;
@@ -222,7 +242,7 @@ export function finishDevelopmentTransition({ transactionId, env = process.env,
   deadline, effects }) {
   deadline = developmentDeadline(deadline, true);
   deadline.check();
-  effects ??= createDevelopmentTransitionEffects(env, deadline);
+  effects = selectedTransitionEffects(env, deadline, effects);
   const descriptor = developmentRuntimeDescriptor(env);
   const directory = transactionDirectory(descriptor.stateDir, transactionId);
   const original = inspectDevelopmentTransition({ transactionId, env });
@@ -314,7 +334,7 @@ export function transitionDevelopmentRuntime({ request, env = process.env,
   deadline, effects }) {
   deadline = developmentDeadline(deadline, true);
   deadline.check();
-  effects ??= createDevelopmentTransitionEffects(env, deadline);
+  effects = selectedTransitionEffects(env, deadline, effects);
   const selected = validateDevelopmentTransitionRequest(request);
   const descriptor = developmentRuntimeDescriptor(env);
   const directory = transactionDirectory(descriptor.stateDir, selected.transactionId);
@@ -581,23 +601,31 @@ export function retainedProfileDatabaseMatches(profile, descriptorPath) {
 
 /** Real user-systemd and kernel adapter; no ensure-daemon, SDK, CDP or browser action. */
 export function createDevelopmentTransitionEffects(env, deadline) {
+  env = Object.freeze({ ...env });
   deadline = developmentDeadline(deadline, true);
   deadline.check();
   if (process.platform !== 'linux') fail('linux_required');
   if (env.AGENT_BROWSER_DEV_SKIP_SYSTEMD === '1') fail('real_systemd_required');
-  // Default DEV only; refuse production and arbitrary realm overrides before locking.
-  const home = realpathSync(userInfo().homedir);
-  const descriptor = developmentRuntimeDescriptor(env);
-  const expectedPaths = {
-    pseudoHome: join(home, '.local/share/agent-browser-dev/home'),
-    stateDir: join(home, '.local/share/agent-browser-dev/home/.agent-browser'),
-    installRoot: join(home, '.local/lib/agent-browser-dev'),
-    executable: join(home, '.local/bin/agent-browser-dev'),
-    systemdDir: join(home, '.config/systemd/user'),
-    socketDir: `/run/user/${process.getuid()}/agent-browser-dev`,
+  // Construction is data-only. Qualify the realm on first use, AFTER entry has
+  // validated this adapter's context, never while accepting a supplied adapter.
+  let qualified = false;
+  const qualifyRealm = () => {
+    if (qualified) return;
+    // Default DEV only; refuse production and arbitrary realm overrides before locking.
+    const home = realpathSync(userInfo().homedir);
+    const descriptor = developmentRuntimeDescriptor(env);
+    const expectedPaths = {
+      pseudoHome: join(home, '.local/share/agent-browser-dev/home'),
+      stateDir: join(home, '.local/share/agent-browser-dev/home/.agent-browser'),
+      installRoot: join(home, '.local/lib/agent-browser-dev'),
+      executable: join(home, '.local/bin/agent-browser-dev'),
+      systemdDir: join(home, '.config/systemd/user'),
+      socketDir: `/run/user/${process.getuid()}/agent-browser-dev`,
+    };
+    if (!process.getuid() || descriptor.namespace || Object.entries(expectedPaths).some(([key, path]) =>
+      descriptor[key] !== path || realpathSync(path) !== path)) fail('default_dev_realm_mismatch');
+    qualified = true;
   };
-  if (!process.getuid() || descriptor.namespace || Object.entries(expectedPaths).some(([key, path]) =>
-    descriptor[key] !== path || realpathSync(path) !== path)) fail('default_dev_realm_mismatch');
   const namespace = (pid, descriptor, controlGroup, transactionId = null) => {
     const environment = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
     for (const value of [`HOME=${descriptor.pseudoHome}`, `AGENT_BROWSER_SOCKET_DIR=${descriptor.socketDir}`,
@@ -744,7 +772,7 @@ export function createDevelopmentTransitionEffects(env, deadline) {
       fail('successor_passive_sockets_unproven');
     }
   };
-  return {
+  const operations = {
     // Neither gate can be inferred from a caller's request or the original
     // ordinary drain. Bind the actual holders before enabling systemd effects.
     withLegacyWriterExclusion() { fail('legacy_ingress_holder_unavailable'); },
@@ -878,4 +906,14 @@ export function createDevelopmentTransitionEffects(env, deadline) {
         deadline, transitionId: request.transactionId, expectedCandidate: { generationId: request.candidateGenerationId, sha256: request.candidateSha256 } });
     },
   };
+  const effects = Object.freeze(Object.fromEntries(Object.entries(operations).map(([name, operation]) =>
+    [name, (...args) => {
+      deadline.check();
+      qualifyRealm();
+      deadline.check();
+      return operation(...args);
+    }])));
+  realEffectContexts.set(effects, { deadline, env, qualifyRealm });
+  for (const method of Object.values(effects)) realEffectMethods.add(method);
+  return effects;
 }

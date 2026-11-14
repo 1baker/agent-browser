@@ -1472,27 +1472,59 @@ function liveDevelopmentExecutables(generationsRoot) {
   return [...live];
 }
 
-function processCensusUnder(generationsRoot, deadline = null) {
+// Public data-reader seam for disposable observations; real snapshots use defaults.
+export function processCensusUnder(generationsRoot, deadline = null, {
+  exists = existsSync, readFile = readFileSync, readLink = readlinkSync,
+  readDirectory = readdirSync, stat = lstatSync,
+  getClockTicks = () => Number(execFileSync('getconf', ['CLK_TCK'], {
+    encoding: 'utf8', ...(deadline ? developmentDeadlineChildOptions(deadline, 5000) : {}),
+  }).trim()),
+} = {}) {
   checkDevelopmentDeadline(deadline);
   const processes = [];
-  if (!existsSync('/proc')) return processes;
-  const uptimeSeconds = Number(readFileSync('/proc/uptime', 'utf8').split(/\s+/)[0] || 0);
+  if (!exists('/proc')) {
+    if (deadline) throw new Error('development_transition_required_process_observation_unqualified');
+    return processes;
+  }
+  const uptimeSeconds = Number(readFile('/proc/uptime', 'utf8').split(/\s+/)[0] || 0);
+  if (deadline && (!Number.isFinite(uptimeSeconds) || uptimeSeconds < 0)) {
+    throw new Error('development_transition_required_process_observation_unqualified');
+  }
   let clockTicks = 100;
   try {
-    clockTicks = Number(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8', ...(deadline ? developmentDeadlineChildOptions(deadline, 5000) : {}) }).trim()) || 100;
+    const observedTicks = getClockTicks();
+    if (deadline && (!Number.isSafeInteger(observedTicks) || observedTicks <= 0)) {
+      throw new Error('development_transition_required_process_observation_unqualified');
+    }
+    clockTicks = observedTicks || 100;
   } catch (error) {
     checkDevelopmentDeadline(deadline);
     if (deadline) throw error;
     // Linux defaults to 100 ticks on the supported workstation when getconf is unavailable.
   }
-  for (const entry of readdirSync('/proc')) {
+  for (const entry of readDirectory('/proc')) {
     checkDevelopmentDeadline(deadline);
     if (!/^\d+$/.test(entry)) continue;
+    let identified = false;
     try {
-      const executable = readlinkSync(join('/proc', entry, 'exe'));
+      const executable = readLink(join('/proc', entry, 'exe'));
       if (!executable.startsWith(`${generationsRoot}/`)) continue;
-      const stat = readFileSync(join('/proc', entry, 'stat'), 'utf8').trim().split(/\s+/);
-      const startToken = stat[21] || null;
+      identified = true;
+      const metadata = readFile(join('/proc', entry, 'stat'), 'utf8').trim();
+      let startToken = metadata.split(/\s+/)[21] || null;
+      if (deadline) {
+        // comm may itself contain spaces or parentheses; fields after the final
+        // ')' start at state (field 3), hence starttime (field 22) is index 19.
+        const close = metadata.lastIndexOf(')');
+        const fields = metadata.slice(close + 2).split(/\s+/);
+        if (!metadata.startsWith(`${entry} (`) || close < entry.length + 2
+            || metadata[close + 1] !== ' ' || !/^[A-Za-z]$/.test(fields[0] ?? '')
+            || !/^\d+$/.test(fields[19] ?? '') || !Number.isSafeInteger(Number(fields[19]))) {
+          throw new Error('development_transition_required_process_observation_unqualified');
+        }
+        startToken = fields[19];
+      }
+      checkDevelopmentDeadline(deadline);
       const ageSeconds = startToken === null
         ? null
         : Math.max(0, uptimeSeconds - Number(startToken) / clockTicks);
@@ -1502,10 +1534,23 @@ function processCensusUnder(generationsRoot, deadline = null) {
         executable,
         stable: ageSeconds !== null && ageSeconds >= 30,
       });
-    } catch {
-      // Processes can exit while the census is being read.
+    } catch (error) {
+      checkDevelopmentDeadline(deadline);
+      if (deadline && identified) {
+        // Only disappearance of this process directory qualifies an ENOENT/
+        // ESRCH read as an exit. Permission/I/O errors or a still-present PID
+        // remain unknown; two omitted snapshots cannot establish preservation.
+        if (['ENOENT', 'ESRCH'].includes(error.code)) {
+          try { stat(join('/proc', entry)); }
+          catch (absence) { if (absence.code === 'ENOENT') continue; }
+        }
+        throw new Error('development_transition_required_process_observation_unqualified', { cause: error });
+      }
+      // Ordinary callers and processes not identified under this root keep the
+      // original tolerant census behavior. This is not global quiet evidence.
     }
   }
+  checkDevelopmentDeadline(deadline);
   return processes.sort((left, right) => left.pid - right.pid);
 }
 

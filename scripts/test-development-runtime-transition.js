@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { developmentRuntimeDescriptor, installDevelopmentRuntime,
   publishDevelopmentRuntimeIngress, renderDevelopmentUnits } from './lib/development-runtime.js';
 import { assertOutsideClientCgroups, developmentUnitRetirementMatches, finishDevelopmentTransition, inspectDevelopmentTransition, passiveSocketOwnershipMatches,
-  transitionDevelopmentRuntime,
+  transitionDevelopmentRuntime, createDevelopmentTransitionEffects,
   originalHostStillPresent, probePassiveStreamPorts, readDevelopmentTransitionRequest, validateDevelopmentTransitionRequest,
   retainedProfileDatabaseMatches, waitForRetiredStreamPorts, waitForStartedPassiveSuccessor } from './lib/development-runtime-transition.js';
 import { assertDevelopmentPublication, developmentDrainPath } from './lib/development-runtime-drain.js';
@@ -149,6 +149,45 @@ try {
     execute();
     assert.throws(() => finishDevelopmentTransition({ transactionId: request.transactionId, env: selectedEnv, effects,
       deadline: { expiresAt: deadline.expiresAt + 1000 } }), /deadline_context_changed/);
+  });
+
+  for (const entry of ['transition', 'finish']) {
+    scenario(`unbound-adapter-refused-before-${entry}-qualification`, ({ request, selectedEnv, effects, calls, execute, deadline }) => {
+      if (entry === 'finish') execute();
+      calls.length = 0;
+      // Disposable functions simulate a supplied adapter whose closure has its
+      // own later deadline. Real mode must not accept an unbound adapter.
+      const realModeEnv = { ...selectedEnv, AGENT_BROWSER_DEV_SKIP_SYSTEMD: '0' };
+      assert.throws(() => entry === 'transition'
+        ? transitionDevelopmentRuntime({ request, env: realModeEnv, effects, deadline })
+        : finishDevelopmentTransition({ transactionId: request.transactionId, env: realModeEnv, effects, deadline }),
+      /effect_deadline_context_unbound/);
+      assert.deepEqual(calls, []);
+    });
+  }
+
+  for (const entry of ['transition', 'finish']) {
+    scenario(`real-adapter-later-deadline-refused-before-${entry}`, ({ request, selectedEnv, execute, deadline, descriptor }) => {
+      if (entry === 'finish') execute();
+      const realModeEnv = { ...selectedEnv, AGENT_BROWSER_DEV_SKIP_SYSTEMD: '0' };
+      // Factory construction is pure: no realm/process inspection or real method
+      // invocation. Its opaque binding must fail before those can be reached.
+      const effects = createDevelopmentTransitionEffects(realModeEnv, { expiresAt: deadline.expiresAt + 60000 });
+      assert(Object.isFrozen(effects));
+      assert.throws(() => entry === 'transition'
+        ? transitionDevelopmentRuntime({ request, env: realModeEnv, effects, deadline })
+        : finishDevelopmentTransition({ transactionId: request.transactionId, env: realModeEnv, effects, deadline }),
+      /effect_deadline_context_changed/);
+      if (entry === 'transition') assert(!existsSync(developmentDrainPath(descriptor)));
+    });
+  }
+
+  scenario('real-methods-cannot-be-relabelled-as-disposable-effects', ({ request, selectedEnv, deadline }) => {
+    const effects = createDevelopmentTransitionEffects({ ...selectedEnv, AGENT_BROWSER_DEV_SKIP_SYSTEMD: '0' }, deadline);
+    assert.throws(() => transitionDevelopmentRuntime({ request, env: selectedEnv, effects: { ...effects }, deadline }),
+      /effect_deadline_context_unbound/);
+    assert.throws(() => transitionDevelopmentRuntime({ request, env: selectedEnv, effects, deadline }),
+      /effect_environment_context_changed/);
   });
 
   scenario('ordered-drain-held', ({ execute, calls, descriptor, inspect }) => {

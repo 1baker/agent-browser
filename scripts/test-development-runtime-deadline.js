@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { developmentDeadline } from './lib/development-runtime-deadline.js';
 import { beginDevelopmentAdmissionDrain, developmentDrainPath, finishDevelopmentAdmissionDrain,
   withDevelopmentIngressLock, withDevelopmentPublicationLock } from './lib/development-runtime-drain.js';
-import { developmentRuntimeDescriptor, installDevelopmentRuntime, prepareDevelopmentCandidate, publishDevelopmentRuntimeIngress } from './lib/development-runtime.js';
+import { processCensusUnder, developmentRuntimeDescriptor, installDevelopmentRuntime, prepareDevelopmentCandidate, publishDevelopmentRuntimeIngress } from './lib/development-runtime.js';
 import { waitForRetiredStreamPorts, waitForStartedPassiveSuccessor } from './lib/development-runtime-transition.js';
 
 const root = mkdtempSync(join(tmpdir(), 'ab-selected-deadline-'));
@@ -142,5 +142,51 @@ try {
       { expiresAt: started + 100 }), /selected_deadline_expired|ETIMEDOUT/);
     assert(Date.now() - started < 1500, 'version child used a fresh five-second timeout');
   });
+  for (const code of ['EACCES', 'EIO']) {
+    scenario(`known-process-${code}-cannot-become-absence`, ({ deadline }) => {
+      const observations = {
+        exists: () => true,
+        readDirectory: () => ['42'],
+        readLink: () => '/fixture/generations/selected/bin/agent-browser',
+        getClockTicks: () => 100,
+        readFile: (path) => {
+          if (path === '/proc/uptime') return '1000 0';
+          throw Object.assign(new Error('disposable stat failure'), { code });
+        },
+        stat: () => ({}),
+      };
+      assert.throws(() => processCensusUnder('/fixture/generations', deadline, observations),
+        /required_process_observation_unqualified/);
+      assert.deepEqual(processCensusUnder('/fixture/generations', null, observations), [],
+        'ordinary callers retain their prior census behavior');
+    });
+  }
+  for (const disposition of ['confirmed-exit', 'still-present', 'absence-unreadable', 'malformed', 'healthy']) {
+    scenario(`known-process-${disposition}`, ({ deadline }) => {
+      const observations = {
+        exists: () => true, readDirectory: () => ['42'],
+        readLink: () => '/fixture/generations/selected/bin/agent-browser', getClockTicks: () => 100,
+        readFile: (path) => {
+          if (path === '/proc/uptime') return '1000 0';
+          if (disposition === 'malformed') return '42 (fixture worker) S malformed';
+          if (disposition === 'healthy') return '42 (fixture worker) ' + ['S', ...Array(18).fill('0'), '100'].join(' ');
+          throw Object.assign(new Error('stat disappeared'), { code: 'ENOENT' });
+        },
+        stat: () => {
+          if (disposition === 'confirmed-exit') throw Object.assign(new Error('directory absent'), { code: 'ENOENT' });
+          if (disposition === 'absence-unreadable') throw Object.assign(new Error('directory unreadable'), { code: 'EACCES' });
+          return {};
+        },
+      };
+      if (disposition === 'confirmed-exit') {
+        assert.deepEqual(processCensusUnder('/fixture/generations', deadline, observations), []);
+      } else if (disposition === 'healthy') {
+        assert.deepEqual(processCensusUnder('/fixture/generations', deadline, observations), [{
+          pid: 42, startToken: '100', executable: '/fixture/generations/selected/bin/agent-browser', stable: true,
+        }]);
+      } else assert.throws(() => processCensusUnder('/fixture/generations', deadline, observations),
+        /required_process_observation_unqualified/);
+    });
+  }
   console.log(`${cases} offline deadline boundary cases passed.`);
 } finally { rmSync(root, { recursive: true, force: true }); }
