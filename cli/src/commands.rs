@@ -4049,6 +4049,17 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
             }
             Some("access-plan") => parse_service_access_plan(id, &rest, flags),
             Some("owner-admission") => {
+                if rest.len() == 3 && rest[1] == "prepare" {
+                    let request = crate::native::retained_owner_prepare::read_request(std::path::Path::new(rest[2]))
+                        .map_err(|message| ParseError::InvalidValue { message, usage: "service owner-admission prepare <private-request.json>" })?;
+                    if request.scope.session_name != flags.session {
+                        return Err(ParseError::InvalidValue {
+                            message: "Owner preparation requires the exact retained --session".into(),
+                            usage: "--session <existing-name> service owner-admission prepare <private-request.json>",
+                        });
+                    }
+                    return Ok(json!({"id":id,"action":"retained_owner_prepare","request":request}));
+                }
                 if rest.len() == 3 && rest[1] == "effect-policy" {
                     let request = crate::native::manager_effect_policy::read_request(std::path::Path::new(rest[2]))
                         .map_err(|message| ParseError::InvalidValue { message, usage: "service owner-admission effect-policy <private-request.json>" })?;
@@ -4062,8 +4073,8 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
                 }
                 if rest.len() != 3 || !matches!(rest[1], "admit" | "continue" | "successor" | "inspect") {
                     return Err(ParseError::InvalidValue {
-                        message: "Expected owner-admission admit|continue|successor|effect-policy <private-request.json> or inspect <admission-id>".into(),
-                        usage: "service owner-admission <admit|continue|successor|effect-policy private-request.json|inspect admission-id>",
+                        message: "Expected owner-admission prepare|admit|continue|successor|effect-policy <private-request.json> or inspect <admission-id>".into(),
+                        usage: "service owner-admission <prepare|admit|continue|successor|effect-policy private-request.json|inspect admission-id>",
                     });
                 }
                 if rest[1] == "inspect" {
@@ -6935,6 +6946,44 @@ mod tests {
         let parsed =
             parsed.expect("owner can request policy evidence without an admission request");
         assert_eq!(parsed["action"], "retained_manager_effect_policy");
+        assert_eq!(parsed["request"], value);
+        assert!(parsed.get("expiresAtMs").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_owner_prepare_cli_stops_before_admission() {
+        use std::os::unix::fs::PermissionsExt;
+        let (owner, _, _) = crate::native::retained_owner_admission::tests::fixture();
+        let mut flags = default_flags();
+        flags.session = owner.session_name.clone();
+        let value = json!({
+            "schemaVersion":"agent-browser.retained-owner-prepare-request.v1",
+            "scope":{
+                "schemaVersion":"agent-browser.retained-manager-effect-policy-request.v1",
+                "sessionName":owner.session_name,"sessionId":owner.session_id,
+                "browserId":owner.browser_id,"profileId":owner.profile_id,
+                "tabId":owner.tab_id,"targetId":owner.target_id,
+                "serviceName":owner.service_name,"agentName":owner.agent_name,
+                "taskName":owner.task_name,"actions":["evaluate"],
+                "origins":["https://example.test"]
+            },
+            "constructSharedHost":true
+        });
+        let path =
+            std::env::temp_dir().join(format!("retained-prepare-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let command = vec![
+            "service".into(),
+            "owner-admission".into(),
+            "prepare".into(),
+            path.to_string_lossy().into_owned(),
+        ];
+        let parsed = parse_command(&command, &flags);
+        std::fs::remove_file(&path).unwrap();
+        let parsed = parsed.expect("explicit prepare must not require or dispatch admission");
+        assert_eq!(parsed["action"], "retained_owner_prepare");
         assert_eq!(parsed["request"], value);
         assert!(parsed.get("expiresAtMs").is_none());
     }

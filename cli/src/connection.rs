@@ -1337,6 +1337,24 @@ pub(crate) fn inspect_manager_effect_policy(
     {
         return Err("manager_effect_policy_existing_runtime_host_required".into());
     }
+    existing_owner_exchange(cmd, session, false)
+}
+
+/// An explicit, bounded construction request to the existing host. Preserve
+/// the Source-built lane config; unlike inspection this command is effectful.
+pub(crate) fn prepare_retained_owner(cmd: &Value, session: &str) -> Result<Response, String> {
+    if !crate::runtime_host::admission_enabled() || cmd["action"] != "retained_owner_prepare" {
+        return Err("retained_owner_prepare_existing_runtime_host_required".into());
+    }
+    existing_owner_exchange(cmd, session, true)
+        .map_err(|error| error.replacen("manager_effect_policy", "retained_owner_prepare", 1))
+}
+
+fn existing_owner_exchange(
+    cmd: &Value,
+    session: &str,
+    preserve_config: bool,
+) -> Result<Response, String> {
     let mut stream = connect(session).map_err(|_| "manager_effect_policy_endpoint_unavailable")?;
     stream
         .set_read_timeout(Some(Duration::from_secs(12)))
@@ -1348,8 +1366,10 @@ pub(crate) fn inspect_manager_effect_policy(
         .map_err(|_| "manager_effect_policy_authentication_unavailable")?;
     // Inspection uses only the existing server configuration, even when this
     // process has a cached configuration for another ordinary command.
-    if let Some(object) = authenticated.as_object_mut() {
-        object.remove(crate::runtime_host::RUNTIME_HOST_LANE_CONFIG_FIELD);
+    if !preserve_config {
+        if let Some(object) = authenticated.as_object_mut() {
+            object.remove(crate::runtime_host::RUNTIME_HOST_LANE_CONFIG_FIELD);
+        }
     }
     let mut bytes =
         serde_json::to_vec(&authenticated).map_err(|_| "manager_effect_policy_encoding_failed")?;
@@ -1480,6 +1500,58 @@ mod tests {
             fs::remove_file(get_socket_path(session)).unwrap();
         }
         runtime_lane_configs().lock().unwrap().remove(session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_owner_prepare_connector_preserves_config_and_partial_failure() {
+        use std::os::unix::net::UnixListener;
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            crate::runtime_host::RUNTIME_HOST_ENV,
+        ]);
+        let root = env::temp_dir().join(format!("prepare-wire-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "1");
+        let session = "public-prepare-owner";
+        let command = serde_json::json!({"id":"prepare-wire","action":"retained_owner_prepare"});
+        assert!(prepare_retained_owner(&command, session).is_err());
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            0,
+            "cold does not ensure or create tokens"
+        );
+        let config = crate::runtime_host::RuntimeLaneConfig {
+            runtime_profile: Some("public-profile".into()),
+            session_name: Some(session.into()),
+            action_policy: Some("/public/selected-policy".into()),
+            confirm_actions: Some("interaction".into()),
+            allowed_domains: Some("example.test".into()),
+            service_reconcile_interval_ms: Some(0),
+            service_monitor_interval_ms: Some(0),
+            ..Default::default()
+        };
+        register_runtime_lane_config(session, config.clone());
+        write_daemon_auth_token(session, "public-test-token").unwrap();
+        let listener = UnixListener::bind(get_socket_path(session)).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream).read_line(&mut line).unwrap();
+            let wire: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(wire[crate::runtime_host::RUNTIME_HOST_LANE_FIELD], session);
+            assert_eq!(
+                wire[crate::runtime_host::RUNTIME_HOST_LANE_CONFIG_FIELD],
+                serde_json::to_value(config).unwrap()
+            );
+            stream.write_all(b"{\"id\":\"prepare-wire\",\"success\":false,\"error\":\"fixture_partial\",\"data\":{\"stage\":\"shared_host\",\"partialStatePossible\":true}}\n").unwrap();
+        });
+        let response = prepare_retained_owner(&command, session).unwrap();
+        assert!(!response.success);
+        assert_eq!(response.data.unwrap()["partialStatePossible"], true);
+        server.join().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

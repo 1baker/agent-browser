@@ -980,10 +980,23 @@ impl RuntimeHostRouter {
         config: Option<crate::runtime_host::RuntimeLaneConfig>,
     ) -> Result<(), String> {
         let request = super::retained_owner_admission::Request::parse(command["request"].clone())?;
+        self.prepare_bound_owner_lane(session, &request.session_name, &request.profile_id, config)
+            .await
+    }
+
+    /// Shared guarded constructor. A caller chooses explicitly whether to stop
+    /// here or continue to admission; this method supplies no authority itself.
+    async fn prepare_bound_owner_lane(
+        &self,
+        session: &str,
+        owner_name: &str,
+        profile_id: &str,
+        config: Option<crate::runtime_host::RuntimeLaneConfig>,
+    ) -> Result<(), String> {
         let config = config.ok_or("retained_admission_lane_configuration_required")?;
-        if session != request.session_name
-            || config.runtime_profile.as_deref() != Some(request.profile_id.as_str())
-            || config.session_name.as_deref() != Some(request.session_name.as_str())
+        if session != owner_name
+            || config.runtime_profile.as_deref() != Some(profile_id)
+            || config.session_name.as_deref() != Some(owner_name)
             || config.profile.is_some()
             || config.service_reconcile_interval_ms != Some(0)
             || config.service_monitor_interval_ms != Some(0)
@@ -1003,6 +1016,150 @@ impl RuntimeHostRouter {
             return Err("retained_admission_existing_lane_configuration_conflict".into());
         }
         Ok(())
+    }
+
+    /// Explicit construction stop. It never dispatches an admission, invokes a
+    /// retained worker or participates in profile-connection cleanup.
+    async fn prepare_owner_state(
+        &self,
+        session: &str,
+        command: &Value,
+        config: Option<crate::runtime_host::RuntimeLaneConfig>,
+    ) -> Value {
+        use super::{manager_effect_policy as policy, retained_owner_prepare as prepare};
+        let mut stage = "request";
+        let mut lane_attempted = false;
+        let mut lane_committed = false;
+        let mut shared_host_attempted = false;
+        let result: Result<Value, String> = async {
+            let request = prepare::Request::parse(command["request"].clone())?;
+            if request.scope.session_name != session {
+                return Err("retained_owner_prepare_lane_mismatch".into());
+            }
+            stage = "owner_preflight";
+            let scope = request.scope.clone();
+            let before = tokio::task::spawn_blocking(move || prepare::existing_owner_stamp(&scope))
+                .await
+                .map_err(|_| "retained_owner_prepare_preflight_failed")??;
+            if let Some(expected) = request.scope.expected_lane_generation.as_deref() {
+                let current = self
+                    .retained_broker_lane(session)
+                    .ok_or("retained_owner_prepare_lane_changed")?;
+                if current.effect_policy_generation()? != expected {
+                    return Err("retained_owner_prepare_lane_changed".into());
+                }
+            }
+            stage = "lane_registration";
+            let present_before = self.lanes.get(session).is_some();
+            lane_attempted = true;
+            self.prepare_bound_owner_lane(
+                session,
+                &request.scope.session_name,
+                &request.scope.profile_id,
+                config,
+            )
+            .await?;
+            let lane = self
+                .retained_broker_lane(session)
+                .ok_or("retained_owner_prepare_lane_changed")?;
+            lane_committed = true;
+            let lane_generation = lane.effect_policy_generation()?.to_owned();
+            if request
+                .scope
+                .expected_lane_generation
+                .as_ref()
+                .is_some_and(|expected| expected != &lane_generation)
+            {
+                return Err("retained_owner_prepare_lane_changed".into());
+            }
+            let config_sha256 = policy::fingerprint(lane.current_config()?)?;
+            stage = "shared_host";
+            shared_host_attempted = request.construct_shared_host;
+            let shared = self.browser_sessions.clone();
+            let scope = request.scope.clone();
+            let construct = request.construct_shared_host;
+            let witness = tokio::task::spawn_blocking(move || {
+                super::browser_session_host::prepare_shared_host_witness(&shared, &scope, construct)
+            })
+            .await
+            .map_err(|_| "retained_owner_prepare_host_stage_failed")??;
+            stage = "binding_recheck";
+            let scope = request.scope.clone();
+            let after = tokio::task::spawn_blocking(move || prepare::existing_owner_stamp(&scope))
+                .await
+                .map_err(|_| "retained_owner_prepare_preflight_failed")??;
+            if before != after
+                || witness
+                    .as_ref()
+                    .is_some_and(|w| w.native_scope_sha256 != before.native_scope_sha256)
+            {
+                return Err("retained_owner_prepare_scope_changed".into());
+            }
+            let observed = super::browser_session_host::prepare_shared_host_witness(
+                &self.browser_sessions,
+                &request.scope,
+                false,
+            )?;
+            if match (&witness, &observed) {
+                (Some(first), Some(second)) => !first.same_instance(second),
+                (None, None) => false,
+                _ => true,
+            } || lane.effect_policy_generation()? != lane_generation
+                || policy::fingerprint(lane.current_config()?)? != config_sha256
+            {
+                return Err("retained_owner_prepare_generation_changed".into());
+            }
+            let runtime_host_start =
+                match crate::process_identity::observe_process(std::process::id()) {
+                    crate::process_identity::ProcessObservation::Observed(identity) => {
+                        identity.start_token
+                    }
+                    _ => None,
+                }
+                .ok_or("retained_owner_prepare_host_identity_unavailable")?;
+            stage = "prepared";
+            Ok(serde_json::json!({
+                "requestSha256":policy::fingerprint(&request)?,"scope":request.scope,
+                "runtimeHostPid":std::process::id(),"runtimeHostStartToken":runtime_host_start,
+                "laneGeneration":lane_generation,"configurationSha256":config_sha256,
+                "lanePresentBefore":present_before,"sharedHost":witness,
+                "observedAtMs":chrono::Utc::now().timestamp_millis()
+            }))
+        }
+        .await;
+        let mut data = serde_json::json!({
+            "schemaVersion":prepare::RESULT_SCHEMA,"stage":stage,
+            "laneRegistrationAttempted":lane_attempted,"laneCommitObserved":lane_committed,
+            "sharedHostConstructionAttempted":shared_host_attempted,
+            "partialStatePossible":result.is_err() && (lane_attempted || shared_host_attempted),
+            "rollbackPerformed":false,"metadataOnly":false,
+            "admissionGranted":false,"retainedWorkerQualified":false,"policyQualified":false,
+            "browserCurrentnessQualified":false,"aggregateAllowanceGranted":false,
+            "onceConsumed":false,"browserAttachmentPerformed":false,
+            "retainedCachePrepared":false,"urlObserved":false
+        });
+        match result {
+            Ok(evidence) => {
+                data["evidence"] = evidence;
+                serde_json::json!({"id":command["id"],"success":true,"data":data})
+            }
+            Err(error) => {
+                // Preserve a closed cause and definite stage, not a private
+                // policy path or arbitrary lower-level error text.
+                let code = error.split(':').next().unwrap_or("");
+                let code = if !code.is_empty()
+                    && code.len() <= 128
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    code
+                } else {
+                    "retained_owner_prepare_stage_failed"
+                };
+                serde_json::json!({"id":command["id"],"success":false,"error":code,"data":data})
+            }
+        }
     }
 
     async fn close_lane(&self, session: &str) {
@@ -1613,6 +1770,17 @@ async fn handle_connection<S>(
                     }
                     continue;
                 }
+                if action.as_deref() == Some("retained_owner_prepare") {
+                    let response = router
+                        .prepare_owner_state(&lane_session, &cmd, lane_config)
+                        .await;
+                    let mut serialized = serialize_daemon_response(response).await;
+                    serialized.push('\n');
+                    if writer.write_all(serialized.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 // A connection that also used any ordinary route retains the
                 // original profile-child disconnect cleanup, even after metadata.
                 disconnect_guard.ordinary_seen = true;
@@ -2031,6 +2199,416 @@ mod tests {
     use super::super::service_store::{LockedServiceStateRepository, ServiceStateRepository};
     #[allow(unused_imports)]
     use super::*;
+
+    fn owner_prepare_fixture() -> (
+        crate::test_utils::EnvGuard<'static>,
+        PathBuf,
+        super::super::retained_owner_prepare::Request,
+    ) {
+        use super::super::service_store::{JsonServiceStateStore, ServiceStateStore};
+        use super::super::{
+            manager_effect_policy as policy, retained_owner_admission as admission,
+        };
+        let keys = [
+            "HOME",
+            "AGENT_BROWSER_HOME",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            "AGENT_BROWSER_RUNTIME_HOST",
+            "AGENT_BROWSER_SESSION_IDLE_TIMEOUT_MS",
+            "AGENT_BROWSER_ACTION_POLICY",
+            "AGENT_BROWSER_POLICY",
+            "AGENT_BROWSER_CONFIRM_ACTIONS",
+            "AGENT_BROWSER_ALLOWED_DOMAINS",
+            "AGENT_BROWSER_RUNTIME_PROFILE",
+            "AGENT_BROWSER_PROFILE",
+            "AGENT_BROWSER_REMOTE_VIEW_ORIGIN",
+            "AGENT_BROWSER_REMOTE_VIEW_POOL",
+            "AGENT_BROWSER_REMOTE_VIEW_APPLICATION",
+            "AGENT_BROWSER_REMOTE_VIEW_DESKTOP_COUNT",
+            "AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE",
+            "AGENT_BROWSER_SESSION_DISPLAY",
+            "AGENT_BROWSER_DURABLE_HANDOFF_TTL_MS",
+            "AGENT_BROWSER_DISPOSABLE_HANDOFF_TTL_MS",
+            "AGENT_BROWSER_DISPOSABLE_INACTIVITY_MS",
+        ];
+        let guard = crate::test_utils::EnvGuard::new(&keys);
+        for key in keys {
+            guard.remove(key);
+        }
+        let home = std::env::temp_dir().join(format!("owner-prepare-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        for key in [
+            "HOME",
+            "AGENT_BROWSER_HOME",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+        ] {
+            guard.set(key, home.to_str().unwrap());
+        }
+        guard.set("AGENT_BROWSER_RUNTIME_HOST", "1");
+        guard.set("AGENT_BROWSER_SESSION_IDLE_TIMEOUT_MS", "712345");
+        let (owner, native, catalog) = admission::tests::fixture();
+        let selected = admission::select(&native, &catalog, &owner).unwrap();
+        let mut formal = super::super::service_model::ServiceState::default();
+        admission::publish(
+            &mut formal,
+            &selected,
+            &owner,
+            "https://example.test/original",
+            1_000_000,
+        )
+        .unwrap();
+        let path = super::super::service_store::default_service_state_path().unwrap();
+        JsonServiceStateStore::new(&path).save(&formal).unwrap();
+        let store =
+            super::super::browser_session_store::BrowserSessionSqliteStore::default_sqlite()
+                .unwrap();
+        store.save_session_state(&native).unwrap();
+        store.save_profile_catalog(&catalog).unwrap();
+        let scope = policy::Request::parse(serde_json::json!({
+            "schemaVersion":policy::REQUEST_SCHEMA,"sessionName":owner.session_name,
+            "sessionId":owner.session_id,"browserId":owner.browser_id,"profileId":owner.profile_id,
+            "tabId":owner.tab_id,"targetId":owner.target_id,"serviceName":owner.service_name,
+            "agentName":owner.agent_name,"taskName":owner.task_name,
+            "actions":["evaluate"],"origins":["https://example.test"]
+        }))
+        .unwrap();
+        (
+            guard,
+            home,
+            super::super::retained_owner_prepare::Request {
+                schema_version: super::super::retained_owner_prepare::REQUEST_SCHEMA.into(),
+                scope,
+                construct_shared_host: true,
+            },
+        )
+    }
+
+    fn owner_prepare_router(home: &Path, initial: &str) -> RuntimeHostRouter {
+        RuntimeHostRouter::new(
+            home.to_owned(),
+            initial,
+            None,
+            None,
+            None,
+            RuntimeHostWorkerOptions {
+                service_reconcile_interval_ms: Some(0),
+                service_job_timeout_ms: None,
+                service_monitor_interval_ms: Some(0),
+            },
+        )
+        .unwrap()
+    }
+
+    fn owner_prepare_config(
+        scope: &super::super::manager_effect_policy::Request,
+    ) -> crate::runtime_host::RuntimeLaneConfig {
+        crate::runtime_host::RuntimeLaneConfig {
+            runtime_profile: Some(scope.profile_id.clone()),
+            session_name: Some(scope.session_name.clone()),
+            service_reconcile_interval_ms: Some(0),
+            service_monitor_interval_ms: Some(0),
+            ..Default::default()
+        }
+    }
+
+    async fn owner_prepare_exchange(
+        router: RuntimeHostRouter,
+        request: &super::super::retained_owner_prepare::Request,
+        config: crate::runtime_host::RuntimeLaneConfig,
+    ) -> Value {
+        let (mut client, server) = tokio::io::duplex(65_536);
+        let task = tokio::spawn(async move {
+            handle_connection(
+                server,
+                router,
+                "bootstrap",
+                None,
+                None,
+                Arc::new(Notify::new()),
+                Arc::new("public-prepare-token".into()),
+            )
+            .await;
+        });
+        let wire = crate::runtime_host::attach_lane_config(
+            crate::runtime_host::attach_lane(
+                serde_json::json!({"id":"prepare-fixture",
+                "action":"retained_owner_prepare","request":request,
+                "_agentBrowserAuthToken":"public-prepare-token"}),
+                &request.scope.session_name,
+            ),
+            &config,
+        );
+        client
+            .write_all(format!("{wire}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(reader);
+        task.await.unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn retained_owner_prepare_authenticated_stop_uses_same_stored_lifetime() {
+        let (guard, home, request) = owner_prepare_fixture();
+        let router = owner_prepare_router(&home, "bootstrap");
+        let config = owner_prepare_config(&request.scope);
+        let root = super::super::retained_owner_admission::default_receipt_root().unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("old-resource.once"), b"consumed original").unwrap();
+        let formal = super::super::service_store::default_service_state_path().unwrap();
+        let before = fs::read(&formal).unwrap();
+        let response = owner_prepare_exchange(router.clone(), &request, config.clone()).await;
+        assert_eq!(response["success"], true, "{response}");
+        let data = &response["data"];
+        assert_eq!(data["stage"], "prepared");
+        for flag in [
+            "admissionGranted",
+            "onceConsumed",
+            "retainedWorkerQualified",
+            "policyQualified",
+            "browserAttachmentPerformed",
+            "retainedCachePrepared",
+            "urlObserved",
+            "aggregateAllowanceGranted",
+        ] {
+            assert_eq!(data[flag], false, "{flag}");
+        }
+        let first = &data["evidence"]["sharedHost"];
+        assert_eq!(first["sessionIdleTimeoutMs"], 712345);
+        assert_eq!(first["constructedNow"], true);
+        assert!(uuid::Uuid::parse_str(first["instanceGeneration"].as_str().unwrap()).is_ok());
+        assert_eq!(fs::read(&formal).unwrap(), before);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(root.join("old-resource.once")).unwrap(),
+            b"consumed original"
+        );
+        // A later process setting cannot replace the value stored by this host.
+        guard.set("AGENT_BROWSER_SESSION_IDLE_TIMEOUT_MS", "800000");
+        let repeated = owner_prepare_exchange(router.clone(), &request, config).await;
+        assert_eq!(repeated["success"], true, "{repeated}");
+        let second = &repeated["data"]["evidence"]["sharedHost"];
+        assert_eq!(second["sessionIdleTimeoutMs"], 712345);
+        assert_eq!(second["instanceGeneration"], first["instanceGeneration"]);
+        assert_eq!(second["constructedNow"], false);
+        assert_eq!(
+            repeated["data"]["evidence"]["laneGeneration"],
+            data["evidence"]["laneGeneration"]
+        );
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_owner_prepare_lane_only_and_cold_inspection_do_not_construct_host() {
+        let (_guard, home, mut request) = owner_prepare_fixture();
+        let router = owner_prepare_router(&home, "bootstrap");
+        let config = owner_prepare_config(&request.scope);
+        let inspect = serde_json::json!({"request":request.scope});
+        assert_eq!(
+            router
+                .inspect_effect_policy(&request.scope.session_name, &inspect)
+                .unwrap_err(),
+            "manager_effect_policy_lane_unavailable"
+        );
+        request.construct_shared_host = false;
+        let result = owner_prepare_exchange(router.clone(), &request, config).await;
+        assert_eq!(result["success"], true, "{result}");
+        assert!(result["data"]["evidence"]["sharedHost"].is_null());
+        assert!(router.browser_sessions.lock().unwrap().is_none());
+        assert_eq!(
+            router
+                .inspect_effect_policy(&request.scope.session_name, &inspect)
+                .unwrap_err(),
+            "manager_effect_policy_host_unavailable"
+        );
+        assert!(router.browser_sessions.lock().unwrap().is_none());
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_owner_prepare_refuses_scope_config_and_generation_changes() {
+        let (_guard, home, mut request) = owner_prepare_fixture();
+        request.construct_shared_host = false;
+        let router = owner_prepare_router(&home, "bootstrap");
+        let config = owner_prepare_config(&request.scope);
+        for field in [
+            "serviceName",
+            "agentName",
+            "taskName",
+            "sessionName",
+            "sessionId",
+            "browserId",
+            "profileId",
+            "tabId",
+            "targetId",
+        ] {
+            let mut value = serde_json::to_value(&request).unwrap();
+            value["scope"][field] = serde_json::json!("foreign");
+            let wrong = super::super::retained_owner_prepare::Request::parse(value).unwrap();
+            let result = owner_prepare_exchange(router.clone(), &wrong, config.clone()).await;
+            assert_eq!(result["success"], false, "{field}: {result}");
+            assert_eq!(result["data"]["laneRegistrationAttempted"], false);
+            assert!(router
+                .retained_broker_lane(&request.scope.session_name)
+                .is_none());
+        }
+        let valid = owner_prepare_exchange(router.clone(), &request, config.clone()).await;
+        assert_eq!(valid["success"], true, "{valid}");
+        let generation = valid["data"]["evidence"]["laneGeneration"].clone();
+        let mut changed = config.clone();
+        changed.confirm_actions = Some("all".into());
+        let conflict = owner_prepare_exchange(router.clone(), &request, changed).await;
+        assert_eq!(
+            conflict["error"],
+            "retained_admission_existing_lane_configuration_conflict"
+        );
+        request.scope.expected_lane_generation = Some(uuid::Uuid::new_v4().to_string());
+        let stale = owner_prepare_exchange(router.clone(), &request, config).await;
+        assert_eq!(stale["error"], "retained_owner_prepare_lane_changed");
+        assert_eq!(stale["data"]["laneRegistrationAttempted"], false);
+        assert_eq!(
+            router
+                .retained_broker_lane(&request.scope.session_name)
+                .unwrap()
+                .effect_policy_generation()
+                .unwrap(),
+            generation.as_str().unwrap()
+        );
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_owner_prepare_partial_host_failure_preserves_committed_lane() {
+        let (guard, home, request) = owner_prepare_fixture();
+        let router = owner_prepare_router(&home, "bootstrap");
+        guard.set("AGENT_BROWSER_SESSION_IDLE_TIMEOUT_MS", "not-a-number");
+        let response = owner_prepare_exchange(
+            router.clone(),
+            &request,
+            owner_prepare_config(&request.scope),
+        )
+        .await;
+        assert_eq!(response["success"], false);
+        assert_eq!(response["error"], "browser_session_config_invalid");
+        assert_eq!(response["data"]["stage"], "shared_host");
+        assert_eq!(response["data"]["laneCommitObserved"], true);
+        assert_eq!(response["data"]["partialStatePossible"], true);
+        assert_eq!(response["data"]["rollbackPerformed"], false);
+        assert!(router
+            .retained_broker_lane(&request.scope.session_name)
+            .is_some());
+        assert!(home
+            .join(format!("{}.stream", request.scope.session_name))
+            .exists());
+        assert!(router.browser_sessions.lock().unwrap().is_none());
+        assert!(!response.to_string().contains(home.to_str().unwrap()));
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_owner_prepare_partial_policy_load_preserves_stream_evidence() {
+        let (_guard, home, mut request) = owner_prepare_fixture();
+        request.construct_shared_host = false;
+        let router = owner_prepare_router(&home, "bootstrap");
+        let mut config = owner_prepare_config(&request.scope);
+        config.action_policy = Some(home.join("missing-private-policy").to_string_lossy().into());
+        let response = owner_prepare_exchange(router.clone(), &request, config).await;
+        assert_eq!(response["success"], false);
+        assert_eq!(response["data"]["stage"], "lane_registration");
+        assert_eq!(response["data"]["laneCommitObserved"], false);
+        assert_eq!(response["data"]["partialStatePossible"], true);
+        assert_eq!(response["data"]["rollbackPerformed"], false);
+        assert!(home
+            .join(format!("{}.stream", request.scope.session_name))
+            .exists());
+        assert!(router
+            .retained_broker_lane(&request.scope.session_name)
+            .is_none());
+        assert!(router.browser_sessions.lock().unwrap().is_none());
+        assert!(!response.to_string().contains(home.to_str().unwrap()));
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_owner_prepare_concurrent_same_config_keeps_one_generation() {
+        let (_guard, home, mut request) = owner_prepare_fixture();
+        request.construct_shared_host = false;
+        let router = owner_prepare_router(&home, "bootstrap");
+        let config = owner_prepare_config(&request.scope);
+        let (first, second) = tokio::join!(
+            owner_prepare_exchange(router.clone(), &request, config.clone()),
+            owner_prepare_exchange(router.clone(), &request, config)
+        );
+        assert_eq!(first["success"], true, "{first}");
+        assert_eq!(second["success"], true, "{second}");
+        assert_eq!(
+            first["data"]["evidence"]["laneGeneration"],
+            second["data"]["evidence"]["laneGeneration"]
+        );
+        assert_eq!(
+            first["data"]["evidence"]["configurationSha256"],
+            second["data"]["evidence"]["configurationSha256"]
+        );
+        assert!(router.browser_sessions.lock().unwrap().is_none());
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_owner_prepare_refuses_uncommitted_bootstrap_and_launch_profile() {
+        let (_guard, home, mut request) = owner_prepare_fixture();
+        request.construct_shared_host = false;
+        let router = owner_prepare_router(&home, &request.scope.session_name);
+        let config = owner_prepare_config(&request.scope);
+        let response = owner_prepare_exchange(router.clone(), &request, config).await;
+        assert_eq!(
+            response["error"],
+            "retained_admission_existing_lane_configuration_conflict"
+        );
+        assert!(router.browser_sessions.lock().unwrap().is_none());
+        router.shutdown().await;
+        let router = owner_prepare_router(&home, "bootstrap");
+        for kind in [
+            "launch-profile",
+            "runtime-profile",
+            "session",
+            "reconcile",
+            "monitor",
+        ] {
+            let mut config = owner_prepare_config(&request.scope);
+            match kind {
+                "launch-profile" => config.profile = Some("/public/launch-profile".into()),
+                "runtime-profile" => config.runtime_profile = Some("foreign".into()),
+                "session" => config.session_name = Some("foreign".into()),
+                "reconcile" => config.service_reconcile_interval_ms = Some(1),
+                "monitor" => config.service_monitor_interval_ms = None,
+                _ => unreachable!(),
+            }
+            let response = owner_prepare_exchange(router.clone(), &request, config).await;
+            assert_eq!(
+                response["error"], "retained_admission_lane_binding_mismatch",
+                "{kind}"
+            );
+            assert!(router
+                .retained_broker_lane(&request.scope.session_name)
+                .is_none());
+        }
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[tokio::test]
     async fn manager_effect_policy_authenticated_production_route_uses_existing_worker_without_writes(

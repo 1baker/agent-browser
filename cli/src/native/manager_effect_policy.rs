@@ -107,6 +107,12 @@ impl Request {
 }
 
 pub(crate) fn read_request(path: &Path) -> Result<Request, String> {
+    Request::parse(read_private_value(path)?)
+}
+
+/// Shared owner-file validation only; callers still parse their own closed
+/// request and choose an explicit operation. Reading never constructs a lane.
+pub(crate) fn read_private_value(path: &Path) -> Result<serde_json::Value, String> {
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut options = OpenOptions::new();
@@ -137,9 +143,7 @@ pub(crate) fn read_request(path: &Path) -> Result<Request, String> {
     if bytes.len() > MAX_BYTES {
         return Err("manager_effect_policy_request_invalid".into());
     }
-    Request::parse(
-        serde_json::from_slice(&bytes).map_err(|_| "manager_effect_policy_request_invalid")?,
-    )
+    serde_json::from_slice(&bytes).map_err(|_| "manager_effect_policy_request_invalid".into())
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -285,6 +289,45 @@ pub(crate) fn formal_scope_fingerprint(
         return Err("manager_effect_policy_scope_changed".into());
     }
     // An expired lease can be inspected, never renewed or used by this route.
+    fingerprint(&(owner, browser, tab))
+}
+
+/// The original native owner/resource join, shared by inspection and explicit
+/// construction. It does not acquire a worker, grant a lease, or touch a page.
+pub(crate) fn native_scope_fingerprint(
+    state: &agent_browser_service_model::BrowserSessionState,
+    request: &Request,
+) -> Result<String, String> {
+    let owner = state
+        .sessions
+        .get(&request.session_id)
+        .ok_or("manager_effect_policy_scope_unavailable")?;
+    let browser = state
+        .browsers
+        .get(&request.browser_id)
+        .ok_or("manager_effect_policy_scope_unavailable")?;
+    let tab = state
+        .tabs
+        .get(&request.tab_id)
+        .ok_or("manager_effect_policy_scope_unavailable")?;
+    if owner.name != request.session_name
+        || owner.browser_id != browser.id
+        || owner.profile_id != request.profile_id
+        || browser.profile_id != request.profile_id
+        || tab.browser_id != browser.id
+        || tab.session_id != owner.id
+        || tab.target_id != request.target_id
+        || !browser.active_session_ids.contains(&owner.id)
+        || state.idle_closed_browsers.contains_key(&browser.id)
+        || state
+            .sessions
+            .values()
+            .filter(|session| session.name == owner.name)
+            .count()
+            != 1
+    {
+        return Err("manager_effect_policy_scope_changed".into());
+    }
     fingerprint(&(owner, browser, tab))
 }
 

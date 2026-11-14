@@ -52,6 +52,7 @@ pub(crate) fn effect_policy_fixture_host(
         state: state.clone(),
         persisted_state: state,
         manager_config: BrowserSessionManagerConfig::default(),
+        instance_generation: uuid::Uuid::new_v4().to_string(),
         exact_url_history_maximum_bytes: 1024,
         native_use_cursor: 0,
         retained_broker_runtime,
@@ -81,11 +82,7 @@ pub(crate) fn existing_effect_policy_context(
     if host.state != host.persisted_state {
         return Err("manager_effect_policy_host_unsettled".into());
     }
-    let owner = host
-        .state
-        .sessions
-        .get(&request.session_id)
-        .ok_or("manager_effect_policy_scope_unavailable")?;
+    let stamp = super::manager_effect_policy::native_scope_fingerprint(&host.state, request)?;
     let browser = host
         .state
         .browsers
@@ -96,31 +93,42 @@ pub(crate) fn existing_effect_policy_context(
         .tabs
         .get(&request.tab_id)
         .ok_or("manager_effect_policy_scope_unavailable")?;
-    if owner.name != request.session_name
-        || owner.browser_id != browser.id
-        || owner.profile_id != request.profile_id
-        || browser.profile_id != request.profile_id
-        || tab.browser_id != browser.id
-        || tab.session_id != owner.id
-        || tab.target_id != request.target_id
-        || !browser.active_session_ids.contains(&owner.id)
-        || host.state.idle_closed_browsers.contains_key(&browser.id)
-        || host
-            .state
-            .sessions
-            .values()
-            .filter(|session| session.name == owner.name)
-            .count()
-            != 1
-    {
-        return Err("manager_effect_policy_scope_changed".into());
-    }
-    let stamp = super::manager_effect_policy::fingerprint(&(owner, browser, tab))?;
     let runtime = host
         .retained_broker_runtime
         .clone()
         .ok_or("manager_effect_policy_worker_unavailable")?;
     Ok((runtime, browser.clone(), tab.clone(), stamp))
+}
+
+/// An explicit construction stage, unlike the existing-only inspection above.
+/// Store/catalog initialization and a runtime thread may be created, but no
+/// retained browser/cache/URL operation or finite admission is performed.
+pub(crate) fn prepare_shared_host_witness(
+    shared: &SharedBrowserSessionHost,
+    scope: &super::manager_effect_policy::Request,
+    construct: bool,
+) -> Result<Option<super::retained_owner_prepare::SharedHostWitness>, String> {
+    let mut shared = shared
+        .try_lock()
+        .map_err(|_| "retained_owner_prepare_host_busy")?;
+    let constructed_now = shared.is_none() && construct;
+    if constructed_now {
+        *shared = Some(load_default_browser_session_host()?);
+    }
+    let Some(host) = shared.as_ref() else {
+        return Ok(None);
+    };
+    if host.state != host.persisted_state {
+        return Err("retained_owner_prepare_host_unsettled".into());
+    }
+    let stamp = super::manager_effect_policy::native_scope_fingerprint(&host.state, scope)?;
+    Ok(Some(super::retained_owner_prepare::SharedHostWitness {
+        instance_generation: host.instance_generation.clone(),
+        session_idle_timeout_ms: host.manager_config.session_idle_timeout_ms,
+        native_scope_sha256: stamp,
+        constructed_now,
+        runtime_thread_present: host.retained_broker_runtime.is_some(),
+    }))
 }
 
 /// Load metadata and its original worker only; this route never runs ordinary
@@ -902,6 +910,7 @@ pub(crate) struct BrowserSessionHost<P, E> {
     state: BrowserSessionState,
     persisted_state: BrowserSessionState,
     manager_config: BrowserSessionManagerConfig,
+    instance_generation: String,
     exact_url_history_maximum_bytes: u64,
     native_use_cursor: usize,
     retained_broker_runtime: Option<super::browser_session_runtime::RetainedBrokerRuntime>,
@@ -964,6 +973,7 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
                 session_idle_timeout_ms: config.session_idle_timeout_ms,
                 remote_view_desktops: config.remote_view_desktops,
             },
+            instance_generation: uuid::Uuid::new_v4().to_string(),
             exact_url_history_maximum_bytes: config.exact_url_history_maximum_bytes,
             native_use_cursor: 0,
             retained_broker_runtime: None,
@@ -3475,6 +3485,7 @@ mod tests {
                 session_idle_timeout_ms: 300000,
                 remote_view_desktops: vec![],
             },
+            instance_generation: uuid::Uuid::new_v4().to_string(),
             exact_url_history_maximum_bytes: 1024,
             native_use_cursor: 0,
             retained_broker_runtime: None,
@@ -3987,6 +3998,7 @@ mod tests {
                         session_idle_timeout_ms: 300000,
                         remote_view_desktops: vec![],
                     },
+                    instance_generation: uuid::Uuid::new_v4().to_string(),
                     exact_url_history_maximum_bytes: 1024,
                     native_use_cursor: 0,
                     retained_broker_runtime: None,
@@ -4188,6 +4200,7 @@ mod tests {
             state: initial.clone(),
             persisted_state: initial.clone(),
             manager_config: BrowserSessionManagerConfig::default(),
+            instance_generation: uuid::Uuid::new_v4().to_string(),
             exact_url_history_maximum_bytes: 1024,
             native_use_cursor: 0,
             retained_broker_runtime: None,
