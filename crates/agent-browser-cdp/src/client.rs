@@ -391,6 +391,11 @@ impl CdpClient {
                 .await
                 .map_err(|_| refused())?
                 .map_err(|_| refused())?;
+            // Tokio polls a ready inner future before its timer. A queued
+            // reply must not turn an expired shorter command into success.
+            if tokio::time::Instant::now() >= deadline {
+                return Err(refused());
+            }
             registration.disarm();
             activity.settle();
             self.privacy.check(window).map_err(|_| refused())?;
@@ -539,14 +544,7 @@ impl CdpClient {
     /// Send raw JSON through the WebSocket without tracking a response.
     /// Used by the inspect proxy to forward DevTools frontend messages.
     pub async fn send_raw(&self, json: String) -> Result<(), String> {
-        let mut activity = self.privacy.ordinary(true).map_err(str::to_owned)?;
-        let mut ws_tx = self.ws_tx.lock().await;
-        ws_tx
-            .send(Message::Text(json))
-            .await
-            .map_err(|e| format!("Failed to send raw CDP message: {}", e))?;
-        activity.settle();
-        Ok(())
+        send_raw_guarded(&self.ws_tx, &self.privacy, json).await
     }
 }
 
@@ -570,6 +568,21 @@ type WsTx = Arc<
     >,
 >;
 
+async fn send_raw_guarded(
+    socket: &WsTx,
+    privacy: &Arc<PrivacyGate>,
+    json: String,
+) -> Result<(), String> {
+    let mut activity = privacy.ordinary(true).map_err(str::to_owned)?;
+    let mut socket = socket.lock().await;
+    socket
+        .send(Message::Text(json))
+        .await
+        .map_err(|error| format!("Failed to send raw CDP message: {error}"))?;
+    activity.settle();
+    Ok(())
+}
+
 /// Lightweight handle for the inspect WebSocket proxy, holding only
 /// the cloneable parts of CdpClient needed for bidirectional message forwarding.
 pub struct InspectProxyHandle {
@@ -580,14 +593,7 @@ pub struct InspectProxyHandle {
 
 impl InspectProxyHandle {
     pub async fn send_raw(&self, json: String) -> Result<(), String> {
-        let mut activity = self.privacy.ordinary(true).map_err(str::to_owned)?;
-        let mut ws_tx = self.ws_tx.lock().await;
-        ws_tx
-            .send(Message::Text(json))
-            .await
-            .map_err(|e| format!("Failed to send raw CDP message: {}", e))?;
-        activity.settle();
-        Ok(())
+        send_raw_guarded(&self.ws_tx, &self.privacy, json).await
     }
 
     pub fn subscribe_raw(&self) -> broadcast::Receiver<RawCdpMessage> {
@@ -1070,6 +1076,61 @@ mod tests {
                 .await,
             Err(CdpCommandError::PrivateWindow { .. })
         ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ready_reply_after_short_command_deadline_is_unknown_not_success() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (received, on_wire) = tokio::sync::oneshot::channel();
+        let (release, emit) = tokio::sync::oneshot::channel();
+        let (sent, response_sent) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let command = websocket.next().await.unwrap().unwrap();
+            let command: serde_json::Value =
+                serde_json::from_str(command.to_text().unwrap()).unwrap();
+            received.send(()).unwrap();
+            emit.await.unwrap();
+            websocket
+                .send(Message::Text(
+                    json!({"id":command["id"],"result":{"ack":true}}).to_string(),
+                ))
+                .await
+                .unwrap();
+            sent.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client = CdpClient::connect(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        let window = client
+            .begin_private_window("page", std::time::Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        let outcome = {
+            let command = client.send_private_command(
+                &window,
+                "Runtime.evaluate",
+                None,
+                Duration::from_millis(50),
+            );
+            tokio::pin!(command);
+            tokio::select! {
+                outcome = &mut command => panic!("reply must remain withheld: {outcome:?}"),
+                result = on_wire => result.unwrap(),
+            }
+            release.send(()).unwrap();
+            response_sent.await.unwrap();
+            // Keep the public command future unpolled while the real reader queues
+            // its reply and the shorter command deadline passes. Tokio timeout
+            // polls a ready inner future before its timer when polled again.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            command.await
+        };
+        assert!(outcome.is_err());
+        assert!(window.complete().is_err());
         server.abort();
     }
 
