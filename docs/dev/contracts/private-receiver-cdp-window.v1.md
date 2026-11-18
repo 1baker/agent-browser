@@ -37,6 +37,11 @@ does not reopen public raw/event projection. Dropping a permit never completes
 it. No completion flag from caller JSON can construct or invoke this Rust
 capability. The primitive is process-local: the Native receiver's durable
 original-attempt journal must prevent reconstruction/replay after restart.
+The current reconnect path creates a fresh, unfenced client. Before any
+installed or complete-receiver use, the Native owner must persist HOLD by
+target and generation across reconnect, including nonbroker snapshot,
+screenshot and event consumers. This tranche does not implement that fence;
+reconnecting must not be treated as a way to clear an uncertain private field.
 
 Private command errors contain stable nonsecret codes. Returned private command
 values remain inside the admitted Native process; they must not be logged or
