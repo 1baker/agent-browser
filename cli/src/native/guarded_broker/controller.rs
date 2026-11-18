@@ -597,6 +597,14 @@ impl Controller {
                 json!({"detached":true,"browserPreserved":true})
             }
             protocol::Request::Events { cursor, .. } => {
+                if !attachment
+                    .native
+                    .client
+                    .client()
+                    .public_observations_available()
+                {
+                    return Err("broker_private_observation_held".into());
+                }
                 attachment.native.current_owner().await?;
                 let data = attachment
                     .events
@@ -604,6 +612,14 @@ impl Controller {
                     .map_err(|_| "broker_events_poisoned")?
                     .poll(*cursor)?;
                 attachment.native.current_owner().await?;
+                if !attachment
+                    .native
+                    .client
+                    .client()
+                    .public_observations_available()
+                {
+                    return Err("broker_private_observation_held".into());
+                }
                 data
             }
             protocol::Request::Command {
