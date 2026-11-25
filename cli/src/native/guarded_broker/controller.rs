@@ -597,14 +597,13 @@ impl Controller {
                 json!({"detached":true,"browserPreserved":true})
             }
             protocol::Request::Events { cursor, .. } => {
-                attachment.native.current_owner().await?;
-                let data = attachment
-                    .events
-                    .lock()
-                    .map_err(|_| "broker_events_poisoned")?
-                    .poll(*cursor)?;
-                attachment.native.current_owner().await?;
-                data
+                poll_guarded_events(
+                    attachment.native.client.client(),
+                    &attachment.events,
+                    *cursor,
+                    || attachment.native.current_owner(),
+                )
+                .await?
             }
             protocol::Request::Command {
                 method,
@@ -715,6 +714,33 @@ impl Controller {
     }
 }
 
+/// The event operation's real transport/buffer boundary. Production always
+/// supplies the captured Native owner's observation; requests cannot choose it.
+async fn poll_guarded_events<F, Fut>(
+    client: &agent_browser_cdp::client::CdpClient,
+    events: &Mutex<Events>,
+    cursor: u64,
+    mut current_owner: F,
+) -> Result<Value, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    if !client.public_observations_available() {
+        return Err("broker_private_observation_held".into());
+    }
+    current_owner().await?;
+    let data = events
+        .lock()
+        .map_err(|_| "broker_events_poisoned")?
+        .poll(cursor)?;
+    current_owner().await?;
+    if !client.public_observations_available() {
+        return Err("broker_private_observation_held".into());
+    }
+    Ok(data)
+}
+
 fn transport_command(
     original: &Value,
     id: &str,
@@ -790,6 +816,132 @@ fn method_action(method: &str, params: &Value) -> Result<&'static str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exercise the real CDP reader and broker event buffer. Only the external
+    /// Native currentness observation is replaced in the operation tests.
+    async fn event_peer() -> (
+        agent_browser_cdp::client::CdpClient,
+        Mutex<Events>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let command = websocket.next().await.unwrap().unwrap();
+            let command: Value = serde_json::from_str(command.to_text().unwrap()).unwrap();
+            websocket.send(Message::Text(json!({"sessionId":"page", "method":"Page.loadEventFired", "params":{"timestamp":17}}).to_string())).await.unwrap();
+            websocket
+                .send(Message::Text(
+                    json!({"id":command["id"], "result":{"ack":true}}).to_string(),
+                ))
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client = agent_browser_cdp::client::CdpClient::connect(&endpoint)
+            .await
+            .unwrap();
+        let events = Mutex::new(Events::new(client.subscribe(), "page".into()));
+        // The command reply follows the event on the same socket, so the event
+        // has reached the real reader before any operation under test starts.
+        assert_eq!(
+            client
+                .send_command("Runtime.evaluate", None, Some("page"))
+                .await
+                .unwrap(),
+            json!({"ack":true})
+        );
+        (client, events, server)
+    }
+
+    #[tokio::test]
+    async fn private_event_poll_preserves_healthy_delivery_and_owner_checks() {
+        let (client, events, server) = event_peer().await;
+        let observed = std::cell::Cell::new(0);
+        let result = poll_guarded_events(&client, &events, 0, || async {
+            observed.set(observed.get() + 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(observed.get(), 2);
+        assert_eq!(result["cursor"], 1);
+        assert_eq!(result["overflow"], false);
+        assert_eq!(result["events"].as_array().unwrap().len(), 1);
+        assert_eq!(result["events"][0]["method"], "Page.loadEventFired");
+        assert_eq!(result["events"][0]["params"]["timestamp"], 17);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn private_event_poll_refuses_before_any_owner_observation_when_held() {
+        let (client, events, server) = event_peer().await;
+        let _window = client
+            .begin_private_window("page", std::time::Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        let observed = std::cell::Cell::new(0);
+        let error = poll_guarded_events(&client, &events, 0, || async {
+            observed.set(observed.get() + 1);
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error, "broker_private_observation_held");
+        assert_eq!(observed.get(), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn private_event_poll_refuses_if_the_window_starts_during_final_observation() {
+        let (client, events, server) = event_peer().await;
+        let observed = std::cell::Cell::new(0);
+        let window = std::cell::RefCell::new(None);
+        let error = poll_guarded_events(&client, &events, 0, || async {
+            observed.set(observed.get() + 1);
+            if observed.get() == 2 {
+                window.replace(Some(
+                    client
+                        .begin_private_window(
+                            "page",
+                            std::time::Instant::now() + Duration::from_secs(5),
+                        )
+                        .unwrap(),
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error, "broker_private_observation_held");
+        assert_eq!(observed.get(), 2);
+        assert!(window.borrow().is_some());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn private_event_poll_preserves_negative_owner_refusal_without_draining() {
+        let (client, events, server) = event_peer().await;
+        assert_eq!(
+            poll_guarded_events(&client, &events, 0, || async {
+                Err("public_fixture_owner_changed".into())
+            })
+            .await
+            .unwrap_err(),
+            "public_fixture_owner_changed"
+        );
+        // A failed owner check cannot consume the event or fabricate an empty
+        // successful batch. The healthy control still receives the original.
+        let result = poll_guarded_events(&client, &events, 0, || async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(result["events"].as_array().unwrap().len(), 1);
+        assert_eq!(result["events"][0]["params"]["timestamp"], 17);
+        server.abort();
+    }
 
     fn inert_controller() -> Controller {
         let root = PathBuf::from("/synthetic-not-opened/native-broker");

@@ -12,6 +12,10 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::types::{CdpCommand, CdpEvent, CdpMessage};
 
+mod privacy;
+use privacy::PrivacyGate;
+pub use privacy::PrivateWindow;
+
 type PendingMap = Arc<StdMutex<HashMap<u64, oneshot::Sender<CdpMessage>>>>;
 
 fn lock_pending(
@@ -57,6 +61,9 @@ const DEFAULT_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// compatibility string returned by `send_command`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CdpCommandError {
+    PrivateWindow {
+        code: &'static str,
+    },
     Serialization {
         method: String,
         message: String,
@@ -81,6 +88,7 @@ pub enum CdpCommandError {
 impl std::fmt::Display for CdpCommandError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::PrivateWindow { code } => formatter.write_str(code),
             Self::Serialization { message, .. } => {
                 write!(formatter, "Failed to serialize CDP command: {message}")
             }
@@ -129,6 +137,7 @@ pub struct CdpClient {
     pending: PendingMap,
     event_tx: broadcast::Sender<CdpEvent>,
     raw_tx: broadcast::Sender<RawCdpMessage>,
+    privacy: Arc<PrivacyGate>,
     _reader_handle: tokio::task::JoinHandle<()>,
     _keepalive_handle: tokio::task::JoinHandle<()>,
 }
@@ -177,6 +186,8 @@ impl CdpClient {
         let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
         let (event_tx, _) = broadcast::channel(4096);
         let (raw_tx, _) = broadcast::channel(4096);
+        let privacy = PrivacyGate::new();
+        let reader_privacy = privacy.clone();
 
         let pending_clone = pending.clone();
         let event_tx_clone = event_tx.clone();
@@ -196,37 +207,46 @@ impl CdpClient {
                         Err(_) => continue,
                     },
                     Ok(Message::Close(frame)) => {
-                        if std::env::var("AGENT_BROWSER_DEBUG").is_ok() {
-                            let reason = frame
-                                .as_ref()
-                                .map(|f| format!("code={}, reason={}", f.code, f.reason))
-                                .unwrap_or_else(|| "no frame".to_string());
-                            let _ =
-                                writeln!(std::io::stderr(), "[cdp] WebSocket Close: {}", reason);
-                        }
+                        reader_privacy.publish(|| {
+                            if std::env::var("AGENT_BROWSER_DEBUG").is_ok() {
+                                let reason = frame
+                                    .as_ref()
+                                    .map(|f| format!("code={}, reason={}", f.code, f.reason))
+                                    .unwrap_or_else(|| "no frame".to_string());
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "[cdp] WebSocket Close: {}",
+                                    reason
+                                );
+                            }
+                        });
                         break;
                     }
                     Ok(Message::Pong(_)) => continue,
                     Ok(_) => continue,
                     Err(e) => {
-                        if std::env::var("AGENT_BROWSER_DEBUG").is_ok() {
-                            let _ = writeln!(std::io::stderr(), "[cdp] WebSocket Error: {}", e);
-                        }
+                        reader_privacy.publish(|| {
+                            if std::env::var("AGENT_BROWSER_DEBUG").is_ok() {
+                                let _ = writeln!(std::io::stderr(), "[cdp] WebSocket Error: {}", e);
+                            }
+                        });
                         break;
                     }
                 };
 
                 // Broadcast raw message for inspect proxy subscribers before typed parse,
                 // so messages with negative IDs (used by the inspect proxy) are still delivered.
-                if raw_tx_clone.receiver_count() > 0 {
-                    let session_id = serde_json::from_str::<serde_json::Value>(&msg)
-                        .ok()
-                        .and_then(|v| v.get("sessionId")?.as_str().map(String::from));
-                    let _ = raw_tx_clone.send(RawCdpMessage {
-                        text: msg.clone(),
-                        session_id,
-                    });
-                }
+                reader_privacy.publish(|| {
+                    if raw_tx_clone.receiver_count() > 0 {
+                        let session_id = serde_json::from_str::<serde_json::Value>(&msg)
+                            .ok()
+                            .and_then(|v| v.get("sessionId")?.as_str().map(String::from));
+                        let _ = raw_tx_clone.send(RawCdpMessage {
+                            text: msg.clone(),
+                            session_id,
+                        });
+                    }
+                });
 
                 let parsed: CdpMessage = match serde_json::from_str(&msg) {
                     Ok(m) => m,
@@ -248,7 +268,9 @@ impl CdpClient {
                         params: parsed.params.clone().unwrap_or(Value::Null),
                         session_id: parsed.session_id.clone(),
                     };
-                    let _ = event_tx_clone.send(event);
+                    reader_privacy.publish(|| {
+                        let _ = event_tx_clone.send(event);
+                    });
                 }
             }
 
@@ -286,6 +308,7 @@ impl CdpClient {
             pending,
             event_tx,
             raw_tx,
+            privacy,
             _reader_handle: reader_handle,
             _keepalive_handle: keepalive_handle,
         })
@@ -302,6 +325,92 @@ impl CdpClient {
             .map_err(|error| error.to_string())
     }
 
+    /// Reserve the already owned client's private transport window.
+    /// Native identity, task authority and private-field safety remain the
+    /// caller's responsibility; this mechanical permit cannot replace them.
+    pub fn begin_private_window(
+        &self,
+        session: &str,
+        deadline: std::time::Instant,
+    ) -> Result<PrivateWindow, String> {
+        self.privacy.begin(session, deadline).map_err(str::to_owned)
+    }
+
+    /// Private response path for the Native owner's already admitted window.
+    /// Callers must keep returned data within that private owner process.
+    pub async fn send_private_command(
+        &self,
+        window: &PrivateWindow,
+        method: &str,
+        params: Option<Value>,
+        timeout: std::time::Duration,
+    ) -> Result<Value, CdpCommandError> {
+        let mut activity = self
+            .privacy
+            .private(window)
+            .map_err(|code| CdpCommandError::PrivateWindow { code })?;
+        let refused = || CdpCommandError::PrivateWindow {
+            code: "cdp_private_command_unknown",
+        };
+        let result = async {
+            let remaining = self.privacy.check(window).map_err(|_| refused())?;
+            if timeout.is_zero() {
+                return Err(refused());
+            }
+            let deadline = std::time::Instant::now()
+                .checked_add(timeout.min(remaining))
+                .ok_or_else(refused)?
+                .min(window.deadline());
+            let deadline = tokio::time::Instant::from_std(deadline);
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            let command = CdpCommand {
+                id,
+                method: method.to_owned(),
+                params,
+                session_id: Some(window.session().to_owned()),
+            };
+            let frame = serde_json::to_string(&command).map_err(|_| refused())?;
+            let (sender, receiver) = oneshot::channel();
+            let mut registration =
+                PendingCommandRegistration::insert(id, sender, self.pending.clone());
+            let send = async {
+                let mut socket = self.ws_tx.lock().await;
+                self.privacy.check(window).map_err(|_| refused())?;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(refused());
+                }
+                socket
+                    .send(Message::Text(frame))
+                    .await
+                    .map_err(|_| refused())
+            };
+            tokio::time::timeout_at(deadline, send)
+                .await
+                .map_err(|_| refused())??;
+            let response = tokio::time::timeout_at(deadline, receiver)
+                .await
+                .map_err(|_| refused())?
+                .map_err(|_| refused())?;
+            // Tokio polls a ready inner future before its timer. A queued
+            // reply must not turn an expired shorter command into success.
+            if tokio::time::Instant::now() >= deadline {
+                return Err(refused());
+            }
+            registration.disarm();
+            activity.settle();
+            self.privacy.check(window).map_err(|_| refused())?;
+            if response.error.is_some() {
+                return Err(refused());
+            }
+            Ok(response.result.unwrap_or(Value::Null))
+        }
+        .await;
+        if result.is_err() {
+            self.privacy.hold();
+        }
+        result
+    }
+
     /// Sends one CDP command with a caller-selected transport deadline.
     ///
     /// The pending response registration is removed on response, timeout,
@@ -313,6 +422,10 @@ impl CdpClient {
         session_id: Option<&str>,
         timeout: std::time::Duration,
     ) -> Result<Value, CdpCommandError> {
+        let mut activity = self
+            .privacy
+            .ordinary(false)
+            .map_err(|code| CdpCommandError::PrivateWindow { code })?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let method_name = method.to_string();
 
@@ -323,9 +436,12 @@ impl CdpClient {
             session_id: session_id.filter(|s| !s.is_empty()).map(|s| s.to_string()),
         };
 
-        let json = serde_json::to_string(&cmd).map_err(|error| CdpCommandError::Serialization {
-            method: method_name.clone(),
-            message: error.to_string(),
+        let json = serde_json::to_string(&cmd).map_err(|error| {
+            activity.settle();
+            CdpCommandError::Serialization {
+                method: method_name.clone(),
+                message: error.to_string(),
+            }
         })?;
 
         let (tx, rx) = oneshot::channel();
@@ -345,6 +461,7 @@ impl CdpClient {
         let response = match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(resp)) => {
                 registration.disarm();
+                activity.settle();
                 resp
             }
             Ok(Err(_)) => {
@@ -374,6 +491,12 @@ impl CdpClient {
         self.event_tx.subscribe()
     }
 
+    /// A private epoch permanently fences this client's public event/raw
+    /// projection. Consumers must report lost continuity, never fake a cursor.
+    pub fn public_observations_available(&self) -> bool {
+        self.privacy.public_observations_available()
+    }
+
     #[cfg(test)]
     async fn pending_command_count(&self) -> usize {
         lock_pending(&self.pending).len()
@@ -391,6 +514,7 @@ impl CdpClient {
         InspectProxyHandle {
             ws_tx: self.ws_tx.clone(),
             raw_tx: self.raw_tx.clone(),
+            privacy: self.privacy.clone(),
         }
     }
 
@@ -420,11 +544,7 @@ impl CdpClient {
     /// Send raw JSON through the WebSocket without tracking a response.
     /// Used by the inspect proxy to forward DevTools frontend messages.
     pub async fn send_raw(&self, json: String) -> Result<(), String> {
-        let mut ws_tx = self.ws_tx.lock().await;
-        ws_tx
-            .send(Message::Text(json))
-            .await
-            .map_err(|e| format!("Failed to send raw CDP message: {}", e))
+        send_raw_guarded(&self.ws_tx, &self.privacy, json).await
     }
 }
 
@@ -448,20 +568,32 @@ type WsTx = Arc<
     >,
 >;
 
+async fn send_raw_guarded(
+    socket: &WsTx,
+    privacy: &Arc<PrivacyGate>,
+    json: String,
+) -> Result<(), String> {
+    let mut activity = privacy.ordinary(true).map_err(str::to_owned)?;
+    let mut socket = socket.lock().await;
+    socket
+        .send(Message::Text(json))
+        .await
+        .map_err(|error| format!("Failed to send raw CDP message: {error}"))?;
+    activity.settle();
+    Ok(())
+}
+
 /// Lightweight handle for the inspect WebSocket proxy, holding only
 /// the cloneable parts of CdpClient needed for bidirectional message forwarding.
 pub struct InspectProxyHandle {
     ws_tx: WsTx,
     raw_tx: broadcast::Sender<RawCdpMessage>,
+    privacy: Arc<PrivacyGate>,
 }
 
 impl InspectProxyHandle {
     pub async fn send_raw(&self, json: String) -> Result<(), String> {
-        let mut ws_tx = self.ws_tx.lock().await;
-        ws_tx
-            .send(Message::Text(json))
-            .await
-            .map_err(|e| format!("Failed to send raw CDP message: {}", e))
+        send_raw_guarded(&self.ws_tx, &self.privacy, json).await
     }
 
     pub fn subscribe_raw(&self) -> broadcast::Receiver<RawCdpMessage> {
@@ -503,6 +635,782 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message;
 
     use super::{CdpClient, CdpCommandError};
+
+    async fn replying_peer() -> (
+        CdpClient,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sent, received) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = websocket.next().await {
+                let command: serde_json::Value = serde_json::from_str(&text).unwrap();
+                sent.send(command.clone()).unwrap();
+                websocket
+                    .send(Message::Text(
+                        json!({"id":command["id"],"result":{"ack":true}}).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = CdpClient::connect(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        (client, server, received)
+    }
+
+    #[tokio::test]
+    async fn empty_private_session_refuses_without_poisoning_valid_entry() {
+        let (client, server, mut received) = replying_peer().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            client.begin_private_window("", deadline).err().as_deref(),
+            Some("cdp_private_window_invalid")
+        );
+        let window = client.begin_private_window("page", deadline).unwrap();
+        assert_eq!(
+            client
+                .send_private_command(&window, "Runtime.evaluate", None, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            json!({"ack":true})
+        );
+        assert_eq!(received.recv().await.unwrap()["sessionId"], "page");
+        window.complete().unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn second_private_begin_refuses_without_replacing_the_live_permit() {
+        let (client, server, mut received) = replying_peer().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let window = client
+            .begin_private_window("original-page", deadline)
+            .unwrap();
+        assert_eq!(
+            client
+                .begin_private_window("other-page", deadline)
+                .err()
+                .as_deref(),
+            Some("cdp_private_window_unavailable")
+        );
+        assert_eq!(
+            client
+                .send_private_command(&window, "Runtime.evaluate", None, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            json!({"ack":true})
+        );
+        assert_eq!(received.recv().await.unwrap()["sessionId"], "original-page");
+        window.complete().unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ordinary_inflight_refuses_private_entry_until_the_reply_settles() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (seen, on_wire) = tokio::sync::oneshot::channel();
+        let (release, reply) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let command = websocket.next().await.unwrap().unwrap();
+            let command: serde_json::Value =
+                serde_json::from_str(command.to_text().unwrap()).unwrap();
+            seen.send(()).unwrap();
+            reply.await.unwrap();
+            websocket
+                .send(Message::Text(
+                    json!({"id":command["id"],"result":{"ack":true}}).to_string(),
+                ))
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client = std::sync::Arc::new(
+            CdpClient::connect(&format!("ws://{address}"))
+                .await
+                .unwrap(),
+        );
+        let ordinary_client = client.clone();
+        let command = tokio::spawn(async move {
+            ordinary_client
+                .send_command("Runtime.evaluate", None, Some("page"))
+                .await
+        });
+        on_wire.await.unwrap();
+        assert_eq!(
+            client
+                .begin_private_window("page", std::time::Instant::now() + Duration::from_secs(5))
+                .err()
+                .as_deref(),
+            Some("cdp_private_window_unavailable")
+        );
+        release.send(()).unwrap();
+        assert_eq!(command.await.unwrap().unwrap(), json!({"ack":true}));
+        client
+            .begin_private_window("page", std::time::Instant::now() + Duration::from_secs(5))
+            .unwrap()
+            .complete()
+            .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ordinary_timeout_refuses_private_entry_but_preserves_ordinary_calls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            websocket.next().await.unwrap().unwrap(); // Original reply deliberately lost.
+            let second = websocket.next().await.unwrap().unwrap();
+            let second: serde_json::Value =
+                serde_json::from_str(second.to_text().unwrap()).unwrap();
+            websocket
+                .send(Message::Text(
+                    json!({"id":second["id"],"result":{"ack":true}}).to_string(),
+                ))
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client = CdpClient::connect(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            client
+                .send_command_with_timeout(
+                    "Runtime.evaluate",
+                    None,
+                    Some("page"),
+                    Duration::from_millis(25)
+                )
+                .await,
+            Err(CdpCommandError::Timeout { .. })
+        ));
+        assert_eq!(client.pending_command_count().await, 0);
+        assert_eq!(
+            client
+                .begin_private_window("page", std::time::Instant::now() + Duration::from_secs(5))
+                .err()
+                .as_deref(),
+            Some("cdp_private_window_unavailable")
+        );
+        assert_eq!(
+            client
+                .send_command("Runtime.evaluate", None, Some("page"))
+                .await
+                .unwrap(),
+            json!({"ack":true})
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn zero_private_timeout_never_dispatches_and_retains_hold() {
+        let (client, server, mut received) = replying_peer().await;
+        assert_eq!(
+            client
+                .send_command("Runtime.evaluate", None, Some("page"))
+                .await
+                .unwrap(),
+            json!({"ack":true})
+        );
+        assert_eq!(received.recv().await.unwrap()["method"], "Runtime.evaluate");
+        let window = client
+            .begin_private_window("page", std::time::Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        let error = client
+            .send_private_command(&window, "Input.insertText", None, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "cdp_private_command_unknown");
+        assert!(window.complete().is_err());
+        assert!(client
+            .send_command("Runtime.evaluate", None, Some("page"))
+            .await
+            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), received.recv())
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn completion_after_expiry_refuses_and_never_reopens_commands() {
+        let (client, server, mut received) = replying_peer().await;
+        client
+            .begin_private_window("page", std::time::Instant::now() + Duration::from_secs(5))
+            .unwrap()
+            .complete()
+            .unwrap();
+        assert_eq!(
+            client
+                .send_command("Runtime.evaluate", None, Some("page"))
+                .await
+                .unwrap(),
+            json!({"ack":true})
+        );
+        received.recv().await.unwrap();
+        let window = client
+            .begin_private_window(
+                "page",
+                std::time::Instant::now() + Duration::from_millis(25),
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(window.complete().is_err());
+        assert!(client
+            .send_command("Runtime.evaluate", None, Some("page"))
+            .await
+            .is_err());
+        assert_eq!(
+            client
+                .begin_private_window("page", std::time::Instant::now() + Duration::from_secs(5))
+                .err()
+                .as_deref(),
+            Some("cdp_private_window_unavailable")
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), received.recv())
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn private_window_refuses_an_ordinary_peer_before_wire_dispatch() {
+        let (client, server, mut received) = replying_peer().await;
+        assert_eq!(
+            client
+                .send_command("Runtime.evaluate", None, Some("original-page"))
+                .await
+                .unwrap(),
+            json!({"ack":true})
+        );
+        assert_eq!(received.recv().await.unwrap()["method"], "Runtime.evaluate");
+        let _window = client
+            .begin_private_window(
+                "original-page",
+                std::time::Instant::now() + Duration::from_secs(1),
+            )
+            .expect("the owned idle client can reserve a private window");
+        assert!(client
+            .send_command("Page.captureScreenshot", None, Some("original-page"))
+            .await
+            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), received.recv())
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn private_window_suppresses_raw_and_typed_event_projection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for marker in ["PUBLIC_CONTROL", "PUBLIC_FIXTURE_PRIVATE_MARKER"] {
+                let command = websocket.next().await.unwrap().unwrap();
+                let command: serde_json::Value =
+                    serde_json::from_str(command.to_text().unwrap()).unwrap();
+                websocket.send(Message::Text(json!({"method":"Runtime.exceptionThrown", "sessionId":"original-page", "params":{"description":marker}}).to_string())).await.unwrap();
+                websocket
+                    .send(Message::Text(
+                        json!({"id":command["id"], "result":{"ack":true}}).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        let client = CdpClient::connect(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        let mut raw = client.subscribe_raw();
+        let mut events = client.subscribe();
+        client
+            .send_command("Runtime.evaluate", None, Some("original-page"))
+            .await
+            .unwrap();
+        assert!(raw.recv().await.unwrap().text.contains("PUBLIC_CONTROL"));
+        assert!(raw.recv().await.unwrap().text.contains("\"ack\":true"));
+        assert_eq!(
+            events.recv().await.unwrap().params["description"],
+            "PUBLIC_CONTROL"
+        );
+        let window = client
+            .begin_private_window(
+                "original-page",
+                std::time::Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(
+            client
+                .send_private_command(&window, "Runtime.evaluate", None, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            json!({"ack":true})
+        );
+        // The private reply follows its event on the socket. A live reader has
+        // processed both, while these already-proven public receivers stay empty.
+        assert!(matches!(
+            raw.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn private_window_refuses_both_raw_send_routes() {
+        let (client, server, mut received) = replying_peer().await;
+        client
+            .send_command("Runtime.evaluate", None, Some("original-page"))
+            .await
+            .unwrap();
+        assert_eq!(received.recv().await.unwrap()["method"], "Runtime.evaluate");
+        let inspect = client.inspect_handle();
+        let _window = client
+            .begin_private_window(
+                "original-page",
+                std::time::Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+        let frame = json!({"id":-1,"method":"Page.captureScreenshot"}).to_string();
+        assert!(client.send_raw(frame.clone()).await.is_err());
+        assert!(inspect.send_raw(frame).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), received.recv())
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn untracked_raw_traffic_cannot_be_called_quiet_for_private_entry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (seen, received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            websocket.next().await.unwrap().unwrap();
+            seen.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client = CdpClient::connect(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        client
+            .send_raw(
+                json!({"id":-1,"method":"Runtime.evaluate","params":{"expression":"true"}})
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+        received.await.unwrap();
+        assert!(client
+            .begin_private_window(
+                "original-page",
+                std::time::Instant::now() + Duration::from_secs(1)
+            )
+            .is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn private_response_reaches_only_its_owner() {
+        let (client, server, mut received) = replying_peer().await;
+        let mut raw = client.subscribe_raw();
+        client
+            .send_command("Runtime.evaluate", None, Some("original-page"))
+            .await
+            .unwrap();
+        received.recv().await.unwrap();
+        assert!(raw.recv().await.unwrap().text.contains("\"ack\":true"));
+        let window = client
+            .begin_private_window(
+                "original-page",
+                std::time::Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(
+            client
+                .send_private_command(
+                    &window,
+                    "Runtime.evaluate",
+                    Some(json!({"expression":"PUBLIC_FIXTURE_PRIVATE_MARKER"})),
+                    Duration::from_secs(1)
+                )
+                .await
+                .unwrap(),
+            json!({"ack":true})
+        );
+        assert_eq!(received.recv().await.unwrap()["sessionId"], "original-page");
+        assert!(matches!(
+            raw.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn known_completion_restores_commands_but_not_late_event_projection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for index in 0..2 {
+                let command = websocket.next().await.unwrap().unwrap();
+                let command: serde_json::Value =
+                    serde_json::from_str(command.to_text().unwrap()).unwrap();
+                if index == 1 {
+                    websocket.send(Message::Text(json!({"method":"Runtime.consoleAPICalled","params":{"value":"PUBLIC_FIXTURE_PRIVATE_TAIL"}}).to_string())).await.unwrap();
+                }
+                websocket
+                    .send(Message::Text(
+                        json!({"id":command["id"],"result":{"ordinary":true}}).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        let client = CdpClient::connect(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        let mut raw = client.subscribe_raw();
+        client
+            .send_command("Runtime.evaluate", None, Some("original-page"))
+            .await
+            .unwrap();
+        assert!(raw.recv().await.unwrap().text.contains("\"ordinary\":true"));
+        let window = client
+            .begin_private_window(
+                "original-page",
+                std::time::Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+        window.complete().unwrap();
+        assert!(!client.public_observations_available());
+        assert_eq!(
+            client
+                .send_command("Runtime.evaluate", None, Some("original-page"))
+                .await
+                .unwrap(),
+            json!({"ordinary":true})
+        );
+        assert!(matches!(
+            raw.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn expired_entry_and_dropped_window_never_authorize_dispatch() {
+        let (client, server, mut received) = replying_peer().await;
+        client
+            .send_command("Runtime.evaluate", None, Some("page"))
+            .await
+            .unwrap();
+        assert_eq!(received.recv().await.unwrap()["method"], "Runtime.evaluate");
+        assert!(client
+            .begin_private_window("page", std::time::Instant::now())
+            .is_err());
+        let window = client
+            .begin_private_window("page", std::time::Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        drop(window);
+        assert!(matches!(
+            client
+                .send_command_with_timeout(
+                    "Runtime.evaluate",
+                    None,
+                    Some("page"),
+                    Duration::from_secs(1)
+                )
+                .await,
+            Err(CdpCommandError::PrivateWindow { .. })
+        ));
+        assert!(client
+            .begin_private_window("page", std::time::Instant::now() + Duration::from_secs(1))
+            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), received.recv())
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn original_private_deadline_holds_a_lost_reply_without_replay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            websocket.next().await.unwrap().unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), websocket.next())
+                    .await
+                    .is_err()
+            );
+        });
+        let client = CdpClient::connect(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        let window = client
+            .begin_private_window("page", start + Duration::from_millis(100))
+            .unwrap();
+        let error = client
+            .send_private_command(&window, "Runtime.evaluate", None, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(error.to_string(), "cdp_private_command_unknown");
+        assert!(window.complete().is_err());
+        assert!(matches!(
+            client
+                .send_command_with_timeout(
+                    "Runtime.evaluate",
+                    None,
+                    Some("page"),
+                    Duration::from_secs(1)
+                )
+                .await,
+            Err(CdpCommandError::PrivateWindow { .. })
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_protocol_errors_never_project_exception_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let ordinary = websocket.next().await.unwrap().unwrap();
+            let ordinary: serde_json::Value =
+                serde_json::from_str(ordinary.to_text().unwrap()).unwrap();
+            websocket
+                .send(Message::Text(
+                    json!({"id":ordinary["id"],"result":{"ack":true}}).to_string(),
+                ))
+                .await
+                .unwrap();
+            let command = websocket.next().await.unwrap().unwrap();
+            let command: serde_json::Value =
+                serde_json::from_str(command.to_text().unwrap()).unwrap();
+            websocket.send(Message::Text(json!({"id":command["id"],"error":{"message":"PUBLIC_FIXTURE_PRIVATE_EXCEPTION"}}).to_string())).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client = CdpClient::connect(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        let mut raw = client.subscribe_raw();
+        client
+            .send_command("Runtime.evaluate", None, Some("page"))
+            .await
+            .unwrap();
+        assert!(raw.recv().await.unwrap().text.contains("\"ack\":true"));
+        let window = client
+            .begin_private_window("page", std::time::Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let error = client
+            .send_private_command(&window, "Runtime.evaluate", None, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "cdp_private_command_unknown");
+        assert!(!format!("{error:?}").contains("PUBLIC_FIXTURE_PRIVATE_EXCEPTION"));
+        assert!(matches!(
+            raw.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(window.complete().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn foreign_window_refuses_without_poisoning_the_unrelated_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            let _first = tokio_tungstenite::accept_async(first).await.unwrap();
+            let (second, _) = listener.accept().await.unwrap();
+            let mut second = tokio_tungstenite::accept_async(second).await.unwrap();
+            let command = second.next().await.unwrap().unwrap();
+            let command: serde_json::Value =
+                serde_json::from_str(command.to_text().unwrap()).unwrap();
+            assert_eq!(command["method"], "Runtime.evaluate");
+            second
+                .send(Message::Text(
+                    json!({"id":command["id"],"result":{"unrelated":true}}).to_string(),
+                ))
+                .await
+                .unwrap();
+        });
+        let owner = CdpClient::connect(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        let unrelated = CdpClient::connect(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        let window = owner
+            .begin_private_window(
+                "owner-page",
+                std::time::Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+        let error = unrelated
+            .send_private_command(
+                &window,
+                "Page.captureScreenshot",
+                None,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "cdp_private_window_foreign_client");
+        assert_eq!(
+            unrelated
+                .send_command("Runtime.evaluate", None, Some("other-page"))
+                .await
+                .unwrap(),
+            json!({"unrelated":true})
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_private_future_holds_even_with_the_window_still_alive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (seen, received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            websocket.next().await.unwrap().unwrap();
+            seen.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client = Arc::new(
+            CdpClient::connect(&format!("ws://{address}"))
+                .await
+                .unwrap(),
+        );
+        let window = Arc::new(
+            client
+                .begin_private_window("page", std::time::Instant::now() + Duration::from_secs(5))
+                .unwrap(),
+        );
+        let actor = client.clone();
+        let permit = window.clone();
+        let command = tokio::spawn(async move {
+            actor
+                .send_private_command(&permit, "Runtime.evaluate", None, Duration::from_secs(5))
+                .await
+        });
+        received.await.unwrap();
+        command.abort();
+        let _ = command.await;
+        assert_eq!(client.pending_command_count().await, 0);
+        assert!(client
+            .send_private_command(&window, "Runtime.evaluate", None, Duration::from_secs(1))
+            .await
+            .is_err());
+        assert!(matches!(
+            client
+                .send_command_with_timeout(
+                    "Runtime.evaluate",
+                    None,
+                    Some("page"),
+                    Duration::from_secs(1)
+                )
+                .await,
+            Err(CdpCommandError::PrivateWindow { .. })
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ready_reply_after_short_command_deadline_is_unknown_not_success() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (received, on_wire) = tokio::sync::oneshot::channel();
+        let (release, emit) = tokio::sync::oneshot::channel();
+        let (sent, response_sent) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let command = websocket.next().await.unwrap().unwrap();
+            let command: serde_json::Value =
+                serde_json::from_str(command.to_text().unwrap()).unwrap();
+            received.send(()).unwrap();
+            emit.await.unwrap();
+            websocket
+                .send(Message::Text(
+                    json!({"id":command["id"],"result":{"ack":true}}).to_string(),
+                ))
+                .await
+                .unwrap();
+            sent.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client = CdpClient::connect(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        let window = client
+            .begin_private_window("page", std::time::Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        let outcome = {
+            let command = client.send_private_command(
+                &window,
+                "Runtime.evaluate",
+                None,
+                Duration::from_millis(50),
+            );
+            tokio::pin!(command);
+            tokio::select! {
+                outcome = &mut command => panic!("reply must remain withheld: {outcome:?}"),
+                result = on_wire => result.unwrap(),
+            }
+            release.send(()).unwrap();
+            response_sent.await.unwrap();
+            // Keep the public command future unpolled while the real reader queues
+            // its reply and the shorter command deadline passes. Tokio timeout
+            // polls a ready inner future before its timer when polled again.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            command.await
+        };
+        assert!(outcome.is_err());
+        assert!(window.complete().is_err());
+        server.abort();
+    }
 
     #[tokio::test]
     async fn short_deadline_times_out_without_blocking_the_next_command() {
