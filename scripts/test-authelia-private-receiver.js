@@ -116,7 +116,7 @@ for (const value of [-1n, 1n << 64n, 1, '1', 1.5, null]) {
   });
 }
 check('u64 maximum and non-ASCII original reference round trip exactly', () => {
-  const h = { ...header, sequence: (1n << 64n) - 1n, replyTo: (1n << 64n) - 1n, originalDeadlineRef: 'PUBLIC-期限-🕒' };
+  const h = { ...header, sequence: (1n << 64n) - 1n, replyTo: (1n << 64n) - 1n, originalDeadlineRef: 'PUBLIC-期限-𝄞' };
   assert.deepEqual({ ...parsePrivatePipeFrame(serializePrivatePipeFrame(h, payload), h).header }, h);
 });
 check('text validation refuses control, malformed Unicode and oversized refs', () => {
@@ -189,6 +189,15 @@ check('buffer proxies, subclasses and shared backing are refused', () => {
     refuses(() => parsePrivatePipeFrame(bytes, header));
   }
   assert.equal(called, 0);
+});
+check('foreign immediate Proxy prototypes are refused without prototype traversal', () => {
+  let hooks = 0;
+  const trap = new Proxy({}, { getPrototypeOf() { hooks++; throw new Error('PUBLIC-prototype-trap'); } });
+  for (const make of [(bytes) => Object.setPrototypeOf(Buffer.from(bytes), trap), () => Object.create(trap)]) {
+    refuses(() => serializePrivatePipeFrame(header, make(payload)));
+    refuses(() => parsePrivatePipeFrame(make(frame), header));
+  }
+  assert.equal(hooks, 0);
 });
 check('shadowed Buffer getters and methods cannot be invoked', () => {
   const bytes = Buffer.from(payload); let called = 0;

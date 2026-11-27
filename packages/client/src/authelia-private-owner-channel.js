@@ -45,7 +45,7 @@ function held() {
 
 // Check internal slots and bound the copy without invoking caller getters or methods.
 function copyBytes(input, max) {
-  if (isProxy(input) || !isBuffer(input) || getPrototype(input) !== Buffer.prototype) held();
+  if (isProxy(input) || getPrototype(input) !== Buffer.prototype || !isBuffer(input)) held();
   const buffer = getBuffer.call(input);
   getArrayLength.call(buffer); // Reject SharedArrayBuffer before copying.
   if (getResizable.call(buffer)) held();
