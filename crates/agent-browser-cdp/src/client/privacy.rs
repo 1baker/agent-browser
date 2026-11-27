@@ -15,6 +15,7 @@ struct State {
     public_fenced: bool,
     raw_seen: bool,
     private_busy: bool,
+    reconnecting: bool,
 }
 
 /// Client-bound transport permit; never an authority or serializable request.
@@ -23,6 +24,12 @@ pub struct PrivateWindow {
     session: String,
     deadline: Instant,
     finished: bool,
+}
+
+/// One in-process replacement reservation. Dropping it never clears owner HOLD.
+pub(super) struct ReconnectReservation {
+    gate: Arc<PrivacyGate>,
+    committed: bool,
 }
 
 pub(super) struct CommandActivity {
@@ -35,6 +42,37 @@ impl PrivacyGate {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::default()),
+        })
+    }
+
+    pub(super) fn pending_replacement() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(State {
+                reconnecting: true,
+                ..State::default()
+            }),
+        })
+    }
+
+    pub(super) fn reserve_reconnect(
+        self: &Arc<Self>,
+    ) -> Result<ReconnectReservation, &'static str> {
+        let mut state = self.lock();
+        if state.private
+            || state.held
+            || state.uncertain
+            || state.public_fenced
+            || state.raw_seen
+            || state.ordinary != 0
+            || state.private_busy
+            || state.reconnecting
+        {
+            return Err("cdp_private_reconnect_unavailable");
+        }
+        state.reconnecting = true;
+        Ok(ReconnectReservation {
+            gate: self.clone(),
+            committed: false,
         })
     }
 
@@ -62,7 +100,13 @@ impl PrivacyGate {
         {
             return Err("cdp_private_window_invalid");
         }
-        if state.private || state.held || state.uncertain || state.raw_seen || state.ordinary != 0 {
+        if state.private
+            || state.held
+            || state.uncertain
+            || state.raw_seen
+            || state.ordinary != 0
+            || state.reconnecting
+        {
             return Err("cdp_private_window_unavailable");
         }
         state.private = true;
@@ -77,7 +121,7 @@ impl PrivacyGate {
 
     pub(super) fn ordinary(self: &Arc<Self>, raw: bool) -> Result<CommandActivity, &'static str> {
         let mut state = self.lock();
-        if state.private || state.held {
+        if state.private || state.held || state.reconnecting {
             return Err("cdp_private_window_held");
         }
         // Raw inspect commands have no tracked response or cancellation proof.
@@ -137,7 +181,7 @@ impl PrivacyGate {
         // observer/debug sink must refuse private entry, not stall its lock.
         let _activity = {
             let mut state = self.lock();
-            if state.public_fenced || state.held {
+            if state.public_fenced || state.held || state.reconnecting {
                 return;
             }
             let Some(count) = state.ordinary.checked_add(1) else {
@@ -156,7 +200,51 @@ impl PrivacyGate {
 
     pub(super) fn public_observations_available(&self) -> bool {
         let state = self.lock();
-        !state.public_fenced && !state.held
+        !state.public_fenced && !state.held && !state.reconnecting
+    }
+}
+
+impl ReconnectReservation {
+    pub(super) fn commit(mut self, replacement: &Arc<PrivacyGate>) -> Result<(), &'static str> {
+        if Arc::ptr_eq(&self.gate, replacement) {
+            return Err("cdp_private_reconnect_unavailable");
+        }
+        // The old gate always precedes the unpublished new gate. No await or
+        // callback occurs while committing retirement and enabling its successor.
+        let mut old = self.gate.lock();
+        let mut new = replacement.lock();
+        if !old.reconnecting
+            || old.private
+            || old.held
+            || old.uncertain
+            || old.public_fenced
+            || old.raw_seen
+            || old.ordinary != 0
+            || old.private_busy
+            || !new.reconnecting
+            || new.private
+            || new.held
+            || new.uncertain
+            || new.public_fenced
+            || new.raw_seen
+            || new.ordinary != 0
+        {
+            return Err("cdp_private_reconnect_unavailable");
+        }
+        old.held = true;
+        old.reconnecting = false;
+        new.reconnecting = false;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ReconnectReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            // Only this reservation is released; concurrent HOLD remains sticky.
+            self.gate.lock().reconnecting = false;
+        }
     }
 }
 
@@ -212,5 +300,105 @@ impl PrivateWindow {
         }
         self.finished = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn reservation_serializes_private_entry_ordinary_work_and_publication() {
+        let gate = PrivacyGate::new();
+        let reservation = gate.reserve_reconnect().unwrap();
+        assert!(gate.begin("PUBLIC-page", deadline()).is_err());
+        assert!(gate.ordinary(false).is_err());
+        assert!(gate.reserve_reconnect().is_err());
+        assert!(!gate.public_observations_available());
+        gate.publish(|| panic!("pending publication must remain suppressed"));
+        drop(reservation);
+        assert!(gate.public_observations_available());
+        assert!(gate.begin("PUBLIC-page", deadline()).is_ok());
+    }
+
+    #[test]
+    fn active_completed_and_abandoned_private_lifetimes_cannot_reconnect() {
+        for mode in 0..3 {
+            let gate = PrivacyGate::new();
+            let window = gate.begin("PUBLIC-page", deadline()).unwrap();
+            if mode == 0 {
+                assert!(gate.reserve_reconnect().is_err());
+            }
+            if mode == 1 {
+                window.complete().unwrap();
+            } else {
+                drop(window);
+            }
+            assert!(gate.reserve_reconnect().is_err());
+        }
+    }
+
+    #[test]
+    fn late_hold_refuses_commit_and_remains_after_reservation_drop() {
+        let old = PrivacyGate::new();
+        let reservation = old.reserve_reconnect().unwrap();
+        let new = PrivacyGate::pending_replacement();
+        old.hold();
+        assert_eq!(
+            reservation.commit(&new),
+            Err("cdp_private_reconnect_unavailable")
+        );
+        assert!(old.begin("PUBLIC-page", deadline()).is_err());
+        assert!(old.ordinary(false).is_err());
+        assert!(!old.public_observations_available());
+        assert!(!new.public_observations_available());
+    }
+
+    #[test]
+    fn clean_commit_retires_old_gate_and_enables_only_distinct_successor() {
+        let old = PrivacyGate::new();
+        let reservation = old.reserve_reconnect().unwrap();
+        let new = PrivacyGate::pending_replacement();
+        new.publish(|| panic!("unpublished new client cannot emit events"));
+        assert!(new.ordinary(false).is_err());
+        reservation.commit(&new).unwrap();
+        assert!(!old.public_observations_available());
+        assert!(old.ordinary(false).is_err());
+        assert!(old.begin("PUBLIC-page", deadline()).is_err());
+        assert!(old.reserve_reconnect().is_err());
+        let window = new.begin("PUBLIC-page", deadline()).unwrap();
+        assert_eq!(old.check(&window), Err("cdp_private_window_foreign_client"));
+        window.complete().unwrap();
+    }
+
+    #[test]
+    fn incomplete_ordinary_and_untracked_raw_work_cannot_be_reset() {
+        let old = PrivacyGate::new();
+        let activity = old.ordinary(false).unwrap();
+        assert!(old.reserve_reconnect().is_err());
+        drop(activity);
+        assert!(old.reserve_reconnect().is_err());
+        let raw = PrivacyGate::new();
+        let mut activity = raw.ordinary(true).unwrap();
+        activity.settle();
+        drop(activity);
+        assert!(raw.reserve_reconnect().is_err());
+    }
+
+    #[test]
+    fn reservation_cancel_does_not_clear_concurrent_hold_or_poison() {
+        let gate = PrivacyGate::new();
+        let reservation = gate.reserve_reconnect().unwrap();
+        let _ = std::panic::catch_unwind(|| {
+            let _lock = gate.state.lock().unwrap();
+            panic!("PUBLIC-poison");
+        });
+        drop(reservation);
+        assert!(gate.ordinary(false).is_err());
+        assert!(gate.reserve_reconnect().is_err());
     }
 }

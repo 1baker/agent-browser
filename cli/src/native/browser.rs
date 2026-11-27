@@ -1282,7 +1282,7 @@ impl BrowserManager {
 
     pub async fn reconnect_client(&mut self) -> Result<(), String> {
         let previous_active_target = self.active_target_id().ok().map(|s| s.to_string());
-        let new_client = Arc::new(CdpClient::connect(&self.ws_url).await?);
+        let new_client = Arc::new(self.client.reconnect_replacement(&self.ws_url).await?);
         self.client = new_client;
         self.pages.clear();
         self.active_page_index = 0;

@@ -1,6 +1,22 @@
 schema_version: 1
 work_item_tracking: required
 lanes:
+  - id: LP294-RF
+    product_lane: PL-PLATFORM
+    objective: Prevent same-process CDP reconnect from clearing a private transport fence
+    plan: docs/dev/contracts/private-receiver-cdp-window.v1.md
+    branch: platform/lastpass-reconnect-fence-294-20261127
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#294]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: []
+    overlaps: []
+    reconciled_overlaps: ["LastPass owns only browser.rs reconnect publication, CDP client/privacy reservation, this contract and one catalog entry after PM verified archive/release. Root recovery.rs is excluded. PR28 codec stays frozen in its separate retained review candidate."]
+    validation_status: "Public reconnect defect RED; all 32 affected CDP tests (11 new reconnect controls), workspace fmt and strict Clippy PASS. Independent exact-head Native review pending; durable cross-daemon/private receiving/live operation remain unqualified."
+    updated_at: 2026-11-27
+
   - id: AU81-PI
     product_lane: PL-PLATFORM
     objective: Stop same-owner lane initialization before admission and report same-instance stored lifetime

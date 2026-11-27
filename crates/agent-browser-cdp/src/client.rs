@@ -151,6 +151,14 @@ impl CdpClient {
         url: &str,
         headers: Option<Vec<(String, String)>>,
     ) -> Result<Self, String> {
+        Self::connect_with_privacy(url, headers, PrivacyGate::new()).await
+    }
+
+    async fn connect_with_privacy(
+        url: &str,
+        headers: Option<Vec<(String, String)>>,
+        privacy: Arc<PrivacyGate>,
+    ) -> Result<Self, String> {
         let mut request = url
             .into_client_request()
             .map_err(|e| format!("Invalid WebSocket URL: {}", e))?;
@@ -186,7 +194,6 @@ impl CdpClient {
         let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
         let (event_tx, _) = broadcast::channel(4096);
         let (raw_tx, _) = broadcast::channel(4096);
-        let privacy = PrivacyGate::new();
         let reader_privacy = privacy.clone();
 
         let pending_clone = pending.clone();
@@ -312,6 +319,17 @@ impl CdpClient {
             _reader_handle: reader_handle,
             _keepalive_handle: keepalive_handle,
         })
+    }
+
+    /// Replacement for the existing manager reconnect route; never browser authority.
+    pub async fn reconnect_replacement(&self, url: &str) -> Result<Self, String> {
+        let reservation = self.privacy.reserve_reconnect().map_err(str::to_owned)?;
+        let replacement =
+            Self::connect_with_privacy(url, None, PrivacyGate::pending_replacement()).await?;
+        reservation
+            .commit(&replacement.privacy)
+            .map_err(str::to_owned)?;
+        Ok(replacement)
     }
 
     pub async fn send_command(
@@ -635,6 +653,175 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message;
 
     use super::{CdpClient, CdpCommandError};
+
+    #[tokio::test]
+    async fn reconnect_refuses_private_before_transport_or_url_parsing() {
+        let (client, server, _) = replying_peer().await;
+        let window = client
+            .begin_private_window(
+                "PUBLIC-original-page",
+                std::time::Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(
+            client
+                .reconnect_replacement("PUBLIC-invalid-websocket-url")
+                .await
+                .err()
+                .as_deref(),
+            Some("cdp_private_reconnect_unavailable")
+        );
+        drop(window);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reconnect_clean_success_retires_old_client_before_new_commands() {
+        let (old, old_server, mut old_received) = replying_peer().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let message = ws.next().await.unwrap().unwrap();
+            let command: serde_json::Value =
+                serde_json::from_str(message.to_text().unwrap()).unwrap();
+            ws.send(Message::Text(
+                json!({"id":command["id"],"result":{"PUBLIC":"replacement"}}).to_string(),
+            ))
+            .await
+            .unwrap();
+        });
+        let new = old
+            .reconnect_replacement(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        assert!(!old.public_observations_available());
+        assert!(old
+            .send_command("PUBLIC.noDispatch", None, None)
+            .await
+            .is_err());
+        assert!(old_received.try_recv().is_err());
+        assert_eq!(
+            new.send_command("Runtime.evaluate", None, Some("PUBLIC-page"))
+                .await
+                .unwrap(),
+            json!({"PUBLIC":"replacement"})
+        );
+        server.await.unwrap();
+        old_server.abort();
+    }
+
+    #[tokio::test]
+    async fn reconnect_failed_clean_connect_releases_only_reservation() {
+        let (old, server, _) = replying_peer().await;
+        assert!(old
+            .reconnect_replacement("PUBLIC-invalid-url")
+            .await
+            .is_err());
+        assert!(old.public_observations_available());
+        let window = old
+            .begin_private_window(
+                "PUBLIC-page",
+                std::time::Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        window.complete().unwrap();
+        assert_eq!(
+            old.reconnect_replacement("PUBLIC-invalid-url")
+                .await
+                .err()
+                .as_deref(),
+            Some("cdp_private_reconnect_unavailable")
+        );
+        server.abort();
+    }
+
+    // Hold the public fake handshake at a deterministic barrier, not a sleep.
+    async fn blocked_reconnect_peer() -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (seen, accepted) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            seen.send(()).unwrap();
+            if released.await.is_ok() {
+                let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        (format!("ws://{address}"), server, accepted, release)
+    }
+
+    #[tokio::test]
+    async fn reconnect_cancellation_excludes_private_begin_then_restores_clean_gate() {
+        let (old, old_server, _) = replying_peer().await;
+        let old = Arc::new(old);
+        let (url, server, accepted, _release) = blocked_reconnect_peer().await;
+        let held = old.clone();
+        let task = tokio::spawn(async move { held.reconnect_replacement(&url).await });
+        accepted.await.unwrap();
+        assert!(old
+            .begin_private_window(
+                "PUBLIC-page",
+                std::time::Instant::now() + Duration::from_secs(5)
+            )
+            .is_err());
+        assert_eq!(
+            old.reconnect_replacement("PUBLIC-invalid-url")
+                .await
+                .err()
+                .as_deref(),
+            Some("cdp_private_reconnect_unavailable")
+        );
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        assert!(old.public_observations_available());
+        let window = old
+            .begin_private_window(
+                "PUBLIC-page",
+                std::time::Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        window.complete().unwrap();
+        server.abort();
+        old_server.abort();
+    }
+
+    #[tokio::test]
+    async fn reconnect_late_hold_cannot_publish_a_fresh_unfenced_client() {
+        let (old, old_server, _) = replying_peer().await;
+        let old = Arc::new(old);
+        let (url, server, accepted, release) = blocked_reconnect_peer().await;
+        let held = old.clone();
+        let task = tokio::spawn(async move { held.reconnect_replacement(&url).await });
+        accepted.await.unwrap();
+        old.privacy.hold();
+        release.send(()).unwrap();
+        assert_eq!(
+            task.await.unwrap().err().as_deref(),
+            Some("cdp_private_reconnect_unavailable")
+        );
+        assert!(old
+            .send_command("PUBLIC.noDispatch", None, None)
+            .await
+            .is_err());
+        assert!(!old.public_observations_available());
+        assert!(old
+            .begin_private_window(
+                "PUBLIC-page",
+                std::time::Instant::now() + Duration::from_secs(5)
+            )
+            .is_err());
+        server.abort();
+        old_server.abort();
+    }
 
     async fn replying_peer() -> (
         CdpClient,

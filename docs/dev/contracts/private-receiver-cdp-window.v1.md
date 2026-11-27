@@ -37,11 +37,37 @@ does not reopen public raw/event projection. Dropping a permit never completes
 it. No completion flag from caller JSON can construct or invoke this Rust
 capability. The primitive is process-local: the Native receiver's durable
 original-attempt journal must prevent reconstruction/replay after restart.
-The current reconnect path creates a fresh, unfenced client. Before any
-installed or complete-receiver use, the Native owner must persist HOLD by
-target and generation across reconnect, including nonbroker snapshot,
-screenshot and event consumers. This tranche does not implement that fence;
-reconnecting must not be treated as a way to clear an uncertain private field.
+## Same-process reconnect replacement
+
+`BrowserManager::reconnect_client` uses
+`CdpClient::reconnect_replacement(url)` rather than an unfenced fresh constructor.
+This reserves replacement under the same mutex as private begin before any URL
+parsing or connection await. Active, abandoned, held, uncertain, permanently
+public-fenced, raw-seen, occupied or already-reconnecting clients refuse.
+Private entry, ordinary commands and public projection are blocked during the
+reservation. A plain check before an await would not provide that exclusion.
+
+The replacement reader starts with its own pending privacy gate, so it cannot
+project messages before publication. At the synchronous commit, both gates are
+rechecked, the old gate is permanently retired and the new gate is enabled.
+No await or caller callback separates that retirement and return. Existing
+handles on the old client stay fenced. Permits remain bound to their original
+client; none transfer to the new client. A failed/cancelled clean connection
+releases only its reservation. Concurrent HOLD or mutex poison never clears,
+and refuses publication. A late connection is not private admission.
+
+This closes the selected in-process manager reconnect route only. It is not a
+durable target-generation epoch or a replacement for actual receiver authority.
+Before any installed or complete-receiver use, the Native owner must still
+persist HOLD by target and generation across daemon restart/new construction,
+including nonbroker snapshot, screenshot and event consumers. Direct unrelated
+constructors or a fresh daemon do not inherit this process-local state. Actual
+source/owner/custody/clock/once and private-field admission remain mandatory.
+
+Public unit controls use fake loopback WebSocket peers and deterministic
+handshake barriers. They cover reservation races, failure/cancellation, late
+HOLD, pending projection and old-client retirement; no real browser or private
+state is used. A Source test is not installed or live acceptance.
 
 Private command errors contain stable nonsecret codes. Returned private command
 values remain inside the admitted Native process; they must not be logged or
