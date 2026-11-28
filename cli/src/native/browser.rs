@@ -553,6 +553,10 @@ impl BrowserManager {
     }
     /// Launch a browser and durably journal any failure before returning it.
     pub async fn launch(options: LaunchOptions, engine: Option<&str>) -> Result<Self, String> {
+        let restriction = super::guarded_broker::private_receiver::fence_for_profile(
+            options.profile.as_deref().map(Path::new),
+        )?;
+        let _activity = restriction.command().map_err(str::to_owned)?;
         let engine_name = engine.unwrap_or("chrome").to_string();
         let profile_configured = options.profile.is_some();
         let headed = !options.headless;
@@ -641,7 +645,11 @@ impl BrowserManager {
         let mut manager = if engine == "lightpanda" {
             initialize_lightpanda_manager(ws_url, process).await?
         } else {
-            let client = Arc::new(CdpClient::connect(&ws_url).await?);
+            let restriction = super::guarded_broker::private_receiver::fence_for_profile(
+                process.user_data_dir(),
+            )?;
+            let client =
+                Arc::new(CdpClient::connect_with_restriction(&ws_url, None, restriction).await?);
             let mut manager = Self {
                 client,
                 browser_process: Some(process),
@@ -765,8 +773,13 @@ impl BrowserManager {
         target_id: &str,
         verified_profile: crate::runtime_profile::ResolvedProfile,
     ) -> Result<Self, String> {
-        let ws_url = resolve_cdp_url(url).await?;
-        let client = Arc::new(CdpClient::connect(&ws_url).await?);
+        let restriction = super::guarded_broker::private_receiver::fence_for_profile(Some(
+            &verified_profile.user_data_dir,
+        ))?;
+        let _activity = restriction.command().map_err(str::to_owned)?;
+        let ws_url = resolve_cdp_url_scoped(url).await?;
+        let client =
+            Arc::new(CdpClient::connect_with_restriction(&ws_url, None, restriction).await?);
         let result: GetTargetsResult = client
             .send_command_typed("Target.getTargets", &json!({}), None)
             .await?;
@@ -816,6 +829,7 @@ impl BrowserManager {
         url: &str,
         preferred_target_id: Option<&str>,
     ) -> Result<Self, String> {
+        let _activity = super::guarded_broker::private_receiver::unscoped_command_guard()?;
         let ws_url = resolve_cdp_url(url).await?;
         let client = Arc::new(CdpClient::connect(&ws_url).await?);
         let mut manager = Self {
@@ -857,6 +871,7 @@ impl BrowserManager {
         direct_page: bool,
         headers: Option<Vec<(String, String)>>,
     ) -> Result<Self, String> {
+        let _activity = super::guarded_broker::private_receiver::unscoped_command_guard()?;
         let ws_url = resolve_cdp_url(url).await?;
         let client = Arc::new(CdpClient::connect_with_headers(&ws_url, headers).await?);
         let mut manager = Self {
@@ -1281,6 +1296,7 @@ impl BrowserManager {
     }
 
     pub async fn reconnect_client(&mut self) -> Result<(), String> {
+        let _activity = super::guarded_broker::private_receiver::command_guard(self)?;
         let previous_active_target = self.active_target_id().ok().map(|s| s.to_string());
         let new_client = Arc::new(self.client.reconnect_replacement(&self.ws_url).await?);
         self.client = new_client;
@@ -2755,6 +2771,13 @@ fn lightpanda_target_init_timeout(last_error: Option<&str>) -> String {
 }
 
 pub(crate) async fn resolve_cdp_url(input: &str) -> Result<String, String> {
+    let _activity = super::guarded_broker::private_receiver::unscoped_command_guard()?;
+    resolve_cdp_url_scoped(input).await
+}
+
+// Only the original verified-profile constructor below calls this under its
+// actual scoped lease. Other callers must use the unqualified wrapper above.
+async fn resolve_cdp_url_scoped(input: &str) -> Result<String, String> {
     if input.starts_with("ws://") || input.starts_with("wss://") {
         return Ok(input.to_string());
     }

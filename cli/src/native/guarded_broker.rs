@@ -7,6 +7,7 @@ mod integration_tests;
 mod ledger;
 pub(crate) mod owner_cache;
 mod policy;
+pub(crate) mod private_receiver;
 pub(crate) mod protocol;
 mod requests;
 pub(crate) mod retained;

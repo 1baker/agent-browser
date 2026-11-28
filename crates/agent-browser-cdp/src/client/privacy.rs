@@ -2,7 +2,15 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// Restrict-only Native owner hook, never task authority or a caller JSON flag.
+/// The returned lease stays held through the complete ordinary activity.
+pub trait DurableRestriction: Send + Sync {
+    fn command(&self) -> Result<Box<dyn Send>, &'static str>;
+    fn projection(&self) -> Result<Box<dyn Send>, &'static str>;
+}
+
 pub(super) struct PrivacyGate {
+    restriction: Option<Arc<dyn DurableRestriction>>,
     state: Mutex<State>,
 }
 
@@ -30,23 +38,33 @@ pub struct PrivateWindow {
 pub(super) struct ReconnectReservation {
     gate: Arc<PrivacyGate>,
     committed: bool,
+    _restriction: Option<Box<dyn Send>>,
 }
 
 pub(super) struct CommandActivity {
     gate: Arc<PrivacyGate>,
     settled: bool,
     private: bool,
+    _restriction: Option<Box<dyn Send>>,
 }
 
 impl PrivacyGate {
     pub(super) fn new() -> Arc<Self> {
+        Self::with_restriction(None)
+    }
+
+    pub(super) fn with_restriction(restriction: Option<Arc<dyn DurableRestriction>>) -> Arc<Self> {
         Arc::new(Self {
+            restriction,
             state: Mutex::new(State::default()),
         })
     }
 
-    pub(super) fn pending_replacement() -> Arc<Self> {
+    pub(super) fn pending_replacement(
+        restriction: Option<Arc<dyn DurableRestriction>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            restriction,
             state: Mutex::new(State {
                 reconnecting: true,
                 ..State::default()
@@ -69,11 +87,27 @@ impl PrivacyGate {
         {
             return Err("cdp_private_reconnect_unavailable");
         }
+        let restriction = self.command_restriction()?;
         state.reconnecting = true;
         Ok(ReconnectReservation {
             gate: self.clone(),
             committed: false,
+            _restriction: restriction,
         })
+    }
+
+    pub(super) fn restriction(&self) -> Option<Arc<dyn DurableRestriction>> {
+        self.restriction.clone()
+    }
+
+    fn command_restriction(&self) -> Result<Option<Box<dyn Send>>, &'static str> {
+        self.restriction.as_ref().map(|r| r.command()).transpose()
+    }
+    fn projection_restriction(&self) -> Result<Option<Box<dyn Send>>, &'static str> {
+        self.restriction
+            .as_ref()
+            .map(|r| r.projection())
+            .transpose()
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -124,6 +158,7 @@ impl PrivacyGate {
         if state.private || state.held || state.reconnecting {
             return Err("cdp_private_window_held");
         }
+        let restriction = self.command_restriction()?;
         // Raw inspect commands have no tracked response or cancellation proof.
         // Preserve their ordinary behavior, but never call them quiescent.
         state.raw_seen |= raw;
@@ -135,6 +170,7 @@ impl PrivacyGate {
             gate: self.clone(),
             settled: false,
             private: false,
+            _restriction: restriction,
         })
     }
 
@@ -152,6 +188,7 @@ impl PrivacyGate {
             gate: self.clone(),
             settled: false,
             private: true,
+            _restriction: None,
         })
     }
 
@@ -184,6 +221,9 @@ impl PrivacyGate {
             if state.public_fenced || state.held || state.reconnecting {
                 return;
             }
+            let Ok(restriction) = self.projection_restriction() else {
+                return;
+            };
             let Some(count) = state.ordinary.checked_add(1) else {
                 state.held = true;
                 return;
@@ -193,14 +233,36 @@ impl PrivacyGate {
                 gate: self.clone(),
                 settled: true,
                 private: false,
+                _restriction: restriction,
             }
         };
         publish();
     }
 
+    pub(super) fn projection(self: &Arc<Self>) -> Result<CommandActivity, &'static str> {
+        let mut state = self.lock();
+        if state.public_fenced || state.held || state.reconnecting {
+            return Err("cdp_private_projection_held");
+        }
+        let restriction = self.projection_restriction()?;
+        state.ordinary = state
+            .ordinary
+            .checked_add(1)
+            .ok_or("cdp_command_capacity_exhausted")?;
+        Ok(CommandActivity {
+            gate: self.clone(),
+            settled: true,
+            private: false,
+            _restriction: restriction,
+        })
+    }
+
     pub(super) fn public_observations_available(&self) -> bool {
         let state = self.lock();
-        !state.public_fenced && !state.held && !state.reconnecting
+        !state.public_fenced
+            && !state.held
+            && !state.reconnecting
+            && self.projection_restriction().is_ok()
     }
 }
 
@@ -312,6 +374,19 @@ mod reconnect_tests {
     }
 
     #[test]
+    fn queued_projection_guard_excludes_private_entry_through_consumer_lifetime() {
+        let gate = PrivacyGate::new();
+        let queued_send = gate.projection().unwrap();
+        assert!(gate.begin("PUBLIC-page", deadline()).is_err());
+        drop(queued_send);
+        let private = gate.begin("PUBLIC-page", deadline()).unwrap();
+        assert!(gate.projection().is_err());
+        private.complete().unwrap();
+        assert!(gate.ordinary(false).is_ok());
+        assert!(gate.projection().is_err());
+    }
+
+    #[test]
     fn reservation_serializes_private_entry_ordinary_work_and_publication() {
         let gate = PrivacyGate::new();
         let reservation = gate.reserve_reconnect().unwrap();
@@ -346,7 +421,7 @@ mod reconnect_tests {
     fn late_hold_refuses_commit_and_remains_after_reservation_drop() {
         let old = PrivacyGate::new();
         let reservation = old.reserve_reconnect().unwrap();
-        let new = PrivacyGate::pending_replacement();
+        let new = PrivacyGate::pending_replacement(None);
         old.hold();
         assert_eq!(
             reservation.commit(&new),
@@ -362,7 +437,7 @@ mod reconnect_tests {
     fn clean_commit_retires_old_gate_and_enables_only_distinct_successor() {
         let old = PrivacyGate::new();
         let reservation = old.reserve_reconnect().unwrap();
-        let new = PrivacyGate::pending_replacement();
+        let new = PrivacyGate::pending_replacement(None);
         new.publish(|| panic!("unpublished new client cannot emit events"));
         assert!(new.ordinary(false).is_err());
         reservation.commit(&new).unwrap();
@@ -393,8 +468,11 @@ mod reconnect_tests {
     fn reservation_cancel_does_not_clear_concurrent_hold_or_poison() {
         let gate = PrivacyGate::new();
         let reservation = gate.reserve_reconnect().unwrap();
+        // This deliberate panic touches only the known mutex, not the Native
+        // callback trait object; no AssertUnwindSafe blanket is needed.
+        let state = &gate.state;
         let _ = std::panic::catch_unwind(|| {
-            let _lock = gate.state.lock().unwrap();
+            let _lock = state.lock().unwrap();
             panic!("PUBLIC-poison");
         });
         drop(reservation);

@@ -577,6 +577,16 @@ async fn execute_command_with_target_custody(
         );
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
     let id = cmd.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    // Ordinary dispatch includes non-CDP capture and cache routes. It cannot
+    // authorize the original private owner or substitute for provider fencing.
+    let activity = match state.browser.as_ref() {
+        Some(browser) => super::guarded_broker::private_receiver::command_guard(browser),
+        None => super::guarded_broker::private_receiver::unscoped_command_guard(),
+    };
+    let _activity = match activity {
+        Ok(guard) => guard,
+        Err(error) => return error_response(id, &error),
+    };
     let navigation_admission = if action == "navigate" {
         match navigation_challenge_admission(cmd) {
             Ok(admission) => admission,

@@ -127,10 +127,67 @@ on their unchanged graph; their test counts are not added to this suite.
 
 ## Remaining integration boundaries
 
-No phase machine, IO worker, child launcher, Native controller, receiver or
-installation is included. The accepted daemon/recovery reconnect callers still
-need a real persistent fence and per-file ownership disposition. Known foreign
-dirty browser.rs/client.rs, Root recovery.rs and the dirty lane catalog are
-untouched; an isolated copy does not release them. Operational closure must pin
+The pure codec includes no IO worker, child launcher, private action controller,
+receiver or installation. The later durable restriction slice below is separate.
+PM released archived historical browser/client/runtime/catalog bytes; that
+shared dirty checkout stays untouched. Root recovery.rs remains excluded; its
+common Native construction paths inherit the restrict-only factory. Operational closure must pin
 actual source images, private endpoints, owner authority, current credentials,
 clock, original attempts and B3 same-session level-2 verification before use.
+
+## Durable Native restrictions, bounded Source slice
+
+The Linux CLI installs one immutable, restrict-only CDP factory before ordinary
+routing. Fresh Native clients inherit the journal restriction before URL/socket
+construction. A constructor with the actual verified Native profile uses that
+scope; an unqualified endpoint checks all retained scopes and refuses if any is
+held. URL aliases, requested selector JSON and fresh random IDs are never scope
+clearance. Physical profile aliases canonicalize to the same key; a missing
+leaf does not mint a new key. The captured retained client supplies its actual
+profile, PID/start/boot/executable and formal browser/tab creation identity for
+the instance/generation digests. This metadata is not task authority.
+
+The private journal lives below the existing Native task-authority ledger root.
+Only nonsecret identity/original/evidence digests, fixed schema and phase enums
+are stored. Root creation walks anchored directories without following symlinks,
+uses current-owner 0700 directories and 0600 single-link regular files, syncs new
+directory entries and files, and takes nonblocking cross-process locks. A bounded
+closed-schema scan refuses malformed, partial, oversized, unsafe or orphan-stage
+state. Failed live-writer store observations/updates are sticky HOLD, even if a
+partial artifact later disappears. An original reservation is exclusive and durable before its caller can
+proceed; destructor, reconstruction, changed generation, disconnect and UNKNOWN
+never delete or reset it. Terminal transitions are ordered bookkeeping for a
+trusted future collector, not evidence that the requested transition happened.
+Known-safe bookkeeping requires a terminal evidence digest and cannot convert
+UNKNOWN into success. No receipt is backdated over a missing effect result.
+
+Ordinary commands, cached-client checks, endpoint resolution, new construction,
+reconnect, frame/cache/tab publication, queued websocket/DevTools forwarding and
+recording consult the same restriction. RAII leases cover the full actual
+activity, including awaited publication, not a check followed by an unlocked
+send. Active recording holds the lease between frames. A qualified unrelated
+profile remains usable. Ambiguous endpoints cannot borrow another profile's
+clearance. Safe terminal bookkeeping may permit ordinary commands, but public
+projection remains conservatively fenced for the profile after any private
+reservation. The old client-bound permit still cannot authorize a replacement.
+
+Journal writer and terminal mechanics are real, fixture-tested code, but their
+production caller is intentionally not connected in this slice. Narrow unused
+writer allowances identify that boundary. The later original private carrier
+must join genuine owner/lease/action admission, reserve this journal before
+private fields, and collect real effect/safe-terminal evidence. No public command
+can reserve, clear or complete an epoch. Independent desktop/provider capture
+exclusion remains unsupported until an actual cooperating producer is bound;
+an empty journal or local registry never proves those F3 predicates. Non-Linux
+private epoch writing refuses; its ordinary browsing behavior is preserved and
+is not private readiness. No migration, reset, automatic retry or new grant is
+provided.
+
+Public controls compose the real journal with a real CDP client and a loopback
+fake peer. They test restart/alias/new-generation HOLD, shared/exclusive lifetime
+races, malformed/unsafe stores, terminal ordering and pre-socket refusal. One
+process-global factory control is marked ignored in ordinary runs and must run
+alone with its exact filter; this avoids mutating other tests' default factory.
+The existing transport suite covers the additional publication-lifetime guard.
+No real browser, Native endpoint, credential store or provider is used. These
+Source checks do not qualify installed runtime or a live sign-in.

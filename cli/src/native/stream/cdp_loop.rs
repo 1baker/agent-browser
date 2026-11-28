@@ -211,6 +211,7 @@ pub(super) async fn cdp_event_loop(
                         event = event_rx.recv() => {
                             match event {
                                 Ok(evt) => {
+                                    let Ok(_projection) = client_arc.public_projection_guard() else { continue; };
                                     if evt.method == "Page.frameNavigated" {
                                         if let Some(frame) = evt.params.get("frame") {
                                             let is_main = frame
@@ -433,6 +434,9 @@ async fn broadcast_initial_screenshot(
     viewport_height: u32,
     last_frame: &Arc<RwLock<Option<String>>>,
 ) -> bool {
+    let Ok(_projection) = client.public_projection_guard() else {
+        return false;
+    };
     let params = CaptureScreenshotParams {
         format: Some("jpeg".to_string()),
         quality: Some(80),

@@ -202,6 +202,7 @@ async fn handle_ws_proxy(
     // Wait for the attachToTarget response to extract the session ID
     let session_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while let Ok(raw_msg) = raw_rx.recv().await {
+            let _projection = proxy.public_projection_guard()?;
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_msg.text) {
                 if val.get("id").and_then(|v| v.as_i64()) == Some(attach_id) {
                     if let Some(sid) = val
@@ -227,6 +228,7 @@ async fn handle_ws_proxy(
     let mut raw_rx = proxy.subscribe_raw();
     let ws_tx_clone = ws_tx.clone();
     let session_id_clone = session_id.clone();
+    let proxy_for_receive = proxy.clone();
 
     // Chrome -> DevTools: forward messages matching our session, strip sessionId
     let mut chrome_to_devtools = tokio::spawn(async move {
@@ -248,6 +250,9 @@ async fn handle_ws_proxy(
                 continue;
             }
 
+            let Ok(_projection) = proxy_for_receive.public_projection_guard() else {
+                break;
+            };
             let stripped = strip_session_id(&raw_msg.text);
 
             let mut tx = ws_tx_clone.lock().await;

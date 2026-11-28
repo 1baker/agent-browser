@@ -123,6 +123,7 @@ impl Native {
     }
 
     async fn current(&self) -> Result<(), String> {
+        let _activity = super::private_receiver::cached_command_guard(&self.client)?;
         self.lane.current_config()?;
         browser_session_host::check_shared_guarded_client(
             self.shared.clone(),
@@ -136,6 +137,7 @@ impl Native {
     }
 
     async fn admit(&self, command: &Value, url: &str) -> Result<(), String> {
+        let _activity = super::private_receiver::cached_command_guard(&self.client)?;
         self.current().await?;
         let config = self.lane.current_config()?;
         let action = command["action"].as_str().ok_or("broker_action_missing")?;
@@ -637,7 +639,16 @@ impl Controller {
         } else {
             Some(attachment.command.lock().await)
         };
+        // Retain one scope lease across owner/admission waits, ordered-ledger
+        // consumption, dispatch and result finalization. A pre-effect refusal
+        // still uses the existing known-refusal request accounting below.
+        let (_activity, admission) =
+            match super::private_receiver::cached_command_guard(&attachment.native.client) {
+                Ok(guard) => (Some(guard), Ok(())),
+                Err(error) => (None, Err(error)),
+            };
         let before = async {
+            admission?;
             let (command, action) =
                 transport_command(&attachment.native.command, id, method, params, context)?;
             attachment.native.current().await?;

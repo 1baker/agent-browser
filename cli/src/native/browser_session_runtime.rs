@@ -2441,6 +2441,7 @@ pub(super) async fn attach_verified_browser_endpoint(
     pid: u32,
     before: crate::process_identity::ObservedProcessIdentity,
 ) -> Result<BrowserManager, String> {
+    let _activity = super::guarded_broker::private_receiver::unscoped_command_guard()?;
     let endpoint = super::browser::resolve_cdp_url(endpoint).await?;
     let client =
         std::sync::Arc::new(agent_browser_cdp::client::CdpClient::connect(&endpoint).await?);
