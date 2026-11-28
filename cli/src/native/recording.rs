@@ -132,6 +132,9 @@ pub fn spawn_recording_task(
     tokio::spawn(async move {
         let mut cancel_rx = std::pin::pin!(cancel_rx);
 
+        // A live producer excludes private entry even between frame ticks.
+        // No ffmpeg child or output is created if durable projection is held.
+        let _projection = client.public_projection_guard()?;
         let mut ffmpeg = build_ffmpeg_command(&output_path).spawn().map_err(|e| {
             format!(
                 "ffmpeg not found or failed to execute: {}. Install ffmpeg to enable recording.",

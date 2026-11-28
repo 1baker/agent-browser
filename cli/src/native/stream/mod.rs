@@ -364,8 +364,19 @@ impl StreamServer {
         self.port
     }
 
+    fn projection_guard(&self) -> Result<Box<dyn Send>, String> {
+        let slot = self
+            .client_slot
+            .try_read()
+            .map_err(|_| "private_epoch_held")?;
+        super::guarded_broker::private_receiver::stream_projection_guard(slot.as_deref())
+    }
+
     /// Broadcast a raw frame string (legacy).
     pub fn broadcast_frame(&self, frame_json: &str) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         let s = frame_json.to_string();
         if let Ok(mut lf) = self.last_frame.try_write() {
             *lf = Some(s.clone());
@@ -375,6 +386,9 @@ impl StreamServer {
 
     /// Broadcast a screencast frame with structured metadata.
     pub fn broadcast_screencast_frame(&self, base64_data: &str, metadata: &FrameMetadata) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         let msg = json!({
             "type": "frame",
             "data": base64_data,
@@ -404,6 +418,9 @@ impl StreamServer {
         viewport_height: u32,
         engine: &str,
     ) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         {
             let mut guard = self.last_engine.write().await;
             *guard = engine.to_string();
@@ -423,6 +440,9 @@ impl StreamServer {
 
     /// Broadcast an error message to all connected clients.
     pub fn broadcast_error(&self, message: &str) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         let msg = json!({
             "type": "error",
             "message": message,
@@ -432,6 +452,9 @@ impl StreamServer {
 
     /// Broadcast a command event when a command begins executing.
     pub fn broadcast_command(&self, action: &str, id: &str, params: &Value) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         let msg = json!({
             "type": "command",
             "action": action,
@@ -451,6 +474,9 @@ impl StreamServer {
         data: &Value,
         duration_ms: u64,
     ) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         let msg = json!({
             "type": "result",
             "id": id,
@@ -465,6 +491,9 @@ impl StreamServer {
 
     /// Broadcast a console event from the browser.
     pub fn broadcast_console(&self, level: &str, text: &str, args: &[Value]) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         let mut msg = json!({
             "type": "console",
             "level": level,
@@ -481,6 +510,9 @@ impl StreamServer {
 
     /// Broadcast a page error (uncaught exception) from the browser.
     pub fn broadcast_page_error(&self, text: &str, line: Option<i64>, column: Option<i64>) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         let msg = json!({
             "type": "page_error",
             "text": text,
@@ -494,6 +526,9 @@ impl StreamServer {
     /// Broadcast the current tab list so the dashboard can render a tab bar.
     /// Also caches the list so newly connected WebSocket clients receive it immediately.
     pub async fn broadcast_tabs(&self, tabs: &[Value]) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         {
             let mut guard = self.last_tabs.write().await;
             *guard = tabs.to_vec();

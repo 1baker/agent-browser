@@ -286,35 +286,40 @@ async fn handle_ws_client(
 
     {
         let guard = client_slot.read().await;
-        let connected = guard.is_some();
-        let sc = *screencasting.lock().await;
-        let vw = *viewport_width.lock().await;
-        let vh = *viewport_height.lock().await;
-        let eng = last_engine.read().await.clone();
-        let rec = *recording.lock().await;
-        let status = json!({
-            "type": "status",
-            "connected": connected,
-            "screencasting": sc,
-            "viewportWidth": vw,
-            "viewportHeight": vh,
-            "engine": eng,
-            "recording": rec,
-        });
-        let _ = ws_tx.send(Message::Text(status.to_string())).await;
-
-        let tabs = last_tabs.read().await;
-        if !tabs.is_empty() {
-            let tabs_msg = json!({
-                "type": "tabs",
-                "tabs": *tabs,
-                "timestamp": timestamp_ms(),
+        let projection = crate::native::guarded_broker::private_receiver::stream_projection_guard(
+            guard.as_deref(),
+        );
+        if let Ok(_projection) = projection {
+            let connected = guard.is_some();
+            let sc = *screencasting.lock().await;
+            let vw = *viewport_width.lock().await;
+            let vh = *viewport_height.lock().await;
+            let eng = last_engine.read().await.clone();
+            let rec = *recording.lock().await;
+            let status = json!({
+                "type": "status",
+                "connected": connected,
+                "screencasting": sc,
+                "viewportWidth": vw,
+                "viewportHeight": vh,
+                "engine": eng,
+                "recording": rec,
             });
-            let _ = ws_tx.send(Message::Text(tabs_msg.to_string())).await;
-        }
+            let _ = ws_tx.send(Message::Text(status.to_string())).await;
 
-        if let Some(ref cached) = *last_frame.read().await {
-            let _ = ws_tx.send(Message::Text(cached.clone())).await;
+            let tabs = last_tabs.read().await;
+            if !tabs.is_empty() {
+                let tabs_msg = json!({
+                    "type": "tabs",
+                    "tabs": *tabs,
+                    "timestamp": timestamp_ms(),
+                });
+                let _ = ws_tx.send(Message::Text(tabs_msg.to_string())).await;
+            }
+
+            if let Some(ref cached) = *last_frame.read().await {
+                let _ = ws_tx.send(Message::Text(cached.clone())).await;
+            }
         }
     }
 
@@ -331,6 +336,8 @@ async fn handle_ws_client(
             frame = frame_rx.recv() => {
                 match frame {
                     Ok(data) => {
+                        let slot = client_slot.read().await;
+                        let Ok(_projection) = crate::native::guarded_broker::private_receiver::stream_projection_guard(slot.as_deref()) else { continue; };
                         if ws_tx.send(Message::Text(data)).await.is_err() {
                             break;
                         }

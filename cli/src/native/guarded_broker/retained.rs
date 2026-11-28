@@ -233,6 +233,12 @@ impl CachedClient {
         Ok(result)
     }
 
+    pub(crate) fn private_epoch_observation(
+        &self,
+    ) -> (&std::path::Path, &ObservedProcessIdentity, &str) {
+        (&self.selection.profile, &self.process, &self.boot)
+    }
+
     pub(crate) fn selection(&self) -> &Selection {
         &self.selection
     }

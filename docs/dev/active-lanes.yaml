@@ -1,6 +1,22 @@
 schema_version: 1
 work_item_tracking: required
 lanes:
+  - id: LP294-DE
+    product_lane: PL-PLATFORM
+    objective: Preserve private target-generation restrictions across Native restart and fresh client construction
+    plan: docs/dev/contracts/authelia-private-receiver.v1.md
+    branch: platform/lastpass-durable-epoch-294-20261127
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#294]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: [LP294-RF]
+    overlaps: []
+    reconciled_overlaps: ["LastPass owns exact claim7231123744 plus startup, websocket and inspect consumer addenda. PM released historical shared DEV to archived bytes; shared checkout and Root recovery.rs remain untouched. Writer mechanics remain unbound to a production private carrier."]
+    validation_status: "Invocation-pinned public RED/GREEN and affected checks in progress; independent exact-head Native review pending. No install, private admission, capture/clock proof or live sign-in."
+    updated_at: 2026-11-27
+
   - id: LP294-RF
     product_lane: PL-PLATFORM
     objective: Prevent same-process CDP reconnect from clearing a private transport fence
@@ -14,7 +30,7 @@ lanes:
     dependencies: []
     overlaps: []
     reconciled_overlaps: ["LastPass owns only browser.rs reconnect publication, CDP client/privacy reservation, this contract and one catalog entry after PM verified archive/release. Root recovery.rs is excluded. PR28 codec stays frozen in its separate retained review candidate."]
-    validation_status: "Public reconnect defect RED; all 32 affected CDP tests (11 new reconnect controls), workspace fmt and strict Clippy PASS. Independent exact-head Native review pending; durable cross-daemon/private receiving/live operation remain unqualified."
+    validation_status: "Source PR29 merged d9f4facd0edd4034694ab17d76db3b8fb7858aad after independent Native Standards/Spec PASS, actual32 affected checks and verified Chief HIGH receipt. LP294-DE owns the durable successor; no private receiving/live acceptance."
     updated_at: 2026-11-27
 
   - id: AU81-PI

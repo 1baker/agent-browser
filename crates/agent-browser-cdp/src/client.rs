@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -14,7 +14,19 @@ use super::types::{CdpCommand, CdpEvent, CdpMessage};
 
 mod privacy;
 use privacy::PrivacyGate;
-pub use privacy::PrivateWindow;
+pub use privacy::{DurableRestriction, PrivateWindow};
+
+/// Once-only Native restriction wiring. Registration is pure and restrictive;
+/// it cannot supply task authority, release a journal hold or reset a gate.
+static NATIVE_RESTRICTION: OnceLock<fn() -> Arc<dyn DurableRestriction>> = OnceLock::new();
+
+pub fn install_native_restriction_factory(
+    factory: fn() -> Arc<dyn DurableRestriction>,
+) -> Result<(), &'static str> {
+    NATIVE_RESTRICTION
+        .set(factory)
+        .map_err(|_| "private_epoch_factory_already_bound")
+}
 
 type PendingMap = Arc<StdMutex<HashMap<u64, oneshot::Sender<CdpMessage>>>>;
 
@@ -151,7 +163,26 @@ impl CdpClient {
         url: &str,
         headers: Option<Vec<(String, String)>>,
     ) -> Result<Self, String> {
+        if let Some(factory) = NATIVE_RESTRICTION.get() {
+            return Self::connect_with_restriction(url, headers, factory()).await;
+        }
         Self::connect_with_privacy(url, headers, PrivacyGate::new()).await
+    }
+
+    /// Native supplies the source-owned resource restriction before any socket,
+    /// reader, event or target observation. This grants no action authority.
+    pub async fn connect_with_restriction(
+        url: &str,
+        headers: Option<Vec<(String, String)>>,
+        restriction: Arc<dyn DurableRestriction>,
+    ) -> Result<Self, String> {
+        let _construction = restriction.command().map_err(str::to_owned)?;
+        Self::connect_with_privacy(
+            url,
+            headers,
+            PrivacyGate::with_restriction(Some(restriction)),
+        )
+        .await
     }
 
     async fn connect_with_privacy(
@@ -324,8 +355,12 @@ impl CdpClient {
     /// Replacement for the existing manager reconnect route; never browser authority.
     pub async fn reconnect_replacement(&self, url: &str) -> Result<Self, String> {
         let reservation = self.privacy.reserve_reconnect().map_err(str::to_owned)?;
-        let replacement =
-            Self::connect_with_privacy(url, None, PrivacyGate::pending_replacement()).await?;
+        let replacement = Self::connect_with_privacy(
+            url,
+            None,
+            PrivacyGate::pending_replacement(self.privacy.restriction()),
+        )
+        .await?;
         reservation
             .commit(&replacement.privacy)
             .map_err(str::to_owned)?;
@@ -515,6 +550,15 @@ impl CdpClient {
         self.privacy.public_observations_available()
     }
 
+    /// Keep this guard through cached/queued publication, not just a boolean
+    /// precheck. It excludes new private entry until the consumer finishes.
+    pub fn public_projection_guard(&self) -> Result<Box<dyn Send>, String> {
+        self.privacy
+            .projection()
+            .map(|guard| Box::new(guard) as Box<dyn Send>)
+            .map_err(str::to_owned)
+    }
+
     #[cfg(test)]
     async fn pending_command_count(&self) -> usize {
         lock_pending(&self.pending).len()
@@ -610,6 +654,13 @@ pub struct InspectProxyHandle {
 }
 
 impl InspectProxyHandle {
+    pub fn public_projection_guard(&self) -> Result<Box<dyn Send>, String> {
+        self.privacy
+            .projection()
+            .map(|guard| Box::new(guard) as Box<dyn Send>)
+            .map_err(str::to_owned)
+    }
+
     pub async fn send_raw(&self, json: String) -> Result<(), String> {
         send_raw_guarded(&self.ws_tx, &self.privacy, json).await
     }
