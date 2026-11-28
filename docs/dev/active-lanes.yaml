@@ -1,6 +1,22 @@
 schema_version: 1
 work_item_tracking: required
 lanes:
+  - id: LP294-NP
+    product_lane: PL-PLATFORM
+    objective: Match the accepted private-pipe JS wire bytes in a pure Native codec
+    plan: docs/dev/contracts/authelia-private-receiver.v1.md
+    branch: platform/lastpass-native-pipe-codec-294-20261128
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#294]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: [LP294-DE]
+    overlaps: []
+    reconciled_overlaps: ["LastPass sole writer under claim7232313577; only private_receiver module declaration, new channel/tests and own contract/catalog entries. JS serializer/golden and all original private/runtime/Root authority bodies are read-only. Completed PR28/29/30 Source preserved."]
+    validation_status: "Current exact test/review/merge evidence is on work-tracker#294; this entry records pure wire scope only. It is not an installed carrier or private/clock/F3/B3/live admission."
+    updated_at: 2026-11-28
+
   - id: LP294-DE
     product_lane: PL-PLATFORM
     objective: Preserve private target-generation restrictions across Native restart and fresh client construction
