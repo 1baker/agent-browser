@@ -1,4 +1,10 @@
 //! Durable restriction mechanics. No transport, custody or action grant.
+// Pure wire mechanics only; the production private carrier is not bound.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "private carrier remains unbound")
+)]
+mod channel;
 pub(super) mod journal;
 #[cfg(test)]
 mod tests;

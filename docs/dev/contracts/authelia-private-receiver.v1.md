@@ -191,3 +191,36 @@ alone with its exact filter; this avoids mutating other tests' default factory.
 The existing transport suite covers the additional publication-lifetime guard.
 No real browser, Native endpoint, credential store or provider is used. These
 Source checks do not qualify installed runtime or a live sign-in.
+
+## Pure Native wire counterpart
+
+`cli/src/native/guarded_broker/private_receiver/channel.rs` is the internal Rust
+counterpart to the unchanged JS codec. It exposes only a closed typed `Header`,
+`encode(header, payload)` and `decode(frame, expected)` within the private Native
+module. The fixed ten fields, version, UTF-8/u32BE text and u64BE integer order,
+digest/deadline/direction/operation rules and header/body bounds above are the
+same. Deadline length counts UTF-16 units for JS parity; decoding is strict UTF-8
+and preserves BOM/code points without normalization. Every expected field must
+match before a copied opaque body is returned. Checked slices and length bounds
+precede untrusted-field/body copies. Native error Display and Debug contain only
+`PRIVATE_PIPE_FRAME_HELD`, with no input or nested cause. Header/frame types have
+no Debug/Serialize implementation that could accidentally project private data.
+
+The frozen public fixture is read by Native tests at compile time; it is not
+regenerated or edited. The actual JS serializer's bytes are decoded by this
+Native module, and Native serialization must equal every byte of that same
+frame and its recorded PUBLIC-only SHA. Meaningful controls also cover all
+binding fields, malformed/truncated/oversized/trailing framing, invalid UTF-8
+versus replacement text, UTF-16 bounds, closed operations/clock directions,
+OPEN body rules, u64 precision, opaque/copy boundaries and fixed failures.
+Repeated test runs are not additional independent controls.
+
+This module does not open/read/write a pipe, create a worker/child/socket/store,
+read a clock or credential, admit a sequence/phase, reserve an epoch or certify
+an identity. Parsing the same bytes twice is possible: the trusted original
+owner's state machine must consume the actual operation and refuse replay.
+Expected headers come from that separately admitted protected outstanding state,
+never from wire/caller JSON. The narrow unused-module allowance explicitly
+marks the production carrier as unbound. Real private endpoint construction,
+root/source/action/lease/currentness, clock/capture exclusion, password/F3/B3
+semantics and operational acceptance remain independent required work.
