@@ -38,12 +38,19 @@ fn profile_key(path: &Path) -> Result<String, String> {
     }
     let canonical = match path.canonicalize() {
         Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path
-            .parent()
-            .ok_or(HELD)?
-            .canonicalize()
-            .map_err(|_| HELD)?
-            .join(path.file_name().ok_or(HELD)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // canonicalize also reports NotFound for an existing dangling
+            // symlink. It is ambiguous, not a new absent profile leaf.
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(HELD.into()),
+            }
+            path.parent()
+                .ok_or(HELD)?
+                .canonicalize()
+                .map_err(|_| HELD)?
+                .join(path.file_name().ok_or(HELD)?)
+        }
         _ => return Err(HELD.into()),
     };
     let text = canonical.to_str().filter(|v| v.len() <= 4096).ok_or(HELD)?;

@@ -398,3 +398,32 @@ fn incomplete_transition_store_poisons_the_live_writer_without_cleanup_or_safe_r
     assert!(j.ordinary().is_err());
     assert!(j.reserve(&"f".repeat(64)).is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn existing_dangling_profile_alias_cannot_mint_clearance_for_a_held_original() {
+    use std::os::unix::fs::symlink;
+    let t = Fixture::new();
+    let profile = t.0.join("PUBLIC-profile");
+    let alias = t.0.join("PUBLIC-alias");
+    fs::create_dir(&profile).unwrap();
+    symlink(&profile, &alias).unwrap();
+    let original = super::profile_key(&profile).unwrap();
+    assert_eq!(super::profile_key(&alias).unwrap(), original);
+    let identity =
+        ResourceIdentity::captured(original.clone(), "b".repeat(64), "c".repeat(64)).unwrap();
+    let journal = Journal::new(t.0.join("ledger"), identity);
+    drop(journal.reserve(&"d".repeat(64)).unwrap());
+    fs::remove_dir(&profile).unwrap();
+    assert!(fs::symlink_metadata(&alias)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(
+        super::profile_key(&alias).is_err(),
+        "existing unresolved alias must refuse, never receive a different key"
+    );
+    assert_eq!(super::profile_key(&profile).unwrap(), original);
+    assert!(journal.ordinary().is_err());
+    assert!(journal.projection().is_err());
+}
