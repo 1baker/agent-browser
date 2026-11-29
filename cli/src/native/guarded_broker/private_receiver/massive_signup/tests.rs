@@ -8,6 +8,7 @@ const UNKNOWN_KEY: &str = "0000005f4d5342318002040000000000000002000000000000000
 const WRONG_PHASE: &str = "0000005f4d53423180010200000000000000020000000000000002000000000000000239d0bb53f1691608fb9ec6a8efe8769754be2bc7172ba694232bae2fdb8d7d20000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
 const PASSWORD: &[u8] = b"SYNTHETIC-PASSWORD";
+const PRICE_SHA256: &str = "446b438ff5b7e5023d430dd0661dcec21e9af057249522ff0326dc812db42036";
 
 fn fixture() -> Attempt<'static> {
     Attempt {
@@ -21,14 +22,27 @@ fn fixture() -> Attempt<'static> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PreSubmitPrice {
+    Current,
+    Missing,
+    Stale,
+    OtherAttempt,
+    InvalidDigest,
+    Paid,
+}
+
 struct Fake {
     admitted: bool,
     claimed: bool,
     exchanges: Vec<String>,
     submits: usize,
+    submitted_price_sha256: Option<String>,
     verifications: usize,
     captures: usize,
     offer_verified: bool,
+    pre_submit_price: PreSubmitPrice,
+    offer_observations: Vec<usize>,
     account_attempt: Attempt<'static>,
     account_name: &'static str,
     submit_result: Registration,
@@ -45,9 +59,12 @@ impl Fake {
             claimed: false,
             exchanges: Vec::new(),
             submits: 0,
+            submitted_price_sha256: None,
             verifications: 0,
             captures: 0,
             offer_verified: true,
+            pre_submit_price: PreSubmitPrice::Current,
+            offer_observations: Vec::new(),
             account_attempt: fixture(),
             account_name: "Stocks Basic",
             submit_result: Registration::Registered,
@@ -77,6 +94,7 @@ impl Owner<'static> for Fake {
     }
 
     fn offer(&mut self, attempt: &Attempt<'static>) -> Option<Offer<'static>> {
+        self.offer_observations.push(self.exchanges.len());
         Some(Offer {
             url: "https://massive.com/pricing?product=stocks",
             policies_verified: self.offer_verified,
@@ -103,8 +121,37 @@ impl Owner<'static> for Fake {
         }
     }
 
-    fn submit(&mut self, _: &Attempt<'static>, password: &[u8]) -> Registration {
+    fn capture_pre_submit_offer(
+        &mut self,
+        attempt: &Attempt<'static>,
+    ) -> Option<PreSubmitOffer<'static>> {
+        let offer = self.offer(attempt)?;
+        let mut capture = PreSubmitOffer {
+            offer,
+            evidence_sha256: PRICE_SHA256,
+            current_pre_submit_capture_verified: true,
+        };
+        match self.pre_submit_price {
+            PreSubmitPrice::Current => {}
+            PreSubmitPrice::Missing => return None,
+            PreSubmitPrice::Stale => capture.current_pre_submit_capture_verified = false,
+            PreSubmitPrice::OtherAttempt => {
+                capture.offer.plan.attempt.attempt = "different-attempt"
+            }
+            PreSubmitPrice::InvalidDigest => capture.evidence_sha256 = "not-a-recorded-digest",
+            PreSubmitPrice::Paid => capture.offer.plan.cents = 99,
+        }
+        Some(capture)
+    }
+
+    fn submit(
+        &mut self,
+        _: &Attempt<'static>,
+        password: &[u8],
+        price_evidence_sha256: &str,
+    ) -> Registration {
         assert_eq!(password, PASSWORD);
+        self.submitted_price_sha256 = Some(price_evidence_sha256.to_owned());
         self.submits += 1;
         self.submit_result
     }
@@ -340,4 +387,42 @@ fn terminal_rejects_wrong_framing_direction_correlation_context_and_peer() {
     let mut nonempty = terminal;
     nonempty.push(0);
     assert_eq!(Request::PUBLISH.decode_terminal(&attempt, &nonempty), None);
+}
+
+#[test]
+fn fresh_price_is_observed_again_after_confirmed_staging_before_submit() {
+    let mut owner = Fake::healthy();
+    assert_eq!(
+        run(&mut owner, &fixture(), PASSWORD),
+        ResultStatus::KeyPublished
+    );
+    assert_eq!(owner.offer_observations, [0, 1]);
+    assert_eq!(owner.submits, 1);
+    assert_eq!(owner.submitted_price_sha256.as_deref(), Some(PRICE_SHA256));
+}
+
+#[test]
+fn unqualified_post_stage_price_stops_signup_and_preserves_original_claim() {
+    for pre_submit_price in [
+        PreSubmitPrice::Missing,
+        PreSubmitPrice::Stale,
+        PreSubmitPrice::OtherAttempt,
+        PreSubmitPrice::InvalidDigest,
+        PreSubmitPrice::Paid,
+    ] {
+        let mut owner = Fake {
+            pre_submit_price,
+            ..Fake::healthy()
+        };
+        assert_eq!(
+            run(&mut owner, &fixture(), PASSWORD),
+            ResultStatus::Hold,
+            "{pre_submit_price:?}"
+        );
+        assert_eq!(run(&mut owner, &fixture(), PASSWORD), ResultStatus::Hold);
+        assert_eq!(
+            (owner.exchanges.len(), owner.submits, owner.captures),
+            (1, 0, 0)
+        );
+    }
 }

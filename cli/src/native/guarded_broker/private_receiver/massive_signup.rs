@@ -53,6 +53,12 @@ struct Offer<'a> {
     plan: Plan<'a>,
 }
 
+struct PreSubmitOffer<'a> {
+    offer: Offer<'a>,
+    evidence_sha256: &'a str,
+    current_pre_submit_capture_verified: bool,
+}
+
 struct Account<'a> {
     evidence_ref: &'a str,
     plan: Plan<'a>,
@@ -67,7 +73,15 @@ trait Owner<'a> {
     fn offer(&mut self, attempt: &Attempt<'a>) -> Option<Offer<'a>>;
     fn claim(&mut self, attempt: &Attempt<'a>) -> Claim;
     fn exchange(&mut self, attempt: &Attempt<'a>, request: &[u8]) -> Option<Vec<u8>>;
-    fn submit(&mut self, attempt: &Attempt<'a>, password: &[u8]) -> Registration;
+    /// Read the public price after staging and record its hash under the original attempt.
+    fn capture_pre_submit_offer(&mut self, attempt: &Attempt<'a>) -> Option<PreSubmitOffer<'a>>;
+    /// Rejoin the exact retained capture while guarding the one original submit.
+    fn submit(
+        &mut self,
+        attempt: &Attempt<'a>,
+        password: &[u8],
+        price_evidence_sha256: &str,
+    ) -> Registration;
     fn use_verification_file(&mut self, attempt: &Attempt<'a>) -> Registration;
     fn account(&mut self, attempt: &Attempt<'a>) -> Option<Account<'a>>;
     fn capture_key(&mut self, attempt: &Attempt<'a>) -> Option<Vec<u8>>;
@@ -86,14 +100,17 @@ fn valid_reference(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 impl Attempt<'_> {
     fn is_valid(&self) -> bool {
         self.origin == ORIGIN
-            && self.generation.len() == 64
-            && self
-                .generation
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && is_sha256(self.generation)
             && [self.attempt, self.profile, self.target, self.deadline]
                 .into_iter()
                 .all(valid_reference)
@@ -126,6 +143,12 @@ impl Plan<'_> {
             && self.no_payment
             && self.no_conversion
             && self.challenges_clear
+    }
+}
+
+impl Offer<'_> {
+    fn allows(&self, attempt: &Attempt<'_>) -> bool {
+        self.url == PRICE_URL && self.policies_verified && self.plan.allows(attempt)
     }
 }
 
@@ -239,11 +262,7 @@ fn run<'a>(owner: &mut impl Owner<'a>, attempt: &Attempt<'a>, password: &[u8]) -
     let Some(offer) = owner.offer(attempt) else {
         return ResultStatus::Hold;
     };
-    if offer.url != PRICE_URL
-        || !offer.policies_verified
-        || !offer.plan.allows(attempt)
-        || !owner.current(attempt)
-    {
+    if !offer.allows(attempt) || !owner.current(attempt) {
         return ResultStatus::Hold;
     }
     match owner.claim(attempt) {
@@ -260,7 +279,17 @@ fn run<'a>(owner: &mut impl Owner<'a>, attempt: &Attempt<'a>, password: &[u8]) -
     if !owner.current(attempt) {
         return ResultStatus::Hold;
     }
-    let mut registration = owner.submit(attempt, password);
+    let Some(price) = owner.capture_pre_submit_offer(attempt) else {
+        return ResultStatus::Hold;
+    };
+    if !price.current_pre_submit_capture_verified
+        || !is_sha256(price.evidence_sha256)
+        || !price.offer.allows(attempt)
+        || !owner.current(attempt)
+    {
+        return ResultStatus::Hold;
+    }
+    let mut registration = owner.submit(attempt, password, price.evidence_sha256);
     if !owner.current(attempt) {
         return ResultStatus::Unknown;
     }
