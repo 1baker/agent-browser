@@ -7,6 +7,8 @@
 mod channel;
 pub(super) mod journal;
 #[cfg(test)]
+mod massive_signup;
+#[cfg(test)]
 mod tests;
 
 use agent_browser_cdp::client::DurableRestriction;
