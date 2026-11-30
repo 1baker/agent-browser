@@ -18,6 +18,16 @@ const output = process.stdout.write.bind(process.stdout);
 const sourcePath = new URL('../packages/client/src/authelia-private-owner-channel.js', import.meta.url).pathname;
 const sourceBytes = fs.readFileSync(sourcePath);
 const subjectUrl = 'data:text/javascript;base64,' + sourceBytes.toString('base64');
+function privateModule(file, imports) {
+  let text = fs.readFileSync(new URL(`../packages/client/src/${file}`, import.meta.url), 'utf8');
+  for (const [name, url] of Object.entries(imports)) text = text.replace(`'./${name}'`, `'${url}'`);
+  return 'data:text/javascript;base64,' + Buffer.from(text).toString('base64');
+}
+const workerUrl = privateModule('authelia-private-owner-worker.js', {'authelia-private-owner-channel.js': subjectUrl});
+const receiverUrl = privateModule('authelia-private-receiver.js', {'authelia-private-owner-worker.js': workerUrl});
+const entryUrl = privateModule('authelia-private-host-entry.js', {
+  'authelia-private-owner-worker.js': workerUrl, 'authelia-private-receiver.js': receiverUrl,
+});
 let effects = 0;
 const deny = () => { effects += 1; throw new Error('PUBLIC_TEST_EFFECT_DENIED'); };
 for (const mod of [fs, fs.promises, childProcess, net, tls, http, https, http2, dns, dns.promises, dgram]) {
@@ -207,5 +217,160 @@ check('shadowed Buffer getters and methods cannot be invoked', () => {
   assert.deepEqual(parsePrivatePipeFrame(serializePrivatePipeFrame(header, bytes), header).payload, payload);
   assert.equal(called, 0);
 });
+const { createAutheliaPrivateReceiver } = await import(receiverUrl);
+const original = {
+  wire: {
+    originalContextDigest: header.originalContextDigest,
+    attachmentBindingDigest: header.attachmentBindingDigest,
+    originalDeadlineRef: header.originalDeadlineRef,
+    peerNonce: header.peerNonce,
+  },
+  passwordRequest: {
+    requestId: 'public-password-request', attemptId: 'public-password-attempt',
+    clientId: 'public-client', taskId: 'public-task', targetId: 'public-target',
+    origin: 'https://auth.private-domain.example', recordId: 'authelia-owner', credentialType: 'password',
+  },
+  factorBinding: {
+    version: 'authelia-private-factor/v2', origin: 'https://auth.private-domain.example',
+    factor_request_ref: 'public-factor-request', factor_attempt_ref: 'public-factor-attempt',
+    factor_grant_ref: 'public-factor-grant', original_password_request_ref: 'public-password-request',
+    original_password_attempt_ref: 'public-password-attempt', principal_ref: 'public-client',
+    task_ref: 'public-task', target_ref: 'public-target', target_generation: 'public-generation',
+    profile_ref: 'public-profile', lease_ref: 'public-lease', account_ref: 'public-account',
+    source_ref: 'authelia-totp', issued_at_ms: 30_000, expires_at_ms: 55_000,
+  },
+};
+const principal = {id: 'public-client'};
+const credential = {username: 'PUBLIC', password: 'TEST_ONLY'};
+const factorValue = {username: 'PUBLIC', password: '012345', validFrom: 30_000, validUntil: 55_000};
+const fixtureClock = {source:'stable-time', qualified:true, synchronized:true, timeMs:31_000, earliestMs:31_000, latestMs:31_001};
+const factorFlags = {
+  original_password_input_ack: true, original_password_submit_ack: true, otp_stage_ready: true,
+  capture_safe: true, peer_input_fenced: true, lease_owned: true,
+  current_principal_task: true, current_target_generation: true, source_effect_admitted: true,
+};
+
+function receiverFixture(overrides = {}) {
+  let sequence = 0n;
+  let pending;
+  const operations = [];
+  const native = {
+    isCurrent: () => true,
+    verifyPrivateReadiness: async () => true,
+    validatePassword: async () => true,
+    prepare(operation, requestLength, replyLength) {
+      const request = {...header, ...original.wire, operation, sequence: ++sequence, replyTo: sequence - 1n,
+        payloadLength: BigInt(requestLength)};
+      const reply = {...request, direction:'native-to-host', sequence: ++sequence,
+        replyTo: request.sequence, payloadLength: BigInt(replyLength)};
+      pending = {request, reply};
+      return pending;
+    },
+    exchange(wire) {
+      const request = parsePrivatePipeFrame(wire, pending.request);
+      operations.push({op: request.header.operation, body: JSON.parse(request.payload.toString())});
+      const ack = request.header.operation === 'PASSWORD_USE'
+        ? '{"released":true,"authenticated":false}'
+        : '{"private_input_ack":true,"private_submit_ack":true}';
+      return serializePrivatePipeFrame(pending.reply, Buffer.from(ack));
+    },
+    admitFactor: async (binding) => ({binding, ...factorFlags}),
+    assertFactorCurrent: (binding) => ({binding, ...factorFlags, clock: fixtureClock}),
+    readClock: () => fixtureClock,
+    readTerminal: async () => ({terminal:false, authenticated:false, released:false}),
+    ...overrides,
+  };
+  return {adapter: createAutheliaPrivateReceiver(original, native), operations, native};
+}
+
+{
+  const {adapter, operations} = receiverFixture();
+  const request = original.passwordRequest;
+  const binding = original.factorBinding;
+  const pair = await adapter.resolveReceiver(principal, request);
+  const stage = {principal, request, credential, authorize: async () => true};
+  const factor = {value: factorValue, binding, assertFresh: async () => true};
+  await assert.rejects(adapter.receiveFactor(factor));
+  assert.equal(await pair.verifyPrivateReadiness(principal, request), true);
+  assert.equal(await pair.receiver.validate(principal, request), true);
+  assert.deepEqual(await pair.receiver.use(stage), {released:true, authenticated:false});
+  await assert.rejects(pair.receiver.use(stage));
+  assert.deepEqual(await adapter.receiveFactor(factor), {private_input_ack:true, private_submit_ack:true});
+  assert.deepEqual(await pair.receiver.reconcile({principal, request}), {terminal:false, authenticated:false, released:false});
+  check('staged private receiver hands only the two bound use bodies to the actual codec', () => {
+    assert.deepEqual(operations, [
+      {op:'PASSWORD_USE', body:{username:'PUBLIC', password:'TEST_ONLY'}},
+      {op:'FACTOR_USE', body:{code:'012345', validFrom:30_000, validUntil:55_000}},
+    ]);
+  });
+}
+
+const refusesUse = (promise) => assert.rejects(promise, (error) =>
+  error.message === 'AUTHELIA_PRIVATE_RECEIVER_HELD' && !('cause' in error));
+{
+  let sends = 0;
+  const {adapter} = receiverFixture({exchange() { sends++; throw new Error('PUBLIC-port-error'); }});
+  const request = original.passwordRequest;
+  await refusesUse(adapter.resolveReceiver(principal, {...request, attemptId:'another-attempt'}));
+  const {receiver} = await adapter.resolveReceiver(principal, request);
+  const stage = {principal, request, credential, authorize: async () => true};
+  await refusesUse(receiver.use(stage));
+  await refusesUse(receiver.use(stage));
+  check('a lost acknowledgment consumes the attempt and redacts the port failure', () => assert.equal(sends, 1));
+}
+{
+  let stale = false;
+  const {adapter, operations} = receiverFixture({assertFactorCurrent(binding) {
+    return {binding, ...factorFlags, clock: stale
+      ? {...fixtureClock, timeMs: 55_000, earliestMs: 55_000, latestMs: 55_001} : fixtureClock};
+  }});
+  const request = original.passwordRequest;
+  const {receiver} = await adapter.resolveReceiver(principal, request);
+  await receiver.use({principal, request, credential, authorize: async () => true});
+  const factor = {value: factorValue, binding: original.factorBinding, assertFresh: async () => true};
+  await refusesUse(adapter.receiveFactor({...factor, value:{...factorValue, password:'012345\n'}}));
+  stale = true;
+  await refusesUse(adapter.receiveFactor(factor));
+  check('malformed code and lost qualified time refuse before factor dispatch', () => assert.equal(operations.length, 1));
+}
+{
+  const {createAutheliaPrivateHostEntry} = await import(entryUrl);
+  const {native, operations} = receiverFixture();
+  const hostOptions = {
+    agent: {}, scope: {}, passwordJournal: {}, factorJournal: {}, identityKey: Buffer.alloc(32),
+    run() { throw new Error('PUBLIC unexpected provider'); }, authorizeAgent() {},
+    assertAgentCurrent() {}, sourceEffectAdmission() {},
+  };
+  let delegated = 0;
+  const entry = createAutheliaPrivateHostEntry({original, native, hostOptions, createHost(options) {
+    delegated++;
+    return {
+      password: {async use(actor, request) {
+        const {receiver, verifyPrivateReadiness} = await options.resolveReceiver(actor, request);
+        assert.equal(await verifyPrivateReadiness(actor, request), true);
+        assert.equal(await receiver.validate(actor, request), true);
+        const ack = await receiver.use({principal:actor, request, credential, authorize:async () => true});
+        assert.deepEqual(ack, {released:true, authenticated:false});
+        return {status:'RECEIVING_OUTCOME_UNKNOWN', released:true};
+      }},
+      factorDelivery: {async deliver(binding, receive) {
+        await options.admitFactor(binding);
+        assert.equal(options.assertFactorCurrent(binding).clock.latestMs, fixtureClock.latestMs);
+        assert.equal(options.readClock().timeMs, fixtureClock.timeMs);
+        await receive({binding, value:factorValue, assertFresh: async () => true});
+        await options.admitFactor(binding);
+        return {status:'FACTOR_PRIVATE_DELIVERY_ACKNOWLEDGED', private_input_ack:true,
+          private_submit_ack:true, authentication:'UNVERIFIED', phone_entry_changed:false};
+      }, status() {}},
+    };
+  }});
+  assert.equal(delegated, 1);
+  assert.equal(operations.length, 0);
+  assert.deepEqual(await entry.usePassword(), {status:'RECEIVING_OUTCOME_UNKNOWN', released:true});
+  assert.equal((await entry.deliverFactor()).authentication, 'UNVERIFIED');
+  assert.deepEqual(await entry.readTerminal(), {terminal:false, authenticated:false, released:false});
+  check('fixed owner entry constructs once and returns only stage and terminal status', () => assert.equal(operations.length, 2));
+}
+
 check('no process/network/private IO or subject logging attempted', () => assert.equal(effects, 0));
 output(`PASS ${count} focused public checks; guarded effects ${effects}\n`);
