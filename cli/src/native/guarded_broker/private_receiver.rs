@@ -8,6 +8,8 @@ mod channel;
 pub(super) mod journal;
 #[cfg(test)]
 mod massive_carrier;
+#[cfg(target_os = "linux")]
+pub(crate) mod massive_handoff;
 #[cfg(test)]
 mod massive_signup;
 #[cfg(test)]
