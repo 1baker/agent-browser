@@ -55,6 +55,8 @@ export function createAutheliaPrivateReceiver(rawOriginal, rawPorts) {
   });
   const principal = Object.freeze({id: request.clientId});
   let phase = 'reserved';
+  let verifiedTerminal;
+  let terminalObservation;
 
   function originalPassword(actor, proposed) {
     match(actor, principal, ['id']);
@@ -95,21 +97,34 @@ export function createAutheliaPrivateReceiver(rawOriginal, rawPorts) {
     }
   }
 
-  async function readTerminal() {
+  async function observeTerminal() {
     try {
-      worker.current();
       const raw = await native.readTerminal(principal, request);
       worker.current();
       const proof = snapshot(raw, ['terminal', 'authenticated', 'released', 'evidenceId']);
       if (proof.terminal === true && proof.authenticated === true && proof.released === true
           && proof.evidenceId === request.attemptId) {
-        return Object.freeze({terminal:true, authenticated:true, released:true,
+        verifiedTerminal = Object.freeze({terminal:true, authenticated:true, released:true,
           evidenceId: request.attemptId});
+        return verifiedTerminal;
       }
     } catch {
       // Absent, malformed and uncertain terminal proof stay held.
     }
     return terminalHeld;
+  }
+
+  async function readTerminal() {
+    try {
+      worker.current();
+      if (verifiedTerminal) return verifiedTerminal;
+      terminalObservation ??= observeTerminal().finally(() => { terminalObservation = undefined; });
+      const proof = await terminalObservation;
+      worker.current();
+      return proof;
+    } catch {
+      return terminalHeld;
+    }
   }
 
   const receiver = Object.freeze({
@@ -120,8 +135,9 @@ export function createAutheliaPrivateReceiver(rawOriginal, rawPorts) {
       const use = snapshot(raw, ['principal', 'request', 'credential', 'authorize']);
       originalPassword(use.principal, use.request);
       const credential = snapshot(use.credential, ['username', 'password']);
-      if (!text(credential.username) || typeof credential.password !== 'string'
-          || !credential.password || credential.password.length > 4096
+      if (!text(credential.username) || !credential.username.isWellFormed()
+          || typeof credential.password !== 'string' || !credential.password
+          || credential.password.length > 4096 || !credential.password.isWellFormed()
           || !isPort(use.authorize) || phase !== 'reserved') throw held();
       try {
         if (!await verifyPrivateReadiness(principal, request) || !await receiver.validate(principal, request)
@@ -201,7 +217,10 @@ export function createAutheliaPrivateReceiver(rawOriginal, rawPorts) {
       if (phase !== 'password-acknowledged' || clock.earliestMs < value.validFrom
           || clock.latestMs >= value.validUntil) throw held();
       phase = 'factor-attempted';
-      worker.use('FACTOR_USE', {code: value.password, validFrom: value.validFrom, validUntil: value.validUntil});
+      worker.use('FACTOR_USE', {code: value.password, validFrom: value.validFrom, validUntil: value.validUntil}, () => {
+        const {clock: atExchange} = checkProof(native.assertFactorCurrent(binding), true);
+        return atExchange.earliestMs >= value.validFrom && atExchange.latestMs < value.validUntil;
+      });
       phase = 'factor-acknowledged';
       return Object.freeze({private_input_ack: true, private_submit_ack: true});
     },

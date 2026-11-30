@@ -250,7 +250,7 @@ const factorFlags = {
   current_principal_task: true, current_target_generation: true, source_effect_admitted: true,
 };
 
-function receiverFixture(overrides = {}) {
+function receiverFixture(overrides = {}, {onPrepare, changeAck, attempt = original} = {}) {
   let sequence = 0n;
   let pending;
   const operations = [];
@@ -259,7 +259,8 @@ function receiverFixture(overrides = {}) {
     verifyPrivateReadiness: async () => true,
     validatePassword: async () => true,
     prepare(operation, requestLength, replyLength) {
-      const request = {...header, ...original.wire, operation, sequence: ++sequence, replyTo: sequence - 1n,
+      onPrepare?.(operation);
+      const request = {...header, ...attempt.wire, operation, sequence: ++sequence, replyTo: sequence - 1n,
         payloadLength: BigInt(requestLength)};
       const reply = {...request, direction:'native-to-host', sequence: ++sequence,
         replyTo: request.sequence, payloadLength: BigInt(replyLength)};
@@ -272,7 +273,7 @@ function receiverFixture(overrides = {}) {
       const ack = request.header.operation === 'PASSWORD_USE'
         ? '{"released":true,"authenticated":false}'
         : '{"private_input_ack":true,"private_submit_ack":true}';
-      return serializePrivatePipeFrame(pending.reply, Buffer.from(ack));
+      return serializePrivatePipeFrame(pending.reply, Buffer.from(changeAck ? changeAck(ack) : ack));
     },
     admitFactor: async (binding) => ({binding, ...factorFlags}),
     assertFactorCurrent: (binding) => ({binding, ...factorFlags, clock: fixtureClock}),
@@ -280,7 +281,7 @@ function receiverFixture(overrides = {}) {
     readTerminal: async () => ({terminal:false, authenticated:false, released:false}),
     ...overrides,
   };
-  return {adapter: createAutheliaPrivateReceiver(original, native), operations, native};
+  return {adapter: createAutheliaPrivateReceiver(attempt, native), operations, native};
 }
 
 {
@@ -318,6 +319,11 @@ const refusesUse = (promise) => assert.rejects(promise, (error) =>
   await refusesUse(receiver.use(stage));
   check('a lost acknowledgment consumes the attempt and redacts the port failure', () => assert.equal(sends, 1));
 }
+const hostOptions = {
+  agent: {}, scope: {}, passwordJournal: {}, factorJournal: {}, identityKey: Buffer.alloc(32),
+  run() { throw new Error('PUBLIC unexpected provider'); }, authorizeAgent() {},
+  assertAgentCurrent() {}, sourceEffectAdmission() {},
+};
 {
   let stale = false;
   const {adapter, operations} = receiverFixture({assertFactorCurrent(binding) {
@@ -336,11 +342,6 @@ const refusesUse = (promise) => assert.rejects(promise, (error) =>
 {
   const {createAutheliaPrivateHostEntry} = await import(entryUrl);
   const {native, operations} = receiverFixture();
-  const hostOptions = {
-    agent: {}, scope: {}, passwordJournal: {}, factorJournal: {}, identityKey: Buffer.alloc(32),
-    run() { throw new Error('PUBLIC unexpected provider'); }, authorizeAgent() {},
-    assertAgentCurrent() {}, sourceEffectAdmission() {},
-  };
   let delegated = 0;
   const entry = createAutheliaPrivateHostEntry({original, native, hostOptions, createHost(options) {
     delegated++;
@@ -371,6 +372,87 @@ const refusesUse = (promise) => assert.rejects(promise, (error) =>
   assert.deepEqual(await entry.readTerminal(), {terminal:false, authenticated:false, released:false});
   check('fixed owner entry constructs once and returns only stage and terminal status', () => assert.equal(operations.length, 2));
 }
+
+const correctionChecks = [
+  ['malformed password Unicode does not consume the stage', async () => {
+    const {adapter, operations} = receiverFixture();
+    const request = original.passwordRequest;
+    const {receiver} = await adapter.resolveReceiver(principal, request);
+    const use = (value) => receiver.use({principal, request, credential:value, authorize:async () => true});
+    await refusesUse(use({...credential, username:'PUBLIC\ud800'}));
+    await refusesUse(use({...credential, password:'PUBLIC\udc00'}));
+    const valid = {username:'PUBLIC\u{1f600}', password:'TEST\u{1f600}'};
+    assert.deepEqual(await use(valid), {released:true, authenticated:false});
+    assert.deepEqual(operations, [{op:'PASSWORD_USE', body:valid}]);
+  }],
+  ['factor expiry during carrier preparation refuses before exchange', async () => {
+    let prepared = false;
+    const binding = {...original.factorBinding, expires_at_ms:60_000};
+    const {adapter, operations} = receiverFixture({assertFactorCurrent(binding) {
+      return {binding, ...factorFlags, clock:prepared
+        ? {...fixtureClock, latestMs:55_000} : fixtureClock};
+    }}, {attempt:{...original, factorBinding:binding}, onPrepare(operation) {
+      if (operation === 'FACTOR_USE') prepared = true;
+    }});
+    const request = original.passwordRequest;
+    const {receiver} = await adapter.resolveReceiver(principal, request);
+    await receiver.use({principal, request, credential, authorize:async () => true});
+    await refusesUse(adapter.receiveFactor({value:factorValue, binding,
+      assertFresh:async () => true}));
+    assert.equal(prepared, true);
+    assert.deepEqual(operations.map(({op}) => op), ['PASSWORD_USE']);
+  }],
+  ['a malformed acknowledgment cannot be replayed or authorize factor use', async () => {
+    const {adapter, operations} = receiverFixture({}, {changeAck: (ack) => `${ack.slice(0, -1)}]`});
+    const request = original.passwordRequest;
+    const {receiver} = await adapter.resolveReceiver(principal, request);
+    const stage = {principal, request, credential, authorize:async () => true};
+    await refusesUse(receiver.use(stage));
+    await refusesUse(receiver.use(stage));
+    await refusesUse(adapter.receiveFactor({value:factorValue, binding:original.factorBinding,
+      assertFresh:async () => true}));
+    assert.deepEqual(operations.map(({op}) => op), ['PASSWORD_USE']);
+  }],
+  ['successful Host reconciliation reuses one same-attempt observation', async () => {
+    const {createAutheliaPrivateHostEntry} = await import(entryUrl);
+    let reads = 0;
+    let current = true;
+    const proof = {terminal:true, authenticated:true, released:true, evidenceId:original.passwordRequest.attemptId};
+    const {native, operations} = receiverFixture({isCurrent:() => current, async readTerminal() {
+      if (++reads !== 1) throw new Error('PUBLIC observation unavailable');
+      return proof;
+    }});
+    const entry = createAutheliaPrivateHostEntry({original, native, hostOptions, createHost(options) {
+      return {
+        password: {async use(actor, request) {
+          const {receiver} = await options.resolveReceiver(actor, request);
+          const read = () => receiver.reconcile({principal:actor, request});
+          assert.deepEqual(await Promise.all([read(), read()]), [proof, proof]);
+          return {status:'AUTHENTICATED', released:true, authenticated:true};
+        }},
+        factorDelivery: {async deliver() {}, status() {}},
+      };
+    }});
+    assert.deepEqual(await entry.usePassword(), {status:'AUTHENTICATED', released:true, authenticated:true});
+    assert.deepEqual(await entry.readTerminal(), proof);
+    current = false;
+    assert.deepEqual(await entry.readTerminal(), {terminal:false, authenticated:false, released:false});
+    assert.equal(reads, 1);
+    assert.equal(operations.length, 0);
+  }],
+];
+let correctionFailures = 0;
+for (const [name, run] of correctionChecks) {
+  try {
+    await run();
+    count++;
+    output(`PASS ${name}\n`);
+  } catch (error) {
+    correctionFailures++;
+    output(`FAIL ${name}: ${error.message}\n`);
+  }
+}
+assert.equal(correctionFailures, 0);
 
 check('no process/network/private IO or subject logging attempted', () => assert.equal(effects, 0));
 output(`PASS ${count} focused public checks; guarded effects ${effects}\n`);

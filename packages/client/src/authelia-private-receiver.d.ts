@@ -92,7 +92,7 @@ export interface NativePrivatePorts {
   admitFactor(binding: FactorBinding): Awaitable<FactorAdmission>;
   assertFactorCurrent(binding: FactorBinding): CurrentFactor;
   readClock(binding: FactorBinding): StableClock;
-  /** Supplied by the independently qualified Native B3 collector. */
+  /** Independently qualified Native B3 observation. The receiver retains a positive proof only for this current original. */
   readTerminal(principal: Principal, request: PasswordRequest): Awaitable<TerminalResult>;
 }
 

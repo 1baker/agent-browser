@@ -61,8 +61,9 @@ export function createAutheliaPrivateOwnerWorker(rawOriginal, rawPorts) {
     throw held();
   }
 
-  function use(operation, body) {
-    if (!Object.hasOwn(acknowledgments, operation)) throw held();
+  function use(operation, body, verifyFactorWindow) {
+    if (!Object.hasOwn(acknowledgments, operation)
+        || (operation === 'FACTOR_USE' && !isPort(verifyFactorWindow))) throw held();
     const expected = acknowledgments[operation];
     const payload = Buffer.from(JSON.stringify(body), 'utf8');
     let frame;
@@ -84,6 +85,7 @@ export function createAutheliaPrivateOwnerWorker(rawOriginal, rawPorts) {
       current();
       lastRequest = request.sequence;
       lastReply = reply.sequence;
+      if (operation === 'FACTOR_USE' && verifyFactorWindow() !== true) throw held();
       const response = parsePrivatePipeFrame(ports.exchange(frame), reply).payload;
       current();
       if (!response.equals(Buffer.from(expected, 'utf8'))) throw held();
