@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Public codec checks only. Pinned Node, no Internet, no subprocess/private IO in subject."""
+"""Public receiver checks. Pinned Node, no Internet, no subprocess/private IO in subject."""
 import argparse
 import ctypes
 from datetime import datetime, timezone
@@ -17,18 +17,22 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 NODE = Path('/home/user/.local/share/adoptions/runtime/node-v24.22.1-linux-x64/bin/node')
 NODE_SHA = 'e32e2d16081cf644f88392934288086e7662529d0d43277c34f7aad2207cfafb'
+GOLDEN = 'scripts/fixtures/authelia-private-pipe-v1.json'
 OWN = ['packages/client/src/authelia-private-owner-channel.js',
+       'packages/client/src/authelia-private-owner-worker.js',
+       'packages/client/src/authelia-private-receiver.js',
+       'packages/client/src/authelia-private-host-entry.js',
        'scripts/test-authelia-private-receiver.js', 'scripts/test-authelia-private-receiver.py',
-       'scripts/fixtures/authelia-private-pipe-v1.json',
-       'docs/dev/contracts/authelia-private-receiver.v1.md']
+       GOLDEN, 'docs/dev/contracts/authelia-private-receiver.v1.md']
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def pins():
-    return {name: digest(ROOT / name) if (ROOT / name).exists() else None for name in OWN}
+def pins(*, emit_golden=False):
+    return {name: None if emit_golden and name == GOLDEN and not (ROOT / name).exists()
+            else digest(ROOT / name) for name in OWN}
 
 
 def guard():
@@ -88,16 +92,16 @@ def main():
     if options.evidence_dir is None:
         args.error('--evidence-dir is required')
     options.evidence_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    before = pins()
+    before = pins(emit_golden=options.emit_golden)
     started = datetime.now(timezone.utc).isoformat()
     command = [sys.executable, '-I', str(Path(__file__).resolve()), '--guard-run']
     if options.emit_golden:
         command += ['--emit-golden']
     run = subprocess.run(command, cwd=ROOT, env={'PATH': '/usr/bin:/bin', 'LANG': 'C'},
                          capture_output=True, text=True, timeout=15)
-    after = pins()
+    after = pins(emit_golden=options.emit_golden)
     receipt = {'started_at': started, 'finished_at': datetime.now(timezone.utc).isoformat(),
-               'scope': 'SOURCE_PUBLIC_CODEC_ONLY', 'node_sha256': NODE_SHA,
+               'scope': 'SOURCE_PUBLIC_PRIVATE_RECEIVER', 'node_sha256': NODE_SHA,
                'before': before, 'after': after, 'pins_unchanged': before == after,
                'exit_code': run.returncode, 'mode': 'emit' if options.emit_golden else 'test'}
     with (options.evidence_dir / 'invocations.jsonl').open('a') as stream:
@@ -112,14 +116,14 @@ def main():
         expected = spec_golden()
         assert bytes.fromhex(golden['frameHex']) == expected, 'independent Python wire mismatch'
         assert golden['frameSha256'] == hashlib.sha256(expected).hexdigest()
-        target = ROOT / OWN[3]
+        target = ROOT / GOLDEN
         if target.exists():
             raise SystemExit('Golden already exists; never overwrite a retained fixture')
         target.parent.mkdir(exist_ok=True)
         target.write_text(json.dumps(golden, indent=2) + '\n')
         print('Actual JS serializer golden matches independent Python encoding:', golden['frameSha256'])
     else:
-        golden = json.loads((ROOT / OWN[3]).read_text())
+        golden = json.loads((ROOT / GOLDEN).read_text())
         assert bytes.fromhex(golden['frameHex']) == spec_golden()
         print(run.stdout, end='')
     print('Source/test before/after pins unchanged:', before == after)
