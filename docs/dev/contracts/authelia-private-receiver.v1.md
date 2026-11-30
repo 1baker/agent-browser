@@ -82,10 +82,45 @@ errors throw only `Error('PRIVATE_PIPE_FRAME_HELD')`, without a nested cause or
 input value. A future carrier must consume the original attempt appropriately
 on partial input/EOF/refusal; the codec itself owns no journal or retry loop.
 
-Opaque bytes are intentional here. Password username/password and factor
-code/validFrom/validUntil closed schemas, their tighter bounds, acknowledgments,
-currentness, semantic sequencing and terminal B3 verification remain separate
-required layers. This codec supplies none of those permissions or proofs.
+## Native use bodies and replies
+
+The Native use gate decodes a host-to-Native frame against the owner's exact
+outstanding header. That snapshot binds the body to the original context,
+attachment, deadline reference, peer nonce, sequence and reply reference. The
+owner supplies the current durable phase. The body is a UTF-8 JSON object with
+exactly the named fields, all required. The gate refuses arrays, unknown or
+duplicate fields, malformed UTF-8, a BOM and trailing JSON values.
+
+| Request | Required phase before intent | Exact body |
+| --- | --- | --- |
+| `PASSWORD_USE` | `Reserved` | `username` and `password`, both strings. Username is 1–512 UTF-16 units and excludes U+0000–U+001F and U+007F. Password is 1–4096 UTF-16 units. |
+| `FACTOR_USE` | `PasswordAcknowledged` | `code` is six ASCII digits in a string. `validFrom` and `validUntil` are nonnegative safe JSON integers in milliseconds. `validFrom` aligns to 30,000 ms and `validUntil` is exactly 25,000 ms later. |
+
+The factor bounds match the dedicated agent's 30-second period and the
+existing 5-second exclusion at the end of that period. Actual currentness still
+requires qualified time evidence at use. The gate returns private typed values
+for the original attempt only, or `PRIVATE_PIPE_FRAME_HELD`. The caller keeps
+the typed values and wire bytes out of public responses and logs. Parsing
+leaves the durable journal untouched. The owner must recheck authorization,
+attachment and time and record the durable intent before any private effect.
+
+Native-to-host replies use the same operation and are bound to the outstanding
+request by the owner. `PASSWORD_USE` returns
+`{"released":true,"authenticated":false}` in `PasswordAcknowledged` only.
+`FACTOR_USE` returns `{"private_input_ack":true,"private_submit_ack":true}` in
+`FactorAcknowledged` only. Those phases require a trusted effect collector and
+durable bookkeeping. An invalid phase or unrelated operation yields
+`PRIVATE_PIPE_FRAME_HELD`.
+
+`TERMINAL_READ` and `RECONCILE_READ` return the safe held reply
+`{"terminal":false,"authenticated":false,"released":false}` in this slice.
+Positive reconciliation requires independently verified B3 evidence for the
+same original attempt, with `terminal`, `authenticated` and `released` all
+`true` and `evidenceId` equal to the original attempt ID. A stage acknowledgment
+or safe journal terminal alone leaves the result held. The positive proof
+collector, carrier, trusted phase binding and qualified clock are separately
+owned dependencies. The Source tests use synthetic inputs and establish no
+installed or live readiness.
 
 ## Public golden and checks
 

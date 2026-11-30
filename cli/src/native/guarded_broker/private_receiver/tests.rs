@@ -427,3 +427,163 @@ fn existing_dangling_profile_alias_cannot_mint_clearance_for_a_held_original() {
     assert!(journal.ordinary().is_err());
     assert!(journal.projection().is_err());
 }
+
+fn authelia_wire_header(operation: &str, payload: &[u8]) -> super::channel::Header {
+    super::channel::Header {
+        version: super::channel::VERSION.into(),
+        original_context_digest: "a".repeat(64),
+        attachment_binding_digest: "b".repeat(64),
+        original_deadline_ref: "PUBLIC-DEADLINE".into(),
+        peer_nonce: "c".repeat(64),
+        direction: "host-to-native".into(),
+        sequence: 3,
+        reply_to: 2,
+        operation: operation.into(),
+        payload_length: payload.len() as u64,
+    }
+}
+
+#[test]
+fn authelia_semantics_password_then_factor_requires_original_and_pre_intent_phase() {
+    use super::{
+        channel,
+        semantics::{decode_use, UseBody},
+    };
+
+    let password = br#"{"username":"PUBLIC","password":"TEST_ONLY"}"#;
+    let header = authelia_wire_header("PASSWORD_USE", password);
+    let wire = channel::encode(&header, password).unwrap();
+    assert!(matches!(
+        decode_use(&wire, &header, Phase::Reserved),
+        Ok(UseBody::Password(value)) if value.username == "PUBLIC" && value.password == "TEST_ONLY"
+    ));
+    for phase in [
+        Phase::PasswordIntent,
+        Phase::PasswordAcknowledged,
+        Phase::FactorAcknowledged,
+        Phase::PartialUnknown,
+        Phase::RefusedBeforeInput,
+        Phase::KnownSafeTerminal,
+    ] {
+        assert_eq!(decode_use(&wire, &header, phase).err(), Some(channel::Held));
+    }
+
+    let factor = br#"{"code":"012345","validFrom":30000,"validUntil":55000}"#;
+    let header = authelia_wire_header("FACTOR_USE", factor);
+    let wire = channel::encode(&header, factor).unwrap();
+    assert!(matches!(
+        decode_use(&wire, &header, Phase::PasswordAcknowledged),
+        Ok(UseBody::Factor(value))
+            if value.code == "012345" && value.valid_from == 30000 && value.valid_until == 55000
+    ));
+    for phase in [
+        Phase::Reserved,
+        Phase::FactorIntent,
+        Phase::FactorAcknowledged,
+        Phase::PartialUnknown,
+    ] {
+        assert_eq!(decode_use(&wire, &header, phase).err(), Some(channel::Held));
+    }
+
+    let mut different = header.clone();
+    different.original_context_digest = "d".repeat(64);
+    assert!(decode_use(&wire, &different, Phase::PasswordAcknowledged).is_err());
+    let mut wrong_direction = header.clone();
+    wrong_direction.direction = "native-to-host".into();
+    let wire = channel::encode(&wrong_direction, factor).unwrap();
+    assert!(decode_use(&wire, &wrong_direction, Phase::PasswordAcknowledged).is_err());
+}
+
+#[test]
+fn authelia_semantics_refuses_malformed_or_over_bound_bodies() {
+    use super::{channel, semantics::decode_use};
+
+    let passwords: &[&[u8]] = &[
+        br#"["PUBLIC","TEST_ONLY"]"#,
+        br#"{"username":"PUBLIC","password":"TEST_ONLY","extra":true}"#,
+        br#"{"username":"PUBLIC","password":"TEST_ONLY","password":"DUPLICATE"}"#,
+        br#"{"username":"PUBLIC"}"#,
+        br#"{"username":"PUBLIC","password":false}"#,
+        br#"{"username":"","password":"TEST_ONLY"}"#,
+        br#"{"username":"BAD\u0000","password":"TEST_ONLY"}"#,
+        br#"{"username":"PUBLIC","password":""}"#,
+        br#"{"username":"PUBLIC","password":"TEST_ONLY"}{}"#,
+        b"{\"username\":\"PUBLIC\",\"password\":\"\xff\"}",
+    ];
+    for payload in passwords {
+        let header = authelia_wire_header("PASSWORD_USE", payload);
+        let wire = channel::encode(&header, payload).unwrap();
+        assert_eq!(
+            decode_use(&wire, &header, Phase::Reserved).err(),
+            Some(channel::Held)
+        );
+    }
+
+    let username_limit = "😀".repeat(256);
+    let password_limit = "😀".repeat(2048);
+    for (username, password, allowed) in [
+        (username_limit.clone(), password_limit.clone(), true),
+        (format!("{username_limit}x"), "TEST_ONLY".into(), false),
+        ("PUBLIC".into(), format!("{password_limit}x"), false),
+    ] {
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "username": username, "password": password
+        }))
+        .unwrap();
+        let header = authelia_wire_header("PASSWORD_USE", &payload);
+        let wire = channel::encode(&header, &payload).unwrap();
+        assert_eq!(decode_use(&wire, &header, Phase::Reserved).is_ok(), allowed);
+    }
+
+    let factors: &[&[u8]] = &[
+        br#"["123456",30000,55000]"#,
+        br#"{"code":123456,"validFrom":30000,"validUntil":55000}"#,
+        br#"{"code":"12345","validFrom":30000,"validUntil":55000}"#,
+        br#"{"code":"1234567","validFrom":30000,"validUntil":55000}"#,
+        br#"{"code":"12345X","validFrom":30000,"validUntil":55000}"#,
+        br#"{"code":"123456","validFrom":30000,"validUntil":60000}"#,
+        br#"{"code":"123456","validFrom":30001,"validUntil":55001}"#,
+        br#"{"code":"123456","validFrom":-30000,"validUntil":0}"#,
+        br#"{"code":"123456","validFrom":30000.0,"validUntil":55000}"#,
+        br#"{"code":"123456","validFrom":9007199254740000,"validUntil":9007199254765000}"#,
+    ];
+    for payload in factors {
+        let header = authelia_wire_header("FACTOR_USE", payload);
+        let wire = channel::encode(&header, payload).unwrap();
+        assert_eq!(
+            decode_use(&wire, &header, Phase::PasswordAcknowledged).err(),
+            Some(channel::Held)
+        );
+    }
+}
+
+#[test]
+fn authelia_semantics_acknowledgment_requires_own_durable_phase_and_never_claims_terminal() {
+    use super::semantics::reply_body;
+
+    let password = br#"{"released":true,"authenticated":false}"#;
+    let factor = br#"{"private_input_ack":true,"private_submit_ack":true}"#;
+    let held = br#"{"terminal":false,"authenticated":false,"released":false}"#;
+    for (op, required, expected) in [
+        (
+            "PASSWORD_USE",
+            Phase::PasswordAcknowledged,
+            password.as_slice(),
+        ),
+        ("FACTOR_USE", Phase::FactorAcknowledged, factor.as_slice()),
+    ] {
+        assert!(reply_body(op, Phase::Reserved).is_err());
+        assert!(reply_body(op, Phase::PartialUnknown).is_err());
+        assert_eq!(reply_body(op, required).unwrap(), expected);
+    }
+    for phase in [
+        Phase::FactorAcknowledged,
+        Phase::KnownSafeTerminal,
+        Phase::PartialUnknown,
+    ] {
+        for op in ["TERMINAL_READ", "RECONCILE_READ"] {
+            assert_eq!(reply_body(op, phase).unwrap(), held);
+        }
+    }
+    assert!(reply_body("CLOCK_READ", Phase::FactorAcknowledged).is_err());
+}
