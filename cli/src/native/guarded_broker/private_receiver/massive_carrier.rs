@@ -1,6 +1,11 @@
 //! Validates one inherited bootstrap against a separately admitted original attempt.
 
-use serde::Deserialize;
+use std::{fmt, marker::PhantomData};
+
+use serde::{
+    de::{value::MapAccessDeserializer, MapAccess, Visitor},
+    Deserialize, Deserializer,
+};
 
 use super::massive_signup::Attempt;
 
@@ -14,6 +19,7 @@ const MAX_SAFE_EPOCH_MILLIS: u64 = (1 << 53) - 1;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Bootstrap {
     version: String,
+    #[serde(deserialize_with = "deserialize_object")]
     context: Context,
     peer_instance_binding_hex: String,
     deadline_epoch_ms: u64,
@@ -28,6 +34,30 @@ struct Context {
     target_ref: String,
     generation: String,
     deadline_ref: String,
+}
+
+fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(fields))
+        }
+    }
+
+    // Struct decoding also accepts positional values. Require a map and let
+    // the derived struct reject unknown and duplicate fields as they arrive.
+    deserializer.deserialize_map(Object(PhantomData))
 }
 
 /// The caller supplies the complete record through EOF and the original owner inputs.
@@ -45,11 +75,13 @@ fn matches_bootstrap(record: &[u8], expected: &Attempt<'_>, deadline_epoch_ms: u
     {
         return false;
     }
-    let Ok(record) = serde_json::from_slice::<Bootstrap>(body) else {
+    let mut decoder = serde_json::Deserializer::from_slice(body);
+    let Ok(record) = deserialize_object::<_, Bootstrap>(&mut decoder) else {
         return false;
     };
 
-    record.version == VERSION
+    decoder.end().is_ok()
+        && record.version == VERSION
         && record.deadline_epoch_ms == deadline_epoch_ms
         && record.peer_instance_binding_hex == hex::encode(expected.peer_binding)
         && record.context.attempt_ref == expected.attempt

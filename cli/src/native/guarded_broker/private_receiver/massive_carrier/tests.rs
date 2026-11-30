@@ -44,6 +44,35 @@ fn one_complete_bootstrap_matches_the_trusted_original_attempt() {
 }
 
 #[test]
+fn positional_bootstrap_record_refuses() {
+    let named = document();
+    let positional = json!([
+        named["version"],
+        named["context"],
+        named["peerInstanceBindingHex"],
+        named["deadlineEpochMs"]
+    ]);
+    let encoded = serde_json::to_vec(&positional).unwrap();
+    assert!(!matches_bootstrap(&frame(&encoded), &original(), DEADLINE));
+}
+
+#[test]
+fn positional_bootstrap_context_refuses() {
+    let mut named = document();
+    let context = &named["context"];
+    named["context"] = json!([
+        context["attemptRef"],
+        context["origin"],
+        context["profileRef"],
+        context["targetRef"],
+        context["generation"],
+        context["deadlineRef"]
+    ]);
+    let encoded = serde_json::to_vec(&named).unwrap();
+    assert!(!matches_bootstrap(&frame(&encoded), &original(), DEADLINE));
+}
+
+#[test]
 fn a_bootstrap_cannot_change_any_owner_binding() {
     for (path, changed) in [
         ("/version", json!("massive-private-attempt/v2")),
@@ -75,22 +104,31 @@ fn missing_extra_duplicate_and_non_integer_fields_refuse() {
         .remove("generation");
     let mut extra = document();
     extra["context"]["unexpected"] = json!(true);
+    let mut extra_field = document();
+    extra_field["unexpected"] = json!(true);
     let mut decimal = document();
     decimal["deadlineEpochMs"] = json!(DEADLINE as f64);
-    for rejected in [missing, extra, decimal] {
+    for rejected in [missing, extra, extra_field, decimal] {
         let encoded = serde_json::to_vec(&rejected).unwrap();
         assert!(!matches_bootstrap(&frame(&encoded), &original(), DEADLINE));
     }
     let valid_json = serde_json::to_string(&document()).unwrap();
-    let duplicate = format!(
+    let duplicate_version = format!(
         "{{\"version\":\"massive-private-attempt/v1\",{}",
         &valid_json[1..]
     );
-    assert!(!matches_bootstrap(
-        &frame(duplicate.as_bytes()),
-        &original(),
-        DEADLINE
-    ));
+    let duplicate_attempt = valid_json.replacen(
+        r#""attemptRef":"synthetic-original""#,
+        r#""attemptRef":"synthetic-original","attemptRef":"synthetic-original""#,
+        1,
+    );
+    for duplicate in [duplicate_version, duplicate_attempt] {
+        assert!(!matches_bootstrap(
+            &frame(duplicate.as_bytes()),
+            &original(),
+            DEADLINE
+        ));
+    }
 }
 
 #[test]
@@ -101,12 +139,15 @@ fn empty_truncated_oversized_and_concatenated_records_refuse() {
     let valid = frame(&encoded);
     let mut concatenated = valid.clone();
     concatenated.extend_from_slice(&valid);
+    let mut extra_json = encoded.clone();
+    extra_json.extend_from_slice(&encoded);
     for rejected in [
         &[][..],
         &valid[..3],
         &valid[..valid.len() - 1],
         &frame(&oversized),
         &frame(&[0xff]),
+        &frame(&extra_json),
         &concatenated,
     ] {
         assert!(!matches_bootstrap(rejected, &original(), DEADLINE));
