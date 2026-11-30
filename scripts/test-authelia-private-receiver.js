@@ -440,6 +440,23 @@ const correctionChecks = [
     assert.equal(reads, 1);
     assert.equal(operations.length, 0);
   }],
+  ['an inconclusive Native terminal observation stays held without another dispatch', async () => {
+    const held = {terminal:false, authenticated:false, released:false};
+    const proof = {terminal:true, authenticated:true, released:true, evidenceId:original.passwordRequest.attemptId};
+    for (const first of [() => { throw new Error('PUBLIC result lost'); }, () => held]) {
+      let current = false;
+      let reads = 0;
+      const {adapter} = receiverFixture({isCurrent:() => current, async readTerminal() {
+        return ++reads === 1 ? first() : proof;
+      }});
+      assert.deepEqual(await adapter.readTerminal(), held);
+      assert.equal(reads, 0);
+      current = true;
+      assert.deepEqual(await adapter.readTerminal(), held);
+      assert.deepEqual(await adapter.readTerminal(), held);
+      assert.equal(reads, 1);
+    }
+  }],
 ];
 let correctionFailures = 0;
 for (const [name, run] of correctionChecks) {

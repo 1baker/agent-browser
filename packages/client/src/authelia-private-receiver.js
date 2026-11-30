@@ -55,7 +55,6 @@ export function createAutheliaPrivateReceiver(rawOriginal, rawPorts) {
   });
   const principal = Object.freeze({id: request.clientId});
   let phase = 'reserved';
-  let verifiedTerminal;
   let terminalObservation;
 
   function originalPassword(actor, proposed) {
@@ -104,9 +103,8 @@ export function createAutheliaPrivateReceiver(rawOriginal, rawPorts) {
       const proof = snapshot(raw, ['terminal', 'authenticated', 'released', 'evidenceId']);
       if (proof.terminal === true && proof.authenticated === true && proof.released === true
           && proof.evidenceId === request.attemptId) {
-        verifiedTerminal = Object.freeze({terminal:true, authenticated:true, released:true,
+        return Object.freeze({terminal:true, authenticated:true, released:true,
           evidenceId: request.attemptId});
-        return verifiedTerminal;
       }
     } catch {
       // Absent, malformed and uncertain terminal proof stay held.
@@ -117,8 +115,12 @@ export function createAutheliaPrivateReceiver(rawOriginal, rawPorts) {
   async function readTerminal() {
     try {
       worker.current();
-      if (verifiedTerminal) return verifiedTerminal;
-      terminalObservation ??= observeTerminal().finally(() => { terminalObservation = undefined; });
+      if (!terminalObservation) {
+        // Reserve before entering the port. A lost result can still mean it was dispatched.
+        const {promise, resolve} = Promise.withResolvers();
+        terminalObservation = promise;
+        resolve(observeTerminal());
+      }
       const proof = await terminalObservation;
       worker.current();
       return proof;
