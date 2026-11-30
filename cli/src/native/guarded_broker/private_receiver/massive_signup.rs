@@ -2,17 +2,18 @@
 
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
 mod tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Attempt<'a> {
-    attempt: &'a str,
-    origin: &'a str,
-    profile: &'a str,
-    target: &'a str,
-    generation: &'a str,
-    deadline: &'a str,
-    peer_binding: [u8; 32],
+pub(super) struct Attempt<'a> {
+    pub(super) attempt: &'a str,
+    pub(super) origin: &'a str,
+    pub(super) profile: &'a str,
+    pub(super) target: &'a str,
+    pub(super) generation: &'a str,
+    pub(super) deadline: &'a str,
+    pub(super) peer_binding: [u8; 32],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +109,7 @@ fn is_sha256(value: &str) -> bool {
 }
 
 impl Attempt<'_> {
-    fn is_valid(&self) -> bool {
+    pub(super) fn is_valid(&self) -> bool {
         self.origin == ORIGIN
             && is_sha256(self.generation)
             && [self.attempt, self.profile, self.target, self.deadline]
