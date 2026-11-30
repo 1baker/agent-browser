@@ -10,12 +10,30 @@ use std::{
 
 fn pipe() -> (OwnedFd, OwnedFd) {
     let mut ends = [-1; 2];
+    // Wrong-role data and retained writers must fail assertions without waiting.
     assert_eq!(
-        unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) },
+        unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
         0
     );
     // The successful syscall returned two fresh descriptors.
     unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) }
+}
+
+#[test]
+fn massive_handoff_fixture_pipe_reports_retained_writer_without_waiting() {
+    use std::io::Read;
+
+    let (reader, writer) = pipe();
+    let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+    // Check before reading so the regression test itself cannot hang.
+    assert!(flags >= 0 && flags & libc::O_NONBLOCK != 0);
+    let mut input = std::fs::File::from(reader);
+    assert_eq!(
+        input.read(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(writer);
+    assert_eq!(input.read(&mut [0]).unwrap(), 0);
 }
 
 fn control_send(stream: &std::os::unix::net::UnixStream, fds: &[RawFd], tag: u8) {
@@ -159,10 +177,6 @@ async fn massive_handoff_refuses_wrong_order_duplicate_or_missing_roles() {
         drop(ends);
         assert!(receive_attempt(&receiver, Some(launch)).await.is_err());
         // All locally installed rights for this pipe closed on the refusal.
-        assert_eq!(
-            unsafe { libc::fcntl(input.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
-            0
-        );
         assert_eq!(std::io::Read::read(&mut input, &mut [0]).unwrap(), 0);
     }
 }
@@ -186,10 +200,6 @@ async fn massive_handoff_refuses_an_extra_frame_and_closes_its_rights() {
 
     assert!(receive_attempt(&receiver, Some(launch)).await.is_err());
     for end in [request_read, extra_read] {
-        assert_eq!(
-            unsafe { libc::fcntl(end.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
-            0
-        );
         assert_eq!(std::fs::File::from(end).read(&mut [0]).unwrap(), 0);
     }
 }
@@ -214,10 +224,6 @@ async fn massive_handoff_refuses_offline_expiry_foreign_peer_and_missing_eof() {
     );
     drop(ends);
     assert!(receive_attempt(&receiver, Some(live)).await.is_err());
-    assert_eq!(
-        unsafe { libc::fcntl(request_read.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
-        0
-    );
     assert_eq!(
         std::io::Read::read(&mut std::fs::File::from(request_read), &mut [0]).unwrap(),
         0
