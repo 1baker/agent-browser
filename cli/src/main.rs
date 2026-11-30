@@ -2075,6 +2075,16 @@ fn exit_close_identity_failure(error: &str, json_mode: bool) -> ! {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    {
+        use native::guarded_broker::private_receiver::massive_handoff;
+        if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(massive_handoff::ENTRY)) {
+            // No qualified launch producer is bound to this private entry yet.
+            print!("{}", massive_handoff::HOLD);
+            exit(78);
+        }
+    }
+
     if let Err(error) = agent_browser_cdp::client::install_native_restriction_factory(
         native::guarded_broker::private_receiver::default_fence,
     ) {

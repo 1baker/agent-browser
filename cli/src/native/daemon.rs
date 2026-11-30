@@ -1479,6 +1479,18 @@ async fn run_socket_server(
                         let auth = daemon_auth_token.clone();
                         let fallback_session = session.to_string();
                         tokio::spawn(async move {
+                            #[cfg(target_os = "linux")]
+                            {
+                                use super::guarded_broker::private_receiver::massive_handoff;
+                                match massive_handoff::is_massive(&stream).await {
+                                    Ok(true) => {
+                                        massive_handoff::refuse_unbound(stream).await;
+                                        return;
+                                    }
+                                    Ok(false) => {}
+                                    Err(_) => return,
+                                }
+                            }
                             handle_connection(stream, router, &fallback_session, reset_tx, sf, cn, auth).await;
                         });
                     }
