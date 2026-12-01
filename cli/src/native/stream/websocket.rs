@@ -263,103 +263,43 @@ async fn accept_origin_checked_ws(
         .ok()
 }
 
-const RELAY_HOLD_POLL: std::time::Duration = std::time::Duration::from_millis(50);
-
 async fn handle_ws_stream_proxy(stream: tokio::net::TcpStream, port: u16) {
-    relay_with_global_hold(stream, port, || {
-        crate::native::guarded_broker::private_receiver::stream_projection_guard(None)
-    })
-    .await;
-}
-
-async fn relay_with_global_hold(
-    stream: tokio::net::TcpStream,
-    port: u16,
-    projection: impl Fn() -> Result<Box<dyn Send>, String>,
-) {
-    while_relay_clear(&projection, async {
-        let Some(inbound) = accept_origin_checked_ws(stream, None).await else {
-            return;
-        };
-        if projection().is_err() {
-            return;
-        }
-        let Ok(Ok((outbound, _))) = tokio::time::timeout(
-            PROJECTION_WRITE_TIMEOUT,
-            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/")),
-        )
-        .await
-        else {
-            return;
-        };
-
-        let (mut inbound_tx, mut inbound_rx) = inbound.split();
-        let (mut outbound_tx, mut outbound_rx) = outbound.split();
-        loop {
-            tokio::select! {
-                from_browser = inbound_rx.next() => {
-                    let Some(Ok(message)) = from_browser else { break; };
-                    if !relay_send(&mut outbound_tx, message, &projection).await {
-                        break;
-                    }
-                }
-                from_stream = outbound_rx.next() => {
-                    let Some(Ok(message)) = from_stream else { break; };
-                    if !relay_send(&mut inbound_tx, message, &projection).await {
-                        break;
-                    }
-                }
-            }
-        }
-    })
-    .await;
-}
-
-async fn while_relay_clear(
-    projection: &impl Fn() -> Result<Box<dyn Send>, String>,
-    forward: impl std::future::Future<Output = ()>,
-) {
-    if projection().is_err() {
+    let Some(inbound) = accept_origin_checked_ws(stream, None).await else {
         return;
-    }
-    let watch_hold = async {
-        let mut timer = tokio::time::interval(RELAY_HOLD_POLL);
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            timer.tick().await;
-            if projection().is_err() {
-                break;
+    };
+    let Ok((outbound, _)) =
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/", port)).await
+    else {
+        return;
+    };
+
+    let (mut inbound_tx, mut inbound_rx) = inbound.split();
+    let (mut outbound_tx, mut outbound_rx) = outbound.split();
+
+    loop {
+        tokio::select! {
+            from_browser = inbound_rx.next() => {
+                match from_browser {
+                    Some(Ok(message)) => {
+                        if outbound_tx.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            from_stream = outbound_rx.next() => {
+                match from_stream {
+                    Some(Ok(message)) => {
+                        if inbound_tx.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
             }
         }
-    };
-    // Drop both sockets and any queued write when a global hold is observed.
-    tokio::select! {
-        biased;
-        _ = watch_hold => {}
-        _ = forward => {}
     }
-}
-
-async fn relay_send<S: futures_util::Sink<Message> + Unpin>(
-    socket: &mut S,
-    message: Message,
-    projection: &impl Fn() -> Result<Box<dyn Send>, String>,
-) -> bool {
-    use std::{future::Future, task::Poll};
-
-    let mut write = std::pin::pin!(socket.send(message));
-    let guarded_write = std::future::poll_fn(|cx| {
-        // Keep the real durable lease during each socket operation, without
-        // making a stalled viewer prevent a private epoch from starting.
-        let Ok(_lease) = projection() else {
-            return Poll::Ready(false);
-        };
-        write.as_mut().poll(cx).map(|result| result.is_ok())
-    });
-    matches!(
-        tokio::time::timeout(PROJECTION_WRITE_TIMEOUT, guarded_write).await,
-        Ok(true)
-    )
 }
 
 #[allow(clippy::result_large_err, clippy::too_many_arguments)]
@@ -409,6 +349,7 @@ async fn handle_ws_client(
     // responsible for decrementing its accounting before it can be joined.
     let serving = async {
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
+        let mut reported_hold = false;
 
         let current = client_slot.read().await.clone();
         let status = Projection::new(
@@ -437,7 +378,10 @@ async fn handle_ws_client(
         });
         let frame = last_frame.read().await.clone();
         for data in [Some(status), tabs, frame].into_iter().flatten() {
-            if !publish(&mut ws_tx, &client_slot, &permitted, data).await {
+            if !publish(&mut ws_tx, &client_slot, &permitted, data)
+                .await
+                .continue_connection(&mut reported_hold)
+            {
                 return;
             }
         }
@@ -455,7 +399,7 @@ async fn handle_ws_client(
                 frame = frame_rx.recv() => {
                     match frame {
                         Ok(data) => {
-                            if !publish(&mut ws_tx, &client_slot, &permitted, data).await {
+                            if !publish(&mut ws_tx, &client_slot, &permitted, data).await.continue_connection(&mut reported_hold) {
                                 break;
                             }
                         }
@@ -563,30 +507,94 @@ async fn handle_client_message(msg: &str, client: &CdpClient, session_id: Option
     }
 }
 
-// Bound the socket write while retaining both the original lease and the slot
-// read lock. A viewer cannot stall a replacement indefinitely.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Publication {
+    Continue,
+    HeldBeforeWrite,
+    HeldInFlight,
+    Closed,
+}
+
+impl Publication {
+    fn continue_connection(self, reported_hold: &mut bool) -> bool {
+        if matches!(self, Self::HeldBeforeWrite | Self::HeldInFlight) && !*reported_hold {
+            use crate::native::service_failure_journal::{
+                append_service_failure_best_effort, ServiceFailureCategory, ServiceFailureRecord,
+            };
+            // Record only the fixed reason, outside the protected data stream.
+            // In particular, never flush a close/status frame through a sink
+            // that may still contain bytes from the interrupted write.
+            append_service_failure_best_effort(
+                &ServiceFailureRecord::new(
+                    ServiceFailureCategory::CdpStream,
+                    "stream",
+                    "publish",
+                    "private_epoch_held",
+                    "Browser stream output is held. Ask the browser owner to reconcile the private activity.",
+                ).with_action("stream_projection"),
+            );
+            *reported_hold = true;
+        }
+        matches!(self, Self::Continue | Self::HeldBeforeWrite)
+    }
+}
+
 async fn publish<S: futures_util::Sink<Message> + Unpin>(
     socket: &mut S,
     client_slot: &super::StreamClientSlot,
     permitted: &impl Fn() -> bool,
     data: Projection<String>,
-) -> bool {
+) -> Publication {
     if !permitted() {
-        return false;
+        return Publication::Closed;
     }
     let slot = client_slot.read().await;
-    let Ok(_projection) = data.lease(slot.as_ref()) else {
-        return true;
-    };
-    permitted()
-        && matches!(
-            tokio::time::timeout(
-                PROJECTION_WRITE_TIMEOUT,
-                socket.send(Message::Text(data.value))
-            )
-            .await,
-            Ok(Ok(()))
-        )
+    if !data.belongs_to(slot.as_ref()) {
+        return Publication::Continue;
+    }
+
+    // Keep the generation stable until the bounded write is complete. On
+    // every actual write poll, reacquire the original client's privacy lease.
+    // A parked sink does not prevent entry into a private epoch.
+    send_projection(socket, data.value, permitted, &|| {
+        crate::native::guarded_broker::private_receiver::stream_projection_guard(slot.as_deref())
+    })
+    .await
+}
+
+async fn send_projection<S: futures_util::Sink<Message> + Unpin>(
+    socket: &mut S,
+    value: String,
+    permitted: &impl Fn() -> bool,
+    projection: &impl Fn() -> Result<Box<dyn Send>, String>,
+) -> Publication {
+    use std::{future::Future, task::Poll};
+
+    let mut started = false;
+    let mut send = std::pin::pin!(socket.send(Message::Text(value)));
+    let guarded = std::future::poll_fn(|cx| {
+        if !permitted() {
+            return Poll::Ready(Publication::Closed);
+        }
+        let Ok(_lease) = projection() else {
+            return Poll::Ready(if started {
+                Publication::HeldInFlight
+            } else {
+                Publication::HeldBeforeWrite
+            });
+        };
+        started = true;
+        send.as_mut().poll(cx).map(|result| {
+            if result.is_ok() {
+                Publication::Continue
+            } else {
+                Publication::Closed
+            }
+        })
+    });
+    tokio::time::timeout(PROJECTION_WRITE_TIMEOUT, guarded)
+        .await
+        .unwrap_or(Publication::Closed)
 }
 
 #[cfg(test)]
@@ -598,139 +606,51 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[tokio::test]
-    async fn relay_refuses_new_forwards_under_hold_and_recovers_on_a_new_connection() {
+    async fn pending_direct_write_rechecks_privacy_without_a_watcher() {
         use std::sync::atomic::Ordering;
-        use std::time::Duration;
-        use tokio::{net::TcpListener, time::timeout};
+        use tokio::sync::oneshot;
 
-        let hold = Arc::new(AtomicBool::new(false));
-        let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = upstream.local_addr().unwrap().port();
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let relay = tokio::spawn({
-            let hold = hold.clone();
-            async move {
-                loop {
-                    let (stream, _) = listener.accept().await.unwrap();
-                    relay_with_global_hold(stream, upstream_port, || {
-                        if hold.load(Ordering::Acquire) {
-                            Err("private_epoch_held".into())
-                        } else {
-                            Ok(Box::new(()))
-                        }
-                    })
-                    .await;
+        for make_held in [true, false] {
+            let held = AtomicBool::new(false);
+            let delivered = AtomicBool::new(false);
+            let entered = Notify::new();
+            let (resume, release) = oneshot::channel();
+            let sink = futures_util::sink::unfold(release, |release, _message| async {
+                entered.notify_one();
+                let _ = release.await;
+                delivered.store(true, Ordering::Release);
+                Ok::<_, std::io::Error>(oneshot::channel::<()>().1)
+            });
+            let mut sink = Box::pin(sink);
+            let projection = || -> Result<Box<dyn Send>, String> {
+                if held.load(Ordering::Acquire) {
+                    Err("private_epoch_held".into())
+                } else {
+                    Ok(Box::new(()))
                 }
-            }
-        });
-        let url = format!("ws://{address}/");
-        let serve = async {
-            let (socket, _) = upstream.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
-            socket
-                .send(Message::Text("synthetic upstream".into()))
-                .await
-                .unwrap();
-        };
-        let read = async {
-            let (mut viewer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-            let message = viewer.next().await.unwrap().unwrap();
-            assert_eq!(message.to_text().unwrap(), "synthetic upstream");
-        };
-        timeout(Duration::from_secs(2), async { tokio::join!(serve, read) })
-            .await
-            .unwrap();
-
-        hold.store(true, Ordering::Release);
-        assert!(timeout(
-            Duration::from_secs(2),
-            tokio_tungstenite::connect_async(&url)
-        )
-        .await
-        .unwrap()
-        .is_err());
-        assert!(timeout(Duration::from_millis(100), upstream.accept())
-            .await
-            .is_err());
-
-        hold.store(false, Ordering::Release);
-        timeout(Duration::from_secs(2), async {
-            tokio::join!(
-                async {
-                    let (socket, _) = upstream.accept().await.unwrap();
-                    let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
-                    socket
-                        .send(Message::Text("new connection".into()))
-                        .await
-                        .unwrap();
-                },
-                async {
-                    let (mut viewer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-                    assert_eq!(
-                        viewer.next().await.unwrap().unwrap().to_text().unwrap(),
-                        "new connection"
-                    );
+            };
+            let result = {
+                let publish =
+                    send_projection(&mut sink, "synthetic-frame".into(), &|| true, &projection);
+                tokio::pin!(publish);
+                tokio::select! {
+                    outcome = &mut publish => panic!("write did not wait: {outcome:?}"),
+                    () = entered.notified() => {}
                 }
-            )
-        })
-        .await
-        .unwrap();
-        relay.abort();
-    }
-
-    #[tokio::test]
-    async fn global_hold_cuts_existing_relay_with_a_pending_write() {
-        use std::{sync::atomic::Ordering, time::Duration};
-        use tokio::{sync::oneshot, time::timeout};
-
-        let hold = Arc::new(AtomicBool::new(false));
-        let entered = Arc::new(Notify::new());
-        let delivered = Arc::new(AtomicBool::new(false));
-        let (resume, release) = oneshot::channel();
-        let relay = tokio::spawn({
-            let hold = hold.clone();
-            let entered = entered.clone();
-            let delivered = delivered.clone();
-            async move {
-                let projection = || -> Result<Box<dyn Send>, String> {
-                    if hold.load(Ordering::Acquire) {
-                        Err("private_epoch_held".into())
-                    } else {
-                        Ok(Box::new(()))
-                    }
-                };
-                while_relay_clear(&projection, async {
-                    let sink = futures_util::sink::unfold(release, |release, _message| async {
-                        entered.notify_one();
-                        let _ = release.await;
-                        delivered.store(true, Ordering::Release);
-                        Ok::<_, std::io::Error>(oneshot::channel::<()>().1)
-                    });
-                    let mut sink = Box::pin(sink);
-                    let _ = relay_send(
-                        &mut sink,
-                        Message::Text("queued synthetic frame".into()),
-                        &projection,
-                    )
-                    .await;
-                })
-                .await;
-            }
-        });
-        timeout(Duration::from_secs(1), entered.notified())
-            .await
-            .unwrap();
-        hold.store(true, Ordering::Release);
-        timeout(Duration::from_secs(1), relay)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            resume.send(()).is_err(),
-            "the pending sink must already be dropped"
-        );
-        assert!(!delivered.load(Ordering::Acquire));
+                held.store(make_held, Ordering::Release);
+                resume.send(()).unwrap();
+                publish.await
+            };
+            assert_eq!(
+                result,
+                if make_held {
+                    Publication::HeldInFlight
+                } else {
+                    Publication::Continue
+                }
+            );
+            assert_eq!(delivered.load(Ordering::Acquire), !make_held);
+        }
     }
 
     #[tokio::test]
@@ -762,7 +682,7 @@ mod tests {
         .await
         .unwrap();
         *replacement = None;
-        assert!(!sender.await.unwrap());
+        assert_eq!(sender.await.unwrap(), Publication::Closed);
         peer.abort();
     }
 }

@@ -49,41 +49,36 @@ fn canonical_profile_path(path: &Path) -> Result<(PathBuf, PathBuf), String> {
     if !path.is_absolute() {
         return Err(HELD.into());
     }
-    // Resolve real aliases and parent components through the filesystem.
-    // An absent suffix can only add normal directory names to its real ancestor.
-    let mut existing = path;
-    let mut missing = Vec::new();
-    let ancestor = loop {
-        match existing.canonicalize() {
-            Ok(path) if path.is_dir() => break path,
-            Ok(_) => return Err(HELD.into()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if path
-                    .components()
-                    .any(|component| component == Component::ParentDir)
-                {
-                    return Err(HELD.into());
-                }
-                match existing.symlink_metadata() {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    _ => return Err(HELD.into()),
-                }
-                let name = existing.file_name().ok_or(HELD)?;
-                if !matches!(
-                    Path::new(name).components().next(),
-                    Some(Component::Normal(_))
-                ) {
-                    return Err(HELD.into());
-                }
-                missing.push(name);
-                existing = existing.parent().ok_or(HELD)?;
+    match path.canonicalize() {
+        Ok(path) if path.is_dir() => Ok((path.clone(), path)),
+        Ok(_) => Err(HELD.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Resolve the existing prefix through the filesystem, including
+            // real symlink and parent components. Only the final leaf may
+            // be absent. An existing dangling symlink is not an absent leaf.
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(HELD.into()),
             }
-            _ => return Err(HELD.into()),
+            let leaf = path.file_name().ok_or(HELD)?;
+            if !matches!(
+                Path::new(leaf).components().next(),
+                Some(Component::Normal(_))
+            ) {
+                return Err(HELD.into());
+            }
+            let parent = path
+                .parent()
+                .ok_or(HELD)?
+                .canonicalize()
+                .map_err(|_| HELD)?;
+            if !parent.is_dir() {
+                return Err(HELD.into());
+            }
+            Ok((parent.join(leaf), parent))
         }
-    };
-    let mut canonical = ancestor.clone();
-    canonical.extend(missing.into_iter().rev());
-    Ok((canonical, ancestor))
+        Err(_) => Err(HELD.into()),
+    }
 }
 
 /// Bind the resolved Chrome directory to the same observation as the fence.
@@ -342,5 +337,62 @@ fn profile_binding_refuses_retargeted_alias_and_replaced_directory() {
     fs::rename(&first, root.join("retired-first")).unwrap();
     fs::create_dir(&first).unwrap();
     assert_eq!(binding.verify().unwrap_err(), HELD);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn parent_relative_creation_binds_only_an_absent_final_directory() {
+    use std::fs;
+
+    let root =
+        std::env::temp_dir().join(format!("profile-create-fixture-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(root.join("prefix")).unwrap();
+    let result = LaunchProfileBinding::capture(root.join("prefix/../new-profile"));
+    let missing_parent = LaunchProfileBinding::capture(root.join("missing/new-profile"));
+    let mut binding = result.unwrap();
+    assert_eq!(
+        binding.path(),
+        root.canonicalize().unwrap().join("new-profile")
+    );
+    assert_eq!(
+        profile_key(binding.path()).unwrap(),
+        profile_key(&root.join("new-profile")).unwrap()
+    );
+    assert!(missing_parent.is_err());
+    fs::create_dir(binding.path()).unwrap();
+    binding.pin_created_directory().unwrap();
+    binding.verify().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn read_only_native_fence_cannot_mint_a_private_epoch() {
+    use std::fs;
+    let root =
+        std::env::temp_dir().join(format!("profile-reader-fixture-{}", uuid::Uuid::new_v4()));
+    let profile = root.join("ordinary-profile");
+    let ledger = root.join("epochs");
+    fs::create_dir_all(&profile).unwrap();
+    let key = profile_key(&profile).unwrap();
+    let fence = NativeFence {
+        root: ledger.clone(),
+        profile: Some(key.clone()),
+    };
+    // Exercise the real ordinary read-only guard, then try the genuine journal
+    // writer using the same profile-only constructor. No fixture writer
+    // identity can be obtained through that constructor.
+    drop(fence.command().unwrap());
+    let reader = Journal::profile_only(ledger.clone(), key.clone()).unwrap();
+    assert!(reader.reserve(&"d".repeat(64)).is_err());
+    drop(fence.projection().unwrap());
+    assert!(fs::read_dir(ledger.join(key)).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".epoch")
+    }));
     fs::remove_dir_all(root).unwrap();
 }

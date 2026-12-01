@@ -3838,6 +3838,8 @@ mod tests {
                 profile: Some(selector.into()),
                 ..LaunchOptions::default()
             };
+            let declared = resolve_profile(options.profile.as_deref(), None).unwrap();
+            std::fs::create_dir_all(declared.user_data_dir.parent().unwrap()).unwrap();
             let (profile, binding) = resolve_launch_profile(&options).unwrap();
             binding.verify().unwrap();
             assert!(profile.user_data_dir.is_absolute());
