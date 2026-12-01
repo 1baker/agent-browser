@@ -95,20 +95,25 @@ pub(crate) fn managed_path_error(error: std::io::Error) -> &'static str {
     use std::io::ErrorKind;
 
     #[cfg(unix)]
-    if error.raw_os_error() == Some(libc::ELOOP) {
+    if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
         return MANAGED_PARENT_IDENTITY;
     }
     match error.kind() {
-        ErrorKind::NotADirectory => MANAGED_PARENT_NOT_DIRECTORY,
-        ErrorKind::NotFound | ErrorKind::InvalidInput => MANAGED_PARENT_IDENTITY,
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidInput => {
+            MANAGED_PARENT_IDENTITY
+        }
         _ => MANAGED_PARENT_IO,
     }
 }
 
 pub(crate) const MANAGED_PARENT_IDENTITY: &str =
     "managed_profile_parent_identity: Chrome launch is blocked because the required managed path is missing, is not a directory, or differs from the verified directory. Ask the browser owner to verify the managed directory and resolve unexpected aliases or replacements.";
+#[cfg(unix)]
 pub(crate) const MANAGED_PARENT_NOT_DIRECTORY: &str =
     "managed_profile_parent_identity: Chrome launch is blocked because a component of the managed directory path is not a directory. Ask the browser owner to remove the obstructing non-directory entry from the managed path and prepare the required directory.";
+#[cfg(unix)]
+pub(crate) const MANAGED_PARENT_SYMLINK: &str =
+    "managed_profile_parent_identity: Chrome launch is blocked because the managed directory walk found a symlink. Ask the browser owner to verify the symlink and provide the intended directory at the managed path.";
 #[cfg(unix)]
 pub(crate) const MANAGED_PARENT_OWNERSHIP: &str =
     "managed_profile_parent_ownership: Chrome launch is blocked because the managed directory has an unexpected owner or permits group or other writes. Ask the browser owner to verify ownership and remove group or other write access.";

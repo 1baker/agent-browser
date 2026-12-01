@@ -14,6 +14,7 @@ use crate::native::guarded_broker::private_receiver::{managed_path_error, Launch
 #[cfg(unix)]
 use crate::native::guarded_broker::private_receiver::{
     PreparedLaunchParent, MANAGED_PARENT_IDENTITY, MANAGED_PARENT_IO, MANAGED_PARENT_NOT_DIRECTORY,
+    MANAGED_PARENT_SYMLINK,
 };
 use crate::runtime_profile::{
     list_runtime_profiles, read_devtools_port as read_runtime_devtools_port, resolve_profile,
@@ -1136,6 +1137,9 @@ fn bind_managed_profile(
             let verified_parent = prepare_managed_profile_parent(parent)?;
             LaunchProfileBinding::capture_prepared(requested, verified_parent)
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+            Err(MANAGED_PARENT_NOT_DIRECTORY.into())
+        }
         Err(error) => Err(managed_path_error(error).into()),
     }
 }
@@ -1200,7 +1204,31 @@ fn prepare_managed_profile_parent(parent: &Path) -> Result<PreparedLaunchParent,
             child = unsafe { libc::openat(fd, name.as_ptr(), flags) };
         }
         if child < 0 {
-            return Err(managed_path_error(Error::last_os_error()).into());
+            let error = Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                // The open can report ENOTDIR for either entry type. Inspect
+                // the entry without following it, only to explain the refusal.
+                let mut entry = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: fd remains open, name is NUL-terminated, and entry
+                // is writable storage initialized by fstatat on success.
+                if unsafe {
+                    libc::fstatat(
+                        fd,
+                        name.as_ptr(),
+                        entry.as_mut_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } == 0
+                {
+                    let kind = unsafe { entry.assume_init() }.st_mode & libc::S_IFMT;
+                    match kind {
+                        libc::S_IFLNK => return Err(MANAGED_PARENT_SYMLINK.into()),
+                        libc::S_IFDIR | 0 => {}
+                        _ => return Err(MANAGED_PARENT_NOT_DIRECTORY.into()),
+                    }
+                }
+            }
+            return Err(managed_path_error(error).into());
         }
         handle = unsafe { fs::File::from_raw_fd(child) };
         PreparedLaunchParent::verify_owner(&handle)?;
@@ -4013,6 +4041,11 @@ mod tests {
         assert!(identity.starts_with("managed_profile_parent_identity:"));
         assert!(identity.contains("Chrome launch is blocked"));
         assert!(identity.contains("remove the obstructing non-directory entry"));
+        let Err(guarded) = prepare_managed_profile_parent(&app) else {
+            panic!("a regular file must refuse the guarded directory open");
+        };
+        assert!(guarded.starts_with("managed_profile_parent_identity:"));
+        assert!(guarded.contains("remove the obstructing non-directory entry"));
         assert_eq!(fs::read_to_string(&app).unwrap(), "synthetic non-directory");
 
         if unsafe { libc::geteuid() } != 0 {
@@ -4161,6 +4194,7 @@ int main(void) {
             error.starts_with("managed_profile_parent_identity:"),
             "{error}"
         );
+        assert!(error.contains("verify the symlink and provide the intended directory"));
         assert!(fs::read_dir(&external_target).unwrap().next().is_none());
     }
 
