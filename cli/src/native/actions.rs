@@ -563,17 +563,33 @@ pub(crate) async fn execute_managed_target_command(
     execute_command_with_target_custody(cmd, state, true).await
 }
 
+pub(super) fn ordinary_host_allows_action(cmd: &Value) -> bool {
+    let action = cmd["action"].as_str().unwrap_or("");
+    !(action.starts_with("browser_session_")
+        || action == "service_remote_view_handoff_resolve"
+        || (action == "tab_close" && cmd["operatorClose"] == true)
+        || super::browser_session_host::existing_native_task_handoff(cmd))
+}
+
 async fn execute_command_with_target_custody(
     cmd: &Value,
     state: &mut DaemonState,
     managed_target: bool,
 ) -> Value {
+    let id = cmd.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if state
+        .stream_server
+        .as_ref()
+        .is_some_and(|stream| stream.is_pinned_ordinary())
+        && !ordinary_host_allows_action(cmd)
+    {
+        return error_response(id, "ordinary_host_shared_session_out_of_scope");
+    }
     let _service_state_lock_timeout_override =
         crate::native::service_store::service_state_lock_timeout_override(
             cmd.get("serviceStateLockTimeoutMs").and_then(Value::as_u64),
         );
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
-    let id = cmd.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let navigation_admission = if action == "navigate" {
         match navigation_challenge_admission(cmd) {
             Ok(admission) => admission,

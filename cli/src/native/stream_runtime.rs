@@ -116,6 +116,9 @@ pub(crate) mod action_commands {
             if requested_port == 0 || requested_port == server.port() {
                 return Ok(current_stream_status(state).await);
             }
+            if server.is_pinned_ordinary() {
+                return Err("ordinary_host_stream_pinned".into());
+            }
             return Err("Streaming is already enabled for this session".to_string());
         }
         let (server, client_slot) =
@@ -141,6 +144,9 @@ pub(crate) mod action_commands {
         let Some(server) = state.stream_server.clone() else {
             return Err("Streaming is not enabled for this session".to_string());
         };
+        if server.is_pinned_ordinary() {
+            return Err("ordinary_host_stream_pinned".into());
+        }
         server.shutdown().await;
         state.stream_server = None;
         state.stream_client = None;
@@ -223,3 +229,70 @@ pub(crate) mod action_commands {
 pub(crate) use action_commands::*;
 #[cfg(test)]
 mod action_tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn ordinary_stream_lifecycle_keeps_the_pinned_listener_and_sidecar() {
+    use crate::native::action_runtime::DaemonState;
+    use crate::native::actions::execute_command;
+    use crate::native::stream::StreamServer;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let guard = crate::test_utils::EnvGuard::new(&[
+        "AGENT_BROWSER_HOME",
+        "AGENT_BROWSER_SOCKET_DIR",
+        "AGENT_BROWSER_RUNTIME_HOST",
+    ]);
+    let root = std::env::temp_dir().join(format!("ab-pinned-stream-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    guard.set("AGENT_BROWSER_HOME", root.to_str().unwrap());
+    guard.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
+    guard.set("AGENT_BROWSER_RUNTIME_HOST", "0");
+    let (server, client) = StreamServer::start_ordinary(0, "ordinary".into(), |_| true).unwrap();
+    let server = Arc::new(server);
+    let port = server.port();
+    let sidecar = stream_file_path("ordinary");
+    std::fs::write(&sidecar, port.to_string()).unwrap();
+    let mut state =
+        DaemonState::new_for_session_with_stream("ordinary", Some(client), Some(server.clone()));
+
+    let status = handle_stream_status(&state).await.unwrap();
+    assert_eq!(status["port"], port);
+    assert_eq!(
+        handle_stream_enable(&json!({ "port": port }), &mut state)
+            .await
+            .unwrap(),
+        status
+    );
+
+    let result = execute_command(
+        &json!({
+            "id": "batch",
+            "action": "dependent_batch",
+            "commands": [{ "id": "disable", "action": "stream_disable" }],
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(result["success"], true, "{result}");
+    let step = &result["data"]["results"][0];
+    assert_eq!(step["action"], "stream_disable", "{result}");
+    assert_eq!(step["error"], "ordinary_host_stream_pinned", "{result}");
+    assert_eq!(
+        handle_stream_disable(&mut state).await.unwrap_err(),
+        "ordinary_host_stream_pinned"
+    );
+    let other_port = if port == u16::MAX { port - 1 } else { port + 1 };
+    assert_eq!(
+        handle_stream_enable(&json!({ "port": other_port }), &mut state)
+            .await
+            .unwrap_err(),
+        "ordinary_host_stream_pinned"
+    );
+    assert_eq!(handle_stream_status(&state).await.unwrap(), status);
+    assert_eq!(std::fs::read_to_string(sidecar).unwrap(), port.to_string());
+    assert!(Arc::ptr_eq(state.stream_server.as_ref().unwrap(), &server));
+    server.shutdown().await;
+    std::fs::remove_dir_all(root).unwrap();
+}

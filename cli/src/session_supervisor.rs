@@ -1,5 +1,8 @@
 //! Linux user-service supervision for named daemon sessions.
 
+#[cfg(target_os = "linux")]
+pub(crate) mod ordinary_provision;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -310,6 +313,13 @@ fn run_session_supervisor_inner(args: &[String]) -> Result<Value, String> {
         .get(base + 2)
         .map(String::as_str)
         .ok_or_else(supervisor_usage)?;
+    #[cfg(target_os = "linux")]
+    if operation == "run-ordinary-host" {
+        if base != 0 {
+            return Err("ordinary_startup_unit_arguments_invalid".into());
+        }
+        return ordinary_provision::run_ordinary_entry(&args[3..]);
+    }
     let paths = default_paths()?;
     if operation == "run-host" {
         return run_supervised_host(&paths);
@@ -985,7 +995,7 @@ fn supervised_manifests(
     Ok(manifests)
 }
 
-fn runtime_lane_config_from_manifest(
+pub(crate) fn runtime_lane_config_from_manifest(
     manifest: &SessionSupervisorManifest,
 ) -> crate::runtime_host::RuntimeLaneConfig {
     crate::runtime_host::RuntimeLaneConfig {
@@ -1433,8 +1443,12 @@ fn verify_manifest_executable(manifest: &SessionSupervisorManifest) -> Result<()
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(path)
+    let file = fs::File::open(path)
         .map_err(|error| format!("could not open executable for hashing: {error}"))?;
+    sha256_reader(file)
+}
+
+fn sha256_reader(mut file: impl Read) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {

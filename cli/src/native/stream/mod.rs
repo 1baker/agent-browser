@@ -47,8 +47,8 @@ pub(crate) use http::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
+use tokio::net::{TcpListener, TcpSocket};
+use tokio::sync::{broadcast, oneshot, watch, Mutex, Notify, RwLock};
 
 use agent_browser_cdp::client::CdpClient;
 
@@ -80,10 +80,12 @@ impl Default for FrameMetadata {
 
 pub struct StreamServer {
     port: u16,
+    ordinary: Option<OrdinaryStreamReservation>,
+    ordinary_admission: Option<OrdinaryStreamAdmission>,
     session_name: String,
     frame_tx: broadcast::Sender<String>,
     client_count: Arc<Mutex<usize>>,
-    client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
+    client_slot: StreamClientSlot,
     /// The active CDP page session ID (from Target.attachToTarget).
     cdp_session_id: Arc<RwLock<Option<String>>>,
     client_notify: Arc<Notify>,
@@ -97,6 +99,138 @@ pub struct StreamServer {
     shutdown_tx: watch::Sender<bool>,
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     cdp_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+type StreamClientSlot = Arc<RwLock<Option<Arc<CdpClient>>>>;
+
+type OrdinaryStreamAdmission = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrdinaryListenerState {
+    Reserved,
+    Listening,
+    Dispatching,
+    Retired,
+    Closed,
+}
+
+pub(crate) struct OrdinaryListenerLifetime {
+    state: watch::Sender<OrdinaryListenerState>,
+    close_reply_owner: std::sync::OnceLock<String>,
+}
+
+struct OrdinaryDispatch<'a>(&'a OrdinaryListenerLifetime);
+
+impl Drop for OrdinaryDispatch<'_> {
+    fn drop(&mut self) {
+        self.0.state.send_if_modified(|state| {
+            if *state != OrdinaryListenerState::Dispatching {
+                return false;
+            }
+            *state = OrdinaryListenerState::Listening;
+            true
+        });
+    }
+}
+
+impl OrdinaryListenerLifetime {
+    fn start_listening(&self) -> bool {
+        self.state.send_if_modified(|state| {
+            if *state != OrdinaryListenerState::Reserved {
+                return false;
+            }
+            *state = OrdinaryListenerState::Listening;
+            true
+        })
+    }
+
+    fn begin_dispatch(&self) -> Option<OrdinaryDispatch<'_>> {
+        self.state
+            .send_if_modified(|state| {
+                if *state != OrdinaryListenerState::Listening {
+                    return false;
+                }
+                *state = OrdinaryListenerState::Dispatching;
+                true
+            })
+            .then(|| OrdinaryDispatch(self))
+    }
+
+    pub(crate) fn retire(&self) {
+        self.state.send_if_modified(|state| {
+            if matches!(
+                *state,
+                OrdinaryListenerState::Retired | OrdinaryListenerState::Closed
+            ) {
+                return false;
+            }
+            *state = OrdinaryListenerState::Retired;
+            true
+        });
+    }
+
+    fn retire_for_close(&self, connection: &str) {
+        let owner = connection.to_owned();
+        self.state.send_if_modified(|state| {
+            if *state != OrdinaryListenerState::Listening
+                || self.close_reply_owner.set(owner).is_err()
+            {
+                return false;
+            }
+            *state = OrdinaryListenerState::Retired;
+            true
+        });
+    }
+
+    fn close(&self) {
+        self.state.send_if_modified(|state| {
+            let changed = *state != OrdinaryListenerState::Closed;
+            *state = OrdinaryListenerState::Closed;
+            changed
+        });
+    }
+
+    pub(crate) fn while_listening<T>(&self, operation: impl FnOnce() -> T) -> Option<T> {
+        let state = self.state.borrow();
+        matches!(
+            *state,
+            OrdinaryListenerState::Listening | OrdinaryListenerState::Dispatching
+        )
+        .then(operation)
+    }
+
+    pub(crate) async fn wait_closed(&self) {
+        let _ = self
+            .state
+            .subscribe()
+            .wait_for(|state| *state == OrdinaryListenerState::Closed)
+            .await;
+    }
+}
+
+struct OwnedStreamListener {
+    socket: TcpListener,
+    ordinary: Option<Arc<OrdinaryListenerLifetime>>,
+}
+
+impl Drop for OwnedStreamListener {
+    fn drop(&mut self) {
+        if let Some(lifetime) = &self.ordinary {
+            lifetime.close();
+        }
+    }
+}
+
+enum StreamListener {
+    Listening(TcpListener),
+    Reserved(oneshot::Receiver<OwnedStreamListener>),
+}
+
+type ReservedSocket = (TcpSocket, oneshot::Sender<OwnedStreamListener>);
+
+struct OrdinaryStreamReservation {
+    pending: std::sync::Mutex<Option<ReservedSocket>>,
+    lifetime: Arc<OrdinaryListenerLifetime>,
 }
 
 impl StreamServer {
@@ -120,9 +254,119 @@ impl StreamServer {
         preferred_port: u16,
         session_id: String,
         allow_port_fallback: bool,
-    ) -> Result<(Self, Arc<RwLock<Option<Arc<CdpClient>>>>), String> {
+    ) -> Result<(Self, StreamClientSlot), String> {
         let client_slot = Arc::new(RwLock::new(None::<Arc<CdpClient>>));
         Self::start_inner(preferred_port, client_slot, session_id, allow_port_fallback).await
+    }
+
+    /// Reserve the exact port without creating a kernel accept queue.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn start_ordinary(
+        port: u16,
+        session: String,
+        admit: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Result<(Self, StreamClientSlot), String> {
+        let socket = TcpSocket::new_v4()
+            .map_err(|error| format!("ordinary_stream_socket_unavailable: {error}"))?;
+        socket
+            .bind((std::net::Ipv4Addr::LOCALHOST, port).into())
+            .map_err(|error| format!("ordinary_stream_bind_refused: {error}"))?;
+        let port = socket
+            .local_addr()
+            .map_err(|error| format!("ordinary_stream_reservation_unavailable: {error}"))?
+            .port();
+        let (activate, ready) = oneshot::channel();
+        let reservation = OrdinaryStreamReservation {
+            pending: std::sync::Mutex::new(Some((socket, activate))),
+            lifetime: Arc::new(OrdinaryListenerLifetime {
+                state: watch::channel(OrdinaryListenerState::Reserved).0,
+                close_reply_owner: std::sync::OnceLock::new(),
+            }),
+        };
+        let slot = Arc::new(RwLock::new(None));
+        Ok(Self::start_tasks(
+            StreamListener::Reserved(ready),
+            port,
+            slot,
+            session,
+            Some((reservation, Arc::new(admit))),
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ordinary_reservation_inode(&self, uid: u32) -> Result<u64, &'static str> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let reservation = self
+            .ordinary
+            .as_ref()
+            .ok_or("ordinary_stream_reservation_missing")?;
+        let pending = reservation
+            .pending
+            .lock()
+            .map_err(|_| "ordinary_stream_reservation_uncertain")?;
+        let (socket, _) = pending
+            .as_ref()
+            .ok_or("ordinary_stream_reservation_missing")?;
+        if socket.local_addr().ok() != Some((std::net::Ipv4Addr::LOCALHOST, self.port).into()) {
+            return Err("ordinary_stream_reservation_address_changed");
+        }
+
+        let fd = socket.as_raw_fd();
+        let mut listening: libc::c_int = 0;
+        let mut length = std::mem::size_of_val(&listening) as libc::socklen_t;
+        let observed = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ACCEPTCONN,
+                (&mut listening as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        };
+        if observed != 0 || listening != 0 || length as usize != std::mem::size_of_val(&listening) {
+            return Err("ordinary_stream_reservation_state_unqualified");
+        }
+        let object = std::fs::metadata(format!("/proc/self/fd/{fd}"))
+            .map_err(|_| "ordinary_stream_reservation_identity_unavailable")?;
+        if !object.file_type().is_socket() || object.uid() != uid || object.ino() == 0 {
+            return Err("ordinary_stream_reservation_identity_changed");
+        }
+        Ok(object.ino())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn activate_ordinary(&self) -> Result<(), String> {
+        let reservation = self
+            .ordinary
+            .as_ref()
+            .ok_or("ordinary_stream_reservation_missing")?;
+        let (socket, activate) = reservation
+            .pending
+            .lock()
+            .map_err(|_| "ordinary_stream_activation_uncertain")?
+            .take()
+            .ok_or("ordinary_stream_reservation_missing")?;
+        let listener = OwnedStreamListener {
+            socket: socket
+                .listen(128)
+                .map_err(|error| format!("ordinary_stream_listen_refused: {error}"))?,
+            ordinary: Some(Arc::clone(&reservation.lifetime)),
+        };
+        if !reservation.lifetime.start_listening() {
+            return Err("ordinary_stream_listener_closed".into());
+        }
+        activate
+            .send(listener)
+            .map_err(|_| "ordinary_stream_activation_uncertain".into())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn ordinary_lifetime(&self) -> Option<Arc<OrdinaryListenerLifetime>> {
+        self.ordinary
+            .as_ref()
+            .map(|reservation| Arc::clone(&reservation.lifetime))
     }
 
     /// Notify the background CDP listener that the client has changed (browser launched/closed).
@@ -185,21 +429,35 @@ impl StreamServer {
     /// Shut down the accept loop and background CDP listener, releasing the bound port.
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
-
-        if let Some(task) = self.accept_task.lock().await.take() {
-            let _ = task.await;
+        if let Some(reservation) = &self.ordinary {
+            reservation.lifetime.close();
+            let mut pending = reservation
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.take();
         }
-        if let Some(task) = self.cdp_task.lock().await.take() {
+
+        let mut accept_task = self.accept_task.lock().await;
+        if let Some(task) = accept_task.as_mut() {
             let _ = task.await;
+            accept_task.take();
+        }
+        drop(accept_task);
+
+        let mut cdp_task = self.cdp_task.lock().await;
+        if let Some(task) = cdp_task.as_mut() {
+            let _ = task.await;
+            cdp_task.take();
         }
     }
 
     async fn start_inner(
         preferred_port: u16,
-        client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
+        client_slot: StreamClientSlot,
         session_id: String,
         allow_port_fallback: bool,
-    ) -> Result<(Self, Arc<RwLock<Option<Arc<CdpClient>>>>), String> {
+    ) -> Result<(Self, StreamClientSlot), String> {
         let addr = format!("127.0.0.1:{}", preferred_port);
         let listener = match TcpListener::bind(&addr).await {
             Ok(l) => l,
@@ -214,8 +472,24 @@ impl StreamServer {
         let actual_addr = listener
             .local_addr()
             .map_err(|e| format!("Failed to get stream address: {}", e))?;
-        let port = actual_addr.port();
+        Ok(Self::start_tasks(
+            StreamListener::Listening(listener),
+            actual_addr.port(),
+            client_slot,
+            session_id,
+            None,
+        ))
+    }
 
+    fn start_tasks(
+        listener: StreamListener,
+        port: u16,
+        client_slot: StreamClientSlot,
+        session_id: String,
+        ordinary: Option<(OrdinaryStreamReservation, OrdinaryStreamAdmission)>,
+    ) -> (Self, StreamClientSlot) {
+        let (ordinary, ordinary_admission) = ordinary.unzip();
+        let stream_admission = ordinary_admission.clone();
         let (frame_tx, _) = broadcast::channel::<String>(64);
         let client_count = Arc::new(Mutex::new(0usize));
         let client_notify = Arc::new(Notify::new());
@@ -245,6 +519,16 @@ impl StreamServer {
         let accept_shutdown_rx = shutdown_rx.clone();
         let session_name_clone = session_id.clone();
         let accept_task = tokio::spawn(async move {
+            let listener = match listener {
+                StreamListener::Listening(socket) => OwnedStreamListener {
+                    socket,
+                    ordinary: None,
+                },
+                StreamListener::Reserved(ready) => match ready.await {
+                    Ok(listener) => listener,
+                    Err(_) => return,
+                },
+            };
             websocket::accept_loop(
                 listener,
                 frame_tx_clone,
@@ -261,6 +545,7 @@ impl StreamServer {
                 recording_clone,
                 accept_shutdown_rx,
                 session_name_clone,
+                ordinary_admission,
             )
             .await;
         });
@@ -299,9 +584,11 @@ impl StreamServer {
             .await;
         });
 
-        Ok((
+        (
             Self {
                 port,
+                ordinary,
+                ordinary_admission: stream_admission,
                 session_name: session_id,
                 frame_tx,
                 client_count,
@@ -320,11 +607,59 @@ impl StreamServer {
                 cdp_task: Mutex::new(Some(cdp_task)),
             },
             client_slot,
-        ))
+        )
+    }
+
+    pub(crate) fn permits_dispatch(&self, session: &str) -> bool {
+        self.ordinary_admission.as_ref().is_none_or(|admit| {
+            admit(session)
+                && self.ordinary.as_ref().is_some_and(|reservation| {
+                    reservation.lifetime.while_listening(|| ()).is_some()
+                })
+        })
+    }
+
+    /// Claim handler entry under the listener lock, then release it before running the command.
+    pub(crate) async fn enter_dispatch<F: std::future::Future>(
+        &self,
+        execution: F,
+    ) -> Option<F::Output> {
+        let Some(reservation) = &self.ordinary else {
+            return Some(execution.await);
+        };
+        let _entry = reservation.lifetime.begin_dispatch()?;
+        Some(execution.await)
+    }
+
+    pub(crate) fn retire_for_ordinary_close(&self, connection: &str) {
+        if let Some(reservation) = &self.ordinary {
+            reservation.lifetime.retire_for_close(connection);
+        }
+    }
+
+    pub(crate) fn owns_ordinary_close_reply(&self, connection: &str) -> bool {
+        self.ordinary.as_ref().is_some_and(|reservation| {
+            reservation
+                .lifetime
+                .close_reply_owner
+                .get()
+                .is_some_and(|owner| owner == connection)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retire_ordinary_dispatch(&self) {
+        if let Some(reservation) = &self.ordinary {
+            reservation.lifetime.retire();
+        }
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub(crate) fn is_pinned_ordinary(&self) -> bool {
+        self.ordinary.is_some()
     }
 
     /// Broadcast a raw frame string (legacy).
@@ -497,6 +832,178 @@ pub fn is_allowed_origin(origin: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn stream_fixture_options(server: &StreamServer) -> Vec<u8> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        use tokio::time::{timeout, Duration};
+
+        let mut client = TcpStream::connect(("127.0.0.1", server.port()))
+            .await
+            .unwrap();
+        let _ = client
+            .write_all(b"OPTIONS / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        let mut response = Vec::new();
+        let result = timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+            .await
+            .expect("fixture connection was never closed");
+        if let Err(error) = result {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        response
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordinary_retirement_does_not_wait_for_synchronous_handler_work() {
+        use tokio::sync::oneshot;
+        use tokio::time::{timeout, Duration};
+
+        let (server, _) = StreamServer::start_ordinary(0, "ordinary-fixture".into(), |_| true)
+            .expect("fixture listener binds");
+        server.activate_ordinary().unwrap();
+        let server = Arc::new(server);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel();
+        let execution = tokio::spawn({
+            let server = server.clone();
+            async move {
+                server
+                    .enter_dispatch(async move {
+                        entered_tx.send(()).unwrap();
+                        unblock_rx.recv().unwrap();
+                        "entered"
+                    })
+                    .await
+            }
+        });
+        timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (retired_tx, retired_rx) = oneshot::channel();
+        let retirement = std::thread::spawn({
+            let server = server.clone();
+            move || {
+                server.retire_ordinary_dispatch();
+                let _ = retired_tx.send(());
+            }
+        });
+        let retired_while_blocked = timeout(Duration::from_secs(2), retired_rx).await.is_ok();
+        unblock_tx.send(()).unwrap();
+        retirement.join().unwrap();
+        assert_eq!(execution.await.unwrap(), Some("entered"));
+        assert!(!server.permits_dispatch("ordinary-fixture"));
+        server.shutdown().await;
+        assert!(
+            retired_while_blocked,
+            "retirement waited for synchronous handler work"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_stream_drops_pending_connections_before_http_dispatch() {
+        use futures_util::StreamExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::net::TcpStream;
+        use tokio::time::{timeout, Duration};
+
+        let released = Arc::new(AtomicBool::new(false));
+        let retired = Arc::new(AtomicBool::new(false));
+        let admit = {
+            let released = Arc::clone(&released);
+            let retired = Arc::clone(&retired);
+            move |lane: &str| {
+                lane == "ordinary-fixture"
+                    && released.load(Ordering::Acquire)
+                    && !retired.load(Ordering::Acquire)
+            }
+        };
+        let (server, _) = StreamServer::start_ordinary(0, "ordinary-fixture".into(), admit.clone())
+            .expect("fixture listener binds");
+
+        // The kernel must refuse a connection while the port is only reserved.
+        // Waiting for userspace to accept and close it leaves a backlog race.
+        let early = timeout(
+            Duration::from_secs(2),
+            TcpStream::connect(("127.0.0.1", server.port())),
+        )
+        .await
+        .expect("fixture connect did not complete");
+        assert_eq!(
+            early
+                .expect_err("prepublication TCP handshake succeeded")
+                .kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+        server.activate_ordinary().unwrap();
+        released.store(true, Ordering::Release);
+
+        let url = format!("ws://127.0.0.1:{}/", server.port());
+        let (mut active, _) = timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(&url),
+        )
+        .await
+        .unwrap()
+        .expect("released lane serves its direct stream");
+        let message = timeout(Duration::from_secs(2), active.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let status: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(status["type"], "status");
+        assert_eq!(status["connected"], false);
+
+        // A shared proxy route must refuse without contacting the named port.
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let wrong_route = format!("{url}api/stream/{proxy_port}");
+        assert!(timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(wrong_route)
+        )
+        .await
+        .unwrap()
+        .is_err());
+        assert!(timeout(Duration::from_millis(50), proxy.accept())
+            .await
+            .is_err());
+
+        let (foreign, _) =
+            StreamServer::start_ordinary(0, "foreign-fixture".into(), admit).unwrap();
+        foreign.activate_ordinary().unwrap();
+        assert!(stream_fixture_options(&foreign).await.is_empty());
+        foreign.shutdown().await;
+
+        retired.store(true, Ordering::Release);
+        assert!(timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(&url)
+        )
+        .await
+        .unwrap()
+        .is_err());
+        assert_eq!(*server.client_count.lock().await, 1);
+        server.shutdown().await;
+        assert_eq!(*server.client_count.lock().await, 0);
+        let closed = timeout(Duration::from_secs(2), active.next())
+            .await
+            .expect("no teardown on the existing stream");
+        assert!(!matches!(closed, Some(Ok(message)) if !message.is_close()));
+        assert!(TcpStream::connect(("127.0.0.1", server.port()))
+            .await
+            .is_err());
+
+        let (legacy, _) = StreamServer::start_without_client(0, "legacy-fixture".into(), false)
+            .await
+            .unwrap();
+        let response = stream_fixture_options(&legacy).await;
+        assert!(response.starts_with(b"HTTP/1.1 204 No Content"));
+        legacy.shutdown().await;
+    }
 
     #[tokio::test]
     async fn set_cdp_session_id_clears_cached_frame_on_target_change() {
