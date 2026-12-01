@@ -81,6 +81,34 @@ impl RuntimeHostIngressRegistry {
         })
     }
 
+    /// Check that a readback is the exact first ordinary-host selection.
+    ///
+    /// The owner must independently qualify the expected host, namespace and
+    /// current boot. A registry match does not establish process readiness.
+    pub(crate) fn verify_ordinary_first_publication(
+        &self,
+        expected_backend: &RuntimeHostBackend,
+        current_boot: &str,
+    ) -> Result<(), String> {
+        if current_boot.is_empty() || self.boot_epoch.as_deref() != Some(current_boot) {
+            return Err("ordinary first-ingress boot does not match".to_string());
+        }
+        if self.revision != 1
+            || self.active_transaction_id.is_some()
+            || self.selected_transaction_id.is_some()
+            || self.candidate_backend.is_some()
+            || self.fallback_backend.is_some()
+        {
+            return Err("ordinary first-ingress record is not an initial selection".to_string());
+        }
+        if expected_backend.topology != RuntimeHostTopology::SingleHost
+            || self.selected_backend != *expected_backend
+        {
+            return Err("ordinary first-ingress backend does not match".to_string());
+        }
+        Ok(())
+    }
+
     pub(crate) fn selected_backend(&self) -> &RuntimeHostBackend {
         &self.selected_backend
     }
@@ -307,6 +335,180 @@ impl RuntimeHostIngressRepository {
         }
         let registry = RuntimeHostIngressRegistry::new(selected_backend)?;
         write_registry_atomic(&self.path, &registry)?;
+        Ok(registry)
+    }
+
+    /// Commit the exact first ordinary selection in its reviewed private directory.
+    ///
+    /// The caller supplies the trusted readiness check again immediately before
+    /// publication. A successful link with uncertain cleanup or readback does
+    /// not permit a second publication or dispatch.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn publish_ordinary_first(
+        &self,
+        expected: RuntimeHostBackend,
+        boot: &str,
+        deadline: Instant,
+        verify_current: impl FnOnce() -> Result<(), String>,
+    ) -> Result<RuntimeHostIngressRegistry, String> {
+        use std::ffi::CString;
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        fn identity(metadata: &fs::Metadata) -> (u64, u64) {
+            (metadata.dev(), metadata.ino())
+        }
+
+        let ensure_time = || {
+            if Instant::now() >= deadline {
+                Err("ordinary_ingress_deadline_expired".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        ensure_time()?;
+        let registry = RuntimeHostIngressRegistry::new(expected.clone())?;
+        registry.verify_ordinary_first_publication(&expected, boot)?;
+        let parent = self
+            .path
+            .parent()
+            .ok_or("ordinary_ingress_parent_missing")?;
+        let leaf = self
+            .path
+            .file_name()
+            .ok_or("ordinary_ingress_leaf_missing")?;
+        if !self.path.is_absolute() || parent.canonicalize().ok().as_deref() != Some(parent) {
+            return Err("ordinary_ingress_parent_not_canonical".into());
+        }
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(parent)
+            .map_err(|_| "ordinary_ingress_parent_unavailable")?;
+        let owner = unsafe { libc::geteuid() };
+        let opened = directory
+            .metadata()
+            .map_err(|_| "ordinary_ingress_parent_metadata")?;
+        let current_directory = || {
+            let named =
+                fs::symlink_metadata(parent).map_err(|_| "ordinary_ingress_parent_changed")?;
+            if named.is_dir()
+                && named.uid() == owner
+                && named.mode() & 0o7777 == 0o700
+                && identity(&named) == identity(&opened)
+            {
+                Ok(())
+            } else {
+                Err("ordinary_ingress_parent_changed")
+            }
+        };
+        current_directory()?;
+        let root = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        let destination = root.join(leaf);
+        let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(flags)
+            .open(destination.with_extension("json.lock"))
+            .map_err(|_| "ordinary_ingress_lock_unavailable")?;
+        let private_file = |fd: &File, links| {
+            let meta = fd
+                .metadata()
+                .map_err(|_| "ordinary_ingress_file_metadata")?;
+            if meta.is_file()
+                && meta.uid() == owner
+                && meta.mode() & 0o7777 == 0o600
+                && meta.nlink() == links
+            {
+                Ok(meta)
+            } else {
+                Err("ordinary_ingress_file_not_private")
+            }
+        };
+        private_file(&lock, 1)?;
+        let _lock = lock_until(lock, deadline)?;
+        match fs::symlink_metadata(&destination) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("ordinary_ingress_destination_exists".into()),
+        }
+        ensure_time()?;
+        let leaf_c = CString::new(leaf.as_bytes()).map_err(|_| "ordinary_ingress_leaf_invalid")?;
+        // The staging object has no name to replace or later remove. Lack of
+        // O_TMPFILE support must refuse before any selected record is created.
+        let output_fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_WRONLY | libc::O_TMPFILE | libc::O_CLOEXEC,
+                0o600 as libc::mode_t,
+            )
+        };
+        if output_fd < 0 {
+            return Err("ordinary_ingress_private_stage_unavailable".into());
+        }
+        let mut file = unsafe { File::from_raw_fd(output_fd) };
+        let staged_id = identity(&private_file(&file, 0)?);
+        let body =
+            serde_json::to_vec_pretty(&registry).map_err(|_| "ordinary_ingress_serialize")?;
+        file.write_all(&body)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| "ordinary_ingress_stage_failed")?;
+        let source = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .map_err(|_| "ordinary_ingress_stage_reference")?;
+        current_directory()?;
+        ensure_time()?;
+        verify_current()?;
+        current_directory()?;
+        ensure_time()?;
+        // Link the held object into the held directory without replacing any
+        // existing leaf, including a file created during the readiness check.
+        let linked = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                directory.as_raw_fd(),
+                leaf_c.as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        };
+        if linked != 0 {
+            return Err("ordinary_ingress_link_refused".into());
+        }
+        directory
+            .sync_all()
+            .map_err(|_| "ordinary_ingress_publication_uncertain")?;
+        let readback = OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(&destination)
+            .map_err(|_| "ordinary_ingress_publication_uncertain")?;
+        let meta = private_file(&readback, 1)?;
+        if identity(&meta) != staged_id || meta.len() != body.len() as u64 {
+            return Err("ordinary_ingress_readback_changed".into());
+        }
+        let mut bytes = Vec::new();
+        readback
+            .take(body.len() as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "ordinary_ingress_publication_uncertain")?;
+        if bytes != body {
+            return Err("ordinary_ingress_readback_changed".into());
+        }
+        let named =
+            fs::symlink_metadata(&destination).map_err(|_| "ordinary_ingress_readback_changed")?;
+        if !named.is_file() || identity(&named) != staged_id || named.nlink() != 1 {
+            return Err("ordinary_ingress_readback_changed".into());
+        }
+        current_directory()?;
+        if Instant::now() >= deadline {
+            return Err("ordinary_ingress_publication_uncertain".into());
+        }
         Ok(registry)
     }
 
@@ -626,7 +828,10 @@ fn acquire_lock(state_path: &Path) -> Result<File, String> {
         .write(true)
         .open(&lock_path)
         .map_err(|error| format!("Unable to open runtime host ingress lock: {error}"))?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    lock_until(lock, Instant::now() + Duration::from_secs(2))
+}
+
+fn lock_until(lock: File, deadline: Instant) -> Result<File, String> {
     loop {
         match lock.try_lock() {
             Ok(()) => return Ok(lock),
@@ -681,6 +886,139 @@ mod tests {
             pid: 0,
             socket_identity: "legacy-per-session-endpoints".to_string(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ordinary_ingress_publisher_never_overwrites_or_follows_a_destination() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let root =
+            std::env::temp_dir().join(format!("ab-ordinary-ingress-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = root.join("selected.json");
+        let repository = RuntimeHostIngressRepository::new(&path);
+        let approved = backend(&root, "ordinary-socket", 101);
+        let boot = crate::process_identity::current_boot_epoch().unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(2);
+
+        assert!(repository
+            .publish_ordinary_first(approved.clone(), &boot, Instant::now(), || Ok(()))
+            .is_err());
+        assert!(!path.exists());
+        assert!(repository
+            .publish_ordinary_first(approved.clone(), &boot, deadline(), || Err(
+                "fixture_owner_changed".into()
+            ))
+            .is_err());
+        assert!(!path.exists());
+        let record = repository
+            .publish_ordinary_first(approved.clone(), &boot, deadline(), || Ok(()))
+            .unwrap();
+        assert_eq!(record.selected_backend(), &approved);
+        let body = fs::read(&path).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(metadata.nlink(), 1);
+        let foreign = backend(&root, "foreign-socket", 202);
+        assert!(repository
+            .publish_ordinary_first(foreign, &boot, deadline(), || Ok(()))
+            .is_err());
+        assert_eq!(fs::read(&path).unwrap(), body);
+
+        let alias = root.join("alias.json");
+        symlink(&path, &alias).unwrap();
+        let alias_repo = RuntimeHostIngressRepository::new(&alias);
+        assert!(alias_repo
+            .publish_ordinary_first(approved, &boot, deadline(), || Ok(()))
+            .is_err());
+        assert!(fs::symlink_metadata(&alias).unwrap().is_symlink());
+        assert_eq!(fs::read(&path).unwrap(), body);
+        let raced = root.join("raced.json");
+        let race_repo = RuntimeHostIngressRepository::new(&raced);
+        let ready = backend(&root, "ordinary-socket", 101);
+        assert_eq!(
+            race_repo
+                .publish_ordinary_first(ready, &boot, deadline(), || {
+                    fs::write(&raced, b"competing record").unwrap();
+                    Ok(())
+                })
+                .unwrap_err(),
+            "ordinary_ingress_link_refused"
+        );
+        assert_eq!(fs::read(&raced).unwrap(), b"competing record");
+        fs::remove_file(&raced).unwrap();
+        fs::remove_file(&alias).unwrap();
+        fs::remove_file(&path).unwrap();
+        for name in ["selected.json.lock", "alias.json.lock", "raced.json.lock"] {
+            let lock = root.join(name);
+            if lock.exists() {
+                fs::remove_file(lock).unwrap();
+            }
+        }
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn ordinary_first_publication_requires_exact_single_host_and_boot() {
+        let expected = backend(
+            Path::new("/run/user/1000/ordinary-fixture"),
+            "selected",
+            101,
+        );
+        let mut registry = RuntimeHostIngressRegistry::new(expected.clone()).unwrap();
+        registry.boot_epoch = Some("linux:fixture-boot".to_string());
+
+        assert!(registry
+            .verify_ordinary_first_publication(&expected, "linux:fixture-boot")
+            .is_ok());
+        assert!(registry
+            .verify_ordinary_first_publication(&expected, "linux:other-boot")
+            .is_err());
+
+        let mut wrong_namespace = expected.clone();
+        wrong_namespace.socket_dir = PathBuf::from("/run/user/1000/dashboard-fixture");
+        assert!(registry
+            .verify_ordinary_first_publication(&wrong_namespace, "linux:fixture-boot")
+            .is_err());
+
+        let mut replacement = expected.clone();
+        replacement.pid += 1;
+        assert!(registry
+            .verify_ordinary_first_publication(&replacement, "linux:fixture-boot")
+            .is_err());
+
+        let mut wrong_socket = expected.clone();
+        wrong_socket.socket_identity = "replaced-socket".to_string();
+        assert!(registry
+            .verify_ordinary_first_publication(&wrong_socket, "linux:fixture-boot")
+            .is_err());
+    }
+
+    #[test]
+    fn ordinary_first_publication_excludes_upgrade_and_legacy_records() {
+        let root = Path::new("/run/user/1000/ordinary-fixture");
+        let expected = backend(root, "selected", 101);
+        let mut registry = RuntimeHostIngressRegistry::new(expected.clone()).unwrap();
+        registry.boot_epoch = Some("linux:fixture-boot".to_string());
+        registry.candidate_backend = Some(backend(root, "candidate", 202));
+        assert!(registry
+            .verify_ordinary_first_publication(&expected, "linux:fixture-boot")
+            .is_err());
+        registry.candidate_backend = None;
+        registry.revision = 2;
+        assert!(registry
+            .verify_ordinary_first_publication(&expected, "linux:fixture-boot")
+            .is_err());
+
+        let legacy = legacy_backend(root);
+        let mut legacy_registry = RuntimeHostIngressRegistry::new(legacy.clone()).unwrap();
+        legacy_registry.boot_epoch = Some("linux:fixture-boot".to_string());
+        assert!(legacy_registry
+            .verify_ordinary_first_publication(&legacy, "linux:fixture-boot")
+            .is_err());
     }
 
     #[test]
