@@ -347,21 +347,28 @@ workstation shared-host route keeps its existing behavior.
 - **Retirement.** Listener loss or retirement closes both dispatch gates.
   The worker refuses queued commands that have yet to enter their handlers.
   On ordinary close, it retires the lane before advancing the queue.
-  The connection that owns the close transition finishes its reply write
-  before signaling listener teardown.
+  The connection that owns close awaits its reply-write attempt, then
+  signals listener teardown even if the write returns an error. Teardown
+  alone does not confirm delivery.
 - **Refusals.** `ordinary_host_publication_pending` means the readiness gate is
   still closed. `ordinary_host_lane_mismatch` means the request does not match
   the selected lane or supplies its own lane configuration.
   `ordinary_host_shared_session_out_of_scope` means the action belongs to a
   shared-session route. `ordinary_host_lane_closed` and
   `ordinary_host_stream_listener_closed` mean dispatch is unavailable.
+- **Existing ingress record.** First start refuses an occupied ingress slot
+  before opening its endpoints. If the slot becomes occupied during
+  publication, the attempt also stops and preserves the existing record.
+  This applies even when the record matches the selected owner. Keep
+  dispatch closed and independently verify the preserved record, the owner
+  and actual readiness before choosing recovery.
 - **Hold.** If readiness expires, the verified listener changes, or the
   publication outcome is uncertain, leave dispatch closed. If the host
   retired after a verified ingress write, preserve that record and its
   retirement result. Resolve the selected owner and ingress state before
   selecting a new attempt. If a connection drops before its outcome is
-  known, keep the request on hold and check the retained result before
-  deciding what to do next.
+  known, check the retained result if one is available. If the evidence
+  does not resolve the outcome, keep the request on hold.
 
 ## Capture a service-owned desktop frame
 
