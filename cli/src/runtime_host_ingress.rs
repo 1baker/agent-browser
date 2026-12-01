@@ -497,13 +497,13 @@ impl RuntimeHostIngressRepository {
     /// publication. A successful link with uncertain cleanup or readback does
     /// not permit a second publication or dispatch.
     #[cfg(target_os = "linux")]
-    pub(crate) fn publish_ordinary_first(
+    pub(crate) fn publish_ordinary_first<CommitGuard>(
         &self,
         expected: RuntimeHostBackend,
         boot: &str,
         deadline: Instant,
         verify_ready_unlocked: impl FnOnce() -> Result<(), String>,
-        verify_local_at_commit: impl FnOnce() -> Result<(), String>,
+        verify_local_at_commit: impl FnOnce() -> Result<CommitGuard, String>,
     ) -> Result<RuntimeHostIngressRegistry, String> {
         use std::ffi::CString;
         use std::io::Read;
@@ -631,22 +631,24 @@ impl RuntimeHostIngressRepository {
         current_directory()?;
         let existing = read_existing_ordinary(&destination, owner)?;
         ensure_time()?;
-        verify_local_at_commit()?;
-        if let Some(record) = existing {
-            if read_existing_ordinary(&destination, owner)?.as_ref() != Some(&record) {
+        let _commit = verify_local_at_commit()?;
+        let classify_occupied = |record: &RuntimeHostIngressRegistry| -> Result<&str, String> {
+            if read_existing_ordinary(&destination, owner)?.as_ref() != Some(record) {
                 return Err("ordinary_ingress_existing_uncertain".into());
             }
             current_directory()?;
             ensure_time()?;
-            return Err(existing_ordinary_disposition(
-                &record,
+            Ok(existing_ordinary_disposition(
+                record,
                 boot,
                 &expected.socket_dir,
                 &expected.generation_id,
                 &expected.binary_sha256,
                 Some(&expected),
-            )
-            .into());
+            ))
+        };
+        if let Some(record) = existing {
+            return Err(classify_occupied(&record)?.into());
         }
         current_directory()?;
         ensure_time()?;
@@ -662,6 +664,11 @@ impl RuntimeHostIngressRepository {
             )
         };
         if linked != 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+                let record = read_existing_ordinary(&destination, owner)?
+                    .ok_or("ordinary_ingress_existing_uncertain")?;
+                return Err(classify_occupied(&record)?.into());
+            }
             return Err("ordinary_ingress_link_refused".into());
         }
         directory
@@ -1190,14 +1197,23 @@ mod tests {
                     deadline(),
                     || Ok(()),
                     || {
-                        fs::write(&raced, b"competing record").unwrap();
+                        use std::io::Write;
+                        use std::os::unix::fs::OpenOptionsExt;
+                        OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(&raced)
+                            .unwrap()
+                            .write_all(&body)
+                            .unwrap();
                         Ok(())
                     }
                 )
                 .unwrap_err(),
-            "ordinary_ingress_link_refused"
+            "ordinary_ingress_existing_exact_held"
         );
-        assert_eq!(fs::read(&raced).unwrap(), b"competing record");
+        assert_eq!(fs::read(&raced).unwrap(), body);
         fs::remove_file(&raced).unwrap();
         fs::remove_file(&alias).unwrap();
         fs::remove_file(&path).unwrap();

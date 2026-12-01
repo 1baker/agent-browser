@@ -1,5 +1,6 @@
 //! Control readiness for the isolated ordinary-host provisioning path.
 
+use crate::native::stream::StreamServer;
 use crate::runtime_host::RUNTIME_HOST_ENDPOINT_KEY;
 use crate::runtime_host_ingress::{
     RuntimeHostBackend, RuntimeHostIngressRegistry, RuntimeHostIngressRepository,
@@ -683,6 +684,10 @@ impl OrdinaryProcessPin {
         }
     }
 
+    pub(crate) fn boot(&self) -> &str {
+        &self.boot
+    }
+
     pub(crate) fn executable_sha256(&self) -> &str {
         &self.sha256
     }
@@ -969,44 +974,14 @@ impl OrdinaryUnitPin {
 }
 
 /// Match both owned endpoints, fenced by the exact unit, process and binary.
-pub(crate) async fn observe_owned_endpoints(
-    backend: &RuntimeHostBackend,
-    unit: &OrdinaryUnitPin,
-    owner: &OrdinaryProcessPin,
-    stream_port: u16,
-    deadline: Instant,
-) -> Result<bool, &'static str> {
-    if stream_port < 1024 {
-        return Err("ordinary_stream_port_invalid");
-    }
-    if unit.pid != backend.pid || unit.uid != owner.uid {
-        return Err("ordinary_unit_process_mismatch");
-    }
-    if Instant::now() >= deadline {
-        return Ok(false);
-    }
-    unit.verify(deadline).await?;
-    owner.verify(backend)?;
-    if !observe_owned_control(backend, owner.uid, deadline).await? {
-        return Ok(false);
-    }
-    if Instant::now() >= deadline
-        || !observe_owned_loopback_stream(backend.pid, owner.uid, stream_port, deadline)?
-    {
-        return Ok(false);
-    }
-    unit.verify(deadline).await?;
-    owner.verify(backend)?;
-    Ok(Instant::now() < deadline)
-}
-
 /// All Source ports for one prequalified ordinary unit. This has no public
 /// constructor path from browser commands or the workstation selector.
 pub(crate) struct OrdinaryPublication {
     backend: RuntimeHostBackend,
     unit: OrdinaryUnitPin,
     owner: OrdinaryProcessPin,
-    stream_port: u16,
+    stream: Arc<StreamServer>,
+    stream_inode: u64,
     ingress: RuntimeHostIngressRepository,
 }
 
@@ -1016,6 +991,7 @@ impl OrdinaryPublication {
         unit: OrdinaryUnitPin,
         owner: OrdinaryProcessPin,
         stream_port: u16,
+        stream: Arc<StreamServer>,
     ) -> Result<Self, &'static str> {
         if backend.topology != RuntimeHostTopology::SingleHost
             || unit.pid != backend.pid
@@ -1023,16 +999,19 @@ impl OrdinaryPublication {
             || unit.uid != owner.uid
             || owner.sha256 != backend.binary_sha256
             || stream_port < 1024
+            || stream.port() != stream_port
         {
             return Err("ordinary_publication_owner_mismatch");
         }
         let ingress =
             RuntimeHostIngressRepository::new(unit.publication_path(&backend.socket_dir)?);
+        let stream_inode = stream.ordinary_reservation_inode(owner.uid)?;
         Ok(Self {
             backend,
             unit,
             owner,
-            stream_port,
+            stream,
+            stream_inode,
             ingress,
         })
     }
@@ -1045,39 +1024,95 @@ impl OrdinaryPublication {
         &self.owner.boot
     }
 
-    pub(crate) async fn observe(&self, deadline: Instant) -> Result<bool, String> {
-        observe_owned_endpoints(
-            &self.backend,
-            &self.unit,
-            &self.owner,
-            self.stream_port,
-            deadline,
-        )
+    fn verify_reservation(&self) -> Result<(), &'static str> {
+        if self.backend.pid != std::process::id()
+            || self.stream.ordinary_reservation_inode(self.owner.uid)? != self.stream_inode
+        {
+            return Err("ordinary_stream_reservation_identity_changed");
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn observe_reservation(&self, deadline: Instant) -> Result<bool, String> {
+        self.observe_with(deadline, || {
+            self.verify_reservation()?;
+            Ok(true)
+        })
         .await
         .map_err(str::to_string)
     }
 
-    pub(crate) async fn publish(
+    pub(crate) async fn observe_listener(&self, deadline: Instant) -> Result<bool, String> {
+        self.observe_with(deadline, || {
+            observe_owned_loopback_stream(
+                self.backend.pid,
+                self.owner.uid,
+                self.stream.port(),
+                self.stream_inode,
+                deadline,
+            )
+        })
+        .await
+        .map_err(str::to_string)
+    }
+
+    async fn observe_with(
+        &self,
+        deadline: Instant,
+        stream_ready: impl FnOnce() -> Result<bool, &'static str>,
+    ) -> Result<bool, &'static str> {
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        self.unit.verify(deadline).await?;
+        self.owner.verify(&self.backend)?;
+        if !observe_owned_control(&self.backend, self.owner.uid, deadline).await?
+            || Instant::now() >= deadline
+            || !stream_ready()?
+        {
+            return Ok(false);
+        }
+        self.unit.verify(deadline).await?;
+        self.owner.verify(&self.backend)?;
+        Ok(Instant::now() < deadline)
+    }
+
+    pub(crate) fn activate_stream(&self, deadline: Instant) -> Result<(), String> {
+        self.verify_reservation()
+            .and_then(|_| self.owner.verify(&self.backend))
+            .map_err(|_| "ordinary_host_publication_uncertain".to_string())?;
+        if Instant::now() >= deadline {
+            return Err("ordinary_host_publication_uncertain".into());
+        }
+        self.stream
+            .activate_ordinary()
+            .map_err(|_| "ordinary_host_publication_uncertain".to_string())
+    }
+
+    pub(crate) async fn publish<CommitGuard>(
         self: Arc<Self>,
         deadline: Instant,
+        begin_commit: impl FnOnce() -> Result<CommitGuard, String> + Send + 'static,
     ) -> Result<RuntimeHostIngressRegistry, String> {
         let runtime = tokio::runtime::Handle::current();
-        // The filesystem commit can block. Its own deadline checks prevent a
-        // detached worker from linking after the original publication window.
+        // The deadline bounds the ingress link and the returned guard keeps
+        // retirement serialized with the local write and readback.
         tokio::task::spawn_blocking(move || {
             self.ingress.publish_ordinary_first(
                 self.backend.clone(),
                 &self.owner.boot,
                 deadline.into_std(),
                 || {
-                    if runtime.block_on(self.observe(deadline))? {
+                    if runtime.block_on(self.observe_reservation(deadline))? {
                         Ok(())
                     } else {
                         Err("ordinary_host_no_longer_ready".to_string())
                     }
                 },
                 || {
+                    let guard = begin_commit()?;
                     self.owner.verify(&self.backend).map_err(str::to_string)?;
+                    self.verify_reservation().map_err(str::to_string)?;
                     let socket = self
                         .backend
                         .socket_dir
@@ -1092,7 +1127,7 @@ impl OrdinaryPublication {
                     if !matches {
                         return Err("ordinary_control_socket_changed".into());
                     }
-                    Ok(())
+                    Ok(guard)
                 },
             )
         })
@@ -1105,6 +1140,7 @@ fn observe_owned_loopback_stream(
     pid: u32,
     uid: u32,
     port: u16,
+    expected_inode: u64,
     deadline: Instant,
 ) -> Result<bool, &'static str> {
     let process = format!("/proc/{pid}");
@@ -1123,6 +1159,9 @@ fn observe_owned_loopback_stream(
     let Some(inode) = listener_inode()? else {
         return Ok(false);
     };
+    if inode != expected_inode {
+        return Err("ordinary_stream_listener_changed");
+    }
     // /proc/PID/net/tcp reports the network namespace, not PID ownership.
     // A matching socket must also be held by this exact process.
     let files =
@@ -1678,6 +1717,31 @@ mod tests {
             None
         );
         assert_eq!(selected_start_ticks("119 (truncated) S 0", 119), None);
+    }
+
+    #[tokio::test]
+    async fn ordinary_socket_readback_joins_reservation_and_listener_inode() {
+        let (stream, _) = StreamServer::start_ordinary(0, "fixture".into(), |_| false).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let pid = std::process::id();
+        let port = stream.port();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let inode = stream.ordinary_reservation_inode(uid).unwrap();
+        assert_eq!(
+            observe_owned_loopback_stream(pid, uid, port, inode, deadline),
+            Ok(false)
+        );
+        stream.activate_ordinary().unwrap();
+        assert_eq!(
+            observe_owned_loopback_stream(pid, uid, port, inode, deadline),
+            Ok(true)
+        );
+        assert_eq!(
+            observe_owned_loopback_stream(pid, uid, port, 0, deadline),
+            Err("ordinary_stream_listener_changed")
+        );
+        assert!(stream.activate_ordinary().is_err());
+        stream.shutdown().await;
     }
 
     #[test]

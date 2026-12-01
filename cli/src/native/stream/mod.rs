@@ -47,8 +47,8 @@ pub(crate) use http::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
+use tokio::net::{TcpListener, TcpSocket};
+use tokio::sync::{broadcast, oneshot, watch, Mutex, Notify, RwLock};
 
 use agent_browser_cdp::client::CdpClient;
 
@@ -80,10 +80,11 @@ impl Default for FrameMetadata {
 
 pub struct StreamServer {
     port: u16,
+    ordinary: Option<OrdinaryStreamReservation>,
     session_name: String,
     frame_tx: broadcast::Sender<String>,
     client_count: Arc<Mutex<usize>>,
-    client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
+    client_slot: StreamClientSlot,
     /// The active CDP page session ID (from Target.attachToTarget).
     cdp_session_id: Arc<RwLock<Option<String>>>,
     client_notify: Arc<Notify>,
@@ -99,7 +100,20 @@ pub struct StreamServer {
     cdp_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+type StreamClientSlot = Arc<RwLock<Option<Arc<CdpClient>>>>;
+
 type OrdinaryStreamAdmission = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+enum StreamListener {
+    Listening(TcpListener),
+    Reserved(oneshot::Receiver<TcpListener>),
+}
+
+type ReservedSocket = (TcpSocket, oneshot::Sender<TcpListener>);
+
+struct OrdinaryStreamReservation {
+    pending: std::sync::Mutex<Option<ReservedSocket>>,
+}
 
 impl StreamServer {
     pub async fn start(
@@ -108,8 +122,7 @@ impl StreamServer {
         session_id: String,
     ) -> Result<Self, String> {
         let client_slot = Arc::new(RwLock::new(Some(client)));
-        let (server, _) =
-            Self::start_inner(preferred_port, client_slot, session_id, true, None).await?;
+        let (server, _) = Self::start_inner(preferred_port, client_slot, session_id, true).await?;
         Ok(server)
     }
 
@@ -123,28 +136,102 @@ impl StreamServer {
         preferred_port: u16,
         session_id: String,
         allow_port_fallback: bool,
-    ) -> Result<(Self, Arc<RwLock<Option<Arc<CdpClient>>>>), String> {
+    ) -> Result<(Self, StreamClientSlot), String> {
         let client_slot = Arc::new(RwLock::new(None::<Arc<CdpClient>>));
-        Self::start_inner(
-            preferred_port,
-            client_slot,
-            session_id,
-            allow_port_fallback,
-            None,
-        )
-        .await
+        Self::start_inner(preferred_port, client_slot, session_id, allow_port_fallback).await
     }
 
-    /// Bind the exact ordinary stream port and accept only the selected lane
-    /// after the daemon's publication fence releases it.
+    /// Reserve the exact port without creating a kernel accept queue.
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) async fn start_ordinary(
+    pub(crate) fn start_ordinary(
         port: u16,
         session: String,
         admit: impl Fn(&str) -> bool + Send + Sync + 'static,
-    ) -> Result<(Self, Arc<RwLock<Option<Arc<CdpClient>>>>), String> {
+    ) -> Result<(Self, StreamClientSlot), String> {
+        let socket = TcpSocket::new_v4()
+            .map_err(|error| format!("ordinary_stream_socket_unavailable: {error}"))?;
+        socket
+            .bind((std::net::Ipv4Addr::LOCALHOST, port).into())
+            .map_err(|error| format!("ordinary_stream_bind_refused: {error}"))?;
+        let port = socket
+            .local_addr()
+            .map_err(|error| format!("ordinary_stream_reservation_unavailable: {error}"))?
+            .port();
+        let (activate, ready) = oneshot::channel();
+        let reservation = OrdinaryStreamReservation {
+            pending: std::sync::Mutex::new(Some((socket, activate))),
+        };
         let slot = Arc::new(RwLock::new(None));
-        Self::start_inner(port, slot, session, false, Some(Arc::new(admit))).await
+        Ok(Self::start_tasks(
+            StreamListener::Reserved(ready),
+            port,
+            slot,
+            session,
+            Some((reservation, Arc::new(admit))),
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ordinary_reservation_inode(&self, uid: u32) -> Result<u64, &'static str> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let reservation = self
+            .ordinary
+            .as_ref()
+            .ok_or("ordinary_stream_reservation_missing")?;
+        let pending = reservation
+            .pending
+            .lock()
+            .map_err(|_| "ordinary_stream_reservation_uncertain")?;
+        let (socket, _) = pending
+            .as_ref()
+            .ok_or("ordinary_stream_reservation_missing")?;
+        if socket.local_addr().ok() != Some((std::net::Ipv4Addr::LOCALHOST, self.port).into()) {
+            return Err("ordinary_stream_reservation_address_changed");
+        }
+
+        let fd = socket.as_raw_fd();
+        let mut listening: libc::c_int = 0;
+        let mut length = std::mem::size_of_val(&listening) as libc::socklen_t;
+        let observed = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ACCEPTCONN,
+                (&mut listening as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        };
+        if observed != 0 || listening != 0 || length as usize != std::mem::size_of_val(&listening) {
+            return Err("ordinary_stream_reservation_state_unqualified");
+        }
+        let object = std::fs::metadata(format!("/proc/self/fd/{fd}"))
+            .map_err(|_| "ordinary_stream_reservation_identity_unavailable")?;
+        if !object.file_type().is_socket() || object.uid() != uid || object.ino() == 0 {
+            return Err("ordinary_stream_reservation_identity_changed");
+        }
+        Ok(object.ino())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn activate_ordinary(&self) -> Result<(), String> {
+        let reservation = self
+            .ordinary
+            .as_ref()
+            .ok_or("ordinary_stream_reservation_missing")?;
+        let (socket, activate) = reservation
+            .pending
+            .lock()
+            .map_err(|_| "ordinary_stream_activation_uncertain")?
+            .take()
+            .ok_or("ordinary_stream_reservation_missing")?;
+        let listener = socket
+            .listen(128)
+            .map_err(|error| format!("ordinary_stream_listen_refused: {error}"))?;
+        activate
+            .send(listener)
+            .map_err(|_| "ordinary_stream_activation_uncertain".into())
     }
 
     /// Notify the background CDP listener that the client has changed (browser launched/closed).
@@ -207,22 +294,34 @@ impl StreamServer {
     /// Shut down the accept loop and background CDP listener, releasing the bound port.
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
-
-        if let Some(task) = self.accept_task.lock().await.take() {
-            let _ = task.await;
+        if let Some(reservation) = &self.ordinary {
+            let mut pending = reservation
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.take();
         }
-        if let Some(task) = self.cdp_task.lock().await.take() {
+
+        let mut accept_task = self.accept_task.lock().await;
+        if let Some(task) = accept_task.as_mut() {
             let _ = task.await;
+            accept_task.take();
+        }
+        drop(accept_task);
+
+        let mut cdp_task = self.cdp_task.lock().await;
+        if let Some(task) = cdp_task.as_mut() {
+            let _ = task.await;
+            cdp_task.take();
         }
     }
 
     async fn start_inner(
         preferred_port: u16,
-        client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
+        client_slot: StreamClientSlot,
         session_id: String,
         allow_port_fallback: bool,
-        ordinary_admission: Option<OrdinaryStreamAdmission>,
-    ) -> Result<(Self, Arc<RwLock<Option<Arc<CdpClient>>>>), String> {
+    ) -> Result<(Self, StreamClientSlot), String> {
         let addr = format!("127.0.0.1:{}", preferred_port);
         let listener = match TcpListener::bind(&addr).await {
             Ok(l) => l,
@@ -237,8 +336,23 @@ impl StreamServer {
         let actual_addr = listener
             .local_addr()
             .map_err(|e| format!("Failed to get stream address: {}", e))?;
-        let port = actual_addr.port();
+        Ok(Self::start_tasks(
+            StreamListener::Listening(listener),
+            actual_addr.port(),
+            client_slot,
+            session_id,
+            None,
+        ))
+    }
 
+    fn start_tasks(
+        listener: StreamListener,
+        port: u16,
+        client_slot: StreamClientSlot,
+        session_id: String,
+        ordinary: Option<(OrdinaryStreamReservation, OrdinaryStreamAdmission)>,
+    ) -> (Self, StreamClientSlot) {
+        let (ordinary, ordinary_admission) = ordinary.unzip();
         let (frame_tx, _) = broadcast::channel::<String>(64);
         let client_count = Arc::new(Mutex::new(0usize));
         let client_notify = Arc::new(Notify::new());
@@ -268,6 +382,13 @@ impl StreamServer {
         let accept_shutdown_rx = shutdown_rx.clone();
         let session_name_clone = session_id.clone();
         let accept_task = tokio::spawn(async move {
+            let listener = match listener {
+                StreamListener::Listening(listener) => listener,
+                StreamListener::Reserved(ready) => match ready.await {
+                    Ok(listener) => listener,
+                    Err(_) => return,
+                },
+            };
             websocket::accept_loop(
                 listener,
                 frame_tx_clone,
@@ -323,9 +444,10 @@ impl StreamServer {
             .await;
         });
 
-        Ok((
+        (
             Self {
                 port,
+                ordinary,
                 session_name: session_id,
                 frame_tx,
                 client_count,
@@ -344,11 +466,15 @@ impl StreamServer {
                 cdp_task: Mutex::new(Some(cdp_task)),
             },
             client_slot,
-        ))
+        )
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub(crate) fn is_pinned_ordinary(&self) -> bool {
+        self.ordinary.is_some()
     }
 
     /// Broadcast a raw frame string (legacy).
@@ -547,7 +673,6 @@ mod tests {
     async fn ordinary_stream_drops_pending_connections_before_http_dispatch() {
         use futures_util::StreamExt;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpStream;
         use tokio::time::{timeout, Duration};
 
@@ -563,33 +688,24 @@ mod tests {
             }
         };
         let (server, _) = StreamServer::start_ordinary(0, "ordinary-fixture".into(), admit.clone())
-            .await
             .expect("fixture listener binds");
 
-        // The TCP handshake completes while pending, but the accepted socket
-        // must close before the client sends any request.
-        let mut pending = TcpStream::connect(("127.0.0.1", server.port()))
-            .await
-            .unwrap();
+        // The kernel must refuse a connection while the port is only reserved.
+        // Waiting for userspace to accept and close it leaves a backlog race.
+        let early = timeout(
+            Duration::from_secs(2),
+            TcpStream::connect(("127.0.0.1", server.port())),
+        )
+        .await
+        .expect("fixture connect did not complete");
         assert_eq!(
-            timeout(Duration::from_secs(2), pending.read(&mut [0]))
-                .await
-                .expect("pending socket was held open")
-                .unwrap(),
-            0
+            early
+                .expect_err("prepublication TCP handshake succeeded")
+                .kind(),
+            std::io::ErrorKind::ConnectionRefused
         );
+        server.activate_ordinary().unwrap();
         released.store(true, Ordering::Release);
-        let _ = pending
-            .write_all(b"OPTIONS / HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await;
-        let mut stale = Vec::new();
-        let result = timeout(Duration::from_secs(2), pending.read_to_end(&mut stale))
-            .await
-            .expect("prepublication socket survived release");
-        assert!(
-            result.is_ok() || result.unwrap_err().kind() == std::io::ErrorKind::ConnectionReset
-        );
-        assert!(stale.is_empty());
 
         let url = format!("ws://127.0.0.1:{}/", server.port());
         let (mut active, _) = timeout(
@@ -623,9 +739,9 @@ mod tests {
             .await
             .is_err());
 
-        let (foreign, _) = StreamServer::start_ordinary(0, "foreign-fixture".into(), admit)
-            .await
-            .unwrap();
+        let (foreign, _) =
+            StreamServer::start_ordinary(0, "foreign-fixture".into(), admit).unwrap();
+        foreign.activate_ordinary().unwrap();
         assert!(stream_fixture_options(&foreign).await.is_empty());
         foreign.shutdown().await;
 
@@ -637,7 +753,9 @@ mod tests {
         .await
         .unwrap()
         .is_err());
+        assert_eq!(*server.client_count.lock().await, 1);
         server.shutdown().await;
+        assert_eq!(*server.client_count.lock().await, 0);
         let closed = timeout(Duration::from_secs(2), active.next())
             .await
             .expect("no teardown on the existing stream");

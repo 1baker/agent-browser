@@ -5,6 +5,7 @@ use std::sync::Arc;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
+use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 
 use agent_browser_cdp::client::CdpClient;
@@ -34,8 +35,11 @@ pub(super) async fn accept_loop(
     ordinary_admission: Option<OrdinaryStreamAdmission>,
 ) {
     let session_name: Arc<str> = Arc::from(session_name);
+    let ordinary_shutdown = ordinary_admission.as_ref().map(|_| watch::channel(false));
+    let mut ordinary_connections = JoinSet::new();
     loop {
         tokio::select! {
+            _ = ordinary_connections.join_next(), if !ordinary_connections.is_empty() => {}
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     break;
@@ -64,43 +68,40 @@ pub(super) async fn accept_loop(
                 let le = last_engine.clone();
                 let lf = last_frame.clone();
                 let rec = recording.clone();
-                let shutdown_rx = shutdown_rx.clone();
-                let sn = session_name.clone();
-
-                tokio::spawn(async move {
-                    let scoped = ordinary.is_some();
-                    let mut closed = shutdown_rx.clone();
-                    let connection = handle_connection(
-                        stream,
-                        addr,
-                        frame_tx,
-                        client_count,
-                        client_slot,
-                        client_notify,
-                        screencasting,
-                        cdp_session_id,
-                        vw,
-                        vh,
-                        lt,
-                        le,
-                        lf,
-                        rec,
-                        shutdown_rx,
-                        sn,
-                        ordinary,
-                    );
-                    if scoped {
-                        tokio::select! {
-                            biased;
-                            _ = closed.wait_for(|shutdown| *shutdown) => {}
-                            _ = connection => {}
-                        }
-                    } else {
-                        connection.await;
-                    }
-                });
+                let connection_shutdown = ordinary_shutdown
+                    .as_ref()
+                    .map_or_else(|| shutdown_rx.clone(), |(_, closed)| closed.clone());
+                let scoped = ordinary.is_some();
+                let connection = handle_connection(
+                    stream,
+                    addr,
+                    frame_tx,
+                    client_count,
+                    client_slot,
+                    client_notify,
+                    screencasting,
+                    cdp_session_id,
+                    vw,
+                    vh,
+                    lt,
+                    le,
+                    lf,
+                    rec,
+                    connection_shutdown,
+                    session_name.clone(),
+                    ordinary,
+                );
+                if scoped {
+                    ordinary_connections.spawn(connection);
+                } else {
+                    tokio::spawn(connection);
+                }
             }
         }
+    }
+    if let Some((close, _)) = ordinary_shutdown {
+        let _ = close.send(true);
+        while ordinary_connections.join_next().await.is_some() {}
     }
 }
 
@@ -309,7 +310,18 @@ async fn handle_ws_client(
     mut shutdown_rx: watch::Receiver<bool>,
     ordinary: Option<OrdinaryClient>,
 ) {
-    let Some(ws_stream) = accept_origin_checked_ws(stream, ordinary.as_ref()).await else {
+    let mut closed = shutdown_rx.clone();
+    let handshake = accept_origin_checked_ws(stream, ordinary.as_ref());
+    let ws_stream = if ordinary.is_some() {
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|shutdown| *shutdown) => return,
+            stream = handshake => stream,
+        }
+    } else {
+        handshake.await
+    };
+    let Some(ws_stream) = ws_stream else {
         return;
     };
     let permitted = || ordinary.as_ref().is_none_or(|(admit, lane)| admit(lane));
@@ -322,82 +334,95 @@ async fn handle_ws_client(
         *count += 1;
     }
 
-    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+    // Ordinary shutdown cancels only the socket work, leaving this task
+    // responsible for decrementing its accounting before it can be joined.
+    let serving = async {
+        let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
-    {
-        let guard = client_slot.read().await;
-        let connected = guard.is_some();
-        let sc = *screencasting.lock().await;
-        let vw = *viewport_width.lock().await;
-        let vh = *viewport_height.lock().await;
-        let eng = last_engine.read().await.clone();
-        let rec = *recording.lock().await;
-        let status = json!({
-            "type": "status",
-            "connected": connected,
-            "screencasting": sc,
-            "viewportWidth": vw,
-            "viewportHeight": vh,
-            "engine": eng,
-            "recording": rec,
-        });
-        let _ = ws_tx.send(Message::Text(status.to_string())).await;
-
-        let tabs = last_tabs.read().await;
-        if !tabs.is_empty() {
-            let tabs_msg = json!({
-                "type": "tabs",
-                "tabs": *tabs,
-                "timestamp": timestamp_ms(),
+        {
+            let guard = client_slot.read().await;
+            let connected = guard.is_some();
+            let sc = *screencasting.lock().await;
+            let vw = *viewport_width.lock().await;
+            let vh = *viewport_height.lock().await;
+            let eng = last_engine.read().await.clone();
+            let rec = *recording.lock().await;
+            let status = json!({
+                "type": "status",
+                "connected": connected,
+                "screencasting": sc,
+                "viewportWidth": vw,
+                "viewportHeight": vh,
+                "engine": eng,
+                "recording": rec,
             });
-            let _ = ws_tx.send(Message::Text(tabs_msg.to_string())).await;
+            let _ = ws_tx.send(Message::Text(status.to_string())).await;
+
+            let tabs = last_tabs.read().await;
+            if !tabs.is_empty() {
+                let tabs_msg = json!({
+                    "type": "tabs",
+                    "tabs": *tabs,
+                    "timestamp": timestamp_ms(),
+                });
+                let _ = ws_tx.send(Message::Text(tabs_msg.to_string())).await;
+            }
+
+            if let Some(ref cached) = *last_frame.read().await {
+                let _ = ws_tx.send(Message::Text(cached.clone())).await;
+            }
         }
 
-        if let Some(ref cached) = *last_frame.read().await {
-            let _ = ws_tx.send(Message::Text(cached.clone())).await;
-        }
-    }
+        client_notify.notify_one();
 
-    client_notify.notify_one();
-
-    loop {
-        tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                    break;
-                }
-            }
-            frame = frame_rx.recv() => {
-                match frame {
-                    Ok(data) => {
-                        if !permitted() || ws_tx.send(Message::Text(data)).await.is_err() {
-                            break;
-                        }
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        break;
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        continue;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-            }
-            msg = ws_rx.next() => {
-                match msg {
-                    Some(Ok(Message::Text(text))) => {
-                        let guard = client_slot.read().await;
-                        if let Some(ref client) = *guard {
-                            let sid = cdp_session_id.read().await;
-                            if !permitted() {
+                frame = frame_rx.recv() => {
+                    match frame {
+                        Ok(data) => {
+                            if !permitted() || ws_tx.send(Message::Text(data)).await.is_err() {
                                 break;
                             }
-                            handle_client_message(&text, client.as_ref(), sid.as_deref()).await;
                         }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
-                    _ => {}
+                }
+                msg = ws_rx.next() => {
+                    match msg {
+                        Some(Ok(Message::Text(text))) => {
+                            let guard = client_slot.read().await;
+                            if let Some(ref client) = *guard {
+                                let sid = cdp_session_id.read().await;
+                                if !permitted() {
+                                    break;
+                                }
+                                handle_client_message(&text, client.as_ref(), sid.as_deref()).await;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None => break,
+                        _ => {}
+                    }
                 }
             }
         }
+    };
+    if ordinary.is_some() {
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|shutdown| *shutdown) => {}
+            _ = serving => {}
+        }
+    } else {
+        serving.await;
     }
 
     {

@@ -554,10 +554,6 @@ pub(crate) async fn run_ordinary_daemon(
         pid: manifest.pid,
         socket_identity: manifest.socket_identity.clone(),
     };
-    let provision = Arc::new(
-        OrdinaryPublication::bind(backend.clone(), unit, owner, lane.stream_port)
-            .map_err(str::to_string)?,
-    );
     let session = &lane.session;
     write(&manifest.authentication_record, token.as_bytes())?;
     write(
@@ -589,17 +585,29 @@ pub(crate) async fn run_ordinary_daemon(
         lane: crate::session_supervisor::runtime_lane_config_from_manifest(&lane),
         fence: Arc::new(OrdinaryDispatchFence::pending(
             session.clone(),
-            backend,
-            provision.boot().to_string(),
+            backend.clone(),
+            owner.boot().to_string(),
         )),
     };
     let stream_fence = Arc::clone(&bootstrap.fence);
     let (stream_server, stream_client) =
         StreamServer::start_ordinary(lane.stream_port, session.clone(), move |lane| {
             stream_fence.admits_stream(lane)
-        })
-        .await?;
+        })?;
     let stream_server = Arc::new(stream_server);
+    let provision = match OrdinaryPublication::bind(
+        backend,
+        unit,
+        owner,
+        lane.stream_port,
+        Arc::clone(&stream_server),
+    ) {
+        Ok(provision) => Arc::new(provision),
+        Err(error) => {
+            stream_server.shutdown().await;
+            return Err(error.into());
+        }
+    };
     let result = run_socket_server(
         listener,
         &socket_path,
@@ -658,12 +666,19 @@ struct OrdinaryHostObservation {
     backend: RuntimeHostBackend,
 }
 
+#[derive(Clone, Copy)]
+enum OrdinaryObservationStage {
+    Reservation,
+    Listener,
+}
+
 /// Process-local gate for an explicitly provisioned ordinary host.
 struct OrdinaryDispatchFence {
     session: String,
     backend: RuntimeHostBackend,
     boot: String,
     publication_attempt: OnceLock<()>,
+    commit: Arc<Mutex<()>>,
     published: OnceLock<()>,
     retired: OnceLock<()>,
 }
@@ -675,9 +690,24 @@ impl OrdinaryDispatchFence {
             backend,
             boot,
             publication_attempt: OnceLock::new(),
+            commit: Arc::new(Mutex::new(())),
             published: OnceLock::new(),
             retired: OnceLock::new(),
         }
+    }
+
+    async fn retire(&self) {
+        let _commit = self.commit.lock().await;
+        self.retired.get_or_init(|| ());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn begin_commit(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+        let commit = Arc::clone(&self.commit).blocking_lock_owned();
+        if self.retired.get().is_some() {
+            return Err("ordinary_host_publication_retired".into());
+        }
+        Ok(commit)
     }
 
     /// Wait for the owned serving loop to answer, then attempt first ingress once.
@@ -693,7 +723,7 @@ impl OrdinaryDispatchFence {
         publish: Publish,
     ) -> Result<(), String>
     where
-        Observe: FnMut() -> Observation,
+        Observe: FnMut(OrdinaryObservationStage) -> Observation,
         Observation: std::future::Future<Output = Result<Option<OrdinaryHostObservation>, String>>,
         Publish: FnOnce(tokio::time::Instant) -> Publication,
         Publication: std::future::Future<Output = Result<RuntimeHostIngressRegistry, String>>,
@@ -704,10 +734,13 @@ impl OrdinaryDispatchFence {
             .set(())
             .map_err(|_| "ordinary_host_publication_already_attempted".to_string())?;
         let ready = loop {
+            if self.retired.get().is_some() {
+                return Err("ordinary_host_publication_retired".into());
+            }
             if Instant::now() >= deadline {
                 return Err("ordinary_host_readiness_timeout".to_string());
             }
-            let sample = timeout_at(deadline, observe())
+            let sample = timeout_at(deadline, observe(OrdinaryObservationStage::Reservation))
                 .await
                 .map_err(|_| "ordinary_host_readiness_timeout".to_string())??;
             if let Some(sample) = sample {
@@ -721,13 +754,17 @@ impl OrdinaryDispatchFence {
         if Instant::now() >= deadline {
             return Err("ordinary_host_readiness_timeout".to_string());
         }
-        let registry = timeout_at(deadline, publish(deadline))
-            .await
-            .map_err(|_| "ordinary_host_publication_uncertain".to_string())??;
+        if self.retired.get().is_some() {
+            return Err("ordinary_host_publication_retired".into());
+        }
+        // The publisher enforces the mutation deadline. Keep ownership of its
+        // result even when a blocking commit returns after that deadline.
+        let publication = publish(deadline).await;
         if Instant::now() >= deadline {
             return Err("ordinary_host_publication_uncertain".to_string());
         }
-        let final_sample = timeout_at(deadline, observe())
+        let registry = publication?;
+        let final_sample = timeout_at(deadline, observe(OrdinaryObservationStage::Listener))
             .await
             .map_err(|_| "ordinary_host_publication_uncertain".to_string())?
             .map_err(|_| "ordinary_host_publication_uncertain".to_string())?;
@@ -740,25 +777,45 @@ impl OrdinaryDispatchFence {
     /// Connect the scoped Linux owner ports to the one-shot dispatch fence.
     #[cfg(target_os = "linux")]
     async fn publish_bound_ordinary(
-        &self,
+        self: &Arc<Self>,
         provision: Arc<crate::session_supervisor::ordinary_provision::OrdinaryPublication>,
         deadline: tokio::time::Instant,
     ) -> Result<(), String> {
         if provision.backend() != &self.backend || provision.boot() != self.boot {
             return Err("ordinary_host_readiness_identity_mismatch".to_string());
         }
+        let observer = &provision;
         self.publish_when_ready(
             deadline,
-            || async {
-                if !provision.observe(deadline).await? {
+            |stage| async move {
+                let ready = match stage {
+                    OrdinaryObservationStage::Reservation => {
+                        observer.observe_reservation(deadline).await?
+                    }
+                    OrdinaryObservationStage::Listener => {
+                        observer.observe_listener(deadline).await?
+                    }
+                };
+                if !ready {
                     return Ok(None);
                 }
                 Ok(Some(OrdinaryHostObservation {
-                    boot: provision.boot().to_string(),
-                    backend: provision.backend().clone(),
+                    boot: observer.boot().to_string(),
+                    backend: observer.backend().clone(),
                 }))
             },
-            |_| Arc::clone(&provision).publish(deadline),
+            |_| async {
+                let fence = Arc::clone(self);
+                let registry = Arc::clone(&provision)
+                    .publish(deadline, move || fence.begin_commit())
+                    .await?;
+                let _activation = self.commit.lock().await;
+                if self.retired.get().is_some() || tokio::time::Instant::now() >= deadline {
+                    return Err("ordinary_host_publication_uncertain".into());
+                }
+                provision.activate_stream(deadline)?;
+                Ok(registry)
+            },
         )
         .await
     }
@@ -800,6 +857,14 @@ impl OrdinaryDispatchFence {
                 .is_some()
         {
             return Err("ordinary_host_lane_mismatch");
+        }
+        let action = command["action"].as_str().unwrap_or("");
+        if action.starts_with("browser_session_")
+            || action == "service_remote_view_handoff_resolve"
+            || (action == "tab_close" && command["operatorClose"] == true)
+            || super::browser_session_host::existing_native_task_handoff(command)
+        {
+            return Err("ordinary_host_shared_session_out_of_scope");
         }
         Ok(())
     }
@@ -896,8 +961,13 @@ impl RuntimeHostRouter {
                 stream_server.clone(),
             ),
         };
+        let initial_state = if ordinary_dispatch_fence.is_none() {
+            initial_state.with_managed_session_host(browser_sessions.clone())
+        } else {
+            initial_state
+        };
         let control_plane = ControlPlaneWorker::start_with_options(
-            initial_state.with_managed_session_host(browser_sessions.clone()),
+            initial_state,
             options.service_reconcile_interval_ms,
             options.service_job_timeout_ms,
             options.service_monitor_interval_ms,
@@ -1059,7 +1129,7 @@ impl RuntimeHostRouter {
             if session != fence.session {
                 return;
             }
-            fence.retired.get_or_init(|| ());
+            fence.retire().await;
         }
         if let Some(lane) = self.lanes.remove(session) {
             self.shutdown_lane(&lane).await;
@@ -1073,7 +1143,7 @@ impl RuntimeHostRouter {
 
     async fn shutdown(&self) {
         if let Some(fence) = &self.ordinary_dispatch_fence {
-            fence.retired.get_or_init(|| ());
+            fence.retire().await;
         }
         for lane in self.lanes.take_all() {
             self.shutdown_lane(&lane).await;
@@ -1420,7 +1490,6 @@ async fn run_socket_server(
             } => {
                 publication = None;
                 if let Err(error) = outcome {
-                    router.shutdown().await;
                     break Err(error);
                 }
             }
@@ -1448,7 +1517,6 @@ async fn run_socket_server(
                     None => std::future::pending::<()>().await,
                 }
             }, if idle_timeout_ms.is_some() => {
-                router.shutdown().await;
                 break Ok(());
             }
             _ = reset_rx.recv(), if idle_timeout_ms.is_some() => {
@@ -1460,14 +1528,25 @@ async fn run_socket_server(
                 // "close" command was handled; browser already closed by
                 // handle_close(). Break to run cleanup and exit gracefully
                 // so destructors fire.
-                router.shutdown().await;
                 break Ok(());
             }
             _ = shutdown_signal() => {
-                router.shutdown().await;
                 break Ok(());
             }
         }
+    };
+
+    router.shutdown().await;
+    let result = if let Some(publish) = publication {
+        // Stop serving while reconciling the owned publication attempt.
+        // A publication that finishes during shutdown must not look like a
+        // clean exit of a host that never committed ingress.
+        drop(listener);
+        publish
+            .await
+            .and(Err("ordinary_host_publication_retired_after_commit".into()))
+    } else {
+        result
     };
 
     if let Some(reaper) = browser_session_reaper {
@@ -1741,87 +1820,91 @@ async fn handle_connection<S>(
                         &lane_session,
                     );
                 }
-                if action.as_deref() == Some("service_remote_view_handoff_resolve")
-                    || super::browser_session_host::existing_native_task_handoff(&cmd)
-                {
-                    if let Some(ref tx) = idle_reset_tx {
-                        let _ = tx.try_send(());
-                    }
-                    if let Some(response) =
-                        router.try_handle_browser_session_handoff(cmd.clone()).await
-                    {
-                        let mut serialized = serialize_daemon_response(response).await;
-                        serialized.push('\n');
-                        if writer.write_all(serialized.as_bytes()).await.is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-                if action.as_deref() == Some("view_focus") {
-                    if let Some(response) =
-                        router.try_handle_browser_session_focus(cmd.clone()).await
+                if router.ordinary_dispatch_fence.is_none() {
+                    if action.as_deref() == Some("service_remote_view_handoff_resolve")
+                        || super::browser_session_host::existing_native_task_handoff(&cmd)
                     {
                         if let Some(ref tx) = idle_reset_tx {
                             let _ = tx.try_send(());
                         }
-                        let mut serialized = serialize_daemon_response(response).await;
-                        serialized.push('\n');
-                        if writer.write_all(serialized.as_bytes()).await.is_err() {
-                            break;
+                        if let Some(response) =
+                            router.try_handle_browser_session_handoff(cmd.clone()).await
+                        {
+                            let mut serialized = serialize_daemon_response(response).await;
+                            serialized.push('\n');
+                            if writer.write_all(serialized.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            continue;
                         }
-                        continue;
                     }
-                }
-                if action.as_deref() == Some("tab_close") && cmd["operatorClose"] == true {
-                    let id = cmd["id"].clone();
-                    let response = match super::browser_session_host::close_shared_operator_tab(
-                        router.browser_sessions.clone(),
-                        cmd,
-                    )
-                    .await
-                    {
-                        Ok(data) => serde_json::json!({"id":id,"success":true,"data":data}),
-                        Err(error) => serde_json::json!({"id":id,"success":false,"error":error}),
-                    };
-                    let mut serialized = serialize_daemon_response(response).await;
-                    serialized.push('\n');
-                    if writer.write_all(serialized.as_bytes()).await.is_err() {
-                        break;
+                    if action.as_deref() == Some("view_focus") {
+                        if let Some(response) =
+                            router.try_handle_browser_session_focus(cmd.clone()).await
+                        {
+                            if let Some(ref tx) = idle_reset_tx {
+                                let _ = tx.try_send(());
+                            }
+                            let mut serialized = serialize_daemon_response(response).await;
+                            serialized.push('\n');
+                            if writer.write_all(serialized.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                     }
-                    continue;
-                }
-                if action
-                    .as_deref()
-                    .is_some_and(|action| action.starts_with("browser_session_"))
-                {
-                    if let Some(ref tx) = idle_reset_tx {
-                        let _ = tx.try_send(());
-                    }
-                    let response = router.handle_browser_session_command(cmd).await;
-                    let mut serialized = serialize_daemon_response(response).await;
-                    serialized.push('\n');
-                    if writer.write_all(serialized.as_bytes()).await.is_err() {
-                        break;
-                    }
-                    continue;
-                }
-                if action.as_deref().is_some_and(|action| {
-                    super::browser_session_host::ordinary_managed_action(action)
-                }) {
-                    if let Some(response) = router
-                        .try_handle_managed_browser_command(&lane_session, cmd.clone())
+                    if action.as_deref() == Some("tab_close") && cmd["operatorClose"] == true {
+                        let id = cmd["id"].clone();
+                        let response = match super::browser_session_host::close_shared_operator_tab(
+                            router.browser_sessions.clone(),
+                            cmd,
+                        )
                         .await
-                    {
-                        if let Some(ref tx) = idle_reset_tx {
-                            let _ = tx.try_send(());
-                        }
+                        {
+                            Ok(data) => serde_json::json!({"id":id,"success":true,"data":data}),
+                            Err(error) => {
+                                serde_json::json!({"id":id,"success":false,"error":error})
+                            }
+                        };
                         let mut serialized = serialize_daemon_response(response).await;
                         serialized.push('\n');
                         if writer.write_all(serialized.as_bytes()).await.is_err() {
                             break;
                         }
                         continue;
+                    }
+                    if action
+                        .as_deref()
+                        .is_some_and(|action| action.starts_with("browser_session_"))
+                    {
+                        if let Some(ref tx) = idle_reset_tx {
+                            let _ = tx.try_send(());
+                        }
+                        let response = router.handle_browser_session_command(cmd).await;
+                        let mut serialized = serialize_daemon_response(response).await;
+                        serialized.push('\n');
+                        if writer.write_all(serialized.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if action.as_deref().is_some_and(|action| {
+                        super::browser_session_host::ordinary_managed_action(action)
+                    }) {
+                        if let Some(response) = router
+                            .try_handle_managed_browser_command(&lane_session, cmd.clone())
+                            .await
+                        {
+                            if let Some(ref tx) = idle_reset_tx {
+                                let _ = tx.try_send(());
+                            }
+                            let mut serialized = serialize_daemon_response(response).await;
+                            serialized.push('\n');
+                            if writer.write_all(serialized.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                     }
                 }
                 let lane = match router.lane(&lane_session, lane_config).await {
@@ -2086,7 +2169,7 @@ mod tests {
         fence
             .publish_when_ready(
                 Deadline::now() + wait,
-                || {
+                |_| {
                     probes.set(probes.get() + 1);
                     let sample = (probes.get() >= 2).then(|| observation.clone());
                     std::future::ready(Ok(sample))
@@ -2110,7 +2193,7 @@ mod tests {
         assert!(fence
             .publish_when_ready(
                 Deadline::now() + wait,
-                || std::future::ready(Ok(Some(observation.clone()))),
+                |_| std::future::ready(Ok(Some(observation.clone()))),
                 |_| {
                     writes.set(writes.get() + 1);
                     std::future::ready(Ok(published.clone()))
@@ -2128,7 +2211,7 @@ mod tests {
             wrong_scope
                 .publish_when_ready(
                     Deadline::now() + wait,
-                    || std::future::ready(Ok(Some(wrong.clone()))),
+                    |_| std::future::ready(Ok(Some(wrong.clone()))),
                     |_| {
                         writes.set(writes.get() + 1);
                         std::future::ready(Ok(published.clone()))
@@ -2149,7 +2232,7 @@ mod tests {
             unserved
                 .publish_when_ready(
                     Deadline::now() + Duration::from_millis(20),
-                    || std::future::pending(),
+                    |_| std::future::pending(),
                     |_| {
                         writes.set(writes.get() + 1);
                         std::future::ready(Ok(published.clone()))
@@ -2165,6 +2248,67 @@ mod tests {
         );
         assert_eq!(writes.get(), 1);
 
+        let retiring =
+            OrdinaryDispatchFence::pending("ordinary".to_string(), backend.clone(), boot.clone());
+        let retire_before_commit = retiring
+            .publish_when_ready(
+                Deadline::now() + wait,
+                |_| async {
+                    retiring.retire().await;
+                    Ok(Some(observation.clone()))
+                },
+                |_| {
+                    writes.set(writes.get() + 1);
+                    std::future::ready(Ok(published.clone()))
+                },
+            )
+            .await;
+        assert_eq!(
+            writes.get(),
+            1,
+            "retirement must prevent a publication call"
+        );
+        assert_eq!(
+            retire_before_commit.unwrap_err(),
+            "ordinary_host_publication_retired"
+        );
+        assert!(!retiring.admits_stream("ordinary"));
+
+        let late =
+            OrdinaryDispatchFence::pending("ordinary".to_string(), backend.clone(), boot.clone());
+        let commit_observed = Cell::new(false);
+        let commit_finished = &commit_observed;
+        let late_registry = published.clone();
+        let late_return = late
+            .publish_when_ready(
+                Deadline::now() + wait,
+                |_| std::future::ready(Ok(Some(observation.clone()))),
+                |deadline| async move {
+                    let returned = tokio::task::spawn_blocking(move || {
+                        std::thread::sleep(
+                            deadline.saturating_duration_since(Deadline::now())
+                                + Duration::from_millis(20),
+                        );
+                        late_registry
+                    })
+                    .await
+                    .expect("fixture publication worker should finish");
+                    commit_finished.set(true);
+                    Ok(returned)
+                },
+            )
+            .await;
+        assert!(commit_observed.get(), "the publication result was detached");
+        assert_eq!(
+            late_return.unwrap_err(),
+            "ordinary_host_publication_uncertain"
+        );
+        assert!(!late.admits_stream("ordinary"));
+        assert_eq!(
+            late.check_command(&backend.socket_dir, "ordinary", &command),
+            Err("ordinary_host_publication_pending")
+        );
+
         let replaced =
             OrdinaryDispatchFence::pending("ordinary".to_string(), backend.clone(), boot);
         let samples = Cell::new(0);
@@ -2174,7 +2318,7 @@ mod tests {
             replaced
                 .publish_when_ready(
                     Deadline::now() + wait,
-                    || {
+                    |_| {
                         samples.set(samples.get() + 1);
                         let sample = if samples.get() == 1 {
                             observation.clone()
@@ -2197,6 +2341,43 @@ mod tests {
             replaced.check_command(&backend.socket_dir, "ordinary", &command),
             Err("ordinary_host_publication_pending")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ordinary_publication_commit_and_retirement_exclude_each_other() {
+        let fence = Arc::new(OrdinaryDispatchFence::pending(
+            "ordinary".into(),
+            RuntimeHostBackend {
+                topology: crate::runtime_host_ingress::RuntimeHostTopology::SingleHost,
+                generation_id: "fixture-generation".into(),
+                binary_sha256: "1".repeat(64),
+                host_id: "fixture-host".into(),
+                pid: 117,
+                socket_dir: std::env::temp_dir().join("owned-socket"),
+                socket_identity: "fixture-socket".into(),
+            },
+            "fixture-boot".into(),
+        ));
+        let commit_fence = Arc::clone(&fence);
+        let commit = tokio::task::spawn_blocking(move || commit_fence.begin_commit())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), fence.retire())
+                .await
+                .is_err()
+        );
+        assert!(fence.retired.get().is_none());
+
+        drop(commit);
+        fence.retire().await;
+        let refusal = tokio::task::spawn_blocking(move || fence.begin_commit())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal, "ordinary_host_publication_retired");
     }
 
     #[cfg(target_os = "linux")]
@@ -2229,6 +2410,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn ordinary_listener_serves_readiness_then_stops_on_publication_failure() {
+        ordinary_listener_publication_failure(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ordinary_listener_shutdown_preserves_the_publication_result() {
+        ordinary_listener_publication_failure(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn ordinary_listener_publication_failure(shutdown_during_publication: bool) {
         use tokio::net::{UnixListener, UnixStream};
         use tokio::sync::oneshot;
 
@@ -2261,7 +2453,7 @@ mod tests {
         let startup = OrdinaryListenerStartup {
             bootstrap: OrdinaryRouterBootstrap {
                 lane: crate::runtime_host::RuntimeLaneConfig::default(),
-                fence,
+                fence: Arc::clone(&fence),
             },
             publication: Box::pin(async {
                 wait_to_fail
@@ -2280,7 +2472,7 @@ mod tests {
                     Arc::new("fixture-auth".into()),
                     None,
                     None,
-                    None,
+                    shutdown_during_publication.then_some(250),
                     None,
                     None,
                     None,
@@ -2315,12 +2507,26 @@ mod tests {
         }
         drop(reader);
         drop(writer);
-        fail.send(()).unwrap();
+        if shutdown_during_publication {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while fence.retired.get().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("idle shutdown should retire the ordinary lane");
+        }
+        let acknowledged = fail.send(()).is_ok();
         let result = tokio::time::timeout(Duration::from_secs(2), serving)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(result.unwrap_err(), "fixture publication failed");
+        assert_eq!(
+            result,
+            Err("fixture publication failed".into()),
+            "serving discarded the publication result (publisher awaiting: {acknowledged})"
+        );
+        assert!(acknowledged);
         assert!(UnixStream::connect(&socket).await.is_err());
         fs::remove_dir_all(home).unwrap();
     }
@@ -2476,6 +2682,27 @@ mod tests {
             "ordinary_host_lane_mismatch"
         );
         assert!(router.lanes.get("other").is_none());
+
+        for (action, operator_close) in [
+            ("browser_session_status", false),
+            ("service_remote_view_handoff_resolve", false),
+            ("tab_close", true),
+        ] {
+            let request = serde_json::json!({
+                "id": action,
+                "action": action,
+                "operatorClose": operator_close,
+                "_agentBrowserAuthToken": "fixture-auth",
+            });
+            let response = exchange(&mut reader, &mut writer, &request.to_string()).await;
+            assert_eq!(response["id"], action);
+            assert_eq!(response["success"], false);
+            assert_eq!(
+                response["error"],
+                "ordinary_host_shared_session_out_of_scope"
+            );
+        }
+        assert!(router.browser_sessions.lock().unwrap().is_none());
 
         router.close_lane("ordinary").await;
         assert_eq!(fs::read(&sidecar).unwrap(), b"owned evidence");
