@@ -1131,14 +1131,11 @@ fn bind_managed_profile(
     let parent = requested.parent().ok_or(MANAGED_PARENT_IDENTITY)?;
     match fs::metadata(parent) {
         Ok(metadata) if metadata.is_dir() => LaunchProfileBinding::capture_managed(requested),
-        Ok(_) => Err(MANAGED_PARENT_NOT_DIRECTORY.into()),
+        Ok(_) => Err(MANAGED_PARENT_IDENTITY.into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             validate_managed_profile_args(options)?;
             let verified_parent = prepare_managed_profile_parent(parent)?;
             LaunchProfileBinding::capture_prepared(requested, verified_parent)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
-            Err(MANAGED_PARENT_NOT_DIRECTORY.into())
         }
         Err(error) => Err(managed_path_error(error).into()),
     }
@@ -4035,12 +4032,23 @@ mod tests {
             .unwrap()
             .to_owned();
         fs::write(&app, "synthetic non-directory").unwrap();
+
+        let alias = home.join("alias-to-file");
+        std::os::unix::fs::symlink(&app, &alias).unwrap();
+        for requested in [alias.join("user-data"), alias.join("nested/user-data")] {
+            let Err(error) = bind_managed_profile(&LaunchOptions::default(), requested) else {
+                panic!("an alias to a regular file must refuse");
+            };
+            assert!(error.starts_with("managed_profile_parent_identity:"));
+            assert!(error.contains("verify the managed directory"), "{error}");
+        }
+
         let Err(identity) = resolve_launch_profile(&LaunchOptions::default()) else {
             panic!("a non-directory ancestor must refuse");
         };
         assert!(identity.starts_with("managed_profile_parent_identity:"));
         assert!(identity.contains("Chrome launch is blocked"));
-        assert!(identity.contains("remove the obstructing non-directory entry"));
+        assert!(identity.contains("verify the managed directory"));
         let Err(guarded) = prepare_managed_profile_parent(&app) else {
             panic!("a regular file must refuse the guarded directory open");
         };
