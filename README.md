@@ -85,7 +85,7 @@ Page actions require `taskId`. Use `browser_tab` to list, create, select or clos
 task's tabs; repeat a stable `tabKey` when retrying creation. Peer tabs stay outside
 this scope. Use `browser_discover` for one advanced operation's argument schema,
 then `browser_command` with `taskId`, `action` and page arguments in `params`.
-Diagnostic and administrative discovery points to supported CLI/API operations.
+Diagnostic discovery identifies `service_browser_capability_preflight` as the standalone no-launch MCP diagnostic. Other diagnostic and administrative entries point to their supported CLI or API operations.
 Retired lease, recovery, repair and reset MCP tools are unavailable, including
 through advanced dispatch. There is no legacy catalog mode. Contract metadata reports `mcpCatalog` and each named adapter's `mcp.available`; retained CLI/API contract names do not imply callable MCP tools.
 
@@ -3229,6 +3229,8 @@ Profile reset is also plan-first. `reset --scope runtime` retires only the exact
 
 `service.browserCapabilityRegistry` is a draft no-launch registry for browser hosts, executables, capabilities, profile compatibility, preference bindings, and validation evidence. Configured records are exposed in `service_state.browserCapabilityRegistry` from `agent-browser service status --json` and `GET /api/service/status`, and through the focused `GET /api/service/browser-capability-registry`, MCP `agent-browser://browser-capability-registry`, and `getServiceBrowserCapabilityRegistry()` read surfaces. Use `agent-browser service browser-capability guide` or `summarizeServiceBrowserPreferenceCommands()` to list known executable IDs and generate primary-route commands from the current registry before mutating state. Use `POST /api/service/browser-capability-registry/<collection>/<id>`, MCP `service_browser_capability_registry_upsert`, `upsertServiceBrowserCapabilityRegistryRecord()`, `upsertServiceBrowserPreferenceBinding()`, or `agent-browser service browser-capability prefer` to add or replace advisory registry records through the service worker queue. Dashboards, agents, and software clients can inspect the service's browser inventory and evidence without launching Chrome. Use `agent-browser service browser-capability preflight`, HTTP `GET /api/service/browser-capability/preflight`, MCP `service_browser_capability_preflight`, `getServiceBrowserCapabilityPreflight()`, or access-plan `decision.browserCapabilityPreflight` with `runServiceAccessPlanBrowserCapabilityPreflight()` to run the same executable, host, profile compatibility, and validation evidence gates without starting Chrome. Preflight evaluates the effective service state after configured profiles, policies, and browser capability registry records are overlaid, so repo or user config can be validated before a browser opens. A manifest-derived `launchConfig.executablePath` is treated as the configured default, not an explicit operator executable override; an explicit `--executable-path`, command `executablePath`, top-level config `executablePath`, or `AGENT_BROWSER_EXECUTABLE_PATH` still bypasses registry routing. Access-plan recommendations can consume `browserPreferenceBindings` for browser build selection when no explicit request, site policy, or profile browser build has already won. Populated binding filters are conjunctive: a binding with both `targetServiceIds` and `accountIds` matches only when both the requested site and account match. The queued launch path may apply the matching local executable only when the host is local, reachable, and agent-browser owned, the executable exists, the selected profile has a positive compatibility row when a profile is selected, and matching validation evidence has passed. Launches persist `browserCapabilityLaunch` diagnostics on the service session and `browser_launch_recorded` event so operators can see whether the binding was applied or skipped and why.
 
+On Linux, the MCP stdio server routes an implicitly default `service_browser_capability_preflight` call to the existing `dashboard-service-backend` worker when using per-session sockets, the default socket is absent and the worker can be uniquely qualified. Explicit sessions and selected shared runtime hosts keep their existing routes. A busy or unqualified fallback refuses before dispatch. Preflight starts neither a daemon nor a browser, and the result names the session that answered.
+
 Operators can declare a primary browser for one site/account pair without hand-writing registry JSON:
 
 ```bash
@@ -5620,7 +5622,7 @@ handoff; it verifies an access-plan response can be passed into
 `pnpm test:service-client-example-live` to validate the main trace
 example against a real isolated daemon and browser session.
 
-For MCP clients, run `agent-browser mcp serve`. The default catalog exposes the twelve task workflow tools described above, including `browser_open`, `browser_tab`, `browser_handoff`, `browser_continue` and task-scoped page actions. Resource discovery and reads remain available without launching a browser. Read `agent-browser://operating-guide` for the current workflow and `agent-browser://contracts` for retained service contracts.
+For MCP clients, run `agent-browser mcp serve`. The default catalog exposes standalone capability preflight and the twelve task workflow tools described above, including `browser_open`, `browser_tab`, `browser_handoff`, `browser_continue` and task-scoped page actions. Resource discovery and reads remain available without launching a browser. Read `agent-browser://operating-guide` for the current workflow and `agent-browser://contracts` for retained service contracts.
 
 The equivalent MCP `tools/call` payload uses the same intent fields:
 
@@ -5635,7 +5637,7 @@ The equivalent MCP `tools/call` payload uses the same intent fields:
 <summary>Advanced adapter and HTTP reference</summary>
 
 These adapter identifiers describe retained implementation and HTTP contracts.
-Use the twelve workflow tools for MCP calls and browser_discover for selected
+Use the workflow tools for browser tasks, standalone capability preflight for no-launch diagnostics, and browser_discover for selected
 operation metadata; this table does not add callable MCP tools.
 
 <table>
@@ -6117,7 +6119,7 @@ and `agent-browser://profiles/{profile_id}/allocation`.
 
 Run `pnpm test:service-shutdown-health-live` to validate that a polite browser shutdown failure leaves the persisted service browser record `degraded` after the owned Chrome process is force-killed.
 
-Use `browser_discover` with category `browser` and one operation for page argument metadata, then call `browser_command` with the same `taskId`, selected `action` and `params`. Diagnostics and administration discovery return supported CLI/API entry points. Those operation identifiers are metadata, not additional callable MCP tools.
+Use `browser_discover` with category `browser` and one operation for page argument metadata, then call `browser_command` with the same `taskId`, selected `action` and `params`. Diagnostic discovery identifies the standalone, no-launch MCP tool `service_browser_capability_preflight`. Other diagnostic and administrative entries point to their supported CLI or API operations.
 
 Use `browser_tab` for owned task tabs and a stable `tabKey` for creation retries. A close rejects a selection changed before execution; refresh and select the intended tab again.
 

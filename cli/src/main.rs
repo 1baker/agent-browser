@@ -2430,6 +2430,7 @@ fn main() {
             &clean,
             flags.json,
             &flags.session,
+            flags.session_is_explicit,
             &flags.configured_service_state,
         ));
     }

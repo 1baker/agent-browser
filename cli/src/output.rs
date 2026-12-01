@@ -7306,6 +7306,10 @@ Commands:
   resources             List explicit read-only diagnostic resources
   read                  Read one diagnostic resource as JSON
 
+  service_browser_capability_preflight is a typed no-launch MCP diagnostic.
+  On Linux an implicit default may use the qualified dashboard worker when
+  per-session sockets are in use and the default socket is absent.
+
 Default workflow tools:
   browser_open          Open or reuse a task with profile, profileMode, taskKey and url
   browser_navigate      Navigate the task's current page

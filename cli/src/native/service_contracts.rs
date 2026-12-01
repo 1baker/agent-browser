@@ -298,6 +298,7 @@ pub const WORKFLOW_MCP_TOOL_NAMES: &[&str] = &[
     "browser_close",
     "browser_command",
     "browser_discover",
+    SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME,
 ];
 
 pub fn service_contracts_metadata() -> Value {

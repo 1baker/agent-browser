@@ -28,6 +28,7 @@ let mcp;
 
 const MCP_TOOL_ALLOWLIST = [
   'browser_open', 'browser_close', 'browser_handoff', 'browser_continue',
+  'service_browser_capability_preflight',
   'browser_snapshot', 'browser_screenshot', 'browser_click', 'browser_fill',
   'browser_navigate', 'browser_tab', 'browser_command', 'browser_discover',
 ];

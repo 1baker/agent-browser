@@ -44,7 +44,7 @@ use super::http::{
     service_request_relay_session, CORS_HEADERS,
 };
 
-const DASHBOARD_SERVICE_BACKEND_SESSION: &str = "dashboard-service-backend";
+pub(crate) const DASHBOARD_SERVICE_BACKEND_SESSION: &str = "dashboard-service-backend";
 const DASHBOARD_LOCAL_PROXY_TIMEOUT: Duration = Duration::from_secs(2);
 const DASHBOARD_REMOTE_VIEW_REQUEST_PROXY_TIMEOUT: Duration = Duration::from_secs(15);
 const DASHBOARD_REMOTE_VIEW_HANDOFF_PROXY_TIMEOUT: Duration = Duration::from_secs(60);

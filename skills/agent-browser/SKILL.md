@@ -26,6 +26,8 @@ The handoff URL resolves the current owned desktop and redirects to native Remot
 
 When the person finishes, call `browser_continue({ "taskId": "<same-task-id>" })` to read the current task identity and URL, then continue page actions. This preserves the current page and edits; it is separate from CLI executable-transfer handoff.
 
+On Linux, the MCP stdio server routes an implicitly default `service_browser_capability_preflight` call to the existing `dashboard-service-backend` worker when using per-session sockets, the default socket is absent and the worker can be uniquely qualified. Explicit sessions and selected shared runtime hosts keep their existing routes. A busy or unqualified fallback refuses before dispatch. Preflight starts neither a daemon nor a browser, and the result names the session that answered.
+
 The default MCP catalog contains 12 workflow tools: `browser_open`, `browser_navigate`,
 `browser_snapshot`, `browser_click`, `browser_fill`, `browser_screenshot`, `browser_tab`,
 `browser_handoff`, `browser_continue`, `browser_close`, `browser_command` and `browser_discover`.
@@ -56,7 +58,7 @@ uncertain effects before retrying; never terminate the holder or reset a profile
 
 Selection and Share wait their turn on the same native desktop.
 
-Diagnostic and administrative discovery points to supported CLI/API operations.
+Diagnostic discovery identifies `service_browser_capability_preflight` as a standalone no-launch MCP tool. Other diagnostic and administrative entries point to their supported CLI or API operations.
 Retired lease, recovery, repair and reset MCP tools are unavailable, including
 through advanced dispatch. There is no legacy catalog mode.
 

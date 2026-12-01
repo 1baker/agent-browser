@@ -773,6 +773,8 @@ access-plan attention fields for software logs and operator output. It reports
 whether the request can be sent immediately or should be reused after manual
 seeding, challenge approval, or provider work completes.
 
+On Linux, the MCP stdio server routes an implicitly default `service_browser_capability_preflight` call to the existing `dashboard-service-backend` worker when using per-session sockets, the default socket is absent and the worker can be uniquely qualified. Explicit sessions and selected shared runtime hosts keep their existing routes. A busy or unqualified fallback refuses before dispatch. Preflight starts neither a daemon nor a browser, and the result names the session that answered.
+
 `service-remote-view-route-preflight-response.v1.schema.json` describes the
 no-launch route readiness response returned by HTTP
 `GET /api/service/remote-view/route-preflight`, MCP

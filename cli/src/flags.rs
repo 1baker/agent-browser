@@ -1244,6 +1244,8 @@ pub struct Flags {
     pub session: String,
     /// True only when the caller supplied `--session` on this invocation.
     pub cli_session: bool,
+    /// True when the session came from CLI, environment or configuration.
+    pub session_is_explicit: bool,
     pub default_runtime_profile: Option<String>,
     pub configured_runtime_profiles: HashMap<String, Option<String>>,
     pub configured_runtime_profile_browser_families: HashMap<String, String>,
@@ -1588,16 +1590,16 @@ pub fn parse_flags(args: &[String]) -> Flags {
         config.extensions.unwrap_or_default()
     };
 
+    let configured_session = env::var("AGENT_BROWSER_SESSION").ok().or(config.session);
+    let session_is_explicit = configured_session.is_some();
     let mut flags = Flags {
         json: env_var_is_truthy("AGENT_BROWSER_JSON") || config.json.unwrap_or(false),
         headed: env_var_is_truthy("AGENT_BROWSER_HEADED") || config.headed.unwrap_or(false),
         leave_open: config.leave_open.unwrap_or(false),
         debug: env_var_is_truthy("AGENT_BROWSER_DEBUG") || config.debug.unwrap_or(false),
-        session: env::var("AGENT_BROWSER_SESSION")
-            .ok()
-            .or(config.session)
-            .unwrap_or_else(|| "default".to_string()),
+        session: configured_session.unwrap_or_else(|| "default".to_string()),
         cli_session: false,
+        session_is_explicit,
         default_runtime_profile,
         configured_runtime_profiles,
         configured_runtime_profile_browser_families,
@@ -1777,6 +1779,7 @@ pub fn parse_flags(args: &[String]) -> Flags {
                 if let Some(s) = args.get(i + 1) {
                     flags.session = s.clone();
                     flags.cli_session = true;
+                    flags.session_is_explicit = true;
                     i += 1;
                 }
             }
@@ -2412,12 +2415,25 @@ mod tests {
 
     #[test]
     fn explicit_session_selection_is_distinct_from_the_default_session() {
-        let implicit = parse_flags(&args("close --all"));
-        let explicit = parse_flags(&args("--session social close --all"));
+        use crate::test_utils::EnvGuard;
 
+        let env = EnvGuard::new(&["AGENT_BROWSER_SESSION"]);
+        env.remove("AGENT_BROWSER_SESSION");
+        let implicit = parse_flags(&args("close --all"));
+        let explicit = parse_flags(&args("--session default close --all"));
+
+        assert_eq!(implicit.session, "default");
+        assert_eq!(explicit.session, "default");
         assert!(!implicit.cli_session);
         assert!(explicit.cli_session);
-        assert_eq!(explicit.session, "social");
+        assert!(!implicit.session_is_explicit);
+        assert!(explicit.session_is_explicit);
+
+        env.set("AGENT_BROWSER_SESSION", "default");
+        let inherited = parse_flags(&args("close --all"));
+        assert_eq!(inherited.session, "default");
+        assert!(!inherited.cli_session);
+        assert!(inherited.session_is_explicit);
     }
 
     #[test]
