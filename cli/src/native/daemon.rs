@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
 use super::action_runtime::DaemonState;
 use super::control_plane::{ControlPlaneHandle, ControlPlaneWorker};
 use super::state;
-use super::stream::StreamServer;
+use super::stream::{OrdinaryListenerLifetime, StreamServer};
 use crate::connection::write_daemon_process_identity;
 use crate::process_identity::capture_process_identity;
 use crate::runtime_host_ingress::{RuntimeHostBackend, RuntimeHostIngressRegistry};
@@ -608,6 +608,10 @@ pub(crate) async fn run_ordinary_daemon(
             return Err(error.into());
         }
     };
+    if let Err(error) = bootstrap.fence.bind_listener(&stream_server) {
+        stream_server.shutdown().await;
+        return Err(error.into());
+    }
     let result = run_socket_server(
         listener,
         &socket_path,
@@ -672,11 +676,15 @@ enum OrdinaryObservationStage {
     Listener,
 }
 
+const ORDINARY_LISTENER_CLOSED: &str = "ordinary_host_stream_listener_closed";
+const ORDINARY_RETIRED_AFTER_COMMIT: &str = "ordinary_host_publication_retired_after_commit";
+
 /// Process-local gate for an explicitly provisioned ordinary host.
 struct OrdinaryDispatchFence {
     session: String,
     backend: RuntimeHostBackend,
     boot: String,
+    listener_lifetime: OnceLock<Arc<OrdinaryListenerLifetime>>,
     publication_attempt: OnceLock<()>,
     commit: Arc<Mutex<()>>,
     published: OnceLock<()>,
@@ -689,10 +697,30 @@ impl OrdinaryDispatchFence {
             session,
             backend,
             boot,
+            listener_lifetime: OnceLock::new(),
             publication_attempt: OnceLock::new(),
             commit: Arc::new(Mutex::new(())),
             published: OnceLock::new(),
             retired: OnceLock::new(),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn bind_listener(&self, stream: &StreamServer) -> Result<(), &'static str> {
+        let lifetime = stream
+            .ordinary_lifetime()
+            .ok_or("ordinary_host_stream_lifetime_missing")?;
+        self.listener_lifetime
+            .set(lifetime)
+            .map_err(|_| "ordinary_host_stream_lifetime_already_bound")
+    }
+
+    fn while_listener_exists<T>(&self, operation: impl FnOnce() -> T) -> Option<T> {
+        match self.listener_lifetime.get() {
+            Some(listener) => listener.while_listening(operation),
+            // Pure control-loop fixtures can omit a real listener.
+            None if cfg!(test) => Some(operation()),
+            None => None,
         }
     }
 
@@ -719,6 +747,7 @@ impl OrdinaryDispatchFence {
     async fn publish_when_ready<Observe, Observation, Publish, Publication>(
         &self,
         deadline: tokio::time::Instant,
+        now: impl Fn() -> tokio::time::Instant,
         mut observe: Observe,
         publish: Publish,
     ) -> Result<(), String>
@@ -728,7 +757,7 @@ impl OrdinaryDispatchFence {
         Publish: FnOnce(tokio::time::Instant) -> Publication,
         Publication: std::future::Future<Output = Result<RuntimeHostIngressRegistry, String>>,
     {
-        use tokio::time::{sleep_until, timeout_at, Instant};
+        use tokio::time::{sleep_until, timeout_at};
 
         self.publication_attempt
             .set(())
@@ -737,7 +766,7 @@ impl OrdinaryDispatchFence {
             if self.retired.get().is_some() {
                 return Err("ordinary_host_publication_retired".into());
             }
-            if Instant::now() >= deadline {
+            if now() >= deadline {
                 return Err("ordinary_host_readiness_timeout".to_string());
             }
             let sample = timeout_at(deadline, observe(OrdinaryObservationStage::Reservation))
@@ -749,9 +778,9 @@ impl OrdinaryDispatchFence {
                 }
                 break sample;
             }
-            sleep_until(deadline.min(Instant::now() + Duration::from_millis(25))).await;
+            sleep_until(deadline.min(now() + Duration::from_millis(25))).await;
         };
-        if Instant::now() >= deadline {
+        if now() >= deadline {
             return Err("ordinary_host_readiness_timeout".to_string());
         }
         if self.retired.get().is_some() {
@@ -759,16 +788,21 @@ impl OrdinaryDispatchFence {
         }
         // The publisher enforces the mutation deadline. Keep ownership of its
         // result even when a blocking commit returns after that deadline.
-        let publication = publish(deadline).await;
-        if Instant::now() >= deadline {
+        let registry = publish(deadline).await?;
+        if self.retired.get().is_some() {
+            return Err(ORDINARY_RETIRED_AFTER_COMMIT.into());
+        }
+        if now() >= deadline {
             return Err("ordinary_host_publication_uncertain".to_string());
         }
-        let registry = publication?;
-        let final_sample = timeout_at(deadline, observe(OrdinaryObservationStage::Listener))
-            .await
+        let final_sample = timeout_at(deadline, observe(OrdinaryObservationStage::Listener)).await;
+        if self.retired.get().is_some() {
+            return Err(ORDINARY_RETIRED_AFTER_COMMIT.into());
+        }
+        let final_sample = final_sample
             .map_err(|_| "ordinary_host_publication_uncertain".to_string())?
             .map_err(|_| "ordinary_host_publication_uncertain".to_string())?;
-        if final_sample.as_ref() != Some(&ready) || Instant::now() >= deadline {
+        if final_sample.as_ref() != Some(&ready) || now() >= deadline {
             return Err("ordinary_host_publication_uncertain".to_string());
         }
         self.verify_publication(&registry)
@@ -787,6 +821,7 @@ impl OrdinaryDispatchFence {
         let observer = &provision;
         self.publish_when_ready(
             deadline,
+            tokio::time::Instant::now,
             |stage| async move {
                 let ready = match stage {
                     OrdinaryObservationStage::Reservation => {
@@ -809,28 +844,45 @@ impl OrdinaryDispatchFence {
                 let registry = Arc::clone(&provision)
                     .publish(deadline, move || fence.begin_commit())
                     .await?;
-                let _activation = self.commit.lock().await;
-                if self.retired.get().is_some() || tokio::time::Instant::now() >= deadline {
-                    return Err("ordinary_host_publication_uncertain".into());
-                }
-                provision.activate_stream(deadline)?;
+                self.activate_after_commit(deadline, || provision.activate_stream(deadline))
+                    .await?;
                 Ok(registry)
             },
         )
         .await
     }
 
+    #[cfg(target_os = "linux")]
+    async fn activate_after_commit(
+        &self,
+        deadline: tokio::time::Instant,
+        activate: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _activation = self.commit.lock().await;
+        if self.retired.get().is_some() {
+            return Err(ORDINARY_RETIRED_AFTER_COMMIT.into());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("ordinary_host_publication_uncertain".into());
+        }
+        activate()
+    }
+
     /// Called by the trusted provisioning path after its independent owner and
     /// listener checks. A registry comparison alone cannot qualify the host.
     fn verify_publication(&self, registry: &RuntimeHostIngressRegistry) -> Result<(), String> {
         registry.verify_ordinary_first_publication(&self.backend, &self.boot)?;
-        self.published.get_or_init(|| ());
+        self.while_listener_exists(|| self.published.get_or_init(|| ()))
+            .ok_or(ORDINARY_LISTENER_CLOSED)?;
         Ok(())
     }
 
     #[cfg(any(target_os = "linux", test))]
     fn admits_stream(&self, lane: &str) -> bool {
-        lane == self.session && self.published.get().is_some() && self.retired.get().is_none()
+        lane == self.session
+            && self.published.get().is_some()
+            && self.retired.get().is_none()
+            && self.while_listener_exists(|| ()).is_some()
     }
 
     fn check_command(
@@ -845,6 +897,9 @@ impl OrdinaryDispatchFence {
         if self.published.get().is_none() {
             return Err("ordinary_host_publication_pending");
         }
+        if self.while_listener_exists(|| ()).is_none() {
+            return Err(ORDINARY_LISTENER_CLOSED);
+        }
         let requested_lane = match command.get(crate::runtime_host::RUNTIME_HOST_LANE_FIELD) {
             None => fallback_session,
             Some(Value::String(lane)) => lane,
@@ -858,12 +913,7 @@ impl OrdinaryDispatchFence {
         {
             return Err("ordinary_host_lane_mismatch");
         }
-        let action = command["action"].as_str().unwrap_or("");
-        if action.starts_with("browser_session_")
-            || action == "service_remote_view_handoff_resolve"
-            || (action == "tab_close" && command["operatorClose"] == true)
-            || super::browser_session_host::existing_native_task_handoff(command)
-        {
+        if !super::actions::ordinary_host_allows_action(command) {
             return Err("ordinary_host_shared_session_out_of_scope");
         }
         Ok(())
@@ -1493,6 +1543,13 @@ async fn run_socket_server(
                     break Err(error);
                 }
             }
+            _ = async {
+                match router.ordinary_dispatch_fence.as_ref()
+                    .and_then(|fence| fence.listener_lifetime.get()) {
+                    Some(listener) => listener.wait_closed().await,
+                    None => std::future::pending().await,
+                }
+            } => break Err(ORDINARY_LISTENER_CLOSED.into()),
             accept_result = listener.accept() => {
                 match accept_result {
                     Ok((stream, _)) => {
@@ -1542,9 +1599,7 @@ async fn run_socket_server(
         // A publication that finishes during shutdown must not look like a
         // clean exit of a host that never committed ingress.
         drop(listener);
-        publish
-            .await
-            .and(Err("ordinary_host_publication_retired_after_commit".into()))
+        publish.await.and(Err(ORDINARY_RETIRED_AFTER_COMMIT.into()))
     } else {
         result
     };
@@ -2169,6 +2224,7 @@ mod tests {
         fence
             .publish_when_ready(
                 Deadline::now() + wait,
+                Deadline::now,
                 |_| {
                     probes.set(probes.get() + 1);
                     let sample = (probes.get() >= 2).then(|| observation.clone());
@@ -2193,6 +2249,7 @@ mod tests {
         assert!(fence
             .publish_when_ready(
                 Deadline::now() + wait,
+                Deadline::now,
                 |_| std::future::ready(Ok(Some(observation.clone()))),
                 |_| {
                     writes.set(writes.get() + 1);
@@ -2211,6 +2268,7 @@ mod tests {
             wrong_scope
                 .publish_when_ready(
                     Deadline::now() + wait,
+                    Deadline::now,
                     |_| std::future::ready(Ok(Some(wrong.clone()))),
                     |_| {
                         writes.set(writes.get() + 1);
@@ -2232,6 +2290,7 @@ mod tests {
             unserved
                 .publish_when_ready(
                     Deadline::now() + Duration::from_millis(20),
+                    Deadline::now,
                     |_| std::future::pending(),
                     |_| {
                         writes.set(writes.get() + 1);
@@ -2253,6 +2312,7 @@ mod tests {
         let retire_before_commit = retiring
             .publish_when_ready(
                 Deadline::now() + wait,
+                Deadline::now,
                 |_| async {
                     retiring.retire().await;
                     Ok(Some(observation.clone()))
@@ -2276,28 +2336,37 @@ mod tests {
 
         let late =
             OrdinaryDispatchFence::pending("ordinary".to_string(), backend.clone(), boot.clone());
+        let clock = Cell::new(Deadline::now());
+        let late_deadline = clock.get() + wait;
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (complete, complete_rx) = tokio::sync::oneshot::channel();
         let commit_observed = Cell::new(false);
         let commit_finished = &commit_observed;
-        let late_registry = published.clone();
-        let late_return = late
-            .publish_when_ready(
-                Deadline::now() + wait,
-                |_| std::future::ready(Ok(Some(observation.clone()))),
-                |deadline| async move {
-                    let returned = tokio::task::spawn_blocking(move || {
-                        std::thread::sleep(
-                            deadline.saturating_duration_since(Deadline::now())
-                                + Duration::from_millis(20),
-                        );
-                        late_registry
-                    })
+        let publication = late.publish_when_ready(
+            late_deadline,
+            || clock.get(),
+            |_| std::future::ready(Ok(Some(observation.clone()))),
+            |_| async move {
+                entered
+                    .send(())
+                    .expect("fixture should observe publisher entry");
+                let registry = complete_rx
                     .await
-                    .expect("fixture publication worker should finish");
-                    commit_finished.set(true);
-                    Ok(returned)
-                },
-            )
-            .await;
+                    .expect("fixture should finish the publication");
+                commit_finished.set(true);
+                Ok(registry)
+            },
+        );
+        let worker = async {
+            entered_rx
+                .await
+                .expect("publication must be entered before advancing the clock");
+            clock.set(late_deadline);
+            complete
+                .send(published.clone())
+                .expect("publication must still own the result");
+        };
+        let (late_return, ()) = tokio::join!(publication, worker);
         assert!(commit_observed.get(), "the publication result was detached");
         assert_eq!(
             late_return.unwrap_err(),
@@ -2318,6 +2387,7 @@ mod tests {
             replaced
                 .publish_when_ready(
                     Deadline::now() + wait,
+                    Deadline::now,
                     |_| {
                         samples.set(samples.get() + 1);
                         let sample = if samples.get() == 1 {
@@ -2378,6 +2448,136 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal, "ordinary_host_publication_retired");
+    }
+
+    #[tokio::test]
+    async fn ordinary_publication_refuses_a_listener_lost_during_final_readback() {
+        let boot = "fixture-boot".to_string();
+        let backend = RuntimeHostBackend {
+            topology: crate::runtime_host_ingress::RuntimeHostTopology::SingleHost,
+            generation_id: "fixture-generation".into(),
+            binary_sha256: "1".repeat(64),
+            host_id: "fixture-host".into(),
+            pid: 117,
+            socket_dir: std::env::temp_dir().join("owned-socket"),
+            socket_identity: "fixture-socket".into(),
+        };
+        let (stream, _) = StreamServer::start_ordinary(0, "ordinary".into(), |_| false).unwrap();
+        let fence =
+            OrdinaryDispatchFence::pending("ordinary".into(), backend.clone(), boot.clone());
+        fence.bind_listener(&stream).unwrap();
+        let observation = OrdinaryHostObservation {
+            boot,
+            backend: backend.clone(),
+        };
+        let mut registry = RuntimeHostIngressRegistry::new(backend).unwrap();
+        registry.boot_epoch = Some(observation.boot.clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let result = fence
+            .publish_when_ready(
+                deadline,
+                tokio::time::Instant::now,
+                |stage| {
+                    let stream = &stream;
+                    let observation = &observation;
+                    async move {
+                        if matches!(stage, OrdinaryObservationStage::Listener) {
+                            stream.shutdown().await;
+                        }
+                        Ok(Some(observation.clone()))
+                    }
+                },
+                |_| async {
+                    stream.activate_ordinary()?;
+                    Ok(registry)
+                },
+            )
+            .await;
+        assert_eq!(result, Err("ordinary_host_stream_listener_closed".into()));
+        assert!(!fence.admits_stream("ordinary"));
+
+        let (stream, _) = StreamServer::start_ordinary(0, "ordinary".into(), |_| false).unwrap();
+        let fence = OrdinaryDispatchFence::pending(
+            "ordinary".into(),
+            observation.backend.clone(),
+            observation.boot.clone(),
+        );
+        fence.bind_listener(&stream).unwrap();
+        stream.activate_ordinary().unwrap();
+        let mut registry = RuntimeHostIngressRegistry::new(observation.backend.clone()).unwrap();
+        registry.boot_epoch = Some(observation.boot);
+        fence.verify_publication(&registry).unwrap();
+        assert!(fence.admits_stream("ordinary"));
+        stream.shutdown().await;
+        assert!(!fence.admits_stream("ordinary"));
+        assert_eq!(
+            fence.check_command(&observation.backend.socket_dir, "ordinary", &Value::Null),
+            Err(ORDINARY_LISTENER_CLOSED)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ordinary_publication_retirement_preserves_a_verified_commit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("ab-retired-ingress-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = root.join("ingress.json");
+        let repository = crate::runtime_host_ingress::RuntimeHostIngressRepository::new(&path);
+        let backend = RuntimeHostBackend {
+            topology: crate::runtime_host_ingress::RuntimeHostTopology::SingleHost,
+            generation_id: "fixture-generation".into(),
+            binary_sha256: "1".repeat(64),
+            host_id: "fixture-host".into(),
+            pid: 117,
+            socket_dir: root.join("sockets"),
+            socket_identity: "fixture-socket".into(),
+        };
+        let boot = crate::process_identity::current_boot_epoch().unwrap();
+        let fence = Arc::new(OrdinaryDispatchFence::pending(
+            "ordinary".into(),
+            backend.clone(),
+            boot.clone(),
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let commit_fence = Arc::clone(&fence);
+        let committed = tokio::task::spawn_blocking(move || {
+            repository.publish_ordinary_first(
+                backend,
+                &boot,
+                deadline.into_std(),
+                || Ok(()),
+                || commit_fence.begin_commit(),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let persisted = fs::read(&path).unwrap();
+
+        fence.retire().await;
+        let result = fence
+            .activate_after_commit(deadline, || panic!("a retired host must not listen"))
+            .await;
+        assert_eq!(
+            result.unwrap_err(),
+            "ordinary_host_publication_retired_after_commit"
+        );
+        assert!(!fence.admits_stream("ordinary"));
+        assert_eq!(
+            fence.check_command(&fence.backend.socket_dir, "ordinary", &Value::Null),
+            Err("ordinary_host_lane_closed")
+        );
+        assert_eq!(fs::read(&path).unwrap(), persisted);
+        assert_eq!(
+            serde_json::from_slice::<RuntimeHostIngressRegistry>(&persisted).unwrap(),
+            committed
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -2540,6 +2740,7 @@ mod tests {
             "AGENT_BROWSER_HOME",
             "AGENT_BROWSER_RUNTIME_HOST",
             "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            "AGENT_BROWSER_TEST_ALLOW_LIVE_HOME",
         ]);
         let home = std::env::temp_dir().join(format!("ab-first-ingress-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&home).unwrap();
@@ -2553,6 +2754,15 @@ mod tests {
             "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
             home.join("supervisor").to_str().unwrap(),
         );
+
+        // Point the shared repository at a poisoned, disposable home. Any
+        // attempt to decode its bytes must fail instead of reading user state.
+        guard.set("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1");
+        let shared_path = super::super::service_store::default_service_state_path().unwrap();
+        assert!(shared_path.starts_with(&home));
+        fs::create_dir_all(shared_path.parent().unwrap()).unwrap();
+        let shared_bytes = b"synthetic invalid service state";
+        fs::write(&shared_path, shared_bytes).unwrap();
 
         let boot = crate::process_identity::current_boot_epoch().unwrap();
         let backend = RuntimeHostBackend {
@@ -2572,11 +2782,13 @@ mod tests {
         fs::create_dir(&backend.socket_dir).unwrap();
         let sidecar = backend.socket_dir.join("ordinary.stream");
         fs::write(&sidecar, b"owned evidence").unwrap();
+        let (stream, stream_client) =
+            StreamServer::start_ordinary(0, "ordinary".into(), |_| false).unwrap();
         let router = RuntimeHostRouter::with_bootstrap(
             backend.socket_dir.clone(),
             "ordinary",
-            None,
-            None,
+            Some(stream_client),
+            Some(Arc::new(stream)),
             Some(sidecar.clone()),
             RuntimeHostWorkerOptions {
                 service_reconcile_interval_ms: None,
@@ -2702,6 +2914,29 @@ mod tests {
                 "ordinary_host_shared_session_out_of_scope"
             );
         }
+        let batch = serde_json::json!({
+            "id": "nested",
+            "action": "dependent_batch",
+            "_agentBrowserAuthToken": "fixture-auth",
+            "commands": [{
+                "id": "resolve",
+                "action": "service_remote_view_handoff_resolve",
+                "handoffId": "synthetic-handoff",
+            }],
+        });
+        let response = exchange(&mut reader, &mut writer, &batch.to_string()).await;
+        assert_eq!(response["success"], true, "{response}");
+        let step = &response["data"]["results"][0];
+        assert_eq!(
+            step["action"], "service_remote_view_handoff_resolve",
+            "{response}"
+        );
+        assert_eq!(step["success"], false, "{response}");
+        assert_eq!(
+            step["error"], "ordinary_host_shared_session_out_of_scope",
+            "{response}"
+        );
+        assert_eq!(fs::read(&shared_path).unwrap(), shared_bytes);
         assert!(router.browser_sessions.lock().unwrap().is_none());
 
         router.close_lane("ordinary").await;

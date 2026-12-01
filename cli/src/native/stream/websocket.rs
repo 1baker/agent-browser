@@ -3,7 +3,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
@@ -11,13 +10,15 @@ use tokio_tungstenite::tungstenite::Message;
 use agent_browser_cdp::client::CdpClient;
 
 use super::http::handle_http_request;
-use super::{dashboard_auth, is_allowed_origin, timestamp_ms, OrdinaryStreamAdmission};
+use super::{
+    dashboard_auth, is_allowed_origin, timestamp_ms, OrdinaryStreamAdmission, OwnedStreamListener,
+};
 
 type OrdinaryClient = (OrdinaryStreamAdmission, Arc<str>);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn accept_loop(
-    listener: TcpListener,
+    listener: OwnedStreamListener,
     frame_tx: broadcast::Sender<String>,
     client_count: Arc<Mutex<usize>>,
     client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
@@ -45,7 +46,7 @@ pub(super) async fn accept_loop(
                     break;
                 }
             }
-            accept_result = listener.accept() => {
+            accept_result = listener.socket.accept() => {
                 let Ok((stream, addr)) = accept_result else {
                     break;
                 };
@@ -99,6 +100,7 @@ pub(super) async fn accept_loop(
             }
         }
     }
+    drop(listener);
     if let Some((close, _)) = ordinary_shutdown {
         let _ = close.send(true);
         while ordinary_connections.join_next().await.is_some() {}

@@ -104,15 +104,71 @@ type StreamClientSlot = Arc<RwLock<Option<Arc<CdpClient>>>>;
 
 type OrdinaryStreamAdmission = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-enum StreamListener {
-    Listening(TcpListener),
-    Reserved(oneshot::Receiver<TcpListener>),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrdinaryListenerState {
+    Reserved,
+    Listening,
+    Closed,
 }
 
-type ReservedSocket = (TcpSocket, oneshot::Sender<TcpListener>);
+pub(crate) struct OrdinaryListenerLifetime(watch::Sender<OrdinaryListenerState>);
+
+impl OrdinaryListenerLifetime {
+    fn start_listening(&self) -> bool {
+        self.0.send_if_modified(|state| {
+            if *state != OrdinaryListenerState::Reserved {
+                return false;
+            }
+            *state = OrdinaryListenerState::Listening;
+            true
+        })
+    }
+
+    fn close(&self) {
+        self.0.send_if_modified(|state| {
+            let changed = *state != OrdinaryListenerState::Closed;
+            *state = OrdinaryListenerState::Closed;
+            changed
+        });
+    }
+
+    pub(crate) fn while_listening<T>(&self, operation: impl FnOnce() -> T) -> Option<T> {
+        let state = self.0.borrow();
+        (*state == OrdinaryListenerState::Listening).then(operation)
+    }
+
+    pub(crate) async fn wait_closed(&self) {
+        let _ = self
+            .0
+            .subscribe()
+            .wait_for(|state| *state == OrdinaryListenerState::Closed)
+            .await;
+    }
+}
+
+struct OwnedStreamListener {
+    socket: TcpListener,
+    ordinary: Option<Arc<OrdinaryListenerLifetime>>,
+}
+
+impl Drop for OwnedStreamListener {
+    fn drop(&mut self) {
+        if let Some(lifetime) = &self.ordinary {
+            lifetime.close();
+        }
+    }
+}
+
+enum StreamListener {
+    Listening(TcpListener),
+    Reserved(oneshot::Receiver<OwnedStreamListener>),
+}
+
+type ReservedSocket = (TcpSocket, oneshot::Sender<OwnedStreamListener>);
 
 struct OrdinaryStreamReservation {
     pending: std::sync::Mutex<Option<ReservedSocket>>,
+    lifetime: Arc<OrdinaryListenerLifetime>,
 }
 
 impl StreamServer {
@@ -160,6 +216,9 @@ impl StreamServer {
         let (activate, ready) = oneshot::channel();
         let reservation = OrdinaryStreamReservation {
             pending: std::sync::Mutex::new(Some((socket, activate))),
+            lifetime: Arc::new(OrdinaryListenerLifetime(
+                watch::channel(OrdinaryListenerState::Reserved).0,
+            )),
         };
         let slot = Arc::new(RwLock::new(None));
         Ok(Self::start_tasks(
@@ -226,12 +285,25 @@ impl StreamServer {
             .map_err(|_| "ordinary_stream_activation_uncertain")?
             .take()
             .ok_or("ordinary_stream_reservation_missing")?;
-        let listener = socket
-            .listen(128)
-            .map_err(|error| format!("ordinary_stream_listen_refused: {error}"))?;
+        let listener = OwnedStreamListener {
+            socket: socket
+                .listen(128)
+                .map_err(|error| format!("ordinary_stream_listen_refused: {error}"))?,
+            ordinary: Some(Arc::clone(&reservation.lifetime)),
+        };
+        if !reservation.lifetime.start_listening() {
+            return Err("ordinary_stream_listener_closed".into());
+        }
         activate
             .send(listener)
             .map_err(|_| "ordinary_stream_activation_uncertain".into())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn ordinary_lifetime(&self) -> Option<Arc<OrdinaryListenerLifetime>> {
+        self.ordinary
+            .as_ref()
+            .map(|reservation| Arc::clone(&reservation.lifetime))
     }
 
     /// Notify the background CDP listener that the client has changed (browser launched/closed).
@@ -295,6 +367,7 @@ impl StreamServer {
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(reservation) = &self.ordinary {
+            reservation.lifetime.close();
             let mut pending = reservation
                 .pending
                 .lock()
@@ -383,7 +456,10 @@ impl StreamServer {
         let session_name_clone = session_id.clone();
         let accept_task = tokio::spawn(async move {
             let listener = match listener {
-                StreamListener::Listening(listener) => listener,
+                StreamListener::Listening(socket) => OwnedStreamListener {
+                    socket,
+                    ordinary: None,
+                },
                 StreamListener::Reserved(ready) => match ready.await {
                     Ok(listener) => listener,
                     Err(_) => return,
