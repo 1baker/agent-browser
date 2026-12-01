@@ -128,13 +128,14 @@ pub fn spawn_recording_task(
     output_path: String,
     shared_count: Arc<AtomicU64>,
     cancel_rx: oneshot::Receiver<()>,
+    projection: Box<dyn Send>,
 ) -> tokio::task::JoinHandle<Result<(), String>> {
     tokio::spawn(async move {
         let mut cancel_rx = std::pin::pin!(cancel_rx);
 
         // A live producer excludes private entry even between frame ticks.
         // No ffmpeg child or output is created if durable projection is held.
-        let _projection = client.public_projection_guard()?;
+        let _projection = projection;
         let mut ffmpeg = build_ffmpeg_command(&output_path).spawn().map_err(|e| {
             format!(
                 "ffmpeg not found or failed to execute: {}. Install ffmpeg to enable recording.",
@@ -239,6 +240,38 @@ pub async fn stop_recording_task(state: &mut RecordingState) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recording_start_refuses_projection_before_navigation_or_state_changes() {
+        use crate::native::action_runtime::DaemonState;
+        use crate::native::browser::BrowserManager;
+        use crate::native::guarded_broker::private_receiver::projection_fixture::{
+            client, Restriction,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let restriction = Arc::new(Restriction(AtomicBool::new(true)));
+        let (client, peer) = client(restriction.clone()).await;
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::fixture_without_pages(client));
+        let command = json!({"path": "fictional.mp4", "url": "https://example.test/record"});
+        assert_eq!(
+            action_commands::handle_recording_start(&command, &mut state)
+                .await
+                .unwrap_err(),
+            "private_epoch_held"
+        );
+        assert!(!state.recording_state.active);
+        assert!(state.recording_state.capture_task.is_none());
+
+        restriction.0.store(false, Ordering::Release);
+        let error = action_commands::handle_recording_start(&command, &mut state)
+            .await
+            .unwrap_err();
+        assert!(error.contains("active page"), "{error}");
+        assert!(!state.recording_state.active);
+        peer.abort();
+    }
 
     #[test]
     fn test_recording_state_new() {
@@ -367,15 +400,16 @@ pub(crate) mod action_commands {
             .get("url")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty());
-        let (client, recording_session_id) = {
+        let (client, recording_session_id, projection) = {
             let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
+            let projection = mgr.client.public_projection_guard()?;
             let active_session_id = mgr.active_session_id()?.to_string();
             let current_url = mgr
                 .get_url()
                 .await
                 .unwrap_or_else(|_| "about:blank".to_string());
             if recording_url.is_none_or(|u| u == current_url) {
-                (mgr.client.clone(), active_session_id)
+                (mgr.client.clone(), active_session_id, projection)
             } else {
                 let nav_url = recording_url.unwrap_or("about:blank").to_string();
                 let cookies_result = mgr
@@ -470,12 +504,12 @@ pub(crate) mod action_commands {
                         .await;
                     tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
                 }
-                (mgr.client.clone(), new_session_id)
+                (mgr.client.clone(), new_session_id, projection)
             }
         };
         let result = recording::recording_start(&mut state.recording_state, path)?;
         state
-            .start_recording_task(client, recording_session_id)
+            .start_recording_task(client, recording_session_id, projection)
             .await?;
         if let Some(ref server) = state.stream_server {
             server.set_recording(true, &state.engine).await;
@@ -498,14 +532,15 @@ pub(crate) mod action_commands {
             .get("path")
             .and_then(|v| v.as_str())
             .ok_or("Missing 'path' parameter")?;
+        let browser = state.browser.as_ref().ok_or("Browser not launched")?;
+        let projection = browser.client.public_projection_guard()?;
+        let session_id = browser.active_session_id()?.to_string();
+        let client = browser.client.clone();
         let _ = state.stop_recording_task().await;
         let result = recording::recording_restart(&mut state.recording_state, path)?;
-        if let Some(ref browser) = state.browser {
-            let session_id = browser.active_session_id()?.to_string();
-            state
-                .start_recording_task(browser.client.clone(), session_id)
-                .await?;
-        }
+        state
+            .start_recording_task(client, session_id, projection)
+            .await?;
         Ok(result)
     }
     pub(crate) async fn handle_video_start(
@@ -520,10 +555,11 @@ pub(crate) mod action_commands {
             return Err("A recording is already in progress".to_string());
         }
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        let projection = mgr.client.public_projection_guard()?;
         let session_id = mgr.active_session_id()?.to_string();
         recording::recording_start(&mut state.recording_state, path)?;
         state
-            .start_recording_task(mgr.client.clone(), session_id)
+            .start_recording_task(mgr.client.clone(), session_id, projection)
             .await?;
         Ok(json!(
             { "started" : true, "note" :

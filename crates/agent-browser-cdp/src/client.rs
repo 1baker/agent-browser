@@ -1601,7 +1601,6 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (received, on_wire) = tokio::sync::oneshot::channel();
         let (release, emit) = tokio::sync::oneshot::channel();
-        let (sent, response_sent) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -1616,7 +1615,6 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            sent.send(()).unwrap();
             std::future::pending::<()>().await;
         });
         let client = CdpClient::connect(&format!("ws://{address}"))
@@ -1637,11 +1635,17 @@ mod tests {
                 outcome = &mut command => panic!("reply must remain withheld: {outcome:?}"),
                 result = on_wire => result.unwrap(),
             }
+            assert_eq!(client.pending_command_count().await, 1);
             release.send(()).unwrap();
-            response_sent.await.unwrap();
-            // Keep the public command future unpolled while the real reader queues
-            // its reply and the shorter command deadline passes. Tokio timeout
-            // polls a ready inner future before its timer when polled again.
+            // The reader removes the entry and delivers the reply under the
+            // same lock. Do not poll the command future until both facts hold.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while client.pending_command_count().await != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("reader did not queue the registered reply");
             tokio::time::sleep(Duration::from_millis(100)).await;
             command.await
         };

@@ -12,7 +12,7 @@ use std::os::unix::process::ExitStatusExt;
 
 use crate::runtime_profile::{
     list_runtime_profiles, read_devtools_port as read_runtime_devtools_port, resolve_profile,
-    write_runtime_state, RuntimeLaunchRecord, RuntimeProfileSummary, RuntimeState,
+    write_runtime_state, ResolvedProfile, RuntimeLaunchRecord, RuntimeProfileSummary, RuntimeState,
 };
 
 use crate::native::service_store::{JsonServiceStateStore, ServiceStateStore};
@@ -924,6 +924,18 @@ fn build_chrome_args(
     options: &LaunchOptions,
     remote_debugging: bool,
 ) -> Result<ChromeArgs, String> {
+    let profile = resolve_profile(
+        options.profile.as_deref(),
+        options.runtime_profile.as_deref(),
+    )?;
+    build_chrome_args_for_profile(options, remote_debugging, &profile)
+}
+
+fn build_chrome_args_for_profile(
+    options: &LaunchOptions,
+    remote_debugging: bool,
+    resolved_profile: &ResolvedProfile,
+) -> Result<ChromeArgs, String> {
     let manual_login_mode = options.manual_login && !options.headless;
     let mut args = if manual_login_mode {
         // Google and other security-sensitive login flows reject Chrome
@@ -988,23 +1000,18 @@ fn build_chrome_args(
         args.push(format!("--proxy-bypass-list={}", bypass));
     }
 
-    let resolved_profile = resolve_profile(
-        options.profile.as_deref(),
-        options.runtime_profile.as_deref(),
-    )?;
-
     let (user_data_dir, temp_user_data_dir, runtime_profile) = if options.profile.is_some() {
         let dir = resolved_profile.user_data_dir.clone();
         create_profile_dir(&dir, "profile dir")?;
         set_private_dir_permissions(&dir);
         args.push(format!("--user-data-dir={}", dir.display()));
-        (dir, None, resolved_profile.runtime_profile)
+        (dir, None, resolved_profile.runtime_profile.clone())
     } else {
         let dir = resolved_profile.user_data_dir.clone();
         create_profile_dir(&dir, "default profile dir")?;
         set_private_dir_permissions(&dir);
         args.push(format!("--user-data-dir={}", dir.display()));
-        (dir, None, resolved_profile.runtime_profile)
+        (dir, None, resolved_profile.runtime_profile.clone())
     };
 
     if options.ignore_https_errors {
@@ -1065,7 +1072,32 @@ fn apply_private_launch_environment(command: &mut Command, options: &LaunchOptio
     }
 }
 
-pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
+#[cfg(test)]
+fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
+    let profile = resolve_profile(
+        options.profile.as_deref(),
+        options.runtime_profile.as_deref(),
+    )?;
+    launch_chrome_for_profile(options, &profile)
+}
+
+fn validate_managed_profile_args(options: &LaunchOptions) -> Result<(), String> {
+    // Chrome accepts a later raw switch in preference to the managed one.
+    // Keep the profile selected for the fence identical to the launched profile.
+    if options.args.iter().any(|arg| {
+        arg.trim_start_matches(['-', '/']).split('=').next() == Some("user-data-dir")
+            && arg.starts_with(['-', '/'])
+    }) {
+        return Err("Select the managed Chrome user-data directory with --profile".into());
+    }
+    Ok(())
+}
+
+pub(in crate::native) fn launch_chrome_for_profile(
+    options: &LaunchOptions,
+    profile: &ResolvedProfile,
+) -> Result<ChromeProcess, String> {
+    validate_managed_profile_args(options)?;
     let chrome_path = match &options.executable_path {
         Some(p) => PathBuf::from(p),
         None => find_chrome().ok_or_else(|| {
@@ -1097,9 +1129,10 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
     let linux_keyring_env = unlock_linux_keyring(options.keychain_password.as_deref())?;
 
     for attempt in 1..=max_attempts {
-        cleanup_stale_profile_lock(&build_chrome_args(options, true)?.user_data_dir);
-        ensure_profile_not_in_use(&build_chrome_args(options, true)?.user_data_dir)?;
-        match try_launch_chrome(&chrome_path, options, &linux_keyring_env, true) {
+        let args = build_chrome_args_for_profile(options, true, profile)?;
+        cleanup_stale_profile_lock(&args.user_data_dir);
+        ensure_profile_not_in_use(&args.user_data_dir)?;
+        match try_launch_chrome(&chrome_path, options, &linux_keyring_env, true, args) {
             Ok(process) => {
                 return Ok(process);
             }
@@ -1595,13 +1628,14 @@ fn try_launch_chrome(
     options: &LaunchOptions,
     extra_env: &HashMap<String, String>,
     remote_debugging: bool,
+    launch_args: ChromeArgs,
 ) -> Result<ChromeProcess, String> {
     let ChromeArgs {
         mut args,
         user_data_dir,
         temp_user_data_dir,
         runtime_profile,
-    } = build_chrome_args(options, remote_debugging)?;
+    } = launch_args;
     translate_wsl_mounted_paths_for_windows_chrome(chrome_path, &mut args);
 
     // Mitigate stale DevToolsActivePort risk (e.g., previous crash left it behind).
@@ -3748,6 +3782,45 @@ mod tests {
 
         let result = find_playwright_chromium();
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn raw_switch_cannot_replace_the_managed_profile_directory() {
+        for switch in ["--user-data-dir=/fixture-other", "--user-data-dir"] {
+            let options = LaunchOptions {
+                args: vec![switch.into()],
+                ..LaunchOptions::default()
+            };
+            assert!(validate_managed_profile_args(&options).is_err());
+        }
+        let options = LaunchOptions {
+            args: vec!["--window-size=800,600".into()],
+            ..LaunchOptions::default()
+        };
+        assert!(validate_managed_profile_args(&options).is_ok());
+    }
+
+    #[test]
+    fn resolved_profile_is_the_only_directory_passed_to_chrome() {
+        for selector in ["fixture-named", "~/fixture-home-relative"] {
+            let options = LaunchOptions {
+                profile: Some(selector.into()),
+                ..LaunchOptions::default()
+            };
+            let profile = resolve_profile(options.profile.as_deref(), None).unwrap();
+            assert!(profile.user_data_dir.is_absolute());
+            let args = build_chrome_args_for_profile(&options, true, &profile).unwrap();
+            assert_eq!(args.user_data_dir, profile.user_data_dir);
+            assert_eq!(args.runtime_profile, profile.runtime_profile);
+            let flag = format!("--user-data-dir={}", profile.user_data_dir.display());
+            assert_eq!(
+                args.args
+                    .iter()
+                    .filter(|value| value.starts_with("--user-data-dir="))
+                    .collect::<Vec<_>>(),
+                vec![&flag]
+            );
+        }
     }
 
     #[test]

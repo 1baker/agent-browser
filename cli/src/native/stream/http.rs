@@ -194,12 +194,30 @@ fn parse_origin(peeked: &[u8]) -> Option<String> {
     None
 }
 
+// The pre-existing selection fixture runs an empty, unscoped tab cache.
+#[cfg(test)]
 pub(super) async fn handle_http_request(
-    mut stream: tokio::net::TcpStream,
+    stream: tokio::net::TcpStream,
     peeked: &[u8],
     last_tabs: &Arc<RwLock<Vec<Value>>>,
     last_engine: &Arc<RwLock<String>>,
     session_name: &str,
+) {
+    let cached = Arc::new(RwLock::new(Some(super::Projection::new(
+        None,
+        last_tabs.read().await.clone(),
+    ))));
+    let slot = Arc::new(RwLock::new(None));
+    handle_guarded_http_request(stream, peeked, &cached, last_engine, session_name, &slot).await;
+}
+
+pub(super) async fn handle_guarded_http_request(
+    mut stream: tokio::net::TcpStream,
+    peeked: &[u8],
+    last_tabs: &super::ProjectionCache<Vec<Value>>,
+    last_engine: &Arc<RwLock<String>>,
+    session_name: &str,
+    client_slot: &super::StreamClientSlot,
 ) {
     let peeked_len = peeked.len();
     let mut discard = vec![0u8; peeked_len];
@@ -1385,6 +1403,24 @@ pub(super) async fn handle_http_request(
         return;
     }
 
+    if path == "/api/tabs" {
+        let slot = client_slot.read().await;
+        let cached = last_tabs.read().await.clone();
+        let projected = cached
+            .filter(|data| data.belongs_to(slot.as_ref()))
+            .unwrap_or_else(|| super::Projection::new(slot.as_ref(), Vec::new()));
+        let (status, value, _projection) = match projected.lease(slot.as_ref()) {
+            Ok(lease) => ("200 OK", Value::Array(projected.value), Some(lease)),
+            Err(_) => ("423 Locked", json!({"error": "private_epoch_held"}), None),
+        };
+        let _ = tokio::time::timeout(
+            super::PROJECTION_WRITE_TIMEOUT,
+            write_json_value(&mut stream, status, value),
+        )
+        .await;
+        return;
+    }
+
     let (status, content_type, body): (&str, &str, Vec<u8>) = if path == "/api/sessions" {
         (
             "200 OK",
@@ -1396,15 +1432,6 @@ pub(super) async fn handle_http_request(
             "200 OK",
             "application/json; charset=utf-8",
             runtime_manifest_json().to_string().into_bytes(),
-        )
-    } else if path == "/api/tabs" {
-        let tabs = last_tabs.read().await;
-        (
-            "200 OK",
-            "application/json; charset=utf-8",
-            serde_json::to_string(&*tabs)
-                .unwrap_or_else(|_| "[]".to_string())
-                .into_bytes(),
         )
     } else if path == "/api/status" {
         let engine = last_engine.read().await;

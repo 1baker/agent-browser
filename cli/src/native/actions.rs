@@ -1450,7 +1450,9 @@ async fn execute_command_after_navigation_admission(
         };
         server.broadcast_result(&id, action, success, &data, duration_ms);
         if let Some(ref mgr) = state.browser {
-            server.broadcast_tabs(&mgr.tab_list(false)).await;
+            server
+                .broadcast_tabs(Some(&mgr.client), &mgr.tab_list(false))
+                .await;
             if matches!(
                 action,
                 "tab_new" | "tab_switch" | "tab_close" | "open" | "navigate" | "view_focus"

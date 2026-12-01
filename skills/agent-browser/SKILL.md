@@ -102,6 +102,13 @@ agent-browser --session editing fill @e1 "Draft text"
 agent-browser --session editing click @e2
 ```
 
+## Private browser activity holds
+
+If a command returns `private_epoch_held` or a viewer withholds protected data,
+stop and route the sanitized refusal to the browser owner. Preserve the current
+profile and attempt. The owner's task authority directory must stay bound to the
+same protected store across processes. Do not edit or clear it.
+
 ## SiteGuide routines
 
 Discover `category:"playbooks"` and use `browser_command` in the existing task. Before login, hosted-helper use, guide development or bounded collection, read [SiteGuide routines](references/cli-and-service.md#siteguide-routines) and [the routine guide](references/playbooks.md). Verify the intended account/company; browser login and OAuth/API readiness are separate.

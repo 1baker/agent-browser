@@ -40,23 +40,27 @@ fn profile_key(path: &Path) -> Result<String, String> {
     {
         return Err(HELD.into());
     }
-    let canonical = match path.canonicalize() {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // canonicalize also reports NotFound for an existing dangling
-            // symlink. It is ambiguous, not a new absent profile leaf.
-            match path.symlink_metadata() {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return Err(HELD.into()),
+    // Resolve newly created profiles from the nearest existing ancestor.
+    // A dangling symlink or permission error is ambiguous and stays held.
+    let mut existing = path;
+    let mut missing = Vec::new();
+    let mut canonical = loop {
+        match existing.canonicalize() {
+            Ok(path) => break path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match existing.symlink_metadata() {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err(HELD.into()),
+                }
+                missing.push(existing.file_name().ok_or(HELD)?);
+                existing = existing.parent().ok_or(HELD)?;
             }
-            path.parent()
-                .ok_or(HELD)?
-                .canonicalize()
-                .map_err(|_| HELD)?
-                .join(path.file_name().ok_or(HELD)?)
+            _ => return Err(HELD.into()),
         }
-        _ => return Err(HELD.into()),
     };
+    for name in missing.into_iter().rev() {
+        canonical.push(name);
+    }
     let text = canonical.to_str().filter(|v| v.len() <= 4096).ok_or(HELD)?;
     Ok(hash(&["native-private-profile/v1", text]))
 }
@@ -153,5 +157,50 @@ pub(crate) fn stream_projection_guard(
     match client {
         Some(client) => client.public_projection_guard(),
         None => default_fence().projection().map_err(str::to_owned),
+    }
+}
+
+#[cfg(test)]
+pub(in crate::native) mod projection_fixture {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub struct Restriction(pub AtomicBool);
+
+    impl DurableRestriction for Restriction {
+        fn command(&self) -> Result<Box<dyn Send>, &'static str> {
+            Ok(Box::new(()))
+        }
+
+        fn projection(&self) -> Result<Box<dyn Send>, &'static str> {
+            if self.0.load(Ordering::Acquire) {
+                Err("private_epoch_held")
+            } else {
+                Ok(Box::new(()))
+            }
+        }
+    }
+
+    pub async fn client(
+        restriction: Arc<Restriction>,
+    ) -> (
+        Arc<agent_browser_cdp::client::CdpClient>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use agent_browser_cdp::client::CdpClient;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client =
+            CdpClient::connect_with_restriction(&format!("ws://{address}"), None, restriction)
+                .await
+                .unwrap();
+        (Arc::new(client), peer)
     }
 }

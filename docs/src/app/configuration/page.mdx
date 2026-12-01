@@ -453,6 +453,17 @@ These environment variables configure additional daemon and runtime behavior:
 
 Run <code>pnpm test:rdp-gateway-readiness-live</code> on operator workstations that use <code>AGENT_BROWSER_REMOTE_VIEW_PROVIDER=rdp_gateway</code>. The check reports local <code>guacd</code>, <code>xrdp</code>, <code>xfreerdp</code>, backend TCP readiness, and optional HTML5 client URL readiness.
 
+### Protected task authority
+
+The browser owner can bind the durable authority store with
+`AGENT_BROWSER_TASK_AUTHORITY_DIR`. It must be an absolute path to the same
+protected directory across the participating processes. Ordinary clients should
+leave the owner's setting in place.
+
+A `private_epoch_held` refusal can block browser commands or recording and
+withhold cached or buffered stream and inspect output. Report the refusal to the
+browser owner for reconciliation. Preserve the profile and authority store.
+
 ## Error Handling
 
 - **Auto-discovered config files** (`~/.agent-browser/config.json`, `./agent-browser.json`) that are missing are silently ignored.

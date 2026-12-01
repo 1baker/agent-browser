@@ -2698,6 +2698,15 @@ On macOS, `AGENT_BROWSER_KEYCHAIN_PASSWORD` unlocks the login keychain before Ch
 
 See [Security documentation](https://agent-browser.dev/security) for details.
 
+### Private browser activity holds
+
+A durable private browser activity may make an ordinary command, stream, inspection
+or recording unavailable. A `private_epoch_held` refusal means the browser owner
+must reconcile the existing activity before a new attempt. Do not clear or move
+the authority store or switch profiles to bypass the hold. The owner may pin
+the shared protected directory with `AGENT_BROWSER_TASK_AUTHORITY_DIR`. For
+managed Chrome, select the user-data directory with `--profile`.
+
 ## Snapshot Options
 
 The `snapshot` command supports filtering to reduce output size:

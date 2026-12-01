@@ -8213,6 +8213,7 @@ Environment:
   AGENT_BROWSER_IOS_DEVICE       Default iOS device name
   AGENT_BROWSER_IOS_UDID         Default iOS device UDID
   AGENT_BROWSER_RUNTIME_PROFILE  Managed runtime profile name
+  AGENT_BROWSER_TASK_AUTHORITY_DIR Owner-bound directory for durable private activity holds
   AGENT_BROWSER_ENV_FILE         Optional dotenv file for agent-browser runtime secrets
   IM_RECEIPTS_LOCAL_API_BASE_URL Loopback IM Receipts API used by sealed authentication runs
   IM_RECEIPTS_SEALED_AUTH_CAPABILITY Bearer capability for one-time sealed OTP consumption; minimum 32 characters

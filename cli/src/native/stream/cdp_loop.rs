@@ -12,7 +12,7 @@ use crate::native::service_failure_journal::{
 use agent_browser_cdp::client::CdpClient;
 use agent_browser_cdp::types::{CaptureScreenshotParams, CaptureScreenshotResult};
 
-use super::timestamp_ms;
+use super::{timestamp_ms, Projection, ProjectionCache};
 
 const INITIAL_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 const CDP_FRAME_WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
@@ -67,7 +67,7 @@ impl FrameWatchdogState {
 /// Also handles auto-start/stop of screencast based on WebSocket client count.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn cdp_event_loop(
-    frame_tx: broadcast::Sender<String>,
+    frame_tx: broadcast::Sender<Projection<String>>,
     client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
     client_notify: Arc<tokio::sync::Notify>,
     screencasting: Arc<Mutex<bool>>,
@@ -75,8 +75,8 @@ pub(super) async fn cdp_event_loop(
     cdp_session_id: Arc<RwLock<Option<String>>>,
     viewport_width: Arc<Mutex<u32>>,
     viewport_height: Arc<Mutex<u32>>,
-    last_frame: Arc<RwLock<Option<String>>>,
-    last_tabs: Arc<RwLock<Vec<Value>>>,
+    last_frame: ProjectionCache<String>,
+    last_tabs: ProjectionCache<Vec<Value>>,
     last_engine: Arc<RwLock<String>>,
     recording: Arc<Mutex<bool>>,
     service_session_id: String,
@@ -185,7 +185,7 @@ pub(super) async fn cdp_event_loop(
                     "engine": eng,
                     "recording": rec,
                 });
-                let _ = frame_tx.send(status.to_string());
+                let _ = frame_tx.send(Projection::new(Some(&client_arc), status.to_string()));
 
                 let mut watchdog_state =
                     FrameWatchdogState::new(Instant::now(), initial_frame_received);
@@ -222,10 +222,12 @@ pub(super) async fn cdp_event_loop(
                                                 if let Some(url) = frame.get("url").and_then(|v| v.as_str()) {
                                                     {
                                                         let mut tabs = last_tabs.write().await;
-                                                        for tab in tabs.iter_mut() {
+                                                        if let Some(cache) = tabs.as_mut().filter(|cache| cache.belongs_to(Some(&client_arc))) {
+                                                        for tab in &mut cache.value {
                                                             if tab.get("active").and_then(|v| v.as_bool()).unwrap_or(false) {
                                                                 tab.as_object_mut().map(|o| o.insert("url".to_string(), json!(url)));
                                                             }
+                                                        }
                                                         }
                                                     }
                                                     let msg = json!({
@@ -233,7 +235,7 @@ pub(super) async fn cdp_event_loop(
                                                         "url": url,
                                                         "timestamp": timestamp_ms(),
                                                     });
-                                                    let _ = frame_tx.send(msg.to_string());
+                                                    let _ = frame_tx.send(Projection::new(Some(&client_arc), msg.to_string()));
                                                 }
                                             }
                                         }
@@ -262,7 +264,7 @@ pub(super) async fn cdp_event_loop(
                                                     "timestamp": meta.and_then(|m| m.get("timestamp")).and_then(|v| v.as_u64()).unwrap_or(0),
                                                 }
                                             });
-                                            let msg_str = msg.to_string();
+                                            let msg_str = Projection::new(Some(&client_arc), msg.to_string());
                                             {
                                                 let mut lf = last_frame.write().await;
                                                 *lf = Some(msg_str.clone());
@@ -291,7 +293,7 @@ pub(super) async fn cdp_event_loop(
                                                     Value::Array(raw_args),
                                                 );
                                             }
-                                            let _ = frame_tx.send(msg.to_string());
+                                            let _ = frame_tx.send(Projection::new(Some(&client_arc), msg.to_string()));
                                         }
                                     } else if evt.method == "Runtime.exceptionThrown" {
                                         let text = evt.params.get("exceptionDetails")
@@ -312,7 +314,7 @@ pub(super) async fn cdp_event_loop(
                                             "column": column,
                                             "timestamp": timestamp_ms(),
                                         });
-                                        let _ = frame_tx.send(msg.to_string());
+                                        let _ = frame_tx.send(Projection::new(Some(&client_arc), msg.to_string()));
                                     }
                                 }
                                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -427,12 +429,12 @@ fn record_cdp_stream_failure(
 }
 
 async fn broadcast_initial_screenshot(
-    frame_tx: &broadcast::Sender<String>,
-    client: &CdpClient,
+    frame_tx: &broadcast::Sender<Projection<String>>,
+    client: &Arc<CdpClient>,
     session_id: Option<&str>,
     viewport_width: u32,
     viewport_height: u32,
-    last_frame: &Arc<RwLock<Option<String>>>,
+    last_frame: &ProjectionCache<String>,
 ) -> bool {
     let Ok(_projection) = client.public_projection_guard() else {
         return false;
@@ -469,7 +471,7 @@ async fn broadcast_initial_screenshot(
             "timestamp": timestamp_ms(),
         }
     });
-    let msg_str = msg.to_string();
+    let msg_str = Projection::new(Some(client), msg.to_string());
     {
         let mut lf = last_frame.write().await;
         *lf = Some(msg_str.clone());

@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex};
 
 use super::cdp::chrome::{
-    auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions, ProcessShutdownOutcome,
+    auto_connect_cdp, launch_chrome_for_profile, ChromeProcess, LaunchOptions,
+    ProcessShutdownOutcome,
 };
 use super::cdp::discovery::discover_cdp_url;
 use super::cdp::lightpanda::{launch_lightpanda, LightpandaLaunchOptions, LightpandaProcess};
@@ -548,15 +549,29 @@ const LIGHTPANDA_TARGET_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const RUNTIME_HANDOFF_TARGET_INIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl BrowserManager {
+    #[cfg(test)]
+    pub(super) fn fixture_without_pages(client: Arc<CdpClient>) -> Self {
+        Self {
+            client,
+            browser_process: None,
+            retained_profile: None,
+            ws_url: String::new(),
+            pages: Vec::new(),
+            active_page_index: 0,
+            default_timeout_ms: 25_000,
+            download_path: None,
+            ignore_https_errors: false,
+            visited_origins: HashSet::new(),
+            bootstrap_mode: CdpBootstrapMode::Eager,
+            eager_session_ids: HashSet::new(),
+        }
+    }
+
     pub(crate) fn owns_launched_browser_process(&self) -> bool {
         self.browser_process.is_some()
     }
     /// Launch a browser and durably journal any failure before returning it.
     pub async fn launch(options: LaunchOptions, engine: Option<&str>) -> Result<Self, String> {
-        let restriction = super::guarded_broker::private_receiver::fence_for_profile(
-            options.profile.as_deref().map(Path::new),
-        )?;
-        let _activity = restriction.command().map_err(str::to_owned)?;
         let engine_name = engine.unwrap_or("chrome").to_string();
         let profile_configured = options.profile.is_some();
         let headed = !options.headless;
@@ -617,12 +632,29 @@ impl BrowserManager {
             }
         }
 
+        let profile = if engine == "chrome" {
+            let mut resolved = crate::runtime_profile::resolve_profile(
+                options.profile.as_deref(),
+                options.runtime_profile.as_deref(),
+            )?;
+            resolved.user_data_dir = std::path::absolute(&resolved.user_data_dir)
+                .map_err(|error| format!("Cannot resolve Chrome profile directory: {error}"))?;
+            Some(resolved)
+        } else {
+            None
+        };
+        // Hold the same resolved profile across process acquisition and CDP setup.
+        let restriction = super::guarded_broker::private_receiver::fence_for_profile(
+            profile.as_ref().map(|value| value.user_data_dir.as_path()),
+        )?;
+        let activity = restriction.command().map_err(str::to_owned)?;
+
         let ignore_https_errors = options.ignore_https_errors;
         let user_agent = options.user_agent.clone();
         let color_scheme = options.color_scheme.clone();
         let download_path = options.download_path.clone();
 
-        let (ws_url, process) = match engine {
+        let (ws_url, process, _activity) = match engine {
             "lightpanda" => {
                 let lp_options = LightpandaLaunchOptions {
                     executable_path: options.executable_path.clone(),
@@ -631,23 +663,25 @@ impl BrowserManager {
                 };
                 let lp = launch_lightpanda(&lp_options).await?;
                 let url = lp.ws_url.clone();
-                (url, BrowserProcess::Lightpanda(lp))
+                (url, BrowserProcess::Lightpanda(lp), activity)
             }
             _ => {
-                let chrome = tokio::task::spawn_blocking(move || launch_chrome(&options))
-                    .await
-                    .map_err(|e| format!("Chrome launch task failed: {}", e))??;
+                let profile = profile.ok_or("Missing resolved Chrome profile")?;
+                let (chrome, activity) = tokio::task::spawn_blocking(move || {
+                    // The blocking launch can outlive cancellation of its caller.
+                    let chrome = launch_chrome_for_profile(&options, &profile)?;
+                    Ok::<_, String>((chrome, activity))
+                })
+                .await
+                .map_err(|e| format!("Chrome launch task failed: {}", e))??;
                 let url = chrome.ws_url.clone();
-                (url, BrowserProcess::Chrome(chrome))
+                (url, BrowserProcess::Chrome(chrome), activity)
             }
         };
 
         let mut manager = if engine == "lightpanda" {
             initialize_lightpanda_manager(ws_url, process).await?
         } else {
-            let restriction = super::guarded_broker::private_receiver::fence_for_profile(
-                process.user_data_dir(),
-            )?;
             let client =
                 Arc::new(CdpClient::connect_with_restriction(&ws_url, None, restriction).await?);
             let mut manager = Self {
