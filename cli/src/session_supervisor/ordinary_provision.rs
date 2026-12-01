@@ -245,9 +245,15 @@ impl QualifiedOrdinaryStartup {
             return Err("ordinary_startup_deadline_expired".into());
         }
         let namespace = ordinary_namespace(&unit.name, unit.uid).map_err(str::to_string)?;
-        if !matches!(fs::symlink_metadata(namespace.join("ingress.json")), Err(error) if error.kind() == ErrorKind::NotFound)
-        {
-            return Err("ordinary_startup_ingress_not_absent".into());
+        RuntimeHostIngressRepository::new(namespace.join("ingress.json"))
+            .ensure_ordinary_slot_absent(
+                &owner.boot,
+                &capsule.socket_dir,
+                &capsule.generation_id,
+                &capsule.executable_sha256,
+            )?;
+        if Instant::now() >= deadline {
+            return Err("ordinary_startup_deadline_expired".into());
         }
         crate::native::daemon::run_ordinary_daemon(
             lane,
@@ -770,9 +776,9 @@ impl OrdinaryUnitPin {
     ) -> Result<Self, &'static str> {
         ordinary_unit_stem(&name)?;
         if !fragment.is_absolute()
-            || !fragment
+            || fragment
                 .file_name()
-                .is_some_and(|file| file == name.as_str())
+                .is_none_or(|file| file != name.as_str())
             || invocation_id.len() != 32
             || !invocation_id.bytes().all(|ch| ch.is_ascii_hexdigit())
             || invocation_id.bytes().all(|ch| ch == b'0')
@@ -1069,6 +1075,24 @@ impl OrdinaryPublication {
                     } else {
                         Err("ordinary_host_no_longer_ready".to_string())
                     }
+                },
+                || {
+                    self.owner.verify(&self.backend).map_err(str::to_string)?;
+                    let socket = self
+                        .backend
+                        .socket_dir
+                        .join(format!("{RUNTIME_HOST_ENDPOINT_KEY}.sock"));
+                    let matches = fs::symlink_metadata(socket).is_ok_and(|meta| {
+                        meta.file_type().is_socket()
+                            && meta.uid() == self.owner.uid
+                            && meta.mode() & 0o7777 == 0o600
+                            && format!("unix:{}:{}", meta.dev(), meta.ino())
+                                == self.backend.socket_identity
+                    });
+                    if !matches {
+                        return Err("ordinary_control_socket_changed".into());
+                    }
+                    Ok(())
                 },
             )
         })

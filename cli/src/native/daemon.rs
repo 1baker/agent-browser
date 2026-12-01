@@ -559,8 +559,6 @@ pub(crate) async fn run_ordinary_daemon(
             .map_err(str::to_string)?,
     );
     let session = &lane.session;
-    let (stream_server, stream_client) =
-        StreamServer::start_without_client(lane.stream_port, session.clone(), false).await?;
     write(&manifest.authentication_record, token.as_bytes())?;
     write(
         &format!("{RUNTIME_HOST_ENDPOINT_KEY}.pid"),
@@ -595,20 +593,29 @@ pub(crate) async fn run_ordinary_daemon(
             provision.boot().to_string(),
         )),
     };
-    run_socket_server(
+    let stream_fence = Arc::clone(&bootstrap.fence);
+    let (stream_server, stream_client) =
+        StreamServer::start_ordinary(lane.stream_port, session.clone(), move |lane| {
+            stream_fence.admits_stream(lane)
+        })
+        .await?;
+    let stream_server = Arc::new(stream_server);
+    let result = run_socket_server(
         listener,
         &socket_path,
         session,
         token,
         Some(stream_client),
-        Some(Arc::new(stream_server)),
+        Some(Arc::clone(&stream_server)),
         None,
         None,
         None,
         None,
         Some(OrdinaryListenerStartup::new(bootstrap, provision, deadline)),
     )
-    .await
+    .await;
+    stream_server.shutdown().await;
+    result
 }
 
 fn log_startup_milestone(startup_started: Instant, label: &str) {
@@ -658,6 +665,7 @@ struct OrdinaryDispatchFence {
     boot: String,
     publication_attempt: OnceLock<()>,
     published: OnceLock<()>,
+    retired: OnceLock<()>,
 }
 
 impl OrdinaryDispatchFence {
@@ -668,6 +676,7 @@ impl OrdinaryDispatchFence {
             boot,
             publication_attempt: OnceLock::new(),
             published: OnceLock::new(),
+            retired: OnceLock::new(),
         }
     }
 
@@ -762,12 +771,20 @@ impl OrdinaryDispatchFence {
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    fn admits_stream(&self, lane: &str) -> bool {
+        lane == self.session && self.published.get().is_some() && self.retired.get().is_none()
+    }
+
     fn check_command(
         &self,
         socket_dir: &Path,
         fallback_session: &str,
         command: &Value,
     ) -> Result<(), &'static str> {
+        if self.retired.get().is_some() {
+            return Err("ordinary_host_lane_closed");
+        }
         if self.published.get().is_none() {
             return Err("ordinary_host_publication_pending");
         }
@@ -929,6 +946,18 @@ impl RuntimeHostRouter {
         session: &str,
         config: Option<crate::runtime_host::RuntimeLaneConfig>,
     ) -> Result<RuntimeLane, String> {
+        if let Some(fence) = &self.ordinary_dispatch_fence {
+            if fence.retired.get().is_some() {
+                return Err("ordinary_host_lane_closed".into());
+            }
+            if session != fence.session || config.is_some() {
+                return Err("ordinary_host_lane_mismatch".into());
+            }
+            return self
+                .lanes
+                .get(session)
+                .ok_or_else(|| "ordinary_host_lane_closed".into());
+        }
         if let Some(lane) = self.lanes.get(session) {
             if lane.configuration_committed || config.is_none() {
                 return Ok(lane);
@@ -1026,25 +1055,32 @@ impl RuntimeHostRouter {
     }
 
     async fn close_lane(&self, session: &str) {
-        if let Some(lane) = self.lanes.remove(session) {
-            lane.control_plane.shutdown().await;
-            if let Some(server) = lane.stream_server {
-                server.shutdown().await;
+        if let Some(fence) = &self.ordinary_dispatch_fence {
+            if session != fence.session {
+                return;
             }
-            if let Some(path) = lane.stream_file {
-                let _ = fs::remove_file(path);
+            fence.retired.get_or_init(|| ());
+        }
+        if let Some(lane) = self.lanes.remove(session) {
+            self.shutdown_lane(&lane).await;
+            if self.ordinary_dispatch_fence.is_none() {
+                if let Some(path) = lane.stream_file {
+                    let _ = fs::remove_file(path);
+                }
             }
         }
     }
 
     async fn shutdown(&self) {
+        if let Some(fence) = &self.ordinary_dispatch_fence {
+            fence.retired.get_or_init(|| ());
+        }
         for lane in self.lanes.take_all() {
-            lane.control_plane.shutdown().await;
-            if let Some(server) = lane.stream_server {
-                server.shutdown().await;
-            }
-            if let Some(path) = lane.stream_file {
-                let _ = fs::remove_file(path);
+            self.shutdown_lane(&lane).await;
+            if self.ordinary_dispatch_fence.is_none() {
+                if let Some(path) = lane.stream_file {
+                    let _ = fs::remove_file(path);
+                }
             }
         }
         let browser_sessions = self.browser_sessions.clone();
@@ -1054,6 +1090,20 @@ impl RuntimeHostRouter {
             }
         })
         .await;
+    }
+
+    async fn shutdown_lane(&self, lane: &RuntimeLane) {
+        if self.ordinary_dispatch_fence.is_some() {
+            if let Some(server) = &lane.stream_server {
+                server.shutdown().await;
+            }
+        }
+        lane.control_plane.shutdown().await;
+        if self.ordinary_dispatch_fence.is_none() {
+            if let Some(server) = &lane.stream_server {
+                server.shutdown().await;
+            }
+        }
     }
 
     async fn handle_browser_session_command(&self, command: Value) -> Value {
@@ -1259,8 +1309,11 @@ fn browser_session_reap_interval_ms(service_reconcile_interval_ms: Option<u64>) 
         .max(1)
 }
 
-fn spawn_browser_session_reaper(router: RuntimeHostRouter) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+fn spawn_browser_session_reaper(router: RuntimeHostRouter) -> Option<tokio::task::JoinHandle<()>> {
+    if router.ordinary_dispatch_fence.is_some() {
+        return None;
+    }
+    Some(tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(
             router.browser_session_reap_interval_ms,
         ));
@@ -1275,7 +1328,7 @@ fn spawn_browser_session_reaper(router: RuntimeHostRouter) -> tokio::task::JoinH
                 let _ = writeln!(std::io::stderr(), "Browser session reaper error: {error}");
             }
         }
-    })
+    }))
 }
 
 #[cfg(unix)]
@@ -1417,8 +1470,10 @@ async fn run_socket_server(
         }
     };
 
-    browser_session_reaper.abort();
-    let _ = browser_session_reaper.await;
+    if let Some(reaper) = browser_session_reaper {
+        reaper.abort();
+        let _ = reaper.await;
+    }
 
     result
 }
@@ -1534,8 +1589,10 @@ async fn run_socket_server(
         }
     }
 
-    browser_session_reaper.abort();
-    let _ = browser_session_reaper.await;
+    if let Some(reaper) = browser_session_reaper {
+        reaper.abort();
+        let _ = reaper.await;
+    }
 
     Ok(())
 }
@@ -1851,6 +1908,12 @@ async fn handle_connection<S>(
 
                 let mut resp = serialize_daemon_response(response).await;
                 resp.push('\n');
+                if exits_daemon && router.ordinary_dispatch_fence.is_some() {
+                    router.close_lane(&lane_session).await;
+                    let _ = writer.write_all(resp.as_bytes()).await;
+                    close_notify.notify_one();
+                    break;
+                }
                 if writer.write_all(resp.as_bytes()).await.is_err() {
                     break;
                 }
@@ -2015,6 +2078,7 @@ mod tests {
         let command = serde_json::json!({"action":"worker_status"});
         let wait = Duration::from_secs(2);
 
+        assert!(!fence.admits_stream("ordinary"));
         assert_eq!(
             fence.check_command(&backend.socket_dir, "ordinary", &command),
             Err("ordinary_host_publication_pending")
@@ -2037,6 +2101,8 @@ mod tests {
             .unwrap();
         assert_eq!(probes.get(), 3);
         assert_eq!(writes.get(), 1);
+        assert!(fence.admits_stream("ordinary"));
+        assert!(!fence.admits_stream("foreign"));
         assert_eq!(
             fence.check_command(&backend.socket_dir, "ordinary", &command),
             Ok(())
@@ -2297,12 +2363,15 @@ mod tests {
             backend.clone(),
             boot,
         ));
+        fs::create_dir(&backend.socket_dir).unwrap();
+        let sidecar = backend.socket_dir.join("ordinary.stream");
+        fs::write(&sidecar, b"owned evidence").unwrap();
         let router = RuntimeHostRouter::with_bootstrap(
             backend.socket_dir.clone(),
             "ordinary",
             None,
             None,
-            None,
+            Some(sidecar.clone()),
             RuntimeHostWorkerOptions {
                 service_reconcile_interval_ms: None,
                 service_job_timeout_ms: None,
@@ -2337,6 +2406,7 @@ mod tests {
         .unwrap();
         router.preload_supervised_lanes("ordinary").await.unwrap();
         assert!(router.lanes.get("foreign").is_none());
+        assert!(spawn_browser_session_reaper(router.clone()).is_none());
         let (client, server) = tokio::io::duplex(8192);
         let task = tokio::spawn(handle_connection(
             server,
@@ -2407,6 +2477,14 @@ mod tests {
         );
         assert!(router.lanes.get("other").is_none());
 
+        router.close_lane("ordinary").await;
+        assert_eq!(fs::read(&sidecar).unwrap(), b"owned evidence");
+        assert_eq!(
+            exchange(&mut reader, &mut writer, ordinary).await["error"],
+            "ordinary_host_lane_closed"
+        );
+        assert!(router.lanes.get("ordinary").is_none());
+        assert!(router.lane("ordinary", None).await.is_err());
         writer.shutdown().await.unwrap();
         task.await.unwrap();
         router.shutdown().await;

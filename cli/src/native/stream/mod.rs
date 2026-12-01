@@ -99,6 +99,8 @@ pub struct StreamServer {
     cdp_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+type OrdinaryStreamAdmission = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 impl StreamServer {
     pub async fn start(
         preferred_port: u16,
@@ -106,7 +108,8 @@ impl StreamServer {
         session_id: String,
     ) -> Result<Self, String> {
         let client_slot = Arc::new(RwLock::new(Some(client)));
-        let (server, _) = Self::start_inner(preferred_port, client_slot, session_id, true).await?;
+        let (server, _) =
+            Self::start_inner(preferred_port, client_slot, session_id, true, None).await?;
         Ok(server)
     }
 
@@ -122,7 +125,26 @@ impl StreamServer {
         allow_port_fallback: bool,
     ) -> Result<(Self, Arc<RwLock<Option<Arc<CdpClient>>>>), String> {
         let client_slot = Arc::new(RwLock::new(None::<Arc<CdpClient>>));
-        Self::start_inner(preferred_port, client_slot, session_id, allow_port_fallback).await
+        Self::start_inner(
+            preferred_port,
+            client_slot,
+            session_id,
+            allow_port_fallback,
+            None,
+        )
+        .await
+    }
+
+    /// Bind the exact ordinary stream port and accept only the selected lane
+    /// after the daemon's publication fence releases it.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) async fn start_ordinary(
+        port: u16,
+        session: String,
+        admit: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Result<(Self, Arc<RwLock<Option<Arc<CdpClient>>>>), String> {
+        let slot = Arc::new(RwLock::new(None));
+        Self::start_inner(port, slot, session, false, Some(Arc::new(admit))).await
     }
 
     /// Notify the background CDP listener that the client has changed (browser launched/closed).
@@ -199,6 +221,7 @@ impl StreamServer {
         client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
         session_id: String,
         allow_port_fallback: bool,
+        ordinary_admission: Option<OrdinaryStreamAdmission>,
     ) -> Result<(Self, Arc<RwLock<Option<Arc<CdpClient>>>>), String> {
         let addr = format!("127.0.0.1:{}", preferred_port);
         let listener = match TcpListener::bind(&addr).await {
@@ -261,6 +284,7 @@ impl StreamServer {
                 recording_clone,
                 accept_shutdown_rx,
                 session_name_clone,
+                ordinary_admission,
             )
             .await;
         });
@@ -497,6 +521,138 @@ pub fn is_allowed_origin(origin: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn stream_fixture_options(server: &StreamServer) -> Vec<u8> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        use tokio::time::{timeout, Duration};
+
+        let mut client = TcpStream::connect(("127.0.0.1", server.port()))
+            .await
+            .unwrap();
+        let _ = client
+            .write_all(b"OPTIONS / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        let mut response = Vec::new();
+        let result = timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+            .await
+            .expect("fixture connection was never closed");
+        if let Err(error) = result {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        response
+    }
+
+    #[tokio::test]
+    async fn ordinary_stream_drops_pending_connections_before_http_dispatch() {
+        use futures_util::StreamExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        use tokio::time::{timeout, Duration};
+
+        let released = Arc::new(AtomicBool::new(false));
+        let retired = Arc::new(AtomicBool::new(false));
+        let admit = {
+            let released = Arc::clone(&released);
+            let retired = Arc::clone(&retired);
+            move |lane: &str| {
+                lane == "ordinary-fixture"
+                    && released.load(Ordering::Acquire)
+                    && !retired.load(Ordering::Acquire)
+            }
+        };
+        let (server, _) = StreamServer::start_ordinary(0, "ordinary-fixture".into(), admit.clone())
+            .await
+            .expect("fixture listener binds");
+
+        // The TCP handshake completes while pending, but the accepted socket
+        // must close before the client sends any request.
+        let mut pending = TcpStream::connect(("127.0.0.1", server.port()))
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(2), pending.read(&mut [0]))
+                .await
+                .expect("pending socket was held open")
+                .unwrap(),
+            0
+        );
+        released.store(true, Ordering::Release);
+        let _ = pending
+            .write_all(b"OPTIONS / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        let mut stale = Vec::new();
+        let result = timeout(Duration::from_secs(2), pending.read_to_end(&mut stale))
+            .await
+            .expect("prepublication socket survived release");
+        assert!(
+            result.is_ok() || result.unwrap_err().kind() == std::io::ErrorKind::ConnectionReset
+        );
+        assert!(stale.is_empty());
+
+        let url = format!("ws://127.0.0.1:{}/", server.port());
+        let (mut active, _) = timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(&url),
+        )
+        .await
+        .unwrap()
+        .expect("released lane serves its direct stream");
+        let message = timeout(Duration::from_secs(2), active.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let status: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(status["type"], "status");
+        assert_eq!(status["connected"], false);
+
+        // A shared proxy route must refuse without contacting the named port.
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let wrong_route = format!("{url}api/stream/{proxy_port}");
+        assert!(timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(wrong_route)
+        )
+        .await
+        .unwrap()
+        .is_err());
+        assert!(timeout(Duration::from_millis(50), proxy.accept())
+            .await
+            .is_err());
+
+        let (foreign, _) = StreamServer::start_ordinary(0, "foreign-fixture".into(), admit)
+            .await
+            .unwrap();
+        assert!(stream_fixture_options(&foreign).await.is_empty());
+        foreign.shutdown().await;
+
+        retired.store(true, Ordering::Release);
+        assert!(timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(&url)
+        )
+        .await
+        .unwrap()
+        .is_err());
+        server.shutdown().await;
+        let closed = timeout(Duration::from_secs(2), active.next())
+            .await
+            .expect("no teardown on the existing stream");
+        assert!(!matches!(closed, Some(Ok(message)) if !message.is_close()));
+        assert!(TcpStream::connect(("127.0.0.1", server.port()))
+            .await
+            .is_err());
+
+        let (legacy, _) = StreamServer::start_without_client(0, "legacy-fixture".into(), false)
+            .await
+            .unwrap();
+        let response = stream_fixture_options(&legacy).await;
+        assert!(response.starts_with(b"HTTP/1.1 204 No Content"));
+        legacy.shutdown().await;
+    }
 
     #[tokio::test]
     async fn set_cdp_session_id_clears_cached_frame_on_target_change() {

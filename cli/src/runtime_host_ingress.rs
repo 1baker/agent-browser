@@ -298,6 +298,107 @@ impl RuntimeHostIngressRegistry {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn read_existing_ordinary(
+    path: &Path,
+    uid: u32,
+) -> Result<Option<RuntimeHostIngressRegistry>, &'static str> {
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    const MAX_BYTES: u64 = 64 * 1024;
+    const UNCERTAIN: &str = "ordinary_ingress_existing_uncertain";
+    let private = |meta: &fs::Metadata| {
+        meta.is_file() && meta.uid() == uid && meta.mode() & 0o7777 == 0o600 && meta.nlink() == 1
+    };
+    let named = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(UNCERTAIN),
+        Ok(meta) if private(&meta) && (1..=MAX_BYTES).contains(&meta.len()) => meta,
+        Ok(_) => return Err(UNCERTAIN),
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| UNCERTAIN)?;
+    let before = file.metadata().map_err(|_| UNCERTAIN)?;
+    if !private(&before)
+        || (before.dev(), before.ino(), before.len()) != (named.dev(), named.ino(), named.len())
+    {
+        return Err(UNCERTAIN);
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| UNCERTAIN)?;
+    let same = |meta: &fs::Metadata| {
+        private(meta)
+            && (meta.dev(), meta.ino(), meta.len()) == (before.dev(), before.ino(), before.len())
+            && (
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            ) == (
+                before.mtime(),
+                before.mtime_nsec(),
+                before.ctime(),
+                before.ctime_nsec(),
+            )
+    };
+    if bytes.len() as u64 != before.len()
+        || !file.metadata().is_ok_and(|meta| same(&meta))
+        || !fs::symlink_metadata(path).is_ok_and(|meta| same(&meta))
+    {
+        return Err(UNCERTAIN);
+    }
+    let record: RuntimeHostIngressRegistry =
+        serde_json::from_slice(&bytes).map_err(|_| UNCERTAIN)?;
+    if record.schema_version != RUNTIME_HOST_INGRESS_SCHEMA_VERSION
+        || record.selected_backend.validate().is_err()
+    {
+        return Err(UNCERTAIN);
+    }
+    Ok(Some(record))
+}
+
+#[cfg(target_os = "linux")]
+fn existing_ordinary_disposition(
+    record: &RuntimeHostIngressRegistry,
+    boot: &str,
+    socket_dir: &Path,
+    generation: &str,
+    binary_sha256: &str,
+    verified_owner: Option<&RuntimeHostBackend>,
+) -> &'static str {
+    match record.boot_epoch.as_deref() {
+        None | Some("") => return "ordinary_ingress_existing_uncertain",
+        Some(record_boot) if record_boot != boot => return "ordinary_ingress_existing_stale",
+        _ => {}
+    }
+    let backend = record.selected_backend();
+    if backend.topology != RuntimeHostTopology::SingleHost
+        || backend.socket_dir != socket_dir
+        || backend.generation_id != generation
+        || backend.binary_sha256 != binary_sha256
+    {
+        return "ordinary_ingress_existing_foreign";
+    }
+    match verified_owner {
+        Some(expected) if expected != backend => "ordinary_ingress_existing_foreign",
+        Some(expected)
+            if record
+                .verify_ordinary_first_publication(expected, boot)
+                .is_ok() =>
+        {
+            "ordinary_ingress_existing_exact_held"
+        }
+        _ => "ordinary_ingress_existing_uncertain",
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeHostIngressRepository {
     path: PathBuf,
@@ -338,6 +439,58 @@ impl RuntimeHostIngressRepository {
         Ok(registry)
     }
 
+    /// Classify an occupied slot before startup writes. Matching static pins
+    /// cannot establish a prior owner, so a matching record stays uncertain.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ensure_ordinary_slot_absent(
+        &self,
+        boot: &str,
+        socket_dir: &Path,
+        generation: &str,
+        binary_sha256: &str,
+    ) -> Result<(), &'static str> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        const UNCERTAIN: &str = "ordinary_ingress_existing_uncertain";
+        let parent = self.path.parent().ok_or(UNCERTAIN)?;
+        let leaf = self.path.file_name().ok_or(UNCERTAIN)?;
+        if !self.path.is_absolute() || parent.canonicalize().ok().as_deref() != Some(parent) {
+            return Err(UNCERTAIN);
+        }
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(parent)
+            .map_err(|_| UNCERTAIN)?;
+        let uid = unsafe { libc::geteuid() };
+        let held = directory.metadata().map_err(|_| UNCERTAIN)?;
+        if held.uid() != uid || held.mode() & 0o7777 != 0o700 {
+            return Err(UNCERTAIN);
+        }
+        let root = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        let record = read_existing_ordinary(&root.join(leaf), uid)?;
+        if !fs::symlink_metadata(parent).is_ok_and(|meta| {
+            meta.is_dir()
+                && meta.uid() == uid
+                && meta.mode() & 0o7777 == 0o700
+                && (meta.dev(), meta.ino()) == (held.dev(), held.ino())
+        }) {
+            return Err(UNCERTAIN);
+        }
+        match record {
+            Some(record) => Err(existing_ordinary_disposition(
+                &record,
+                boot,
+                socket_dir,
+                generation,
+                binary_sha256,
+                None,
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Commit the exact first ordinary selection in its reviewed private directory.
     ///
     /// The caller supplies the trusted readiness check again immediately before
@@ -349,7 +502,8 @@ impl RuntimeHostIngressRepository {
         expected: RuntimeHostBackend,
         boot: &str,
         deadline: Instant,
-        verify_current: impl FnOnce() -> Result<(), String>,
+        verify_ready_unlocked: impl FnOnce() -> Result<(), String>,
+        verify_local_at_commit: impl FnOnce() -> Result<(), String>,
     ) -> Result<RuntimeHostIngressRegistry, String> {
         use std::ffi::CString;
         use std::io::Read;
@@ -408,6 +562,7 @@ impl RuntimeHostIngressRepository {
         let root = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
         let destination = root.join(leaf);
         let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let lock_path = destination.with_extension("json.lock");
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -415,7 +570,7 @@ impl RuntimeHostIngressRepository {
             .truncate(false)
             .mode(0o600)
             .custom_flags(flags)
-            .open(destination.with_extension("json.lock"))
+            .open(&lock_path)
             .map_err(|_| "ordinary_ingress_lock_unavailable")?;
         let private_file = |fd: &File, links| {
             let meta = fd
@@ -431,12 +586,7 @@ impl RuntimeHostIngressRepository {
                 Err("ordinary_ingress_file_not_private")
             }
         };
-        private_file(&lock, 1)?;
-        let _lock = lock_until(lock, deadline)?;
-        match fs::symlink_metadata(&destination) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err("ordinary_ingress_destination_exists".into()),
-        }
+        let lock_id = identity(&private_file(&lock, 1)?);
         ensure_time()?;
         let leaf_c = CString::new(leaf.as_bytes()).map_err(|_| "ordinary_ingress_leaf_invalid")?;
         // The staging object has no name to replace or later remove. Lack of
@@ -461,9 +611,43 @@ impl RuntimeHostIngressRepository {
             .map_err(|_| "ordinary_ingress_stage_failed")?;
         let source = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
             .map_err(|_| "ordinary_ingress_stage_reference")?;
+        // Readiness can wait on the manager and control loop. Stage and
+        // qualify before taking the lock used for the local commit.
         current_directory()?;
         ensure_time()?;
-        verify_current()?;
+        verify_ready_unlocked()?;
+        ensure_time()?;
+        let _lock = lock_until(lock, deadline)?;
+        let named_lock =
+            fs::symlink_metadata(&lock_path).map_err(|_| "ordinary_ingress_lock_changed")?;
+        if !named_lock.is_file()
+            || identity(&named_lock) != lock_id
+            || named_lock.uid() != owner
+            || named_lock.mode() & 0o7777 != 0o600
+            || named_lock.nlink() != 1
+        {
+            return Err("ordinary_ingress_lock_changed".into());
+        }
+        current_directory()?;
+        let existing = read_existing_ordinary(&destination, owner)?;
+        ensure_time()?;
+        verify_local_at_commit()?;
+        if let Some(record) = existing {
+            if read_existing_ordinary(&destination, owner)?.as_ref() != Some(&record) {
+                return Err("ordinary_ingress_existing_uncertain".into());
+            }
+            current_directory()?;
+            ensure_time()?;
+            return Err(existing_ordinary_disposition(
+                &record,
+                boot,
+                &expected.socket_dir,
+                &expected.generation_id,
+                &expected.binary_sha256,
+                Some(&expected),
+            )
+            .into());
+        }
         current_directory()?;
         ensure_time()?;
         // Link the held object into the held directory without replacing any
@@ -905,34 +1089,93 @@ mod tests {
         let deadline = || Instant::now() + Duration::from_secs(2);
 
         assert!(repository
-            .publish_ordinary_first(approved.clone(), &boot, Instant::now(), || Ok(()))
+            .publish_ordinary_first(
+                approved.clone(),
+                &boot,
+                Instant::now(),
+                || Ok(()),
+                || Ok(())
+            )
             .is_err());
         assert!(!path.exists());
         assert!(repository
-            .publish_ordinary_first(approved.clone(), &boot, deadline(), || Err(
-                "fixture_owner_changed".into()
-            ))
+            .publish_ordinary_first(
+                approved.clone(),
+                &boot,
+                deadline(),
+                || Err("fixture_owner_changed".into()),
+                || Ok(())
+            )
             .is_err());
         assert!(!path.exists());
         let record = repository
-            .publish_ordinary_first(approved.clone(), &boot, deadline(), || Ok(()))
+            .publish_ordinary_first(
+                approved.clone(),
+                &boot,
+                deadline(),
+                || {
+                    use std::os::fd::AsRawFd;
+                    let probe = File::open(root.join("selected.json.lock"))
+                        .map_err(|error| error.to_string())?;
+                    if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+                    {
+                        return Err("fixture_readiness_ran_under_ingress_lock".into());
+                    }
+                    Ok(())
+                },
+                || {
+                    use std::os::fd::AsRawFd;
+                    let probe = File::open(root.join("selected.json.lock"))
+                        .map_err(|error| error.to_string())?;
+                    if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0
+                    {
+                        return Err("fixture_commit_ran_without_ingress_lock".into());
+                    }
+                    Ok(())
+                },
+            )
             .unwrap();
         assert_eq!(record.selected_backend(), &approved);
         let body = fs::read(&path).unwrap();
         let metadata = fs::metadata(&path).unwrap();
         assert_eq!(metadata.mode() & 0o777, 0o600);
         assert_eq!(metadata.nlink(), 1);
+        let startup_gate = |boot| {
+            repository.ensure_ordinary_slot_absent(
+                boot,
+                &approved.socket_dir,
+                &approved.generation_id,
+                &approved.binary_sha256,
+            )
+        };
+        assert_eq!(
+            startup_gate(&boot),
+            Err("ordinary_ingress_existing_uncertain")
+        );
+        assert_eq!(
+            startup_gate("linux:different"),
+            Err("ordinary_ingress_existing_stale")
+        );
         let foreign = backend(&root, "foreign-socket", 202);
-        assert!(repository
-            .publish_ordinary_first(foreign, &boot, deadline(), || Ok(()))
-            .is_err());
+        assert_eq!(
+            repository
+                .publish_ordinary_first(foreign, &boot, deadline(), || Ok(()), || Ok(()))
+                .unwrap_err(),
+            "ordinary_ingress_existing_foreign"
+        );
+        assert_eq!(
+            repository
+                .publish_ordinary_first(approved.clone(), &boot, deadline(), || Ok(()), || Ok(()))
+                .unwrap_err(),
+            "ordinary_ingress_existing_exact_held"
+        );
         assert_eq!(fs::read(&path).unwrap(), body);
 
         let alias = root.join("alias.json");
         symlink(&path, &alias).unwrap();
         let alias_repo = RuntimeHostIngressRepository::new(&alias);
         assert!(alias_repo
-            .publish_ordinary_first(approved, &boot, deadline(), || Ok(()))
+            .publish_ordinary_first(approved, &boot, deadline(), || Ok(()), || Ok(()))
             .is_err());
         assert!(fs::symlink_metadata(&alias).unwrap().is_symlink());
         assert_eq!(fs::read(&path).unwrap(), body);
@@ -941,10 +1184,16 @@ mod tests {
         let ready = backend(&root, "ordinary-socket", 101);
         assert_eq!(
             race_repo
-                .publish_ordinary_first(ready, &boot, deadline(), || {
-                    fs::write(&raced, b"competing record").unwrap();
-                    Ok(())
-                })
+                .publish_ordinary_first(
+                    ready,
+                    &boot,
+                    deadline(),
+                    || Ok(()),
+                    || {
+                        fs::write(&raced, b"competing record").unwrap();
+                        Ok(())
+                    }
+                )
                 .unwrap_err(),
             "ordinary_ingress_link_refused"
         );

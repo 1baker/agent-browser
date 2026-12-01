@@ -10,7 +10,9 @@ use tokio_tungstenite::tungstenite::Message;
 use agent_browser_cdp::client::CdpClient;
 
 use super::http::handle_http_request;
-use super::{dashboard_auth, is_allowed_origin, timestamp_ms};
+use super::{dashboard_auth, is_allowed_origin, timestamp_ms, OrdinaryStreamAdmission};
+
+type OrdinaryClient = (OrdinaryStreamAdmission, Arc<str>);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn accept_loop(
@@ -29,6 +31,7 @@ pub(super) async fn accept_loop(
     recording: Arc<Mutex<bool>>,
     mut shutdown_rx: watch::Receiver<bool>,
     session_name: String,
+    ordinary_admission: Option<OrdinaryStreamAdmission>,
 ) {
     let session_name: Arc<str> = Arc::from(session_name);
     loop {
@@ -41,6 +44,13 @@ pub(super) async fn accept_loop(
             accept_result = listener.accept() => {
                 let Ok((stream, addr)) = accept_result else {
                     break;
+                };
+                // Refuse at accept time. A pending client cannot wait in a
+                // spawned task and observe a later release.
+                let ordinary = match &ordinary_admission {
+                    Some(admit) if !admit(&session_name) => continue,
+                    Some(admit) => Some((Arc::clone(admit), Arc::clone(&session_name))),
+                    None => None,
                 };
                 let frame_tx = frame_tx.clone();
                 let client_count = client_count.clone();
@@ -58,7 +68,9 @@ pub(super) async fn accept_loop(
                 let sn = session_name.clone();
 
                 tokio::spawn(async move {
-                    handle_connection(
+                    let scoped = ordinary.is_some();
+                    let mut closed = shutdown_rx.clone();
+                    let connection = handle_connection(
                         stream,
                         addr,
                         frame_tx,
@@ -75,8 +87,17 @@ pub(super) async fn accept_loop(
                         rec,
                         shutdown_rx,
                         sn,
-                    )
-                    .await;
+                        ordinary,
+                    );
+                    if scoped {
+                        tokio::select! {
+                            biased;
+                            _ = closed.wait_for(|shutdown| *shutdown) => {}
+                            _ = connection => {}
+                        }
+                    } else {
+                        connection.await;
+                    }
                 });
             }
         }
@@ -138,50 +159,64 @@ async fn handle_connection(
     recording: Arc<Mutex<bool>>,
     shutdown_rx: watch::Receiver<bool>,
     session_name: Arc<str>,
+    ordinary: Option<OrdinaryClient>,
 ) {
-    let mut buf = [0u8; 4096];
-    let n = match stream.peek(&mut buf).await {
-        Ok(n) => n,
-        Err(_) => return,
-    };
-    let request = String::from_utf8_lossy(&buf[..n]);
+    if ordinary.is_none() {
+        let mut buf = [0u8; 4096];
+        let n = match stream.peek(&mut buf).await {
+            Ok(n) => n,
+            Err(_) => return,
+        };
+        let request = String::from_utf8_lossy(&buf[..n]);
 
-    if is_websocket_upgrade(&request) {
+        if !is_websocket_upgrade(&request) {
+            handle_http_request(stream, &buf[..n], &last_tabs, &last_engine, &session_name).await;
+            return;
+        }
         if let Some(proxy_port) = stream_proxy_port(&request) {
             handle_ws_stream_proxy(stream, proxy_port).await;
             return;
         }
-        let frame_rx = frame_tx.subscribe();
-        handle_ws_client(
-            stream,
-            addr,
-            frame_rx,
-            client_count,
-            client_slot,
-            client_notify,
-            screencasting,
-            cdp_session_id,
-            viewport_width,
-            viewport_height,
-            last_tabs,
-            last_engine,
-            last_frame,
-            recording,
-            shutdown_rx,
-        )
-        .await;
-    } else {
-        handle_http_request(stream, &buf[..n], &last_tabs, &last_engine, &session_name).await;
     }
+    // Ordinary streams can only handshake directly with their own lane.
+    // They never enter the shared HTTP router or use the peer-stream proxy.
+    handle_ws_client(
+        stream,
+        addr,
+        frame_tx.subscribe(),
+        client_count,
+        client_slot,
+        client_notify,
+        screencasting,
+        cdp_session_id,
+        viewport_width,
+        viewport_height,
+        last_tabs,
+        last_engine,
+        last_frame,
+        recording,
+        shutdown_rx,
+        ordinary,
+    )
+    .await;
 }
 
 async fn accept_origin_checked_ws(
     stream: tokio::net::TcpStream,
+    ordinary: Option<&OrdinaryClient>,
 ) -> Option<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>> {
     #[allow(clippy::result_large_err)]
     let callback =
         |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
          resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+            if ordinary.is_some_and(|(admit, lane)| {
+                !admit(lane) || req.uri().path_and_query().map(|path| path.as_str()) != Some("/")
+            }) {
+                let mut refused =
+                    tokio_tungstenite::tungstenite::handshake::server::ErrorResponse::new(None);
+                *refused.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+                return Err(refused);
+            }
             let origin = req
                 .headers()
                 .get("origin")
@@ -217,7 +252,7 @@ async fn accept_origin_checked_ws(
 }
 
 async fn handle_ws_stream_proxy(stream: tokio::net::TcpStream, port: u16) {
-    let Some(inbound) = accept_origin_checked_ws(stream).await else {
+    let Some(inbound) = accept_origin_checked_ws(stream, None).await else {
         return;
     };
     let Ok((outbound, _)) =
@@ -272,10 +307,15 @@ async fn handle_ws_client(
     last_frame: Arc<RwLock<Option<String>>>,
     recording: Arc<Mutex<bool>>,
     mut shutdown_rx: watch::Receiver<bool>,
+    ordinary: Option<OrdinaryClient>,
 ) {
-    let Some(ws_stream) = accept_origin_checked_ws(stream).await else {
+    let Some(ws_stream) = accept_origin_checked_ws(stream, ordinary.as_ref()).await else {
         return;
     };
+    let permitted = || ordinary.as_ref().is_none_or(|(admit, lane)| admit(lane));
+    if !permitted() {
+        return;
+    }
 
     {
         let mut count = client_count.lock().await;
@@ -331,7 +371,7 @@ async fn handle_ws_client(
             frame = frame_rx.recv() => {
                 match frame {
                     Ok(data) => {
-                        if ws_tx.send(Message::Text(data)).await.is_err() {
+                        if !permitted() || ws_tx.send(Message::Text(data)).await.is_err() {
                             break;
                         }
                     }
@@ -347,6 +387,9 @@ async fn handle_ws_client(
                         let guard = client_slot.read().await;
                         if let Some(ref client) = *guard {
                             let sid = cdp_session_id.read().await;
+                            if !permitted() {
+                                break;
+                            }
                             handle_client_message(&text, client.as_ref(), sid.as_deref()).await;
                         }
                     }
