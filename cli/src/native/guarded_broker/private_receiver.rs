@@ -40,54 +40,77 @@ fn profile_key(path: &Path) -> Result<String, String> {
     {
         return Err(HELD.into());
     }
-    let (canonical, _) = canonical_profile_path(path)?;
+    let (canonical, _) = canonical_profile_path(path).map_err(|_| HELD)?;
     let text = canonical.to_str().filter(|v| v.len() <= 4096).ok_or(HELD)?;
     Ok(hash(&["native-private-profile/v1", text]))
 }
 
-fn canonical_profile_path(path: &Path) -> Result<(PathBuf, PathBuf), String> {
+fn canonical_profile_path(path: &Path) -> Result<(PathBuf, PathBuf), &'static str> {
+    use std::io::ErrorKind;
+
     if !path.is_absolute() {
-        return Err(HELD.into());
+        return Err(MANAGED_PARENT_IDENTITY);
     }
     match path.canonicalize() {
-        Ok(path) if path.is_dir() => Ok((path.clone(), path)),
-        Ok(_) => Err(HELD.into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // Resolve the existing prefix through the filesystem, including
-            // real symlink and parent components. Only the final leaf may
-            // be absent. An existing dangling symlink is not an absent leaf.
+        Ok(path) => {
+            require_profile_directory(&path)?;
+            Ok((path.clone(), path))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            // An existing dangling symlink is not an absent leaf.
             match path.symlink_metadata() {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return Err(HELD.into()),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(managed_path_error(error)),
+                Ok(_) => return Err(MANAGED_PARENT_IDENTITY),
             }
-            let leaf = path.file_name().ok_or(HELD)?;
+            let leaf = path.file_name().ok_or(MANAGED_PARENT_IDENTITY)?;
             if !matches!(
                 Path::new(leaf).components().next(),
                 Some(Component::Normal(_))
             ) {
-                return Err(HELD.into());
+                return Err(MANAGED_PARENT_IDENTITY);
             }
+            // Only the final leaf may be absent.
             let parent = path
                 .parent()
-                .ok_or(HELD)?
+                .ok_or(MANAGED_PARENT_IDENTITY)?
                 .canonicalize()
-                .map_err(|_| HELD)?;
-            if !parent.is_dir() {
-                return Err(HELD.into());
-            }
+                .map_err(managed_path_error)?;
+            require_profile_directory(&parent)?;
             Ok((parent.join(leaf), parent))
         }
-        Err(_) => Err(HELD.into()),
+        Err(error) => Err(managed_path_error(error)),
     }
 }
 
-#[cfg(unix)]
+fn require_profile_directory(path: &Path) -> Result<(), &'static str> {
+    if path.metadata().map_err(managed_path_error)?.is_dir() {
+        Ok(())
+    } else {
+        Err(MANAGED_PARENT_IDENTITY)
+    }
+}
+
+pub(crate) fn managed_path_error(error: std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+        return MANAGED_PARENT_IDENTITY;
+    }
+    match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidInput => {
+            MANAGED_PARENT_IDENTITY
+        }
+        _ => MANAGED_PARENT_IO,
+    }
+}
+
 pub(crate) const MANAGED_PARENT_IDENTITY: &str =
     "managed_profile_parent_identity: Ask the browser owner to verify the managed directory and remove unexpected aliases or replacements.";
 #[cfg(unix)]
 pub(crate) const MANAGED_PARENT_OWNERSHIP: &str =
     "managed_profile_parent_ownership: Ask the browser owner to verify directory ownership and remove group or other write access.";
-#[cfg(unix)]
 pub(crate) const MANAGED_PARENT_IO: &str =
     "managed_profile_parent_io: Ask the browser owner to check the home filesystem is available, writable and has free space.";
 
@@ -123,13 +146,7 @@ impl PreparedLaunchParent {
 
         Self::verify_owner(&self.handle)?;
         let opened = self.handle.metadata().map_err(|_| MANAGED_PARENT_IO)?;
-        let named = self.path.symlink_metadata().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                MANAGED_PARENT_IDENTITY
-            } else {
-                MANAGED_PARENT_IO
-            }
-        })?;
+        let named = self.path.symlink_metadata().map_err(managed_path_error)?;
         if !named.is_dir() || (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
             return Err(MANAGED_PARENT_IDENTITY.into());
         }
@@ -144,6 +161,7 @@ pub(crate) struct LaunchProfileBinding {
     requested: PathBuf,
     canonical: PathBuf,
     anchor: PathBuf,
+    managed_diagnostics: bool,
     #[cfg(unix)]
     directory: std::fs::File,
     #[cfg(unix)]
@@ -152,13 +170,28 @@ pub(crate) struct LaunchProfileBinding {
 
 impl LaunchProfileBinding {
     pub(crate) fn capture(requested: PathBuf) -> Result<Self, String> {
-        let (canonical, anchor) = canonical_profile_path(&requested)?;
+        Self::capture_with_diagnostics(requested, false)
+    }
+
+    pub(crate) fn capture_managed(requested: PathBuf) -> Result<Self, String> {
+        Self::capture_with_diagnostics(requested, true)
+    }
+
+    fn capture_with_diagnostics(
+        requested: PathBuf,
+        managed_diagnostics: bool,
+    ) -> Result<Self, String> {
+        let reason = |error| if managed_diagnostics { error } else { HELD };
+        let (canonical, anchor) = canonical_profile_path(&requested).map_err(reason)?;
         #[cfg(unix)]
-        let directory = Self::open_directory(&anchor)?;
+        let directory = Self::open_directory(&anchor)
+            .map_err(managed_path_error)
+            .map_err(reason)?;
         let binding = Self {
             requested,
             canonical,
             anchor,
+            managed_diagnostics,
             #[cfg(unix)]
             directory,
             #[cfg(unix)]
@@ -181,6 +214,7 @@ impl LaunchProfileBinding {
             requested,
             canonical,
             anchor: parent.path.clone(),
+            managed_diagnostics: true,
             directory: parent.handle.try_clone().map_err(|_| MANAGED_PARENT_IO)?,
             prepared_parent: Some(parent),
         };
@@ -189,49 +223,59 @@ impl LaunchProfileBinding {
     }
 
     #[cfg(unix)]
-    fn open_directory(path: &Path) -> Result<std::fs::File, String> {
+    fn open_directory(path: &Path) -> std::io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
-            .map_err(|_| HELD.into())
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.canonical
     }
 
-    pub(crate) fn verify(&self) -> Result<(), String> {
-        #[cfg(unix)]
-        let refusal = if let Some(parent) = &self.prepared_parent {
-            parent.verify()?;
-            MANAGED_PARENT_IDENTITY
+    fn path_reason(&self, error: &'static str) -> &'static str {
+        if self.managed_diagnostics {
+            error
         } else {
             HELD
-        };
-        #[cfg(not(unix))]
-        let refusal = HELD;
-        if canonical_profile_path(&self.requested)
-            .map_err(|_| refusal)?
-            .0
-            != self.canonical
-            || canonical_profile_path(&self.canonical)
-                .map_err(|_| refusal)?
-                .0
-                != self.canonical
-            || self.anchor.canonicalize().map_err(|_| refusal)? != self.anchor
+        }
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), String> {
+        #[cfg(unix)]
+        if let Some(parent) = &self.prepared_parent {
+            parent.verify()?;
+        }
+        let reason = |error| self.path_reason(error);
+        if canonical_profile_path(&self.requested).map_err(reason)?.0 != self.canonical
+            || canonical_profile_path(&self.canonical).map_err(reason)?.0 != self.canonical
+            || self
+                .anchor
+                .canonicalize()
+                .map_err(managed_path_error)
+                .map_err(reason)?
+                != self.anchor
         {
-            return Err(refusal.into());
+            return Err(reason(MANAGED_PARENT_IDENTITY).into());
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
 
-            let pinned = self.directory.metadata().map_err(|_| HELD)?;
-            let current = self.anchor.metadata().map_err(|_| HELD)?;
+            let pinned = self
+                .directory
+                .metadata()
+                .map_err(managed_path_error)
+                .map_err(reason)?;
+            let current = self
+                .anchor
+                .metadata()
+                .map_err(managed_path_error)
+                .map_err(reason)?;
             if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
-                return Err(refusal.into());
+                return Err(reason(MANAGED_PARENT_IDENTITY).into());
             }
         }
         Ok(())
@@ -245,7 +289,9 @@ impl LaunchProfileBinding {
         }
         #[cfg(unix)]
         {
-            self.directory = Self::open_directory(&self.canonical)?;
+            self.directory = Self::open_directory(&self.canonical)
+                .map_err(managed_path_error)
+                .map_err(|error| self.path_reason(error))?;
         }
         self.anchor = self.canonical.clone();
         self.verify()
