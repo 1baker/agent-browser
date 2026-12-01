@@ -662,8 +662,19 @@ impl StreamServer {
         self.ordinary.is_some()
     }
 
+    fn projection_guard(&self) -> Result<Box<dyn Send>, String> {
+        let slot = self
+            .client_slot
+            .try_read()
+            .map_err(|_| "private_epoch_held")?;
+        super::guarded_broker::private_receiver::stream_projection_guard(slot.as_deref())
+    }
+
     /// Broadcast a raw frame string (legacy).
     pub fn broadcast_frame(&self, frame_json: &str) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         let s = frame_json.to_string();
         if let Ok(mut lf) = self.last_frame.try_write() {
             *lf = Some(s.clone());
@@ -673,6 +684,9 @@ impl StreamServer {
 
     /// Broadcast a screencast frame with structured metadata.
     pub fn broadcast_screencast_frame(&self, base64_data: &str, metadata: &FrameMetadata) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         let msg = json!({
             "type": "frame",
             "data": base64_data,
@@ -702,6 +716,9 @@ impl StreamServer {
         viewport_height: u32,
         engine: &str,
     ) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         {
             let mut guard = self.last_engine.write().await;
             *guard = engine.to_string();
@@ -721,6 +738,9 @@ impl StreamServer {
 
     /// Broadcast an error message to all connected clients.
     pub fn broadcast_error(&self, message: &str) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         let msg = json!({
             "type": "error",
             "message": message,
@@ -730,6 +750,9 @@ impl StreamServer {
 
     /// Broadcast a command event when a command begins executing.
     pub fn broadcast_command(&self, action: &str, id: &str, params: &Value) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         let msg = json!({
             "type": "command",
             "action": action,
@@ -749,6 +772,9 @@ impl StreamServer {
         data: &Value,
         duration_ms: u64,
     ) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         let msg = json!({
             "type": "result",
             "id": id,
@@ -763,6 +789,9 @@ impl StreamServer {
 
     /// Broadcast a console event from the browser.
     pub fn broadcast_console(&self, level: &str, text: &str, args: &[Value]) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         let mut msg = json!({
             "type": "console",
             "level": level,
@@ -779,6 +808,9 @@ impl StreamServer {
 
     /// Broadcast a page error (uncaught exception) from the browser.
     pub fn broadcast_page_error(&self, text: &str, line: Option<i64>, column: Option<i64>) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         let msg = json!({
             "type": "page_error",
             "text": text,
@@ -792,6 +824,9 @@ impl StreamServer {
     /// Broadcast the current tab list so the dashboard can render a tab bar.
     /// Also caches the list so newly connected WebSocket clients receive it immediately.
     pub async fn broadcast_tabs(&self, tabs: &[Value]) {
+        let Ok(_projection) = self.projection_guard() else {
+            return;
+        };
         {
             let mut guard = self.last_tabs.write().await;
             *guard = tabs.to_vec();
@@ -832,6 +867,132 @@ pub fn is_allowed_origin(origin: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ordinary_stream_requires_admission_and_private_projection_clearance() {
+        use agent_browser_cdp::client::DurableRestriction;
+        use futures_util::StreamExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::time::{timeout, Duration};
+
+        struct FixtureRestriction {
+            held: AtomicBool,
+            projection_checked: Notify,
+        }
+
+        impl DurableRestriction for FixtureRestriction {
+            fn command(&self) -> Result<Box<dyn Send>, &'static str> {
+                Ok(Box::new(()))
+            }
+
+            fn projection(&self) -> Result<Box<dyn Send>, &'static str> {
+                self.projection_checked.notify_one();
+                if self.held.load(Ordering::Acquire) {
+                    Err("private_epoch_held")
+                } else {
+                    Ok(Box::new(()))
+                }
+            }
+        }
+
+        let fake_cdp = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = fake_cdp.local_addr().unwrap();
+        let fake_peer = tokio::spawn(async move {
+            let (socket, _) = fake_cdp.accept().await.unwrap();
+            let _socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let restriction = Arc::new(FixtureRestriction {
+            held: AtomicBool::new(true),
+            projection_checked: Notify::new(),
+        });
+        let client = CdpClient::connect_with_restriction(
+            &format!("ws://{address}"),
+            None,
+            restriction.clone(),
+        )
+        .await
+        .unwrap();
+
+        let allowed = Arc::new(AtomicBool::new(false));
+        let (server, _) = StreamServer::start_ordinary(0, "ordinary-fixture".into(), {
+            let allowed = allowed.clone();
+            move |lane| lane == "ordinary-fixture" && allowed.load(Ordering::Acquire)
+        })
+        .unwrap();
+        // This fixture tests socket admission and projection only.
+        let cdp_task = server.cdp_task.lock().await.take().unwrap();
+        cdp_task.abort();
+        assert!(cdp_task.await.unwrap_err().is_cancelled());
+        *server.client_slot.write().await = Some(Arc::new(client));
+        server.activate_ordinary().unwrap();
+
+        let url = format!("ws://127.0.0.1:{}/", server.port());
+        assert!(timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(&url)
+        )
+        .await
+        .unwrap()
+        .is_err());
+        allowed.store(true, Ordering::Release);
+        let (mut socket, _) = timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(&url),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        timeout(
+            Duration::from_secs(2),
+            restriction.projection_checked.notified(),
+        )
+        .await
+        .unwrap();
+        server.broadcast_frame("fictional producer frame");
+        assert!(server.last_frame.read().await.is_none());
+        timeout(
+            Duration::from_secs(2),
+            restriction.projection_checked.notified(),
+        )
+        .await
+        .unwrap();
+        // Model a frame queued before the private hold. The socket still has
+        // to recheck privacy even when its ordinary lane is admitted.
+        server
+            .frame_tx
+            .send("fictional queued frame".into())
+            .unwrap();
+        timeout(
+            Duration::from_secs(2),
+            restriction.projection_checked.notified(),
+        )
+        .await
+        .unwrap();
+        assert!(timeout(Duration::from_millis(100), socket.next())
+            .await
+            .is_err());
+
+        restriction.held.store(false, Ordering::Release);
+        server.broadcast_frame("fictional public frame");
+        let message = timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.to_text().unwrap(), "fictional public frame");
+        allowed.store(false, Ordering::Release);
+        assert!(timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(&url)
+        )
+        .await
+        .unwrap()
+        .is_err());
+        server.shutdown().await;
+        fake_peer.abort();
+    }
 
     async fn stream_fixture_options(server: &StreamServer) -> Vec<u8> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

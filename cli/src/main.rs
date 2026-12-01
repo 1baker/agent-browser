@@ -2052,6 +2052,13 @@ fn exit_close_identity_failure(error: &str, json_mode: bool) -> ! {
 }
 
 fn main() {
+    if let Err(error) = agent_browser_cdp::client::install_native_restriction_factory(
+        native::guarded_broker::private_receiver::default_fence,
+    ) {
+        eprintln!("{error}");
+        exit(1);
+    }
+
     #[cfg(target_os = "linux")]
     if let Some(result) = process_identity::run_namespace_observer_entry(
         &env::args().collect::<Vec<_>>(),
