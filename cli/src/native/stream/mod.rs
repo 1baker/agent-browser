@@ -81,6 +81,7 @@ impl Default for FrameMetadata {
 pub struct StreamServer {
     port: u16,
     ordinary: Option<OrdinaryStreamReservation>,
+    ordinary_admission: Option<OrdinaryStreamAdmission>,
     session_name: String,
     frame_tx: broadcast::Sender<String>,
     client_count: Arc<Mutex<usize>>,
@@ -426,6 +427,7 @@ impl StreamServer {
         ordinary: Option<(OrdinaryStreamReservation, OrdinaryStreamAdmission)>,
     ) -> (Self, StreamClientSlot) {
         let (ordinary, ordinary_admission) = ordinary.unzip();
+        let stream_admission = ordinary_admission.clone();
         let (frame_tx, _) = broadcast::channel::<String>(64);
         let client_count = Arc::new(Mutex::new(0usize));
         let client_notify = Arc::new(Notify::new());
@@ -524,6 +526,7 @@ impl StreamServer {
             Self {
                 port,
                 ordinary,
+                ordinary_admission: stream_admission,
                 session_name: session_id,
                 frame_tx,
                 client_count,
@@ -543,6 +546,12 @@ impl StreamServer {
             },
             client_slot,
         )
+    }
+
+    pub(crate) fn permits_dispatch(&self, session: &str) -> bool {
+        self.ordinary_admission
+            .as_ref()
+            .is_none_or(|admit| admit(session))
     }
 
     pub fn port(&self) -> u16 {

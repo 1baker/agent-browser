@@ -805,7 +805,7 @@ impl OrdinaryDispatchFence {
         if final_sample.as_ref() != Some(&ready) || now() >= deadline {
             return Err("ordinary_host_publication_uncertain".to_string());
         }
-        self.verify_publication(&registry)
+        self.verify_publication(&registry, deadline, now)
     }
 
     /// Connect the scoped Linux owner ports to the one-shot dispatch fence.
@@ -870,11 +870,24 @@ impl OrdinaryDispatchFence {
 
     /// Called by the trusted provisioning path after its independent owner and
     /// listener checks. A registry comparison alone cannot qualify the host.
-    fn verify_publication(&self, registry: &RuntimeHostIngressRegistry) -> Result<(), String> {
+    fn verify_publication(
+        &self,
+        registry: &RuntimeHostIngressRegistry,
+        deadline: tokio::time::Instant,
+        now: impl FnOnce() -> tokio::time::Instant,
+    ) -> Result<(), String> {
         registry.verify_ordinary_first_publication(&self.backend, &self.boot)?;
-        self.while_listener_exists(|| self.published.get_or_init(|| ()))
-            .ok_or(ORDINARY_LISTENER_CLOSED)?;
-        Ok(())
+        self.while_listener_exists(|| {
+            if self.retired.get().is_some() {
+                return Err(ORDINARY_RETIRED_AFTER_COMMIT.into());
+            }
+            if now() >= deadline {
+                return Err("ordinary_host_publication_release_deadline_expired".into());
+            }
+            self.published.get_or_init(|| ());
+            Ok(())
+        })
+        .ok_or(ORDINARY_LISTENER_CLOSED)?
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -2046,8 +2059,10 @@ async fn handle_connection<S>(
 
                 let mut resp = serialize_daemon_response(response).await;
                 resp.push('\n');
-                if exits_daemon && router.ordinary_dispatch_fence.is_some() {
-                    router.close_lane(&lane_session).await;
+                if let (true, Some(fence)) = (exits_daemon, &router.ordinary_dispatch_fence) {
+                    // Fence future dispatch now. The serving loop owns listener teardown
+                    // after this connection has finished writing its close reply.
+                    fence.retire().await;
                     let _ = writer.write_all(resp.as_bytes()).await;
                     close_notify.notify_one();
                     break;
@@ -2506,7 +2521,9 @@ mod tests {
         stream.activate_ordinary().unwrap();
         let mut registry = RuntimeHostIngressRegistry::new(observation.backend.clone()).unwrap();
         registry.boot_epoch = Some(observation.boot);
-        fence.verify_publication(&registry).unwrap();
+        fence
+            .verify_publication(&registry, deadline, tokio::time::Instant::now)
+            .unwrap();
         assert!(fence.admits_stream("ordinary"));
         stream.shutdown().await;
         assert!(!fence.admits_stream("ordinary"));
@@ -2514,6 +2531,65 @@ mod tests {
             fence.check_command(&observation.backend.socket_dir, "ordinary", &Value::Null),
             Err(ORDINARY_LISTENER_CLOSED)
         );
+    }
+
+    #[tokio::test]
+    async fn ordinary_publication_checks_deadline_at_listener_guarded_release() {
+        use std::cell::Cell;
+
+        let backend = RuntimeHostBackend {
+            topology: crate::runtime_host_ingress::RuntimeHostTopology::SingleHost,
+            generation_id: "fixture-generation".into(),
+            binary_sha256: "1".repeat(64),
+            host_id: "fixture-host".into(),
+            pid: 117,
+            socket_dir: std::env::temp_dir().join("owned-socket"),
+            socket_identity: "fixture-socket".into(),
+        };
+        let boot = "fixture-boot".to_string();
+        let fence =
+            OrdinaryDispatchFence::pending("ordinary".into(), backend.clone(), boot.clone());
+        let (stream, _) = StreamServer::start_ordinary(0, "ordinary".into(), |_| false).unwrap();
+        fence.bind_listener(&stream).unwrap();
+        let mut registry = RuntimeHostIngressRegistry::new(backend.clone()).unwrap();
+        registry.boot_epoch = Some(boot.clone());
+        let observation = OrdinaryHostObservation { boot, backend };
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(2);
+        let final_clock_reads = Cell::new(None::<usize>);
+        let result = fence
+            .publish_when_ready(
+                deadline,
+                || match final_clock_reads.get() {
+                    None => start,
+                    Some(reads) => {
+                        final_clock_reads.set(Some(reads + 1));
+                        if reads == 0 {
+                            start
+                        } else {
+                            deadline
+                        }
+                    }
+                },
+                |stage| {
+                    if matches!(stage, OrdinaryObservationStage::Listener) {
+                        final_clock_reads.set(Some(0));
+                    }
+                    std::future::ready(Ok(Some(observation.clone())))
+                },
+                |_| async {
+                    stream.activate_ordinary()?;
+                    Ok(registry)
+                },
+            )
+            .await;
+        stream.shutdown().await;
+        assert_eq!(
+            result,
+            Err("ordinary_host_publication_release_deadline_expired".into())
+        );
+        assert_eq!(final_clock_reads.get(), Some(2));
+        assert!(fence.published.get().is_none());
     }
 
     #[cfg(target_os = "linux")]
@@ -2617,6 +2693,110 @@ mod tests {
     #[tokio::test]
     async fn ordinary_listener_shutdown_preserves_the_publication_result() {
         ordinary_listener_publication_failure(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ordinary_close_replies_before_owned_listener_teardown() {
+        use tokio::net::{UnixListener, UnixStream};
+
+        let guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_HOME"]);
+        let home = std::env::temp_dir().join(format!("ab-ordinary-close-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&home).unwrap();
+        guard.set("HOME", home.to_str().unwrap());
+        guard.set(
+            "AGENT_BROWSER_HOME",
+            home.join("agent-home").to_str().unwrap(),
+        );
+        let socket = home.join("socket");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let backend = RuntimeHostBackend {
+            topology: crate::runtime_host_ingress::RuntimeHostTopology::SingleHost,
+            generation_id: "fixture-generation".into(),
+            binary_sha256: "1".repeat(64),
+            host_id: "fixture-host".into(),
+            pid: 117,
+            socket_dir: home.clone(),
+            socket_identity: "fixture-socket".into(),
+        };
+        let fence = Arc::new(OrdinaryDispatchFence::pending(
+            "ordinary".into(),
+            backend.clone(),
+            crate::process_identity::current_boot_epoch().unwrap(),
+        ));
+        let admit = fence.clone();
+        let (stream, client) = StreamServer::start_ordinary(0, "ordinary".into(), move |lane| {
+            admit.admits_stream(lane)
+        })
+        .unwrap();
+        fence.bind_listener(&stream).unwrap();
+        let lifetime = stream.ordinary_lifetime().unwrap();
+        let stream = Arc::new(stream);
+        stream.activate_ordinary().unwrap();
+        fence
+            .verify_publication(
+                &RuntimeHostIngressRegistry::new(backend).unwrap(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+                tokio::time::Instant::now,
+            )
+            .unwrap();
+
+        let startup = OrdinaryListenerStartup {
+            bootstrap: OrdinaryRouterBootstrap {
+                lane: crate::runtime_host::RuntimeLaneConfig::default(),
+                fence,
+            },
+            publication: Box::pin(async { Ok(()) }),
+        };
+        let serving = tokio::spawn({
+            let socket = socket.clone();
+            async move {
+                run_socket_server(
+                    listener,
+                    &socket,
+                    "ordinary",
+                    Arc::new("fixture-auth".into()),
+                    Some(client),
+                    Some(stream),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(startup),
+                )
+                .await
+            }
+        });
+
+        let (reader, mut writer) = UnixStream::connect(&socket).await.unwrap().into_split();
+        writer
+            .write_all(
+                concat!(
+                    r#"{"id":"close","action":"close","_agentBrowserAuthToken":"fixture-auth"}"#,
+                    "\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            BufReader::new(reader).read_line(&mut reply),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), serving)
+            .await
+            .unwrap()
+            .unwrap();
+        fs::remove_dir_all(home).unwrap();
+        assert_eq!(result, Ok(()), "close reply: {reply}");
+        let response: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(response["id"], "close");
+        assert_eq!(response["success"], true, "{response}");
+        assert!(lifetime.while_listening(|| ()).is_none());
     }
 
     #[cfg(unix)]
@@ -2782,8 +2962,14 @@ mod tests {
         fs::create_dir(&backend.socket_dir).unwrap();
         let sidecar = backend.socket_dir.join("ordinary.stream");
         fs::write(&sidecar, b"owned evidence").unwrap();
+        let admit = fence.clone();
         let (stream, stream_client) =
-            StreamServer::start_ordinary(0, "ordinary".into(), |_| false).unwrap();
+            StreamServer::start_ordinary(0, "ordinary".into(), move |lane| {
+                admit.admits_stream(lane)
+            })
+            .unwrap();
+        fence.bind_listener(&stream).unwrap();
+        stream.activate_ordinary().unwrap();
         let router = RuntimeHostRouter::with_bootstrap(
             backend.socket_dir.clone(),
             "ordinary",
@@ -2873,14 +3059,19 @@ mod tests {
         let mut wrong_namespace = backend.clone();
         wrong_namespace.socket_dir = home.join("other-socket");
         let wrong = RuntimeHostIngressRegistry::new(wrong_namespace).unwrap();
-        assert!(fence.verify_publication(&wrong).is_err());
+        let release = tokio::time::Instant::now() + Duration::from_secs(2);
+        assert!(fence
+            .verify_publication(&wrong, release, tokio::time::Instant::now)
+            .is_err());
         assert_eq!(
             exchange(&mut reader, &mut writer, ordinary).await["error"],
             "ordinary_host_publication_pending"
         );
 
         let published = RuntimeHostIngressRegistry::new(backend).unwrap();
-        fence.verify_publication(&published).unwrap();
+        fence
+            .verify_publication(&published, release, tokio::time::Instant::now)
+            .unwrap();
         assert_eq!(
             exchange(&mut reader, &mut writer, ordinary).await["success"],
             true

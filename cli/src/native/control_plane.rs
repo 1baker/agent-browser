@@ -2076,6 +2076,23 @@ async fn run_worker(
                                 continue;
                             }
                         }
+                        // An ordinary lane may retire while this command waits in the queue.
+                        if state.stream_server.as_ref().is_some_and(|server| {
+                            !server.permits_dispatch(&state.session_id)
+                        }) {
+                            let response = finalize_service_request(
+                                &request,
+                                json!({
+                                    "id": request.id,
+                                    "success": false,
+                                    "error": "ordinary_host_lane_closed",
+                                }),
+                                ServiceTerminalState::Rejected,
+                                ServiceTerminalPhase::Dispatch,
+                            );
+                            let _ = request.response_tx.send(response);
+                            continue;
+                        }
                         status.set_state(WorkerState::Busy);
                         persist_service_job_running(&request);
                         if let Ok(mut running) = running_cancellations.lock() {
@@ -4677,6 +4694,47 @@ mod tests {
         }));
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_ordinary_request_cannot_dispatch_after_retirement() {
+        let home = temp_home("control-plane-ordinary-retirement");
+        let guard = EnvGuard::new(&["HOME"]);
+        guard.set("HOME", home.to_str().unwrap());
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let lane_active = active.clone();
+        let mut state = DaemonState::new();
+        let session = state.session_id.clone();
+        let (stream, _) =
+            super::super::stream::StreamServer::start_ordinary(0, session.clone(), move |lane| {
+                lane == session && lane_active.load(Ordering::Acquire)
+            })
+            .unwrap();
+        state.stream_server = Some(Arc::new(stream));
+        let handle = ControlPlaneWorker::start(state);
+
+        let permitted = handle
+            .submit(json!({ "id": "ordinary-live", "action": "__test_sleep", "ms": 0 }))
+            .await;
+        assert_eq!(permitted.pointer("/data/sleptMs"), Some(&json!(0)));
+
+        let mut queued = Box::pin(
+            handle.submit(json!({ "id": "ordinary-queued", "action": "__test_sleep", "ms": 0 })),
+        );
+        // Poll the submission without yielding this single-threaded runtime to the worker.
+        std::future::poll_fn(|cx| {
+            assert!(queued.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(handle.status.queue_depth(), 1);
+        active.store(false, Ordering::Release);
+        let refused = queued.await;
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(refused["error"], "ordinary_host_lane_closed");
+        assert_eq!(refused["success"], false);
     }
 
     #[tokio::test]
