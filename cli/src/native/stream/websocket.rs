@@ -264,38 +264,79 @@ async fn accept_origin_checked_ws(
 }
 
 async fn handle_ws_stream_proxy(stream: tokio::net::TcpStream, port: u16) {
-    let Some(inbound) = accept_origin_checked_ws(stream, None).await else {
+    relay_with_projection(stream, port, || {
+        crate::native::guarded_broker::private_receiver::stream_projection_guard(None)
+    })
+    .await;
+}
+
+async fn poll_relay_io<F: std::future::Future>(
+    projection: &impl Fn() -> Result<Box<dyn Send>, String>,
+    future: F,
+) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        let Ok(_lease) = projection() else {
+            return std::task::Poll::Ready(None);
+        };
+        future.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+async fn relay_with_projection(
+    stream: tokio::net::TcpStream,
+    port: u16,
+    projection: impl Fn() -> Result<Box<dyn Send>, String>,
+) {
+    let Ok(Some(Some(inbound))) = tokio::time::timeout(
+        PROJECTION_WRITE_TIMEOUT,
+        poll_relay_io(&projection, accept_origin_checked_ws(stream, None)),
+    )
+    .await
+    else {
         return;
     };
-    let Ok((outbound, _)) =
-        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/", port)).await
+    let Ok(Some(Ok((outbound, _)))) = tokio::time::timeout(
+        PROJECTION_WRITE_TIMEOUT,
+        poll_relay_io(
+            &projection,
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/")),
+        ),
+    )
+    .await
     else {
         return;
     };
 
     let (mut inbound_tx, mut inbound_rx) = inbound.split();
     let (mut outbound_tx, mut outbound_rx) = outbound.split();
+    let mut recheck = tokio::time::interval(std::time::Duration::from_millis(50));
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        // A WebSocket read can flush an automatic protocol response. The
+        // privacy lease covers each I/O poll, including the upgrade above.
         tokio::select! {
-            from_browser = inbound_rx.next() => {
-                match from_browser {
-                    Some(Ok(message)) => {
-                        if outbound_tx.send(message).await.is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
+            from_browser = poll_relay_io(&projection, inbound_rx.next()) => {
+                let Some(Some(Ok(message))) = from_browser else { break };
+                if send_projection(&mut outbound_tx, message, &|| true, &projection).await
+                    != Publication::Continue
+                {
+                    break;
                 }
             }
-            from_stream = outbound_rx.next() => {
-                match from_stream {
-                    Some(Ok(message)) => {
-                        if inbound_tx.send(message).await.is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
+            from_stream = poll_relay_io(&projection, outbound_rx.next()) => {
+                let Some(Some(Ok(message))) = from_stream else { break };
+                if send_projection(&mut inbound_tx, message, &|| true, &projection).await
+                    != Publication::Continue
+                {
+                    break;
+                }
+            }
+            _ = recheck.tick() => {
+                if projection().is_err() {
+                    break;
                 }
             }
         }
@@ -556,7 +597,7 @@ async fn publish<S: futures_util::Sink<Message> + Unpin>(
     // Keep the generation stable until the bounded write is complete. On
     // every actual write poll, reacquire the original client's privacy lease.
     // A parked sink does not prevent entry into a private epoch.
-    send_projection(socket, data.value, permitted, &|| {
+    send_projection(socket, Message::Text(data.value), permitted, &|| {
         crate::native::guarded_broker::private_receiver::stream_projection_guard(slot.as_deref())
     })
     .await
@@ -564,14 +605,14 @@ async fn publish<S: futures_util::Sink<Message> + Unpin>(
 
 async fn send_projection<S: futures_util::Sink<Message> + Unpin>(
     socket: &mut S,
-    value: String,
+    message: Message,
     permitted: &impl Fn() -> bool,
     projection: &impl Fn() -> Result<Box<dyn Send>, String>,
 ) -> Publication {
     use std::{future::Future, task::Poll};
 
     let mut started = false;
-    let mut send = std::pin::pin!(socket.send(Message::Text(value)));
+    let mut send = std::pin::pin!(socket.send(message));
     let guarded = std::future::poll_fn(|cx| {
         if !permitted() {
             return Poll::Ready(Publication::Closed);
@@ -606,6 +647,62 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[tokio::test]
+    async fn unqualified_relay_refuses_under_hold_and_delivers_when_clear() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        use tokio::{net::TcpListener, time::timeout};
+
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let held = Arc::new(AtomicBool::new(true));
+        let relay = tokio::spawn({
+            let held = Arc::clone(&held);
+            async move {
+                for _ in 0..2 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    relay_with_projection(stream, port, || {
+                        if held.load(Ordering::Acquire) {
+                            Err("private_epoch_held".into())
+                        } else {
+                            Ok(Box::new(()))
+                        }
+                    })
+                    .await;
+                }
+            }
+        });
+        let url = format!("ws://{address}/");
+        let result = timeout(Duration::from_secs(2), tokio_tungstenite::connect_async(&url))
+            .await
+            .unwrap();
+        assert!(result.is_err(), "held relay accepted a viewer");
+        assert!(timeout(Duration::from_millis(100), upstream.accept())
+            .await
+            .is_err(), "held relay connected to the producer");
+
+        held.store(false, Ordering::Release);
+        timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                async {
+                    let (socket, _) = upstream.accept().await.unwrap();
+                    let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    socket.send(Message::Text("public fixture".into())).await.unwrap();
+                },
+                async {
+                    let (mut viewer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+                    assert_eq!(viewer.next().await.unwrap().unwrap().to_text().unwrap(),
+                               "public fixture");
+                },
+            );
+        })
+        .await
+        .unwrap();
+        relay.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn pending_direct_write_rechecks_privacy_without_a_watcher() {
         use std::sync::atomic::Ordering;
         use tokio::sync::oneshot;
@@ -630,8 +727,12 @@ mod tests {
                 }
             };
             let result = {
-                let publish =
-                    send_projection(&mut sink, "synthetic-frame".into(), &|| true, &projection);
+                let publish = send_projection(
+                    &mut sink,
+                    Message::Text("synthetic-frame".into()),
+                    &|| true,
+                    &projection,
+                );
                 tokio::pin!(publish);
                 tokio::select! {
                     outcome = &mut publish => panic!("write did not wait: {outcome:?}"),
