@@ -120,6 +120,11 @@ fn build_ffmpeg_command(output_path: &str) -> tokio::process::Command {
     cmd
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAKE_RECORDING_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Spawn a background task that captures screenshots at a fixed interval
 /// and pipes them to ffmpeg in real-time.
 pub fn spawn_recording_task(
@@ -130,6 +135,15 @@ pub fn spawn_recording_task(
     cancel_rx: oneshot::Receiver<()>,
     projection: Box<dyn Send>,
 ) -> tokio::task::JoinHandle<Result<(), String>> {
+    #[cfg(test)]
+    if FAKE_RECORDING_WORKER.get() {
+        return tokio::spawn(async move {
+            let _projection = projection;
+            shared_count.store(1, Ordering::Relaxed);
+            let _ = cancel_rx.await;
+            Ok(())
+        });
+    }
     tokio::spawn(async move {
         let mut cancel_rx = std::pin::pin!(cancel_rx);
 
@@ -241,35 +255,112 @@ pub async fn stop_recording_task(state: &mut RecordingState) -> Result<(), Strin
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn recording_start_refuses_projection_before_navigation_or_state_changes() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn eligible_recording_actions_refuse_held_and_keep_clear_worker_leases() {
         use crate::native::action_runtime::DaemonState;
         use crate::native::browser::BrowserManager;
-        use crate::native::guarded_broker::private_receiver::projection_fixture::{
-            client, Restriction,
+        use crate::native::guarded_broker::private_receiver::projection_fixture::client;
+        use action_commands::{
+            handle_recording_restart, handle_recording_start, handle_recording_stop,
+            handle_video_start, handle_video_stop,
         };
-        use std::sync::atomic::AtomicBool;
+        use agent_browser_cdp::client::DurableRestriction;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-        let restriction = Arc::new(Restriction(AtomicBool::new(true)));
-        let (client, peer) = client(restriction.clone()).await;
+        struct FixtureGate {
+            held: AtomicBool,
+            leases: Arc<AtomicUsize>,
+        }
+        struct Lease(Arc<AtomicUsize>);
+
+        impl Drop for Lease {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl DurableRestriction for FixtureGate {
+            fn command(&self) -> Result<Box<dyn Send>, &'static str> {
+                Ok(Box::new(()))
+            }
+            fn projection(&self) -> Result<Box<dyn Send>, &'static str> {
+                if self.held.load(Ordering::SeqCst) {
+                    return Err("private_epoch_held");
+                }
+                self.leases.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(Lease(self.leases.clone())))
+            }
+        }
+
+        // The real action handlers run. The fake worker owns the exact lease
+        // passed to the real spawn boundary until it observes cancellation.
+        FAKE_RECORDING_WORKER.set(true);
+        let gate = Arc::new(FixtureGate {
+            held: AtomicBool::new(true),
+            leases: Arc::new(AtomicUsize::new(0)),
+        });
+        let (client, peer) = client(gate.clone()).await;
         let mut state = DaemonState::new();
-        state.browser = Some(BrowserManager::fixture_without_pages(client));
-        let command = json!({"path": "fictional.mp4", "url": "https://example.test/record"});
+        state.browser = Some(BrowserManager::recording_fixture(client));
+        let start = json!({"path": "synthetic-start.mp4"});
+        let restart = json!({"path": "synthetic-restart.mp4"});
+        let via_url = json!({"path": "synthetic-start.mp4", "url": "https://example.test/"});
+
         assert_eq!(
-            action_commands::handle_recording_start(&command, &mut state)
+            handle_recording_start(&via_url, &mut state)
                 .await
                 .unwrap_err(),
+            "private_epoch_held"
+        );
+        assert_eq!(
+            handle_recording_restart(&restart, &mut state)
+                .await
+                .unwrap_err(),
+            "private_epoch_held"
+        );
+        assert_eq!(
+            handle_video_start(&start, &mut state).await.unwrap_err(),
             "private_epoch_held"
         );
         assert!(!state.recording_state.active);
         assert!(state.recording_state.capture_task.is_none());
 
-        restriction.0.store(false, Ordering::Release);
-        let error = action_commands::handle_recording_start(&command, &mut state)
-            .await
-            .unwrap_err();
-        assert!(error.contains("active page"), "{error}");
-        assert!(!state.recording_state.active);
+        gate.held.store(false, Ordering::SeqCst);
+        assert_eq!(
+            handle_recording_start(&start, &mut state).await.unwrap()["started"],
+            true
+        );
+        assert!(state.recording_state.capture_task.is_some());
+        assert_eq!(gate.leases.load(Ordering::SeqCst), 1);
+
+        gate.held.store(true, Ordering::SeqCst);
+        assert_eq!(
+            handle_recording_restart(&restart, &mut state)
+                .await
+                .unwrap_err(),
+            "private_epoch_held"
+        );
+        assert_eq!(state.recording_state.output_path, "synthetic-start.mp4");
+        assert_eq!(gate.leases.load(Ordering::SeqCst), 1);
+        gate.held.store(false, Ordering::SeqCst);
+        assert_eq!(
+            handle_recording_restart(&restart, &mut state)
+                .await
+                .unwrap()["restarted"],
+            true
+        );
+        assert_eq!(state.recording_state.output_path, "synthetic-restart.mp4");
+        assert_eq!(gate.leases.load(Ordering::SeqCst), 1);
+
+        handle_recording_stop(&mut state).await.unwrap();
+        assert_eq!(gate.leases.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            handle_video_start(&start, &mut state).await.unwrap()["started"],
+            true
+        );
+        assert_eq!(gate.leases.load(Ordering::SeqCst), 1);
+        handle_video_stop(&mut state).await.unwrap();
+        assert_eq!(gate.leases.load(Ordering::SeqCst), 0);
+        FAKE_RECORDING_WORKER.set(false);
         peer.abort();
     }
 
@@ -404,10 +495,13 @@ pub(crate) mod action_commands {
             let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
             let projection = mgr.client.public_projection_guard()?;
             let active_session_id = mgr.active_session_id()?.to_string();
-            let current_url = mgr
-                .get_url()
-                .await
-                .unwrap_or_else(|_| "about:blank".to_string());
+            let current_url = if recording_url.is_some() {
+                mgr.get_url()
+                    .await
+                    .unwrap_or_else(|_| "about:blank".to_string())
+            } else {
+                String::new()
+            };
             if recording_url.is_none_or(|u| u == current_url) {
                 (mgr.client.clone(), active_session_id, projection)
             } else {

@@ -10,6 +10,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
+use crate::native::guarded_broker::private_receiver::LaunchProfileBinding;
 use crate::runtime_profile::{
     list_runtime_profiles, read_devtools_port as read_runtime_devtools_port, resolve_profile,
     write_runtime_state, ResolvedProfile, RuntimeLaunchRecord, RuntimeProfileSummary, RuntimeState,
@@ -1074,11 +1075,25 @@ fn apply_private_launch_environment(command: &mut Command, options: &LaunchOptio
 
 #[cfg(test)]
 fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
-    let profile = resolve_profile(
+    let (profile, mut binding) = resolve_launch_profile(options)?;
+    launch_chrome_for_profile(options, &profile, &mut binding)
+}
+
+pub(in crate::native) fn resolve_launch_profile(
+    options: &LaunchOptions,
+) -> Result<(ResolvedProfile, LaunchProfileBinding), String> {
+    let mut profile = resolve_profile(
         options.profile.as_deref(),
         options.runtime_profile.as_deref(),
     )?;
-    launch_chrome_for_profile(options, &profile)
+    if let Some(name) = options.runtime_profile.as_deref() {
+        agent_browser_lease_authority::validate_runtime_profile_name(name)?;
+    }
+    let requested = std::path::absolute(&profile.user_data_dir)
+        .map_err(|error| format!("Cannot resolve Chrome profile directory: {error}"))?;
+    let binding = LaunchProfileBinding::capture(requested)?;
+    profile.user_data_dir = binding.path().to_owned();
+    Ok((profile, binding))
 }
 
 fn validate_managed_profile_args(options: &LaunchOptions) -> Result<(), String> {
@@ -1096,8 +1111,10 @@ fn validate_managed_profile_args(options: &LaunchOptions) -> Result<(), String> 
 pub(in crate::native) fn launch_chrome_for_profile(
     options: &LaunchOptions,
     profile: &ResolvedProfile,
+    binding: &mut LaunchProfileBinding,
 ) -> Result<ChromeProcess, String> {
     validate_managed_profile_args(options)?;
+    binding.verify()?;
     let chrome_path = match &options.executable_path {
         Some(p) => PathBuf::from(p),
         None => find_chrome().ok_or_else(|| {
@@ -1114,10 +1131,6 @@ pub(in crate::native) fn launch_chrome_for_profile(
         })?,
     };
     validate_profile_browser_family(options, &chrome_path)?;
-    if let Some(runtime_profile) = options.runtime_profile.as_deref() {
-        agent_browser_lease_authority::validate_runtime_profile_name(runtime_profile)?;
-    }
-
     let max_attempts = if options.private_launch_environment.is_some() {
         1
     } else {
@@ -1129,14 +1142,25 @@ pub(in crate::native) fn launch_chrome_for_profile(
     let linux_keyring_env = unlock_linux_keyring(options.keychain_password.as_deref())?;
 
     for attempt in 1..=max_attempts {
+        binding.verify()?;
         let args = build_chrome_args_for_profile(options, true, profile)?;
+        binding.pin_created_directory()?;
         cleanup_stale_profile_lock(&args.user_data_dir);
         ensure_profile_not_in_use(&args.user_data_dir)?;
-        match try_launch_chrome(&chrome_path, options, &linux_keyring_env, true, args) {
+        match try_launch_chrome(
+            &chrome_path,
+            options,
+            &linux_keyring_env,
+            true,
+            args,
+            binding,
+        ) {
             Ok(process) => {
+                binding.verify()?;
                 return Ok(process);
             }
             Err(e) => {
+                binding.verify()?;
                 attempt_errors.push(format!("attempt {attempt}: {e}"));
                 if attempt < max_attempts {
                     // Use write! instead of eprintln! to avoid panicking
@@ -1629,6 +1653,7 @@ fn try_launch_chrome(
     extra_env: &HashMap<String, String>,
     remote_debugging: bool,
     launch_args: ChromeArgs,
+    binding: &LaunchProfileBinding,
 ) -> Result<ChromeProcess, String> {
     let ChromeArgs {
         mut args,
@@ -1638,6 +1663,7 @@ fn try_launch_chrome(
     } = launch_args;
     translate_wsl_mounted_paths_for_windows_chrome(chrome_path, &mut args);
 
+    binding.verify()?;
     // Mitigate stale DevToolsActivePort risk (e.g., previous crash left it behind).
     // Puppeteer does similar cleanup before spawning.
     let _ = std::fs::remove_file(user_data_dir.join("DevToolsActivePort"));
@@ -1704,6 +1730,11 @@ fn try_launch_chrome(
         isolate_browser_process_group(&mut cmd);
     }
 
+    if let Err(error) = binding.verify() {
+        let mut outcome = ProcessShutdownOutcome::default();
+        kill_aux_processes(&mut aux_processes, &mut outcome);
+        return Err(error);
+    }
     let mut child = cmd.spawn().map_err(|e| {
         let mut outcome = ProcessShutdownOutcome::default();
         kill_aux_processes(&mut aux_processes, &mut outcome);
@@ -3807,7 +3838,8 @@ mod tests {
                 profile: Some(selector.into()),
                 ..LaunchOptions::default()
             };
-            let profile = resolve_profile(options.profile.as_deref(), None).unwrap();
+            let (profile, binding) = resolve_launch_profile(&options).unwrap();
+            binding.verify().unwrap();
             assert!(profile.user_data_dir.is_absolute());
             let args = build_chrome_args_for_profile(&options, true, &profile).unwrap();
             assert_eq!(args.user_data_dir, profile.user_data_dir);

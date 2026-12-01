@@ -33,36 +33,133 @@ fn hash(parts: &[&str]) -> String {
 /// Existing symlink aliases resolve to the same physical profile key. Missing
 /// leaf paths retain the same key instead of clearing a prior durable record.
 fn profile_key(path: &Path) -> Result<String, String> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    // The journal accepts an observed directory, never a selector.
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
     {
         return Err(HELD.into());
     }
-    // Resolve newly created profiles from the nearest existing ancestor.
-    // A dangling symlink or permission error is ambiguous and stays held.
+    let (canonical, _) = canonical_profile_path(path)?;
+    let text = canonical.to_str().filter(|v| v.len() <= 4096).ok_or(HELD)?;
+    Ok(hash(&["native-private-profile/v1", text]))
+}
+
+fn canonical_profile_path(path: &Path) -> Result<(PathBuf, PathBuf), String> {
+    if !path.is_absolute() {
+        return Err(HELD.into());
+    }
+    // Resolve real aliases and parent components through the filesystem.
+    // An absent suffix can only add normal directory names to its real ancestor.
     let mut existing = path;
     let mut missing = Vec::new();
-    let mut canonical = loop {
+    let ancestor = loop {
         match existing.canonicalize() {
-            Ok(path) => break path,
+            Ok(path) if path.is_dir() => break path,
+            Ok(_) => return Err(HELD.into()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if path
+                    .components()
+                    .any(|component| component == Component::ParentDir)
+                {
+                    return Err(HELD.into());
+                }
                 match existing.symlink_metadata() {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     _ => return Err(HELD.into()),
                 }
-                missing.push(existing.file_name().ok_or(HELD)?);
+                let name = existing.file_name().ok_or(HELD)?;
+                if !matches!(
+                    Path::new(name).components().next(),
+                    Some(Component::Normal(_))
+                ) {
+                    return Err(HELD.into());
+                }
+                missing.push(name);
                 existing = existing.parent().ok_or(HELD)?;
             }
             _ => return Err(HELD.into()),
         }
     };
-    for name in missing.into_iter().rev() {
-        canonical.push(name);
+    let mut canonical = ancestor.clone();
+    canonical.extend(missing.into_iter().rev());
+    Ok((canonical, ancestor))
+}
+
+/// Bind the resolved Chrome directory to the same observation as the fence.
+/// Keep the original selector for drift checks, but launch with the canonical
+/// path so a retargeted selector cannot redirect the spawned process.
+pub(crate) struct LaunchProfileBinding {
+    requested: PathBuf,
+    canonical: PathBuf,
+    anchor: PathBuf,
+    #[cfg(unix)]
+    directory: std::fs::File,
+}
+
+impl LaunchProfileBinding {
+    pub(crate) fn capture(requested: PathBuf) -> Result<Self, String> {
+        let (canonical, anchor) = canonical_profile_path(&requested)?;
+        #[cfg(unix)]
+        let directory = Self::open_directory(&anchor)?;
+        let binding = Self {
+            requested,
+            canonical,
+            anchor,
+            #[cfg(unix)]
+            directory,
+        };
+        binding.verify()?;
+        Ok(binding)
     }
-    let text = canonical.to_str().filter(|v| v.len() <= 4096).ok_or(HELD)?;
-    Ok(hash(&["native-private-profile/v1", text]))
+
+    #[cfg(unix)]
+    fn open_directory(path: &Path) -> Result<std::fs::File, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|_| HELD.into())
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.canonical
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), String> {
+        if canonical_profile_path(&self.requested)?.0 != self.canonical
+            || canonical_profile_path(&self.canonical)?.0 != self.canonical
+            || self.anchor.canonicalize().map_err(|_| HELD)? != self.anchor
+        {
+            return Err(HELD.into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let pinned = self.directory.metadata().map_err(|_| HELD)?;
+            let current = self.anchor.metadata().map_err(|_| HELD)?;
+            if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+                return Err(HELD.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Once Chrome's directory exists, pin it instead of its former ancestor.
+    pub(crate) fn pin_created_directory(&mut self) -> Result<(), String> {
+        self.verify()?;
+        if self.anchor == self.canonical {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            self.directory = Self::open_directory(&self.canonical)?;
+        }
+        self.anchor = self.canonical.clone();
+        self.verify()
+    }
 }
 
 pub(crate) fn default_fence() -> Arc<dyn DurableRestriction> {
@@ -182,7 +279,7 @@ pub(in crate::native) mod projection_fixture {
     }
 
     pub async fn client(
-        restriction: Arc<Restriction>,
+        restriction: Arc<dyn DurableRestriction>,
     ) -> (
         Arc<agent_browser_cdp::client::CdpClient>,
         tokio::task::JoinHandle<()>,
@@ -203,4 +300,47 @@ pub(in crate::native) mod projection_fixture {
                 .unwrap();
         (Arc::new(client), peer)
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn profile_key_observes_the_effective_parent_relative_directory() {
+    let root =
+        std::env::temp_dir().join(format!("launch-profile-fixture-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("child")).unwrap();
+    let selector = root.join("child/..");
+    assert!(profile_key(&selector).is_err());
+    let binding = LaunchProfileBinding::capture(selector).unwrap();
+    binding.verify().unwrap();
+    assert_eq!(
+        profile_key(binding.path()).unwrap(),
+        profile_key(&root).unwrap()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn profile_binding_refuses_retargeted_alias_and_replaced_directory() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let root = std::env::temp_dir().join(format!("launch-alias-fixture-{}", uuid::Uuid::new_v4()));
+    let first = root.join("first");
+    let second = root.join("second");
+    let selector = root.join("select");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    symlink(&first, &selector).unwrap();
+    let binding = LaunchProfileBinding::capture(selector.clone()).unwrap();
+    assert_eq!(binding.path(), first.canonicalize().unwrap());
+    binding.verify().unwrap();
+    fs::remove_file(&selector).unwrap();
+    symlink(&second, &selector).unwrap();
+    assert_eq!(binding.verify().unwrap_err(), HELD);
+
+    let binding = LaunchProfileBinding::capture(first.clone()).unwrap();
+    fs::rename(&first, root.join("retired-first")).unwrap();
+    fs::create_dir(&first).unwrap();
+    assert_eq!(binding.verify().unwrap_err(), HELD);
+    fs::remove_dir_all(root).unwrap();
 }
