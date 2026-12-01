@@ -13,7 +13,7 @@ use std::os::unix::process::ExitStatusExt;
 use crate::native::guarded_broker::private_receiver::{managed_path_error, LaunchProfileBinding};
 #[cfg(unix)]
 use crate::native::guarded_broker::private_receiver::{
-    PreparedLaunchParent, MANAGED_PARENT_IDENTITY, MANAGED_PARENT_IO,
+    PreparedLaunchParent, MANAGED_PARENT_IDENTITY, MANAGED_PARENT_IO, MANAGED_PARENT_NOT_DIRECTORY,
 };
 use crate::runtime_profile::{
     list_runtime_profiles, read_devtools_port as read_runtime_devtools_port, resolve_profile,
@@ -1130,7 +1130,7 @@ fn bind_managed_profile(
     let parent = requested.parent().ok_or(MANAGED_PARENT_IDENTITY)?;
     match fs::metadata(parent) {
         Ok(metadata) if metadata.is_dir() => LaunchProfileBinding::capture_managed(requested),
-        Ok(_) => Err(MANAGED_PARENT_IDENTITY.into()),
+        Ok(_) => Err(MANAGED_PARENT_NOT_DIRECTORY.into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             validate_managed_profile_args(options)?;
             let verified_parent = prepare_managed_profile_parent(parent)?;
@@ -1167,7 +1167,7 @@ fn prepare_managed_profile_parent(parent: &Path) -> Result<PreparedLaunchParent,
         .map_err(|_| MANAGED_PARENT_IDENTITY)?;
     let mut verified = home.canonicalize().map_err(|error| {
         if error.kind() == ErrorKind::NotFound {
-            MANAGED_PARENT_IO
+            "managed_profile_parent_io: Chrome launch is blocked because the configured home directory is missing. Ask the browser owner to restore or remount the missing home directory."
         } else {
             managed_path_error(error)
         }
@@ -4010,9 +4010,9 @@ mod tests {
         let Err(identity) = resolve_launch_profile(&LaunchOptions::default()) else {
             panic!("a non-directory ancestor must refuse");
         };
-        assert_eq!(identity, MANAGED_PARENT_IDENTITY);
+        assert!(identity.starts_with("managed_profile_parent_identity:"));
         assert!(identity.contains("Chrome launch is blocked"));
-        assert!(identity.contains("is not a directory"));
+        assert!(identity.contains("remove the obstructing non-directory entry"));
         assert_eq!(fs::read_to_string(&app).unwrap(), "synthetic non-directory");
 
         if unsafe { libc::geteuid() } != 0 {
@@ -4053,7 +4053,9 @@ mod tests {
         let Err(io_error) = resolve_launch_profile(&LaunchOptions::default()) else {
             panic!("missing home must refuse");
         };
-        assert_eq!(io_error, MANAGED_PARENT_IO);
+        assert!(io_error.starts_with("managed_profile_parent_io:"));
+        assert!(io_error.contains("Chrome launch is blocked"));
+        assert!(io_error.contains("restore or remount the missing home directory"));
         assert!(!missing_home.exists());
 
         let writable_home = fixture.join("group-writable");
