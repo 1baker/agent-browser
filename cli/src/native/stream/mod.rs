@@ -109,6 +109,7 @@ type OrdinaryStreamAdmission = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 enum OrdinaryListenerState {
     Reserved,
     Listening,
+    Retired,
     Closed,
 }
 
@@ -123,6 +124,19 @@ impl OrdinaryListenerLifetime {
             *state = OrdinaryListenerState::Listening;
             true
         })
+    }
+
+    pub(crate) fn retire(&self) {
+        self.0.send_if_modified(|state| {
+            if matches!(
+                *state,
+                OrdinaryListenerState::Retired | OrdinaryListenerState::Closed
+            ) {
+                return false;
+            }
+            *state = OrdinaryListenerState::Retired;
+            true
+        });
     }
 
     fn close(&self) {
@@ -549,9 +563,49 @@ impl StreamServer {
     }
 
     pub(crate) fn permits_dispatch(&self, session: &str) -> bool {
-        self.ordinary_admission
-            .as_ref()
-            .is_none_or(|admit| admit(session))
+        self.ordinary_admission.as_ref().is_none_or(|admit| {
+            admit(session)
+                && self.ordinary.as_ref().is_some_and(|reservation| {
+                    reservation.lifetime.while_listening(|| ()).is_some()
+                })
+        })
+    }
+
+    /// Serialize the first handler poll with retirement and listener loss.
+    /// A handler that has already entered runs without holding the listener guard.
+    pub(crate) async fn enter_dispatch<F: std::future::Future>(
+        &self,
+        execution: F,
+    ) -> Option<F::Output> {
+        use std::task::Poll;
+
+        let Some(reservation) = &self.ordinary else {
+            return Some(execution.await);
+        };
+        let mut execution = std::pin::pin!(execution);
+        let mut entered = false;
+        std::future::poll_fn(|cx| {
+            if entered {
+                return execution.as_mut().poll(cx).map(Some);
+            }
+            match reservation
+                .lifetime
+                .while_listening(|| execution.as_mut().poll(cx))
+            {
+                None => Poll::Ready(None),
+                Some(poll) => {
+                    entered = true;
+                    poll.map(Some)
+                }
+            }
+        })
+        .await
+    }
+
+    pub(crate) fn retire_ordinary_dispatch(&self) {
+        if let Some(reservation) = &self.ordinary {
+            reservation.lifetime.retire();
+        }
     }
 
     pub fn port(&self) -> u16 {

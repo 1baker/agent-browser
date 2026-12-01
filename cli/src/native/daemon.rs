@@ -726,6 +726,9 @@ impl OrdinaryDispatchFence {
 
     async fn retire(&self) {
         let _commit = self.commit.lock().await;
+        if let Some(listener) = self.listener_lifetime.get() {
+            listener.retire();
+        }
         self.retired.get_or_init(|| ());
     }
 
@@ -1995,10 +1998,9 @@ async fn handle_connection<S>(
                     let _ = tx.try_send(());
                 }
 
-                let exits_daemon = matches!(
-                    action.as_deref(),
-                    Some("close" | "runtime_handoff_finalize" | "runtime_handoff_rollback")
-                );
+                let exits_daemon = action
+                    .as_deref()
+                    .is_some_and(super::control_plane::ordinary_command_ends_lane);
 
                 let response_future = async {
                     if action.as_deref() == Some("worker_status") {

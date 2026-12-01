@@ -1925,6 +1925,17 @@ impl BrowserHealth {
     }
 }
 
+fn ordinary_lane_closed_response(id: &str) -> Value {
+    json!({ "id": id, "success": false, "error": "ordinary_host_lane_closed" })
+}
+
+pub(super) fn ordinary_command_ends_lane(action: &str) -> bool {
+    matches!(
+        action,
+        "close" | "runtime_handoff_finalize" | "runtime_handoff_rollback"
+    )
+}
+
 async fn run_worker(
     mut state: DaemonState,
     tx: mpsc::Sender<WorkerMessage>,
@@ -2082,11 +2093,7 @@ async fn run_worker(
                         }) {
                             let response = finalize_service_request(
                                 &request,
-                                json!({
-                                    "id": request.id,
-                                    "success": false,
-                                    "error": "ordinary_host_lane_closed",
-                                }),
+                                ordinary_lane_closed_response(&request.id),
                                 ServiceTerminalState::Rejected,
                                 ServiceTerminalPhase::Dispatch,
                             );
@@ -2102,9 +2109,22 @@ async fn run_worker(
                         let previous_cancellation = state
                             .current_cancellation
                             .replace(request.cancellation.clone());
+                        let server = state.stream_server.clone();
+                        let mut dispatch_refused = false;
+                        let execution = async {
+                            let command = execute_command(&request.command, &mut state);
+                            let Some(server) = &server else {
+                                return command.await;
+                            };
+                            if let Some(response) = server.enter_dispatch(command).await {
+                                return response;
+                            }
+                            dispatch_refused = true;
+                            ordinary_lane_closed_response(&request.id)
+                        };
                         let mut response = if route_bound_action_owns_completion(&request.action) {
                             let execution = await_coordinated_execution(
-                                execute_command(&request.command, &mut state),
+                                execution,
                                 request.cancellation.clone(),
                                 timeout_ms,
                             )
@@ -2114,7 +2134,7 @@ async fn run_worker(
                             match timeout_ms {
                             Some(ms) if ms > 0 => {
                                 tokio::select! {
-                                    response = execute_command(&request.command, &mut state) => response,
+                                    response = execution => response,
                                     _ = request.cancellation.cancelled() => {
                                         service_job_cancelled_response(&request)
                                     }
@@ -2125,7 +2145,7 @@ async fn run_worker(
                             }
                             _ => {
                                 tokio::select! {
-                                    response = execute_command(&request.command, &mut state) => response,
+                                    response = execution => response,
                                     _ = request.cancellation.cancelled() => {
                                         service_job_cancelled_response(&request)
                                     }
@@ -2133,6 +2153,11 @@ async fn run_worker(
                             }
                             }
                         };
+                        if ordinary_command_ends_lane(&request.action) {
+                            if let Some(server) = &state.stream_server {
+                                server.retire_ordinary_dispatch();
+                            }
+                        }
                         if request
                             .command
                             .get("includeTimings")
@@ -2159,7 +2184,9 @@ async fn run_worker(
                             .pointer("/data/cancelled")
                             .and_then(|value| value.as_bool())
                             == Some(true);
-                        let terminal_state = if cancelled {
+                        let terminal_state = if dispatch_refused {
+                            ServiceTerminalState::Rejected
+                        } else if cancelled {
                             ServiceTerminalState::Cancelled
                         } else if timed_out {
                             ServiceTerminalState::TimedOut
@@ -2172,7 +2199,11 @@ async fn run_worker(
                             &request,
                             response,
                             terminal_state,
-                            ServiceTerminalPhase::Execution,
+                            if dispatch_refused {
+                                ServiceTerminalPhase::Dispatch
+                            } else {
+                                ServiceTerminalPhase::Execution
+                            },
                         );
                         send_response_before_follow_up(
                             request.response_tx,
@@ -4697,6 +4728,98 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn ordinary_close_fences_the_request_queued_behind_it() {
+        let home = temp_home("control-plane-ordinary-close-queue");
+        let guard = EnvGuard::new(&["HOME"]);
+        guard.set("HOME", home.to_str().unwrap());
+        let mut state = DaemonState::new();
+        let (stream, _) =
+            super::super::stream::StreamServer::start_ordinary(0, state.session_id.clone(), |_| {
+                true
+            })
+            .unwrap();
+        let stream = Arc::new(stream);
+        stream.activate_ordinary().unwrap();
+        state.stream_server = Some(stream.clone());
+        let handle = ControlPlaneWorker::start(state);
+
+        let mut close = Box::pin(handle.submit(json!({"id":"ordinary-close", "action":"close"})));
+        let mut queued = Box::pin(
+            handle.submit(json!({"id":"ordinary-behind-close", "action":"__test_sleep", "ms":0})),
+        );
+        std::future::poll_fn(|cx| {
+            assert!(close.as_mut().poll(cx).is_pending());
+            assert!(queued.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(handle.status.queue_depth(), 2);
+
+        let (closed, refused) = tokio::join!(close, queued);
+        handle.shutdown().await;
+        stream.shutdown().await;
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(closed["success"], true);
+        assert_eq!(refused["error"], "ordinary_host_lane_closed");
+        assert_eq!(refused["terminalOutcome"]["state"], "rejected");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordinary_retirement_between_admission_and_handler_refuses_dispatch() {
+        let home = temp_home("control-plane-ordinary-handler-entry");
+        let guard = EnvGuard::new(&["HOME"]);
+        guard.set("HOME", home.to_str().unwrap());
+        let lock_path = JsonServiceStateStore::default_path()
+            .unwrap()
+            .with_extension("json.lock");
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
+        let mut state = DaemonState::new();
+        let (stream, _) = super::super::stream::StreamServer::start_ordinary(
+            0,
+            state.session_id.clone(),
+            move |_| {
+                // Queued persistence has completed. Delay Running persistence after admission.
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&lock_path)
+                    .unwrap();
+                file.try_lock().unwrap();
+                locked_tx.send(file).unwrap();
+                true
+            },
+        )
+        .unwrap();
+        let stream = Arc::new(stream);
+        stream.activate_ordinary().unwrap();
+        state.stream_server = Some(stream.clone());
+        let handle = ControlPlaneWorker::start(state);
+        let submitter = handle.clone();
+        let pending = tokio::spawn(async move {
+            submitter
+                .submit(json!({"id":"ordinary-entry", "action":"__test_sleep", "ms":0}))
+                .await
+        });
+        let blocker = locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while handle.status.worker_state() != WorkerState::Busy {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        stream.retire_ordinary_dispatch();
+        drop(blocker);
+
+        let refused = pending.await.unwrap();
+        handle.shutdown().await;
+        stream.shutdown().await;
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(refused["error"], "ordinary_host_lane_closed");
+        assert_eq!(refused["terminalOutcome"]["state"], "rejected");
+        assert_eq!(refused["terminalOutcome"]["phase"], "dispatch");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn queued_ordinary_request_cannot_dispatch_after_retirement() {
         let home = temp_home("control-plane-ordinary-retirement");
         let guard = EnvGuard::new(&["HOME"]);
@@ -4710,6 +4833,7 @@ mod tests {
                 lane == session && lane_active.load(Ordering::Acquire)
             })
             .unwrap();
+        stream.activate_ordinary().unwrap();
         state.stream_server = Some(Arc::new(stream));
         let handle = ControlPlaneWorker::start(state);
 
