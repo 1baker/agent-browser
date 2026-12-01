@@ -332,6 +332,37 @@ service-bound desktop capture, and PoC 2 adds registered deterministic location
 over that capture. PoC 4 adds a repository-fixture-only prompt observation
 contract. These observation slices add neither CDP nor an input effect.
 
+## Ordinary host lifecycle and refusals
+
+When Linux provisioning selects an isolated ordinary host, that host serves
+one named session and owns its control endpoint and stream listener. The
+workstation shared-host route keeps its existing behavior.
+
+- **Start and readiness.** The worker reserves the stream port before opening
+  the listener. It checks the selected process, service unit and endpoints,
+  writes the ingress record, then verifies the bound listener and the record
+  against the original startup deadline. Command and stream dispatch open
+  only after those checks pass. A process ID or a reserved port alone does
+  not show that the session is ready.
+- **Retirement.** Listener loss or retirement closes both dispatch gates.
+  The worker refuses queued commands that have yet to enter their handlers.
+  On ordinary close, it retires the lane before advancing the queue.
+  The connection that owns the close transition finishes its reply write
+  before signaling listener teardown.
+- **Refusals.** `ordinary_host_publication_pending` means the readiness gate is
+  still closed. `ordinary_host_lane_mismatch` means the request does not match
+  the selected lane or supplies its own lane configuration.
+  `ordinary_host_shared_session_out_of_scope` means the action belongs to a
+  shared-session route. `ordinary_host_lane_closed` and
+  `ordinary_host_stream_listener_closed` mean dispatch is unavailable.
+- **Hold.** If readiness expires, the verified listener changes, or the
+  publication outcome is uncertain, leave dispatch closed. If the host
+  retired after a verified ingress write, preserve that record and its
+  retirement result. Resolve the selected owner and ingress state before
+  selecting a new attempt. If a connection drops before its outcome is
+  known, keep the request on hold and check the retained result before
+  deciding what to do next.
+
 ## Capture a service-owned desktop frame
 
 Capture one fresh PNG from the full operating-system desktop that contains an
