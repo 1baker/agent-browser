@@ -11,6 +11,10 @@ use std::time::Duration;
 use std::os::unix::process::ExitStatusExt;
 
 use crate::native::guarded_broker::private_receiver::LaunchProfileBinding;
+#[cfg(unix)]
+use crate::native::guarded_broker::private_receiver::{
+    PreparedLaunchParent, MANAGED_PARENT_IDENTITY, MANAGED_PARENT_IO,
+};
 use crate::runtime_profile::{
     list_runtime_profiles, read_devtools_port as read_runtime_devtools_port, resolve_profile,
     write_runtime_state, ResolvedProfile, RuntimeLaunchRecord, RuntimeProfileSummary, RuntimeState,
@@ -1091,127 +1095,106 @@ pub(in crate::native) fn resolve_launch_profile(
     }
     let requested = std::path::absolute(&profile.user_data_dir)
         .map_err(|error| format!("Cannot resolve Chrome profile directory: {error}"))?;
-    // A normal managed selector may prepare only its derived app-owned parent.
-    // Explicit paths and the existing legacy-profile branch retain their behavior.
+    let binding = bind_launch_profile(options, &profile, requested)?;
+    profile.user_data_dir = binding.path().to_owned();
+    Ok((profile, binding))
+}
+
+fn bind_launch_profile(
+    options: &LaunchOptions,
+    profile: &ResolvedProfile,
+    requested: PathBuf,
+) -> Result<LaunchProfileBinding, String> {
+    // External paths and the existing legacy-profile branch retain their
+    // original binding. Only a derived managed selector can prepare a parent.
     if options
         .profile
         .as_deref()
         .is_none_or(|selector| !crate::runtime_profile::looks_like_path(selector))
     {
-        if let (Some(name), Some(parent)) = (profile.runtime_profile.as_deref(), requested.parent())
-        {
+        if let Some(name) = profile.runtime_profile.as_deref() {
             let expected = crate::runtime_profile::runtime_profile_user_data_dir(name)?;
-            if expected == requested
-                && fs::metadata(parent)
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            {
-                validate_managed_profile_args(options)?;
-                prepare_managed_profile_parent(parent)
-                    .map_err(|_| "managed_profile_parent_unprepared: Ask the browser owner to prepare the managed profile directory".to_string())?;
-            }
-        }
-    }
-    let binding = LaunchProfileBinding::capture(requested)?;
-    profile.user_data_dir = binding.path().to_owned();
-    Ok((profile, binding))
-}
-
-fn prepare_managed_profile_parent(parent: &Path) -> Result<(), std::io::Error> {
-    use std::io::{Error, ErrorKind};
-
-    let home = dirs::home_dir().ok_or(ErrorKind::NotFound)?;
-    let relative = parent
-        .strip_prefix(&home)
-        .map_err(|_| ErrorKind::InvalidInput)?;
-    let home = home.canonicalize()?;
-    let mut verified = home;
-    #[cfg(unix)]
-    let mut handle = {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let directory = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&verified)?;
-        verify_managed_directory(&directory)?;
-        directory
-    };
-
-    for component in relative.components() {
-        let std::path::Component::Normal(name) = component else {
-            return Err(Error::from(ErrorKind::InvalidInput));
-        };
-        verified.push(name);
-        #[cfg(unix)]
-        {
-            use std::ffi::CString;
-            use std::os::fd::{AsRawFd, FromRawFd};
-            use std::os::unix::ffi::OsStrExt;
-
-            // Walk from the already opened parent so a changed alias cannot
-            // redirect creation to another tree.
-            let name = CString::new(name.as_bytes()).map_err(|_| ErrorKind::InvalidInput)?;
-            let fd = handle.as_raw_fd();
-            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-            let mut child = unsafe { libc::openat(fd, name.as_ptr(), flags) };
-            if child < 0 && Error::last_os_error().kind() == ErrorKind::NotFound {
-                if unsafe { libc::mkdirat(fd, name.as_ptr(), 0o700) } != 0 {
-                    let error = Error::last_os_error();
-                    if error.kind() != ErrorKind::AlreadyExists {
-                        return Err(error);
+            if expected == requested {
+                #[cfg(unix)]
+                {
+                    let parent = requested.parent().ok_or(MANAGED_PARENT_IDENTITY)?;
+                    if fs::metadata(parent)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        validate_managed_profile_args(options)?;
+                        let verified_parent = prepare_managed_profile_parent(parent)?;
+                        return LaunchProfileBinding::capture_prepared(requested, verified_parent);
                     }
                 }
-                child = unsafe { libc::openat(fd, name.as_ptr(), flags) };
-            }
-            if child < 0 {
-                return Err(Error::last_os_error());
-            }
-            handle = unsafe { fs::File::from_raw_fd(child) };
-            verify_managed_directory(&handle)?;
-        }
-        #[cfg(not(unix))]
-        {
-            if let Err(error) = fs::create_dir(&verified) {
-                if error.kind() != ErrorKind::AlreadyExists {
-                    return Err(error);
+                #[cfg(not(unix))]
+                if fs::symlink_metadata(&requested)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Err("managed_profile_auto_prepare_unsupported: Use an already prepared managed profile or ask the browser owner to prepare it through a supported path.".into());
                 }
             }
-            if !fs::symlink_metadata(&verified)?.file_type().is_dir()
-                || verified.canonicalize()? != verified
-            {
-                return Err(Error::from(ErrorKind::PermissionDenied));
-            }
         }
     }
-
-    if parent.canonicalize()? != verified {
-        return Err(Error::from(ErrorKind::PermissionDenied));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-
-        let opened = handle.metadata()?;
-        let named = fs::symlink_metadata(&verified)?;
-        if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
-            return Err(Error::from(ErrorKind::PermissionDenied));
-        }
-    }
-    Ok(())
+    LaunchProfileBinding::capture(requested)
 }
 
 #[cfg(unix)]
-fn verify_managed_directory(directory: &fs::File) -> Result<(), std::io::Error> {
-    use std::os::unix::fs::MetadataExt;
+fn prepare_managed_profile_parent(parent: &Path) -> Result<PreparedLaunchParent, String> {
+    use std::ffi::CString;
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 
-    let metadata = directory.metadata()?;
-    if !metadata.is_dir()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o022 != 0
-    {
-        return Err(std::io::ErrorKind::PermissionDenied.into());
+    fn open_error(error: Error) -> &'static str {
+        match error.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR) => MANAGED_PARENT_IDENTITY,
+            _ => MANAGED_PARENT_IO,
+        }
     }
-    Ok(())
+
+    let home = dirs::home_dir().ok_or(MANAGED_PARENT_IO)?;
+    let relative = parent
+        .strip_prefix(&home)
+        .map_err(|_| MANAGED_PARENT_IDENTITY)?;
+    let mut verified = home.canonicalize().map_err(open_error)?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mut handle = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(&verified)
+        .map_err(open_error)?;
+    PreparedLaunchParent::verify_owner(&handle)?;
+
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(MANAGED_PARENT_IDENTITY.into());
+        };
+        verified.push(name);
+        // Walk from the already opened parent so a changed alias cannot
+        // redirect creation to another tree.
+        let name = CString::new(name.as_bytes()).map_err(|_| MANAGED_PARENT_IDENTITY)?;
+        let fd = handle.as_raw_fd();
+        let mut child = unsafe { libc::openat(fd, name.as_ptr(), flags) };
+        if child < 0 && Error::last_os_error().kind() == ErrorKind::NotFound {
+            if unsafe { libc::mkdirat(fd, name.as_ptr(), 0o700) } != 0 {
+                let error = Error::last_os_error();
+                if error.kind() != ErrorKind::AlreadyExists {
+                    return Err(open_error(error).into());
+                }
+            }
+            child = unsafe { libc::openat(fd, name.as_ptr(), flags) };
+        }
+        if child < 0 {
+            return Err(open_error(Error::last_os_error()).into());
+        }
+        handle = unsafe { fs::File::from_raw_fd(child) };
+        PreparedLaunchParent::verify_owner(&handle)?;
+    }
+
+    if parent.canonicalize().map_err(open_error)? != verified {
+        return Err(MANAGED_PARENT_IDENTITY.into());
+    }
+    PreparedLaunchParent::new(verified, handle)
 }
 
 fn validate_managed_profile_args(options: &LaunchOptions) -> Result<(), String> {
@@ -3949,6 +3932,80 @@ mod tests {
         assert!(validate_managed_profile_args(&options).is_ok());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn replaced_fresh_managed_parent_is_refused_before_launch() {
+        let env = EnvGuard::new(&["HOME"]);
+        let home = TempDir::new("managed-parent-replacement");
+        fs::create_dir_all(&*home).unwrap();
+        env.set("HOME", home.to_str().unwrap());
+        let requested = crate::runtime_profile::runtime_profile_user_data_dir("default").unwrap();
+        let parent = requested.parent().unwrap();
+        let verified_parent = prepare_managed_profile_parent(parent).unwrap();
+        let displaced = parent.with_file_name("fixture-displaced");
+        fs::rename(parent, &displaced).unwrap();
+        fs::create_dir(parent).unwrap();
+        let Err(error) = LaunchProfileBinding::capture_prepared(requested.clone(), verified_parent)
+        else {
+            panic!("binding accepted the replacement parent");
+        };
+        assert_eq!(error, MANAGED_PARENT_IDENTITY);
+        assert!(!requested.exists());
+        assert!(!displaced.join("user-data").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_leaf_does_not_hide_a_replaced_managed_parent() {
+        let env = EnvGuard::new(&["HOME"]);
+        let home = TempDir::new("managed-parent-pinned-leaf");
+        fs::create_dir_all(&*home).unwrap();
+        env.set("HOME", home.to_str().unwrap());
+        let requested = crate::runtime_profile::runtime_profile_user_data_dir("default").unwrap();
+        let parent = requested.parent().unwrap();
+        let verified_parent = prepare_managed_profile_parent(parent).unwrap();
+        let mut binding =
+            LaunchProfileBinding::capture_prepared(requested.clone(), verified_parent).unwrap();
+        fs::create_dir(binding.path()).unwrap();
+        binding.pin_created_directory().unwrap();
+        binding.verify().unwrap();
+
+        let displaced = parent.with_file_name("fixture-displaced");
+        fs::rename(parent, &displaced).unwrap();
+        fs::create_dir(parent).unwrap();
+        fs::rename(displaced.join("user-data"), &requested).unwrap();
+        assert_eq!(binding.verify().unwrap_err(), MANAGED_PARENT_IDENTITY);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_parent_refusals_have_distinct_sanitized_recovery() {
+        use crate::native::guarded_broker::private_receiver::MANAGED_PARENT_OWNERSHIP;
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = EnvGuard::new(&["HOME"]);
+        let fixture = TempDir::new("managed-parent-refusals");
+        fs::create_dir_all(&*fixture).unwrap();
+
+        let missing_home = fixture.join("missing-home");
+        env.set("HOME", missing_home.to_str().unwrap());
+        let Err(io_error) = resolve_launch_profile(&LaunchOptions::default()) else {
+            panic!("missing home must refuse");
+        };
+        assert_eq!(io_error, MANAGED_PARENT_IO);
+        assert!(!missing_home.exists());
+
+        let writable_home = fixture.join("group-writable");
+        fs::create_dir(&writable_home).unwrap();
+        fs::set_permissions(&writable_home, fs::Permissions::from_mode(0o770)).unwrap();
+        env.set("HOME", writable_home.to_str().unwrap());
+        let Err(ownership_error) = resolve_launch_profile(&LaunchOptions::default()) else {
+            panic!("untrusted home permissions must refuse");
+        };
+        assert_eq!(ownership_error, MANAGED_PARENT_OWNERSHIP);
+        assert!(fs::read_dir(&writable_home).unwrap().next().is_none());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn fresh_managed_profile_prepares_only_its_parent_and_launches_fake_chrome() {
@@ -4036,7 +4093,7 @@ int main(void) {
             panic!("an aliased managed parent must stay held");
         };
         assert!(
-            error.starts_with("managed_profile_parent_unprepared:"),
+            error.starts_with("managed_profile_parent_identity:"),
             "{error}"
         );
         assert!(fs::read_dir(&external_target).unwrap().next().is_none());

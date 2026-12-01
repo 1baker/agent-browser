@@ -81,6 +81,62 @@ fn canonical_profile_path(path: &Path) -> Result<(PathBuf, PathBuf), String> {
     }
 }
 
+#[cfg(unix)]
+pub(crate) const MANAGED_PARENT_IDENTITY: &str =
+    "managed_profile_parent_identity: Ask the browser owner to verify the managed directory and remove unexpected aliases or replacements.";
+#[cfg(unix)]
+pub(crate) const MANAGED_PARENT_OWNERSHIP: &str =
+    "managed_profile_parent_ownership: Ask the browser owner to verify directory ownership and remove group or other write access.";
+#[cfg(unix)]
+pub(crate) const MANAGED_PARENT_IO: &str =
+    "managed_profile_parent_io: Ask the browser owner to check the home filesystem is available, writable and has free space.";
+
+#[cfg(unix)]
+pub(crate) struct PreparedLaunchParent {
+    path: PathBuf,
+    handle: std::fs::File,
+}
+
+#[cfg(unix)]
+impl PreparedLaunchParent {
+    pub(crate) fn new(path: PathBuf, handle: std::fs::File) -> Result<Self, String> {
+        let prepared = Self { path, handle };
+        prepared.verify()?;
+        Ok(prepared)
+    }
+
+    pub(crate) fn verify_owner(directory: &std::fs::File) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = directory.metadata().map_err(|_| MANAGED_PARENT_IO)?;
+        if !metadata.is_dir() {
+            return Err(MANAGED_PARENT_IDENTITY.into());
+        }
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+            return Err(MANAGED_PARENT_OWNERSHIP.into());
+        }
+        Ok(())
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+
+        Self::verify_owner(&self.handle)?;
+        let opened = self.handle.metadata().map_err(|_| MANAGED_PARENT_IO)?;
+        let named = self.path.symlink_metadata().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                MANAGED_PARENT_IDENTITY
+            } else {
+                MANAGED_PARENT_IO
+            }
+        })?;
+        if !named.is_dir() || (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+            return Err(MANAGED_PARENT_IDENTITY.into());
+        }
+        Ok(())
+    }
+}
+
 /// Bind the resolved Chrome directory to the same observation as the fence.
 /// Keep the original selector for drift checks, but launch with the canonical
 /// path so a retargeted selector cannot redirect the spawned process.
@@ -90,6 +146,8 @@ pub(crate) struct LaunchProfileBinding {
     anchor: PathBuf,
     #[cfg(unix)]
     directory: std::fs::File,
+    #[cfg(unix)]
+    prepared_parent: Option<PreparedLaunchParent>,
 }
 
 impl LaunchProfileBinding {
@@ -103,6 +161,28 @@ impl LaunchProfileBinding {
             anchor,
             #[cfg(unix)]
             directory,
+            #[cfg(unix)]
+            prepared_parent: None,
+        };
+        binding.verify()?;
+        Ok(binding)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn capture_prepared(
+        requested: PathBuf,
+        parent: PreparedLaunchParent,
+    ) -> Result<Self, String> {
+        let leaf = requested.file_name().ok_or(MANAGED_PARENT_IDENTITY)?;
+        let canonical = parent.path.join(leaf);
+        // Use the descriptor that was verified during preparation. Keep it
+        // even after the newly created leaf has a pinned descriptor of its own.
+        let binding = Self {
+            requested,
+            canonical,
+            anchor: parent.path.clone(),
+            directory: parent.handle.try_clone().map_err(|_| MANAGED_PARENT_IO)?,
+            prepared_parent: Some(parent),
         };
         binding.verify()?;
         Ok(binding)
@@ -123,11 +203,26 @@ impl LaunchProfileBinding {
     }
 
     pub(crate) fn verify(&self) -> Result<(), String> {
-        if canonical_profile_path(&self.requested)?.0 != self.canonical
-            || canonical_profile_path(&self.canonical)?.0 != self.canonical
-            || self.anchor.canonicalize().map_err(|_| HELD)? != self.anchor
+        #[cfg(unix)]
+        let refusal = if let Some(parent) = &self.prepared_parent {
+            parent.verify()?;
+            MANAGED_PARENT_IDENTITY
+        } else {
+            HELD
+        };
+        #[cfg(not(unix))]
+        let refusal = HELD;
+        if canonical_profile_path(&self.requested)
+            .map_err(|_| refusal)?
+            .0
+            != self.canonical
+            || canonical_profile_path(&self.canonical)
+                .map_err(|_| refusal)?
+                .0
+                != self.canonical
+            || self.anchor.canonicalize().map_err(|_| refusal)? != self.anchor
         {
-            return Err(HELD.into());
+            return Err(refusal.into());
         }
         #[cfg(unix)]
         {
@@ -136,7 +231,7 @@ impl LaunchProfileBinding {
             let pinned = self.directory.metadata().map_err(|_| HELD)?;
             let current = self.anchor.metadata().map_err(|_| HELD)?;
             if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
-                return Err(HELD.into());
+                return Err(refusal.into());
             }
         }
         Ok(())
