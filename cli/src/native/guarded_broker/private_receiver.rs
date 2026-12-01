@@ -1,0 +1,545 @@
+//! Durable restriction mechanics. No transport, custody or action grant.
+mod journal;
+#[cfg(all(test, unix))]
+mod tests;
+
+use agent_browser_cdp::client::DurableRestriction;
+use journal::Journal;
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+const HELD: &str = "private_epoch_held";
+
+fn root() -> PathBuf {
+    std::env::var_os("AGENT_BROWSER_TASK_AUTHORITY_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".agent-browser/task-authority")))
+        .unwrap_or_else(|| PathBuf::from(".agent-browser/task-authority"))
+        .join("private-epochs")
+}
+
+fn hash(parts: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    for value in parts {
+        hash.update((value.len() as u64).to_be_bytes());
+        hash.update(value.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+/// Explicit Native profile observation, not a pure factory or caller proof.
+/// Existing symlink aliases resolve to the same physical profile key. Missing
+/// leaf paths retain the same key instead of clearing a prior durable record.
+fn profile_key(path: &Path) -> Result<String, String> {
+    // The journal accepts an observed directory, never a selector.
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+    {
+        return Err(HELD.into());
+    }
+    let (canonical, _) = canonical_profile_path(path).map_err(|_| HELD)?;
+    let text = canonical.to_str().filter(|v| v.len() <= 4096).ok_or(HELD)?;
+    Ok(hash(&["native-private-profile/v1", text]))
+}
+
+fn canonical_profile_path(path: &Path) -> Result<(PathBuf, PathBuf), &'static str> {
+    use std::io::ErrorKind;
+
+    if !path.is_absolute() {
+        return Err(MANAGED_PARENT_IDENTITY);
+    }
+    match path.canonicalize() {
+        Ok(path) => {
+            require_profile_directory(&path)?;
+            Ok((path.clone(), path))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            // An existing dangling symlink is not an absent leaf.
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(managed_path_error(error)),
+                Ok(_) => return Err(MANAGED_PARENT_IDENTITY),
+            }
+            let leaf = path.file_name().ok_or(MANAGED_PARENT_IDENTITY)?;
+            if !matches!(
+                Path::new(leaf).components().next(),
+                Some(Component::Normal(_))
+            ) {
+                return Err(MANAGED_PARENT_IDENTITY);
+            }
+            // Only the final leaf may be absent.
+            let parent = path
+                .parent()
+                .ok_or(MANAGED_PARENT_IDENTITY)?
+                .canonicalize()
+                .map_err(managed_path_error)?;
+            require_profile_directory(&parent)?;
+            Ok((parent.join(leaf), parent))
+        }
+        Err(error) => Err(managed_path_error(error)),
+    }
+}
+
+fn require_profile_directory(path: &Path) -> Result<(), &'static str> {
+    if path.metadata().map_err(managed_path_error)?.is_dir() {
+        Ok(())
+    } else {
+        Err(MANAGED_PARENT_IDENTITY)
+    }
+}
+
+pub(crate) fn managed_path_error(error: std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+        return MANAGED_PARENT_IDENTITY;
+    }
+    match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidInput => {
+            MANAGED_PARENT_IDENTITY
+        }
+        _ => MANAGED_PARENT_IO,
+    }
+}
+
+pub(crate) const MANAGED_PARENT_IDENTITY: &str =
+    "managed_profile_parent_identity: Chrome launch is blocked because the required managed path is missing, is not a directory, or differs from the verified directory. Ask the browser owner to verify the managed directory and resolve unexpected aliases or replacements.";
+#[cfg(unix)]
+pub(crate) const MANAGED_PARENT_NOT_DIRECTORY: &str =
+    "managed_profile_parent_identity: Chrome launch is blocked because a component of the managed directory path is not a directory. Ask the browser owner to remove the obstructing non-directory entry from the managed path and prepare the required directory.";
+#[cfg(unix)]
+pub(crate) const MANAGED_PARENT_SYMLINK: &str =
+    "managed_profile_parent_identity: Chrome launch is blocked because the managed directory walk found a symlink. Ask the browser owner to verify the symlink and provide the intended directory at the managed path.";
+#[cfg(unix)]
+pub(crate) const MANAGED_PARENT_OWNERSHIP: &str =
+    "managed_profile_parent_ownership: Chrome launch is blocked because the managed directory has an unexpected owner or permits group or other writes. Ask the browser owner to verify ownership and remove group or other write access.";
+pub(crate) const MANAGED_PARENT_IO: &str =
+    "managed_profile_parent_io: Chrome launch is blocked because the filesystem could not complete a required managed directory operation. Ask the browser owner to check access, writability, and free space on the home filesystem.";
+
+#[cfg(unix)]
+pub(crate) struct PreparedLaunchParent {
+    path: PathBuf,
+    handle: std::fs::File,
+}
+
+#[cfg(unix)]
+impl PreparedLaunchParent {
+    pub(crate) fn new(path: PathBuf, handle: std::fs::File) -> Result<Self, String> {
+        let prepared = Self { path, handle };
+        prepared.verify()?;
+        Ok(prepared)
+    }
+
+    pub(crate) fn verify_owner(directory: &std::fs::File) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = directory.metadata().map_err(|_| MANAGED_PARENT_IO)?;
+        if !metadata.is_dir() {
+            return Err(MANAGED_PARENT_IDENTITY.into());
+        }
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+            return Err(MANAGED_PARENT_OWNERSHIP.into());
+        }
+        Ok(())
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+
+        Self::verify_owner(&self.handle)?;
+        let opened = self.handle.metadata().map_err(|_| MANAGED_PARENT_IO)?;
+        let named = self.path.symlink_metadata().map_err(managed_path_error)?;
+        if !named.is_dir() || (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+            return Err(MANAGED_PARENT_IDENTITY.into());
+        }
+        Ok(())
+    }
+}
+
+/// Bind the resolved Chrome directory to the same observation as the fence.
+/// Keep the original selector for drift checks, but launch with the canonical
+/// path so a retargeted selector cannot redirect the spawned process.
+pub(crate) struct LaunchProfileBinding {
+    requested: PathBuf,
+    canonical: PathBuf,
+    anchor: PathBuf,
+    managed_diagnostics: bool,
+    #[cfg(unix)]
+    directory: std::fs::File,
+    #[cfg(unix)]
+    prepared_parent: Option<PreparedLaunchParent>,
+}
+
+impl LaunchProfileBinding {
+    pub(crate) fn capture(requested: PathBuf) -> Result<Self, String> {
+        Self::capture_with_diagnostics(requested, false)
+    }
+
+    pub(crate) fn capture_managed(requested: PathBuf) -> Result<Self, String> {
+        Self::capture_with_diagnostics(requested, true)
+    }
+
+    fn capture_with_diagnostics(
+        requested: PathBuf,
+        managed_diagnostics: bool,
+    ) -> Result<Self, String> {
+        let reason = |error| if managed_diagnostics { error } else { HELD };
+        let (canonical, anchor) = canonical_profile_path(&requested).map_err(reason)?;
+        #[cfg(unix)]
+        let directory = Self::open_directory(&anchor)
+            .map_err(managed_path_error)
+            .map_err(reason)?;
+        let binding = Self {
+            requested,
+            canonical,
+            anchor,
+            managed_diagnostics,
+            #[cfg(unix)]
+            directory,
+            #[cfg(unix)]
+            prepared_parent: None,
+        };
+        binding.verify()?;
+        Ok(binding)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn capture_prepared(
+        requested: PathBuf,
+        parent: PreparedLaunchParent,
+    ) -> Result<Self, String> {
+        let leaf = requested.file_name().ok_or(MANAGED_PARENT_IDENTITY)?;
+        let canonical = parent.path.join(leaf);
+        // Use the descriptor that was verified during preparation. Keep it
+        // even after the newly created leaf has a pinned descriptor of its own.
+        let binding = Self {
+            requested,
+            canonical,
+            anchor: parent.path.clone(),
+            managed_diagnostics: true,
+            directory: parent.handle.try_clone().map_err(|_| MANAGED_PARENT_IO)?,
+            prepared_parent: Some(parent),
+        };
+        binding.verify()?;
+        Ok(binding)
+    }
+
+    #[cfg(unix)]
+    fn open_directory(path: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.canonical
+    }
+
+    fn path_reason(&self, error: &'static str) -> &'static str {
+        if self.managed_diagnostics {
+            error
+        } else {
+            HELD
+        }
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), String> {
+        #[cfg(unix)]
+        if let Some(parent) = &self.prepared_parent {
+            parent.verify()?;
+        }
+        let reason = |error| self.path_reason(error);
+        if canonical_profile_path(&self.requested).map_err(reason)?.0 != self.canonical
+            || canonical_profile_path(&self.canonical).map_err(reason)?.0 != self.canonical
+            || self
+                .anchor
+                .canonicalize()
+                .map_err(managed_path_error)
+                .map_err(reason)?
+                != self.anchor
+        {
+            return Err(reason(MANAGED_PARENT_IDENTITY).into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let pinned = self
+                .directory
+                .metadata()
+                .map_err(managed_path_error)
+                .map_err(reason)?;
+            let current = self
+                .anchor
+                .metadata()
+                .map_err(managed_path_error)
+                .map_err(reason)?;
+            if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+                return Err(reason(MANAGED_PARENT_IDENTITY).into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Once Chrome's directory exists, pin it instead of its former ancestor.
+    pub(crate) fn pin_created_directory(&mut self) -> Result<(), String> {
+        self.verify()?;
+        if self.anchor == self.canonical {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            self.directory = Self::open_directory(&self.canonical)
+                .map_err(managed_path_error)
+                .map_err(|error| self.path_reason(error))?;
+        }
+        self.anchor = self.canonical.clone();
+        self.verify()
+    }
+}
+
+pub(crate) fn default_fence() -> Arc<dyn DurableRestriction> {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(NativeFence {
+            root: root(),
+            profile: None,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Arc::new(UnsupportedPrivateEpoch)
+    }
+}
+
+// No epoch writer is supported on these platforms: reserve always refuses.
+// Preserve pre-existing ordinary browsing; this is never private readiness.
+#[cfg(not(target_os = "linux"))]
+struct UnsupportedPrivateEpoch;
+#[cfg(not(target_os = "linux"))]
+impl DurableRestriction for UnsupportedPrivateEpoch {
+    fn command(&self) -> Result<Box<dyn Send>, &'static str> {
+        Ok(Box::new(()))
+    }
+    fn projection(&self) -> Result<Box<dyn Send>, &'static str> {
+        Ok(Box::new(()))
+    }
+}
+
+struct NativeFence {
+    root: PathBuf,
+    profile: Option<String>,
+}
+impl DurableRestriction for NativeFence {
+    fn command(&self) -> Result<Box<dyn Send>, &'static str> {
+        match &self.profile {
+            Some(profile) => Journal::profile_only(self.root.clone(), profile.clone())
+                .and_then(|j| j.ordinary())
+                .map(|lease| Box::new(lease) as Box<dyn Send>)
+                .map_err(|_| HELD),
+            None => Journal::unscoped(self.root.clone(), false)
+                .map(|lease| Box::new(lease) as Box<dyn Send>)
+                .map_err(|_| HELD),
+        }
+    }
+    fn projection(&self) -> Result<Box<dyn Send>, &'static str> {
+        match &self.profile {
+            Some(profile) => Journal::profile_only(self.root.clone(), profile.clone())
+                .and_then(|j| j.projection())
+                .map(|lease| Box::new(lease) as Box<dyn Send>)
+                .map_err(|_| HELD),
+            None => Journal::unscoped(self.root.clone(), true)
+                .map(|lease| Box::new(lease) as Box<dyn Send>)
+                .map_err(|_| HELD),
+        }
+    }
+}
+
+/// Construct only from the Native-owned actual/verified profile, never URL
+/// aliases, requested selector JSON, caller predicates or a fresh random ID.
+pub(crate) fn fence_for_profile(
+    profile: Option<&Path>,
+) -> Result<Arc<dyn DurableRestriction>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Arc::new(NativeFence {
+            root: root(),
+            profile: profile.map(profile_key).transpose()?,
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = profile;
+        Ok(default_fence())
+    }
+}
+
+pub(crate) fn command_guard(
+    manager: &crate::native::browser::BrowserManager,
+) -> Result<Box<dyn Send>, String> {
+    fence_for_profile(manager.browser_user_data_dir())?
+        .command()
+        .map_err(str::to_owned)
+}
+pub(crate) fn unscoped_command_guard() -> Result<Box<dyn Send>, String> {
+    default_fence().command().map_err(str::to_owned)
+}
+pub(crate) fn stream_projection_guard(
+    client: Option<&agent_browser_cdp::client::CdpClient>,
+) -> Result<Box<dyn Send>, String> {
+    match client {
+        Some(client) => client.public_projection_guard(),
+        None => default_fence().projection().map_err(str::to_owned),
+    }
+}
+
+#[cfg(test)]
+pub(in crate::native) mod projection_fixture {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub struct Restriction(pub AtomicBool);
+
+    impl DurableRestriction for Restriction {
+        fn command(&self) -> Result<Box<dyn Send>, &'static str> {
+            Ok(Box::new(()))
+        }
+
+        fn projection(&self) -> Result<Box<dyn Send>, &'static str> {
+            if self.0.load(Ordering::Acquire) {
+                Err("private_epoch_held")
+            } else {
+                Ok(Box::new(()))
+            }
+        }
+    }
+
+    pub async fn client(
+        restriction: Arc<dyn DurableRestriction>,
+    ) -> (
+        Arc<agent_browser_cdp::client::CdpClient>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use agent_browser_cdp::client::CdpClient;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client =
+            CdpClient::connect_with_restriction(&format!("ws://{address}"), None, restriction)
+                .await
+                .unwrap();
+        (Arc::new(client), peer)
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn profile_key_observes_the_effective_parent_relative_directory() {
+    let root =
+        std::env::temp_dir().join(format!("launch-profile-fixture-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("child")).unwrap();
+    let selector = root.join("child/..");
+    assert!(profile_key(&selector).is_err());
+    let binding = LaunchProfileBinding::capture(selector).unwrap();
+    binding.verify().unwrap();
+    assert_eq!(
+        profile_key(binding.path()).unwrap(),
+        profile_key(&root).unwrap()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn profile_binding_refuses_retargeted_alias_and_replaced_directory() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let root = std::env::temp_dir().join(format!("launch-alias-fixture-{}", uuid::Uuid::new_v4()));
+    let first = root.join("first");
+    let second = root.join("second");
+    let selector = root.join("select");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    symlink(&first, &selector).unwrap();
+    let binding = LaunchProfileBinding::capture(selector.clone()).unwrap();
+    assert_eq!(binding.path(), first.canonicalize().unwrap());
+    binding.verify().unwrap();
+    fs::remove_file(&selector).unwrap();
+    symlink(&second, &selector).unwrap();
+    assert_eq!(binding.verify().unwrap_err(), HELD);
+
+    let binding = LaunchProfileBinding::capture(first.clone()).unwrap();
+    fs::rename(&first, root.join("retired-first")).unwrap();
+    fs::create_dir(&first).unwrap();
+    assert_eq!(binding.verify().unwrap_err(), HELD);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn parent_relative_creation_binds_only_an_absent_final_directory() {
+    use std::fs;
+
+    let root =
+        std::env::temp_dir().join(format!("profile-create-fixture-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(root.join("prefix")).unwrap();
+    let result = LaunchProfileBinding::capture(root.join("prefix/../new-profile"));
+    let missing_parent = LaunchProfileBinding::capture(root.join("missing/new-profile"));
+    let mut binding = result.unwrap();
+    assert_eq!(
+        binding.path(),
+        root.canonicalize().unwrap().join("new-profile")
+    );
+    assert_eq!(
+        profile_key(binding.path()).unwrap(),
+        profile_key(&root.join("new-profile")).unwrap()
+    );
+    assert!(missing_parent.is_err());
+    fs::create_dir(binding.path()).unwrap();
+    binding.pin_created_directory().unwrap();
+    binding.verify().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn read_only_native_fence_cannot_mint_a_private_epoch() {
+    use std::fs;
+    let root =
+        std::env::temp_dir().join(format!("profile-reader-fixture-{}", uuid::Uuid::new_v4()));
+    let profile = root.join("ordinary-profile");
+    let ledger = root.join("epochs");
+    fs::create_dir_all(&profile).unwrap();
+    let key = profile_key(&profile).unwrap();
+    let fence = NativeFence {
+        root: ledger.clone(),
+        profile: Some(key.clone()),
+    };
+    // Exercise the real ordinary read-only guard, then try the genuine journal
+    // writer using the same profile-only constructor. No fixture writer
+    // identity can be obtained through that constructor.
+    drop(fence.command().unwrap());
+    let reader = Journal::profile_only(ledger.clone(), key.clone()).unwrap();
+    assert!(reader.reserve(&"d".repeat(64)).is_err());
+    drop(fence.projection().unwrap());
+    assert!(fs::read_dir(ledger.join(key)).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".epoch")
+    }));
+    fs::remove_dir_all(root).unwrap();
+}

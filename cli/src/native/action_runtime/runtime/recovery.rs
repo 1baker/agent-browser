@@ -561,9 +561,11 @@ impl DaemonState {
                 .broadcast_status(connected, sc, vw, vh, &self.engine)
                 .await;
             if let Some(ref mgr) = self.browser {
-                server.broadcast_tabs(&mgr.tab_list(false)).await;
+                server
+                    .broadcast_tabs(Some(&mgr.client), &mgr.tab_list(false))
+                    .await;
             } else {
-                server.broadcast_tabs(&[]).await;
+                server.broadcast_tabs(None, &[]).await;
             }
             server.notify_client_changed();
         }
@@ -587,6 +589,7 @@ impl DaemonState {
         &mut self,
         client: Arc<CdpClient>,
         session_id: String,
+        projection: Box<dyn Send>,
     ) -> Result<(), String> {
         let shared_count = Arc::new(AtomicU64::new(0));
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -596,6 +599,7 @@ impl DaemonState {
             self.recording_state.output_path.clone(),
             shared_count.clone(),
             cancel_rx,
+            projection,
         );
         self.recording_state.capture_task = Some(handle);
         self.recording_state.shared_frame_count = Some(shared_count);

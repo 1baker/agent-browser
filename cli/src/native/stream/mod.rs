@@ -83,7 +83,7 @@ pub struct StreamServer {
     ordinary: Option<OrdinaryStreamReservation>,
     ordinary_admission: Option<OrdinaryStreamAdmission>,
     session_name: String,
-    frame_tx: broadcast::Sender<String>,
+    frame_tx: broadcast::Sender<Projection<String>>,
     client_count: Arc<Mutex<usize>>,
     client_slot: StreamClientSlot,
     /// The active CDP page session ID (from Target.attachToTarget).
@@ -92,9 +92,9 @@ pub struct StreamServer {
     screencasting: Arc<Mutex<bool>>,
     viewport_width: Arc<Mutex<u32>>,
     viewport_height: Arc<Mutex<u32>>,
-    last_tabs: Arc<RwLock<Vec<Value>>>,
+    last_tabs: ProjectionCache<Vec<Value>>,
     last_engine: Arc<RwLock<String>>,
-    last_frame: Arc<RwLock<Option<String>>>,
+    last_frame: ProjectionCache<String>,
     recording: Arc<Mutex<bool>>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -102,6 +102,42 @@ pub struct StreamServer {
 }
 
 type StreamClientSlot = Arc<RwLock<Option<Arc<CdpClient>>>>;
+type ProjectionCache<T> = Arc<RwLock<Option<Projection<T>>>>;
+type ProjectionSource = (Option<Arc<CdpClient>>, Box<dyn Send>);
+
+const PROJECTION_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Buffered output carries the client that produced it. A replacement client
+/// cannot release output from a retired client, even if the replacement is clear.
+#[derive(Clone)]
+struct Projection<T> {
+    source: Option<std::sync::Weak<CdpClient>>,
+    value: T,
+}
+
+impl<T> Projection<T> {
+    fn new(source: Option<&Arc<CdpClient>>, value: T) -> Self {
+        Self {
+            source: source.map(Arc::downgrade),
+            value,
+        }
+    }
+
+    fn belongs_to(&self, current: Option<&Arc<CdpClient>>) -> bool {
+        match (self.source.as_ref(), current) {
+            (Some(source), Some(current)) => std::ptr::eq(source.as_ptr(), Arc::as_ptr(current)),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn lease(&self, current: Option<&Arc<CdpClient>>) -> Result<Box<dyn Send>, String> {
+        if !self.belongs_to(current) {
+            return Err("stream_projection_stale".into());
+        }
+        super::guarded_broker::private_receiver::stream_projection_guard(current.map(Arc::as_ref))
+    }
+}
 
 type OrdinaryStreamAdmission = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
@@ -490,16 +526,16 @@ impl StreamServer {
     ) -> (Self, StreamClientSlot) {
         let (ordinary, ordinary_admission) = ordinary.unzip();
         let stream_admission = ordinary_admission.clone();
-        let (frame_tx, _) = broadcast::channel::<String>(64);
+        let (frame_tx, _) = broadcast::channel::<Projection<String>>(64);
         let client_count = Arc::new(Mutex::new(0usize));
         let client_notify = Arc::new(Notify::new());
         let screencasting = Arc::new(Mutex::new(false));
         let cdp_session_id = Arc::new(RwLock::new(None::<String>));
         let viewport_width = Arc::new(Mutex::new(1280u32));
         let viewport_height = Arc::new(Mutex::new(720u32));
-        let last_tabs = Arc::new(RwLock::new(Vec::<Value>::new()));
+        let last_tabs = Arc::new(RwLock::new(None));
         let last_engine = Arc::new(RwLock::new("chrome".to_string()));
-        let last_frame = Arc::new(RwLock::new(None::<String>));
+        let last_frame = Arc::new(RwLock::new(None));
         let recording = Arc::new(Mutex::new(false));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -662,9 +698,23 @@ impl StreamServer {
         self.ordinary.is_some()
     }
 
+    fn projection_source(&self) -> Result<ProjectionSource, String> {
+        let slot = self
+            .client_slot
+            .try_read()
+            .map_err(|_| "private_epoch_held")?;
+        let source = slot.clone();
+        let lease =
+            super::guarded_broker::private_receiver::stream_projection_guard(source.as_deref())?;
+        Ok((source, lease))
+    }
+
     /// Broadcast a raw frame string (legacy).
     pub fn broadcast_frame(&self, frame_json: &str) {
-        let s = frame_json.to_string();
+        let Ok((source, _projection)) = self.projection_source() else {
+            return;
+        };
+        let s = Projection::new(source.as_ref(), frame_json.to_string());
         if let Ok(mut lf) = self.last_frame.try_write() {
             *lf = Some(s.clone());
         }
@@ -673,6 +723,9 @@ impl StreamServer {
 
     /// Broadcast a screencast frame with structured metadata.
     pub fn broadcast_screencast_frame(&self, base64_data: &str, metadata: &FrameMetadata) {
+        let Ok((source, _projection)) = self.projection_source() else {
+            return;
+        };
         let msg = json!({
             "type": "frame",
             "data": base64_data,
@@ -686,7 +739,7 @@ impl StreamServer {
                 "timestamp": metadata.timestamp,
             }
         });
-        let s = msg.to_string();
+        let s = Projection::new(source.as_ref(), msg.to_string());
         if let Ok(mut lf) = self.last_frame.try_write() {
             *lf = Some(s.clone());
         }
@@ -702,6 +755,9 @@ impl StreamServer {
         viewport_height: u32,
         engine: &str,
     ) {
+        let Ok((source, _projection)) = self.projection_source() else {
+            return;
+        };
         {
             let mut guard = self.last_engine.write().await;
             *guard = engine.to_string();
@@ -716,20 +772,30 @@ impl StreamServer {
             "engine": engine,
             "recording": rec,
         });
-        let _ = self.frame_tx.send(msg.to_string());
+        let _ = self
+            .frame_tx
+            .send(Projection::new(source.as_ref(), msg.to_string()));
     }
 
     /// Broadcast an error message to all connected clients.
     pub fn broadcast_error(&self, message: &str) {
+        let Ok((source, _projection)) = self.projection_source() else {
+            return;
+        };
         let msg = json!({
             "type": "error",
             "message": message,
         });
-        let _ = self.frame_tx.send(msg.to_string());
+        let _ = self
+            .frame_tx
+            .send(Projection::new(source.as_ref(), msg.to_string()));
     }
 
     /// Broadcast a command event when a command begins executing.
     pub fn broadcast_command(&self, action: &str, id: &str, params: &Value) {
+        let Ok((source, _projection)) = self.projection_source() else {
+            return;
+        };
         let msg = json!({
             "type": "command",
             "action": action,
@@ -737,7 +803,9 @@ impl StreamServer {
             "params": params,
             "timestamp": timestamp_ms(),
         });
-        let _ = self.frame_tx.send(msg.to_string());
+        let _ = self
+            .frame_tx
+            .send(Projection::new(source.as_ref(), msg.to_string()));
     }
 
     /// Broadcast a result event after a command finishes executing.
@@ -749,6 +817,9 @@ impl StreamServer {
         data: &Value,
         duration_ms: u64,
     ) {
+        let Ok((source, _projection)) = self.projection_source() else {
+            return;
+        };
         let msg = json!({
             "type": "result",
             "id": id,
@@ -758,11 +829,16 @@ impl StreamServer {
             "duration_ms": duration_ms,
             "timestamp": timestamp_ms(),
         });
-        let _ = self.frame_tx.send(msg.to_string());
+        let _ = self
+            .frame_tx
+            .send(Projection::new(source.as_ref(), msg.to_string()));
     }
 
     /// Broadcast a console event from the browser.
     pub fn broadcast_console(&self, level: &str, text: &str, args: &[Value]) {
+        let Ok((source, _projection)) = self.projection_source() else {
+            return;
+        };
         let mut msg = json!({
             "type": "console",
             "level": level,
@@ -774,11 +850,16 @@ impl StreamServer {
                 .unwrap()
                 .insert("args".to_string(), Value::Array(args.to_vec()));
         }
-        let _ = self.frame_tx.send(msg.to_string());
+        let _ = self
+            .frame_tx
+            .send(Projection::new(source.as_ref(), msg.to_string()));
     }
 
     /// Broadcast a page error (uncaught exception) from the browser.
     pub fn broadcast_page_error(&self, text: &str, line: Option<i64>, column: Option<i64>) {
+        let Ok((source, _projection)) = self.projection_source() else {
+            return;
+        };
         let msg = json!({
             "type": "page_error",
             "text": text,
@@ -786,22 +867,26 @@ impl StreamServer {
             "column": column,
             "timestamp": timestamp_ms(),
         });
-        let _ = self.frame_tx.send(msg.to_string());
+        let _ = self
+            .frame_tx
+            .send(Projection::new(source.as_ref(), msg.to_string()));
     }
 
     /// Broadcast the current tab list so the dashboard can render a tab bar.
     /// Also caches the list so newly connected WebSocket clients receive it immediately.
-    pub async fn broadcast_tabs(&self, tabs: &[Value]) {
-        {
-            let mut guard = self.last_tabs.write().await;
-            *guard = tabs.to_vec();
-        }
+    pub async fn broadcast_tabs(&self, source: Option<&Arc<CdpClient>>, tabs: &[Value]) {
+        let projected = Projection::new(source, tabs.to_vec());
+        let slot = self.client_slot.read().await;
+        let Ok(_projection) = projected.lease(slot.as_ref()) else {
+            return;
+        };
+        *self.last_tabs.write().await = Some(projected);
         let msg = json!({
             "type": "tabs",
             "tabs": tabs,
             "timestamp": timestamp_ms(),
         });
-        let _ = self.frame_tx.send(msg.to_string());
+        let _ = self.frame_tx.send(Projection::new(source, msg.to_string()));
     }
 }
 
@@ -832,6 +917,204 @@ pub fn is_allowed_origin(origin: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ordinary_stream_requires_admission_and_private_projection_clearance() {
+        use agent_browser_cdp::client::DurableRestriction;
+        use futures_util::StreamExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::time::{timeout, Duration};
+
+        struct FixtureRestriction {
+            held: AtomicBool,
+            projection_checked: Notify,
+        }
+
+        impl DurableRestriction for FixtureRestriction {
+            fn command(&self) -> Result<Box<dyn Send>, &'static str> {
+                Ok(Box::new(()))
+            }
+
+            fn projection(&self) -> Result<Box<dyn Send>, &'static str> {
+                self.projection_checked.notify_one();
+                if self.held.load(Ordering::Acquire) {
+                    Err("private_epoch_held")
+                } else {
+                    Ok(Box::new(()))
+                }
+            }
+        }
+
+        let fake_cdp = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = fake_cdp.local_addr().unwrap();
+        let fake_peer = tokio::spawn(async move {
+            let (socket, _) = fake_cdp.accept().await.unwrap();
+            let _socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let restriction = Arc::new(FixtureRestriction {
+            held: AtomicBool::new(true),
+            projection_checked: Notify::new(),
+        });
+        let client = CdpClient::connect_with_restriction(
+            &format!("ws://{address}"),
+            None,
+            restriction.clone(),
+        )
+        .await
+        .unwrap();
+
+        let allowed = Arc::new(AtomicBool::new(false));
+        let (server, _) = StreamServer::start_ordinary(0, "ordinary-fixture".into(), {
+            let allowed = allowed.clone();
+            move |lane| lane == "ordinary-fixture" && allowed.load(Ordering::Acquire)
+        })
+        .unwrap();
+        // This fixture tests socket admission and projection only.
+        let cdp_task = server.cdp_task.lock().await.take().unwrap();
+        cdp_task.abort();
+        assert!(cdp_task.await.unwrap_err().is_cancelled());
+        *server.client_slot.write().await = Some(Arc::new(client));
+        server.activate_ordinary().unwrap();
+
+        let url = format!("ws://127.0.0.1:{}/", server.port());
+        assert!(timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(&url)
+        )
+        .await
+        .unwrap()
+        .is_err());
+        allowed.store(true, Ordering::Release);
+        let (mut socket, _) = timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(&url),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        timeout(
+            Duration::from_secs(2),
+            restriction.projection_checked.notified(),
+        )
+        .await
+        .unwrap();
+        server.broadcast_frame("fictional producer frame");
+        assert!(server.last_frame.read().await.is_none());
+        timeout(
+            Duration::from_secs(2),
+            restriction.projection_checked.notified(),
+        )
+        .await
+        .unwrap();
+        // Model a frame queued before the private hold. The socket still has
+        // to recheck privacy even when its ordinary lane is admitted.
+        assert!(server
+            .frame_tx
+            .send(Projection::new(
+                server.client_slot.read().await.as_ref(),
+                "fictional queued frame".into(),
+            ))
+            .is_ok());
+        timeout(
+            Duration::from_secs(2),
+            restriction.projection_checked.notified(),
+        )
+        .await
+        .unwrap();
+        assert!(timeout(Duration::from_millis(100), socket.next())
+            .await
+            .is_err());
+
+        let original = server.client_slot.write().await.take();
+        assert!(server
+            .frame_tx
+            .send(Projection::new(
+                original.as_ref(),
+                "fictional old generation".into(),
+            ))
+            .is_ok());
+        assert!(
+            timeout(Duration::from_millis(150), socket.next())
+                .await
+                .is_err(),
+            "replacement must not authorize a previous client's queued data"
+        );
+        *server.client_slot.write().await = original;
+
+        restriction.held.store(false, Ordering::Release);
+        server.broadcast_frame("fictional public frame");
+        let message = timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.to_text().unwrap(), "fictional public frame");
+        allowed.store(false, Ordering::Release);
+        assert!(timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(&url)
+        )
+        .await
+        .unwrap()
+        .is_err());
+        server.shutdown().await;
+        fake_peer.abort();
+    }
+
+    #[tokio::test]
+    async fn shared_http_tabs_recheck_the_original_projection_before_writing() {
+        use crate::native::guarded_broker::private_receiver::projection_fixture::{
+            client, Restriction,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{timeout, Duration};
+
+        async fn request(server: &StreamServer) -> String {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port()))
+                .await
+                .unwrap();
+            stream
+                .write_all(b"GET /api/tabs HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            timeout(Duration::from_secs(3), stream.read_to_string(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            response
+        }
+
+        let restriction = Arc::new(Restriction(AtomicBool::new(false)));
+        let (source, peer) = client(restriction.clone()).await;
+        let (server, slot) = StreamServer::start_without_client(0, "http-fixture".into(), true)
+            .await
+            .unwrap();
+        let cdp_task = server.cdp_task.lock().await.take().unwrap();
+        cdp_task.abort();
+        assert!(cdp_task.await.unwrap_err().is_cancelled());
+        *slot.write().await = Some(source.clone());
+        server
+            .broadcast_tabs(Some(&source), &[json!({"title":"synthetic-tab"})])
+            .await;
+        assert!(request(&server).await.contains("synthetic-tab"));
+        restriction.0.store(true, Ordering::Release);
+        let held = request(&server).await;
+        assert!(held.contains("423 Locked"), "{held}");
+        assert!(!held.contains("synthetic-tab"));
+        let (replacement, replacement_peer) =
+            client(Arc::new(Restriction(AtomicBool::new(false)))).await;
+        *slot.write().await = Some(replacement);
+        let stale = request(&server).await;
+        assert!(stale.contains("200 OK"), "{stale}");
+        assert!(!stale.contains("synthetic-tab"));
+        server.shutdown().await;
+        peer.abort();
+        replacement_peer.abort();
+    }
 
     async fn stream_fixture_options(server: &StreamServer) -> Vec<u8> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

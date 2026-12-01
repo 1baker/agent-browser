@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex};
 
 use super::cdp::chrome::{
-    auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions, ProcessShutdownOutcome,
+    auto_connect_cdp, launch_chrome_for_profile, resolve_launch_profile, ChromeProcess,
+    LaunchOptions, ProcessShutdownOutcome,
 };
 use super::cdp::discovery::discover_cdp_url;
 use super::cdp::lightpanda::{launch_lightpanda, LightpandaLaunchOptions, LightpandaProcess};
@@ -548,6 +549,30 @@ const LIGHTPANDA_TARGET_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const RUNTIME_HANDOFF_TARGET_INIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl BrowserManager {
+    #[cfg(test)]
+    pub(super) fn recording_fixture(client: Arc<CdpClient>) -> Self {
+        Self {
+            client,
+            browser_process: None,
+            retained_profile: None,
+            ws_url: String::new(),
+            pages: vec![PageInfo {
+                target_id: "synthetic-target".into(),
+                session_id: "synthetic-page".into(),
+                url: "about:blank".into(),
+                title: String::new(),
+                target_type: "page".into(),
+            }],
+            active_page_index: 0,
+            default_timeout_ms: 25_000,
+            download_path: None,
+            ignore_https_errors: false,
+            visited_origins: HashSet::new(),
+            bootstrap_mode: CdpBootstrapMode::Eager,
+            eager_session_ids: HashSet::new(),
+        }
+    }
+
     pub(crate) fn owns_launched_browser_process(&self) -> bool {
         self.browser_process.is_some()
     }
@@ -613,12 +638,23 @@ impl BrowserManager {
             }
         }
 
+        let profile = if engine == "chrome" {
+            Some(resolve_launch_profile(&options)?)
+        } else {
+            None
+        };
+        // Hold the same resolved profile across process acquisition and CDP setup.
+        let restriction = super::guarded_broker::private_receiver::fence_for_profile(
+            profile.as_ref().map(|(_, binding)| binding.path()),
+        )?;
+        let activity = restriction.command().map_err(str::to_owned)?;
+
         let ignore_https_errors = options.ignore_https_errors;
         let user_agent = options.user_agent.clone();
         let color_scheme = options.color_scheme.clone();
         let download_path = options.download_path.clone();
 
-        let (ws_url, process) = match engine {
+        let (ws_url, process, _activity, profile_binding) = match engine {
             "lightpanda" => {
                 let lp_options = LightpandaLaunchOptions {
                     executable_path: options.executable_path.clone(),
@@ -627,21 +663,30 @@ impl BrowserManager {
                 };
                 let lp = launch_lightpanda(&lp_options).await?;
                 let url = lp.ws_url.clone();
-                (url, BrowserProcess::Lightpanda(lp))
+                (url, BrowserProcess::Lightpanda(lp), activity, None)
             }
             _ => {
-                let chrome = tokio::task::spawn_blocking(move || launch_chrome(&options))
-                    .await
-                    .map_err(|e| format!("Chrome launch task failed: {}", e))??;
+                let (profile, mut binding) = profile.ok_or("Missing resolved Chrome profile")?;
+                let (chrome, activity, binding) = tokio::task::spawn_blocking(move || {
+                    // The blocking launch can outlive cancellation of its caller.
+                    let chrome = launch_chrome_for_profile(&options, &profile, &mut binding)?;
+                    Ok::<_, String>((chrome, activity, binding))
+                })
+                .await
+                .map_err(|e| format!("Chrome launch task failed: {}", e))??;
                 let url = chrome.ws_url.clone();
-                (url, BrowserProcess::Chrome(chrome))
+                (url, BrowserProcess::Chrome(chrome), activity, Some(binding))
             }
         };
 
         let mut manager = if engine == "lightpanda" {
             initialize_lightpanda_manager(ws_url, process).await?
         } else {
-            let client = Arc::new(CdpClient::connect(&ws_url).await?);
+            let binding = profile_binding.ok_or("Missing resolved Chrome profile binding")?;
+            binding.verify()?;
+            let client =
+                Arc::new(CdpClient::connect_with_restriction(&ws_url, None, restriction).await?);
+            binding.verify()?;
             let mut manager = Self {
                 client,
                 browser_process: Some(process),
@@ -765,8 +810,13 @@ impl BrowserManager {
         target_id: &str,
         verified_profile: crate::runtime_profile::ResolvedProfile,
     ) -> Result<Self, String> {
-        let ws_url = resolve_cdp_url(url).await?;
-        let client = Arc::new(CdpClient::connect(&ws_url).await?);
+        let restriction = super::guarded_broker::private_receiver::fence_for_profile(Some(
+            &verified_profile.user_data_dir,
+        ))?;
+        let _activity = restriction.command().map_err(str::to_owned)?;
+        let ws_url = resolve_cdp_url_scoped(url).await?;
+        let client =
+            Arc::new(CdpClient::connect_with_restriction(&ws_url, None, restriction).await?);
         let result: GetTargetsResult = client
             .send_command_typed("Target.getTargets", &json!({}), None)
             .await?;
@@ -816,6 +866,7 @@ impl BrowserManager {
         url: &str,
         preferred_target_id: Option<&str>,
     ) -> Result<Self, String> {
+        let _activity = super::guarded_broker::private_receiver::unscoped_command_guard()?;
         let ws_url = resolve_cdp_url(url).await?;
         let client = Arc::new(CdpClient::connect(&ws_url).await?);
         let mut manager = Self {
@@ -857,6 +908,7 @@ impl BrowserManager {
         direct_page: bool,
         headers: Option<Vec<(String, String)>>,
     ) -> Result<Self, String> {
+        let _activity = super::guarded_broker::private_receiver::unscoped_command_guard()?;
         let ws_url = resolve_cdp_url(url).await?;
         let client = Arc::new(CdpClient::connect_with_headers(&ws_url, headers).await?);
         let mut manager = Self {
@@ -1281,8 +1333,9 @@ impl BrowserManager {
     }
 
     pub async fn reconnect_client(&mut self) -> Result<(), String> {
+        let _activity = super::guarded_broker::private_receiver::command_guard(self)?;
         let previous_active_target = self.active_target_id().ok().map(|s| s.to_string());
-        let new_client = Arc::new(CdpClient::connect(&self.ws_url).await?);
+        let new_client = Arc::new(self.client.reconnect_replacement(&self.ws_url).await?);
         self.client = new_client;
         self.pages.clear();
         self.active_page_index = 0;
@@ -2755,6 +2808,13 @@ fn lightpanda_target_init_timeout(last_error: Option<&str>) -> String {
 }
 
 pub(crate) async fn resolve_cdp_url(input: &str) -> Result<String, String> {
+    let _activity = super::guarded_broker::private_receiver::unscoped_command_guard()?;
+    resolve_cdp_url_scoped(input).await
+}
+
+// Only the original verified-profile constructor below calls this under its
+// actual scoped lease. Other callers must use the unqualified wrapper above.
+async fn resolve_cdp_url_scoped(input: &str) -> Result<String, String> {
     if input.starts_with("ws://") || input.starts_with("wss://") {
         return Ok(input.to_string());
     }

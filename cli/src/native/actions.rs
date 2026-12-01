@@ -585,6 +585,15 @@ async fn execute_command_with_target_custody(
     {
         return error_response(id, "ordinary_host_shared_session_out_of_scope");
     }
+    // Ordinary dispatch can reach non-CDP capture and cache routes.
+    let activity = match state.browser.as_ref() {
+        Some(browser) => super::guarded_broker::private_receiver::command_guard(browser),
+        None => super::guarded_broker::private_receiver::unscoped_command_guard(),
+    };
+    let _private_epoch_activity = match activity {
+        Ok(guard) => guard,
+        Err(error) => return error_response(id, &error),
+    };
     let _service_state_lock_timeout_override =
         crate::native::service_store::service_state_lock_timeout_override(
             cmd.get("serviceStateLockTimeoutMs").and_then(Value::as_u64),
@@ -1441,7 +1450,9 @@ async fn execute_command_after_navigation_admission(
         };
         server.broadcast_result(&id, action, success, &data, duration_ms);
         if let Some(ref mgr) = state.browser {
-            server.broadcast_tabs(&mgr.tab_list(false)).await;
+            server
+                .broadcast_tabs(Some(&mgr.client), &mgr.tab_list(false))
+                .await;
             if matches!(
                 action,
                 "tab_new" | "tab_switch" | "tab_close" | "open" | "navigate" | "view_focus"

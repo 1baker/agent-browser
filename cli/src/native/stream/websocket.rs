@@ -9,9 +9,10 @@ use tokio_tungstenite::tungstenite::Message;
 
 use agent_browser_cdp::client::CdpClient;
 
-use super::http::handle_http_request;
+use super::http::handle_guarded_http_request;
 use super::{
     dashboard_auth, is_allowed_origin, timestamp_ms, OrdinaryStreamAdmission, OwnedStreamListener,
+    Projection, ProjectionCache, PROJECTION_WRITE_TIMEOUT,
 };
 
 type OrdinaryClient = (OrdinaryStreamAdmission, Arc<str>);
@@ -19,7 +20,7 @@ type OrdinaryClient = (OrdinaryStreamAdmission, Arc<str>);
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn accept_loop(
     listener: OwnedStreamListener,
-    frame_tx: broadcast::Sender<String>,
+    frame_tx: broadcast::Sender<Projection<String>>,
     client_count: Arc<Mutex<usize>>,
     client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
     client_notify: Arc<Notify>,
@@ -27,9 +28,9 @@ pub(super) async fn accept_loop(
     cdp_session_id: Arc<RwLock<Option<String>>>,
     viewport_width: Arc<Mutex<u32>>,
     viewport_height: Arc<Mutex<u32>>,
-    last_tabs: Arc<RwLock<Vec<Value>>>,
+    last_tabs: ProjectionCache<Vec<Value>>,
     last_engine: Arc<RwLock<String>>,
-    last_frame: Arc<RwLock<Option<String>>>,
+    last_frame: ProjectionCache<String>,
     recording: Arc<Mutex<bool>>,
     mut shutdown_rx: watch::Receiver<bool>,
     session_name: String,
@@ -148,7 +149,7 @@ fn stream_proxy_port(request: &str) -> Option<u16> {
 async fn handle_connection(
     stream: tokio::net::TcpStream,
     addr: SocketAddr,
-    frame_tx: broadcast::Sender<String>,
+    frame_tx: broadcast::Sender<Projection<String>>,
     client_count: Arc<Mutex<usize>>,
     client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
     client_notify: Arc<Notify>,
@@ -156,9 +157,9 @@ async fn handle_connection(
     cdp_session_id: Arc<RwLock<Option<String>>>,
     viewport_width: Arc<Mutex<u32>>,
     viewport_height: Arc<Mutex<u32>>,
-    last_tabs: Arc<RwLock<Vec<Value>>>,
+    last_tabs: ProjectionCache<Vec<Value>>,
     last_engine: Arc<RwLock<String>>,
-    last_frame: Arc<RwLock<Option<String>>>,
+    last_frame: ProjectionCache<String>,
     recording: Arc<Mutex<bool>>,
     shutdown_rx: watch::Receiver<bool>,
     session_name: Arc<str>,
@@ -173,7 +174,15 @@ async fn handle_connection(
         let request = String::from_utf8_lossy(&buf[..n]);
 
         if !is_websocket_upgrade(&request) {
-            handle_http_request(stream, &buf[..n], &last_tabs, &last_engine, &session_name).await;
+            handle_guarded_http_request(
+                stream,
+                &buf[..n],
+                &last_tabs,
+                &last_engine,
+                &session_name,
+                &client_slot,
+            )
+            .await;
             return;
         }
         if let Some(proxy_port) = stream_proxy_port(&request) {
@@ -297,7 +306,7 @@ async fn handle_ws_stream_proxy(stream: tokio::net::TcpStream, port: u16) {
 async fn handle_ws_client(
     stream: tokio::net::TcpStream,
     _addr: SocketAddr,
-    mut frame_rx: broadcast::Receiver<String>,
+    mut frame_rx: broadcast::Receiver<Projection<String>>,
     client_count: Arc<Mutex<usize>>,
     client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
     client_notify: Arc<Notify>,
@@ -305,9 +314,9 @@ async fn handle_ws_client(
     cdp_session_id: Arc<RwLock<Option<String>>>,
     viewport_width: Arc<Mutex<u32>>,
     viewport_height: Arc<Mutex<u32>>,
-    last_tabs: Arc<RwLock<Vec<Value>>>,
+    last_tabs: ProjectionCache<Vec<Value>>,
     last_engine: Arc<RwLock<String>>,
-    last_frame: Arc<RwLock<Option<String>>>,
+    last_frame: ProjectionCache<String>,
     recording: Arc<Mutex<bool>>,
     mut shutdown_rx: watch::Receiver<bool>,
     ordinary: Option<OrdinaryClient>,
@@ -340,38 +349,40 @@ async fn handle_ws_client(
     // responsible for decrementing its accounting before it can be joined.
     let serving = async {
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
+        let mut reported_hold = false;
 
-        {
-            let guard = client_slot.read().await;
-            let connected = guard.is_some();
-            let sc = *screencasting.lock().await;
-            let vw = *viewport_width.lock().await;
-            let vh = *viewport_height.lock().await;
-            let eng = last_engine.read().await.clone();
-            let rec = *recording.lock().await;
-            let status = json!({
+        let current = client_slot.read().await.clone();
+        let status = Projection::new(
+            current.as_ref(),
+            json!({
                 "type": "status",
-                "connected": connected,
-                "screencasting": sc,
-                "viewportWidth": vw,
-                "viewportHeight": vh,
-                "engine": eng,
-                "recording": rec,
-            });
-            let _ = ws_tx.send(Message::Text(status.to_string())).await;
-
-            let tabs = last_tabs.read().await;
-            if !tabs.is_empty() {
-                let tabs_msg = json!({
+                "connected": current.is_some(),
+                "screencasting": *screencasting.lock().await,
+                "viewportWidth": *viewport_width.lock().await,
+                "viewportHeight": *viewport_height.lock().await,
+                "engine": last_engine.read().await.clone(),
+                "recording": *recording.lock().await,
+            })
+            .to_string(),
+        );
+        let tabs = last_tabs.read().await.clone().and_then(|cached| {
+            (!cached.value.is_empty()).then(|| Projection {
+                source: cached.source,
+                value: json!({
                     "type": "tabs",
-                    "tabs": *tabs,
+                    "tabs": cached.value,
                     "timestamp": timestamp_ms(),
-                });
-                let _ = ws_tx.send(Message::Text(tabs_msg.to_string())).await;
-            }
-
-            if let Some(ref cached) = *last_frame.read().await {
-                let _ = ws_tx.send(Message::Text(cached.clone())).await;
+                })
+                .to_string(),
+            })
+        });
+        let frame = last_frame.read().await.clone();
+        for data in [Some(status), tabs, frame].into_iter().flatten() {
+            if !publish(&mut ws_tx, &client_slot, &permitted, data)
+                .await
+                .continue_connection(&mut reported_hold)
+            {
+                return;
             }
         }
 
@@ -381,14 +392,14 @@ async fn handle_ws_client(
             tokio::select! {
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
-                        let _ = ws_tx.send(Message::Close(None)).await;
+                        let _ = tokio::time::timeout(PROJECTION_WRITE_TIMEOUT, ws_tx.send(Message::Close(None))).await;
                         break;
                     }
                 }
                 frame = frame_rx.recv() => {
                     match frame {
                         Ok(data) => {
-                            if !permitted() || ws_tx.send(Message::Text(data)).await.is_err() {
+                            if !publish(&mut ws_tx, &client_slot, &permitted, data).await.continue_connection(&mut reported_hold) {
                                 break;
                             }
                         }
@@ -493,5 +504,185 @@ async fn handle_client_message(msg: &str, client: &CdpClient, session_id: Option
         }
         "status" => {}
         _ => {}
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Publication {
+    Continue,
+    HeldBeforeWrite,
+    HeldInFlight,
+    Closed,
+}
+
+impl Publication {
+    fn continue_connection(self, reported_hold: &mut bool) -> bool {
+        if matches!(self, Self::HeldBeforeWrite | Self::HeldInFlight) && !*reported_hold {
+            use crate::native::service_failure_journal::{
+                append_service_failure_best_effort, ServiceFailureCategory, ServiceFailureRecord,
+            };
+            // Record only the fixed reason, outside the protected data stream.
+            // In particular, never flush a close/status frame through a sink
+            // that may still contain bytes from the interrupted write.
+            append_service_failure_best_effort(
+                &ServiceFailureRecord::new(
+                    ServiceFailureCategory::CdpStream,
+                    "stream",
+                    "publish",
+                    "private_epoch_held",
+                    "Browser stream output is held. Ask the browser owner to reconcile the private activity.",
+                ).with_action("stream_projection"),
+            );
+            *reported_hold = true;
+        }
+        matches!(self, Self::Continue | Self::HeldBeforeWrite)
+    }
+}
+
+async fn publish<S: futures_util::Sink<Message> + Unpin>(
+    socket: &mut S,
+    client_slot: &super::StreamClientSlot,
+    permitted: &impl Fn() -> bool,
+    data: Projection<String>,
+) -> Publication {
+    if !permitted() {
+        return Publication::Closed;
+    }
+    let slot = client_slot.read().await;
+    if !data.belongs_to(slot.as_ref()) {
+        return Publication::Continue;
+    }
+
+    // Keep the generation stable until the bounded write is complete. On
+    // every actual write poll, reacquire the original client's privacy lease.
+    // A parked sink does not prevent entry into a private epoch.
+    send_projection(socket, data.value, permitted, &|| {
+        crate::native::guarded_broker::private_receiver::stream_projection_guard(slot.as_deref())
+    })
+    .await
+}
+
+async fn send_projection<S: futures_util::Sink<Message> + Unpin>(
+    socket: &mut S,
+    value: String,
+    permitted: &impl Fn() -> bool,
+    projection: &impl Fn() -> Result<Box<dyn Send>, String>,
+) -> Publication {
+    use std::{future::Future, task::Poll};
+
+    let mut started = false;
+    let mut send = std::pin::pin!(socket.send(Message::Text(value)));
+    let guarded = std::future::poll_fn(|cx| {
+        if !permitted() {
+            return Poll::Ready(Publication::Closed);
+        }
+        let Ok(_lease) = projection() else {
+            return Poll::Ready(if started {
+                Publication::HeldInFlight
+            } else {
+                Publication::HeldBeforeWrite
+            });
+        };
+        started = true;
+        send.as_mut().poll(cx).map(|result| {
+            if result.is_ok() {
+                Publication::Continue
+            } else {
+                Publication::Closed
+            }
+        })
+    });
+    tokio::time::timeout(PROJECTION_WRITE_TIMEOUT, guarded)
+        .await
+        .unwrap_or(Publication::Closed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::guarded_broker::private_receiver::projection_fixture::{
+        client, Restriction,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    #[tokio::test]
+    async fn pending_direct_write_rechecks_privacy_without_a_watcher() {
+        use std::sync::atomic::Ordering;
+        use tokio::sync::oneshot;
+
+        for make_held in [true, false] {
+            let held = AtomicBool::new(false);
+            let delivered = AtomicBool::new(false);
+            let entered = Notify::new();
+            let (resume, release) = oneshot::channel();
+            let sink = futures_util::sink::unfold(release, |release, _message| async {
+                entered.notify_one();
+                let _ = release.await;
+                delivered.store(true, Ordering::Release);
+                Ok::<_, std::io::Error>(oneshot::channel::<()>().1)
+            });
+            let mut sink = Box::pin(sink);
+            let projection = || -> Result<Box<dyn Send>, String> {
+                if held.load(Ordering::Acquire) {
+                    Err("private_epoch_held".into())
+                } else {
+                    Ok(Box::new(()))
+                }
+            };
+            let result = {
+                let publish =
+                    send_projection(&mut sink, "synthetic-frame".into(), &|| true, &projection);
+                tokio::pin!(publish);
+                tokio::select! {
+                    outcome = &mut publish => panic!("write did not wait: {outcome:?}"),
+                    () = entered.notified() => {}
+                }
+                held.store(make_held, Ordering::Release);
+                resume.send(()).unwrap();
+                publish.await
+            };
+            assert_eq!(
+                result,
+                if make_held {
+                    Publication::HeldInFlight
+                } else {
+                    Publication::Continue
+                }
+            );
+            assert_eq!(delivered.load(Ordering::Acquire), !make_held);
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_viewer_cannot_indefinitely_block_client_replacement() {
+        let (source, peer) = client(Arc::new(Restriction(AtomicBool::new(false)))).await;
+        let slot = Arc::new(RwLock::new(Some(source.clone())));
+        let entered = Arc::new(Notify::new());
+        let sender = tokio::spawn({
+            let slot = slot.clone();
+            let entered = entered.clone();
+            async move {
+                let sink = futures_util::sink::unfold(entered, |entered, _message| async move {
+                    entered.notify_one();
+                    std::future::pending::<Result<Arc<Notify>, std::io::Error>>().await
+                });
+                let mut sink = Box::pin(sink);
+                let data = Projection::new(Some(&source), "synthetic backlog".into());
+                publish(&mut sink, &slot, &|| true, data).await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        assert!(slot.try_write().is_err());
+        let mut replacement = tokio::time::timeout(
+            PROJECTION_WRITE_TIMEOUT + std::time::Duration::from_secs(1),
+            slot.write(),
+        )
+        .await
+        .unwrap();
+        *replacement = None;
+        assert_eq!(sender.await.unwrap(), Publication::Closed);
+        peer.abort();
     }
 }

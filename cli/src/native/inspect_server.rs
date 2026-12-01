@@ -202,6 +202,7 @@ async fn handle_ws_proxy(
     // Wait for the attachToTarget response to extract the session ID
     let session_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while let Ok(raw_msg) = raw_rx.recv().await {
+            let _projection = proxy.public_projection_guard()?;
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_msg.text) {
                 if val.get("id").and_then(|v| v.as_i64()) == Some(attach_id) {
                     if let Some(sid) = val
@@ -227,6 +228,7 @@ async fn handle_ws_proxy(
     let mut raw_rx = proxy.subscribe_raw();
     let ws_tx_clone = ws_tx.clone();
     let session_id_clone = session_id.clone();
+    let proxy_for_receive = proxy.clone();
 
     // Chrome -> DevTools: forward messages matching our session, strip sessionId
     let mut chrome_to_devtools = tokio::spawn(async move {
@@ -248,10 +250,8 @@ async fn handle_ws_proxy(
                 continue;
             }
 
-            let stripped = strip_session_id(&raw_msg.text);
-
             let mut tx = ws_tx_clone.lock().await;
-            if tx.send(Message::Text(stripped)).await.is_err() {
+            if !forward_projected(&proxy_for_receive, &mut *tx, &raw_msg.text).await {
                 break;
             }
         }
@@ -309,6 +309,24 @@ fn inject_session_id(json: &str, session_id: &str) -> String {
     }
 }
 
+async fn forward_projected<S: futures_util::Sink<Message> + Unpin>(
+    proxy: &InspectProxyHandle,
+    socket: &mut S,
+    raw: &str,
+) -> bool {
+    let Ok(_projection) = proxy.public_projection_guard() else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            socket.send(Message::Text(strip_session_id(raw))),
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
 fn strip_session_id(json: &str) -> String {
     if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(json) {
         if let Some(obj) = val.as_object_mut() {
@@ -323,6 +341,33 @@ fn strip_session_id(json: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inspect_forwarding_refuses_held_projection_and_forwards_clear_session() {
+        use crate::native::guarded_broker::private_receiver::projection_fixture::{
+            client, Restriction,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let restriction = Arc::new(Restriction(AtomicBool::new(true)));
+        let (client, peer) = client(restriction.clone()).await;
+        let (send, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let socket = futures_util::sink::unfold(send, |send, message| async move {
+            send.send(message)?;
+            Ok::<_, tokio::sync::mpsc::error::SendError<Message>>(send)
+        });
+        let mut socket = Box::pin(socket);
+        let proxy = client.inspect_handle();
+        let frame = r#"{"id":1,"sessionId":"synthetic","result":{"example":true}}"#;
+        assert!(!forward_projected(&proxy, &mut socket, frame).await);
+        assert!(output.try_recv().is_err());
+        restriction.0.store(false, Ordering::Release);
+        assert!(forward_projected(&proxy, &mut socket, frame).await);
+        let message = output.try_recv().unwrap();
+        let value: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(value, serde_json::json!({"id":1,"result":{"example":true}}));
+        peer.abort();
+    }
 
     #[test]
     fn test_inject_session_id() {

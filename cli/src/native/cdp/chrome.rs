@@ -10,9 +10,15 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
+use crate::native::guarded_broker::private_receiver::{managed_path_error, LaunchProfileBinding};
+#[cfg(unix)]
+use crate::native::guarded_broker::private_receiver::{
+    PreparedLaunchParent, MANAGED_PARENT_IDENTITY, MANAGED_PARENT_IO, MANAGED_PARENT_NOT_DIRECTORY,
+    MANAGED_PARENT_SYMLINK,
+};
 use crate::runtime_profile::{
     list_runtime_profiles, read_devtools_port as read_runtime_devtools_port, resolve_profile,
-    write_runtime_state, RuntimeLaunchRecord, RuntimeProfileSummary, RuntimeState,
+    write_runtime_state, ResolvedProfile, RuntimeLaunchRecord, RuntimeProfileSummary, RuntimeState,
 };
 
 use crate::native::service_store::{JsonServiceStateStore, ServiceStateStore};
@@ -924,6 +930,18 @@ fn build_chrome_args(
     options: &LaunchOptions,
     remote_debugging: bool,
 ) -> Result<ChromeArgs, String> {
+    let profile = resolve_profile(
+        options.profile.as_deref(),
+        options.runtime_profile.as_deref(),
+    )?;
+    build_chrome_args_for_profile(options, remote_debugging, &profile)
+}
+
+fn build_chrome_args_for_profile(
+    options: &LaunchOptions,
+    remote_debugging: bool,
+    resolved_profile: &ResolvedProfile,
+) -> Result<ChromeArgs, String> {
     let manual_login_mode = options.manual_login && !options.headless;
     let mut args = if manual_login_mode {
         // Google and other security-sensitive login flows reject Chrome
@@ -988,23 +1006,18 @@ fn build_chrome_args(
         args.push(format!("--proxy-bypass-list={}", bypass));
     }
 
-    let resolved_profile = resolve_profile(
-        options.profile.as_deref(),
-        options.runtime_profile.as_deref(),
-    )?;
-
     let (user_data_dir, temp_user_data_dir, runtime_profile) = if options.profile.is_some() {
         let dir = resolved_profile.user_data_dir.clone();
         create_profile_dir(&dir, "profile dir")?;
         set_private_dir_permissions(&dir);
         args.push(format!("--user-data-dir={}", dir.display()));
-        (dir, None, resolved_profile.runtime_profile)
+        (dir, None, resolved_profile.runtime_profile.clone())
     } else {
         let dir = resolved_profile.user_data_dir.clone();
         create_profile_dir(&dir, "default profile dir")?;
         set_private_dir_permissions(&dir);
         args.push(format!("--user-data-dir={}", dir.display()));
-        (dir, None, resolved_profile.runtime_profile)
+        (dir, None, resolved_profile.runtime_profile.clone())
     };
 
     if options.ignore_https_errors {
@@ -1065,7 +1078,187 @@ fn apply_private_launch_environment(command: &mut Command, options: &LaunchOptio
     }
 }
 
-pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
+#[cfg(test)]
+fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
+    let (profile, mut binding) = resolve_launch_profile(options)?;
+    launch_chrome_for_profile(options, &profile, &mut binding)
+}
+
+pub(in crate::native) fn resolve_launch_profile(
+    options: &LaunchOptions,
+) -> Result<(ResolvedProfile, LaunchProfileBinding), String> {
+    let mut profile = resolve_profile(
+        options.profile.as_deref(),
+        options.runtime_profile.as_deref(),
+    )?;
+    if let Some(name) = options.runtime_profile.as_deref() {
+        agent_browser_lease_authority::validate_runtime_profile_name(name)?;
+    }
+    let requested = std::path::absolute(&profile.user_data_dir)
+        .map_err(|error| format!("Cannot resolve Chrome profile directory: {error}"))?;
+    let binding = bind_launch_profile(options, &profile, requested)?;
+    profile.user_data_dir = binding.path().to_owned();
+    Ok((profile, binding))
+}
+
+fn bind_launch_profile(
+    options: &LaunchOptions,
+    profile: &ResolvedProfile,
+    requested: PathBuf,
+) -> Result<LaunchProfileBinding, String> {
+    // External paths and the existing legacy-profile branch retain their
+    // original binding. Only a derived managed selector can prepare a parent.
+    if options
+        .profile
+        .as_deref()
+        .is_none_or(|selector| !crate::runtime_profile::looks_like_path(selector))
+    {
+        if let Some(name) = profile.runtime_profile.as_deref() {
+            let expected = crate::runtime_profile::runtime_profile_user_data_dir(name)?;
+            if expected == requested {
+                return bind_managed_profile(options, requested);
+            }
+        }
+    }
+    LaunchProfileBinding::capture(requested)
+}
+
+#[cfg(unix)]
+fn bind_managed_profile(
+    options: &LaunchOptions,
+    requested: PathBuf,
+) -> Result<LaunchProfileBinding, String> {
+    let parent = requested.parent().ok_or(MANAGED_PARENT_IDENTITY)?;
+    match fs::metadata(parent) {
+        Ok(metadata) if metadata.is_dir() => LaunchProfileBinding::capture_managed(requested),
+        Ok(_) => Err(MANAGED_PARENT_NOT_DIRECTORY.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            validate_managed_profile_args(options)?;
+            let verified_parent = prepare_managed_profile_parent(parent)?;
+            LaunchProfileBinding::capture_prepared(requested, verified_parent)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+            Err(MANAGED_PARENT_NOT_DIRECTORY.into())
+        }
+        Err(error) => Err(managed_path_error(error).into()),
+    }
+}
+
+#[cfg(not(unix))]
+fn bind_managed_profile(
+    _options: &LaunchOptions,
+    requested: PathBuf,
+) -> Result<LaunchProfileBinding, String> {
+    match fs::symlink_metadata(&requested) {
+        Ok(_) => LaunchProfileBinding::capture_managed(requested),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err("managed_profile_auto_prepare_unsupported: Chrome launch is blocked because automatic creation of a managed profile is unavailable on this platform. Use an already prepared managed profile or ask the browser owner to prepare it through a supported path.".into())
+        }
+        Err(error) => Err(managed_path_error(error).into()),
+    }
+}
+
+#[cfg(unix)]
+fn prepare_managed_profile_parent(parent: &Path) -> Result<PreparedLaunchParent, String> {
+    use std::ffi::CString;
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+
+    let home = dirs::home_dir().ok_or(MANAGED_PARENT_IO)?;
+    let relative = parent
+        .strip_prefix(&home)
+        .map_err(|_| MANAGED_PARENT_IDENTITY)?;
+    let mut verified = home.canonicalize().map_err(|error| {
+        if error.kind() == ErrorKind::NotFound {
+            "managed_profile_parent_io: Chrome launch is blocked because the configured home directory is missing. Ask the browser owner to restore or remount the missing home directory."
+        } else {
+            managed_path_error(error)
+        }
+    })?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mut handle = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(&verified)
+        .map_err(managed_path_error)?;
+    PreparedLaunchParent::verify_owner(&handle)?;
+
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(MANAGED_PARENT_IDENTITY.into());
+        };
+        verified.push(name);
+        // Walk from the already opened parent so a changed alias cannot
+        // redirect creation to another tree.
+        let name = CString::new(name.as_bytes()).map_err(|_| MANAGED_PARENT_IDENTITY)?;
+        let fd = handle.as_raw_fd();
+        let mut child = unsafe { libc::openat(fd, name.as_ptr(), flags) };
+        if child < 0 && Error::last_os_error().kind() == ErrorKind::NotFound {
+            if unsafe { libc::mkdirat(fd, name.as_ptr(), 0o700) } != 0 {
+                let error = Error::last_os_error();
+                if error.kind() != ErrorKind::AlreadyExists {
+                    return Err(managed_path_error(error).into());
+                }
+            }
+            child = unsafe { libc::openat(fd, name.as_ptr(), flags) };
+        }
+        if child < 0 {
+            let error = Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                // The open can report ENOTDIR for either entry type. Inspect
+                // the entry without following it, only to explain the refusal.
+                let mut entry = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: fd remains open, name is NUL-terminated, and entry
+                // is writable storage initialized by fstatat on success.
+                if unsafe {
+                    libc::fstatat(
+                        fd,
+                        name.as_ptr(),
+                        entry.as_mut_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } == 0
+                {
+                    let kind = unsafe { entry.assume_init() }.st_mode & libc::S_IFMT;
+                    match kind {
+                        libc::S_IFLNK => return Err(MANAGED_PARENT_SYMLINK.into()),
+                        libc::S_IFDIR | 0 => {}
+                        _ => return Err(MANAGED_PARENT_NOT_DIRECTORY.into()),
+                    }
+                }
+            }
+            return Err(managed_path_error(error).into());
+        }
+        handle = unsafe { fs::File::from_raw_fd(child) };
+        PreparedLaunchParent::verify_owner(&handle)?;
+    }
+
+    if parent.canonicalize().map_err(managed_path_error)? != verified {
+        return Err(MANAGED_PARENT_IDENTITY.into());
+    }
+    PreparedLaunchParent::new(verified, handle)
+}
+
+fn validate_managed_profile_args(options: &LaunchOptions) -> Result<(), String> {
+    // Chrome accepts a later raw switch in preference to the managed one.
+    // Keep the profile selected for the fence identical to the launched profile.
+    if options.args.iter().any(|arg| {
+        arg.trim_start_matches(['-', '/']).split('=').next() == Some("user-data-dir")
+            && arg.starts_with(['-', '/'])
+    }) {
+        return Err("Select the managed Chrome user-data directory with --profile".into());
+    }
+    Ok(())
+}
+
+pub(in crate::native) fn launch_chrome_for_profile(
+    options: &LaunchOptions,
+    profile: &ResolvedProfile,
+    binding: &mut LaunchProfileBinding,
+) -> Result<ChromeProcess, String> {
+    validate_managed_profile_args(options)?;
+    binding.verify()?;
     let chrome_path = match &options.executable_path {
         Some(p) => PathBuf::from(p),
         None => find_chrome().ok_or_else(|| {
@@ -1082,10 +1275,6 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
         })?,
     };
     validate_profile_browser_family(options, &chrome_path)?;
-    if let Some(runtime_profile) = options.runtime_profile.as_deref() {
-        agent_browser_lease_authority::validate_runtime_profile_name(runtime_profile)?;
-    }
-
     let max_attempts = if options.private_launch_environment.is_some() {
         1
     } else {
@@ -1097,13 +1286,25 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
     let linux_keyring_env = unlock_linux_keyring(options.keychain_password.as_deref())?;
 
     for attempt in 1..=max_attempts {
-        cleanup_stale_profile_lock(&build_chrome_args(options, true)?.user_data_dir);
-        ensure_profile_not_in_use(&build_chrome_args(options, true)?.user_data_dir)?;
-        match try_launch_chrome(&chrome_path, options, &linux_keyring_env, true) {
+        binding.verify()?;
+        let args = build_chrome_args_for_profile(options, true, profile)?;
+        binding.pin_created_directory()?;
+        cleanup_stale_profile_lock(&args.user_data_dir);
+        ensure_profile_not_in_use(&args.user_data_dir)?;
+        match try_launch_chrome(
+            &chrome_path,
+            options,
+            &linux_keyring_env,
+            true,
+            args,
+            binding,
+        ) {
             Ok(process) => {
+                binding.verify()?;
                 return Ok(process);
             }
             Err(e) => {
+                binding.verify()?;
                 attempt_errors.push(format!("attempt {attempt}: {e}"));
                 if attempt < max_attempts {
                     // Use write! instead of eprintln! to avoid panicking
@@ -1595,15 +1796,18 @@ fn try_launch_chrome(
     options: &LaunchOptions,
     extra_env: &HashMap<String, String>,
     remote_debugging: bool,
+    launch_args: ChromeArgs,
+    binding: &LaunchProfileBinding,
 ) -> Result<ChromeProcess, String> {
     let ChromeArgs {
         mut args,
         user_data_dir,
         temp_user_data_dir,
         runtime_profile,
-    } = build_chrome_args(options, remote_debugging)?;
+    } = launch_args;
     translate_wsl_mounted_paths_for_windows_chrome(chrome_path, &mut args);
 
+    binding.verify()?;
     // Mitigate stale DevToolsActivePort risk (e.g., previous crash left it behind).
     // Puppeteer does similar cleanup before spawning.
     let _ = std::fs::remove_file(user_data_dir.join("DevToolsActivePort"));
@@ -1670,6 +1874,11 @@ fn try_launch_chrome(
         isolate_browser_process_group(&mut cmd);
     }
 
+    if let Err(error) = binding.verify() {
+        let mut outcome = ProcessShutdownOutcome::default();
+        kill_aux_processes(&mut aux_processes, &mut outcome);
+        return Err(error);
+    }
     let mut child = cmd.spawn().map_err(|e| {
         let mut outcome = ProcessShutdownOutcome::default();
         kill_aux_processes(&mut aux_processes, &mut outcome);
@@ -3748,6 +3957,306 @@ mod tests {
 
         let result = find_playwright_chromium();
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn raw_switch_cannot_replace_the_managed_profile_directory() {
+        for switch in ["--user-data-dir=/fixture-other", "--user-data-dir"] {
+            let options = LaunchOptions {
+                args: vec![switch.into()],
+                ..LaunchOptions::default()
+            };
+            assert!(validate_managed_profile_args(&options).is_err());
+        }
+        let options = LaunchOptions {
+            args: vec!["--window-size=800,600".into()],
+            ..LaunchOptions::default()
+        };
+        assert!(validate_managed_profile_args(&options).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_fresh_managed_parent_is_refused_before_launch() {
+        let env = EnvGuard::new(&["HOME"]);
+        let home = TempDir::new("managed-parent-replacement");
+        fs::create_dir_all(&*home).unwrap();
+        env.set("HOME", home.to_str().unwrap());
+        let requested = crate::runtime_profile::runtime_profile_user_data_dir("default").unwrap();
+        let parent = requested.parent().unwrap();
+        let verified_parent = prepare_managed_profile_parent(parent).unwrap();
+        let displaced = parent.with_file_name("fixture-displaced");
+        fs::rename(parent, &displaced).unwrap();
+        fs::create_dir(parent).unwrap();
+        let Err(error) = LaunchProfileBinding::capture_prepared(requested.clone(), verified_parent)
+        else {
+            panic!("binding accepted the replacement parent");
+        };
+        assert_eq!(error, MANAGED_PARENT_IDENTITY);
+        assert!(!requested.exists());
+        assert!(!displaced.join("user-data").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_leaf_does_not_hide_a_replaced_managed_parent() {
+        let env = EnvGuard::new(&["HOME"]);
+        let home = TempDir::new("managed-parent-pinned-leaf");
+        fs::create_dir_all(&*home).unwrap();
+        env.set("HOME", home.to_str().unwrap());
+        let requested = crate::runtime_profile::runtime_profile_user_data_dir("default").unwrap();
+        let parent = requested.parent().unwrap();
+        let verified_parent = prepare_managed_profile_parent(parent).unwrap();
+        let mut binding =
+            LaunchProfileBinding::capture_prepared(requested.clone(), verified_parent).unwrap();
+        fs::create_dir(binding.path()).unwrap();
+        binding.pin_created_directory().unwrap();
+        binding.verify().unwrap();
+
+        let displaced = parent.with_file_name("fixture-displaced");
+        fs::rename(parent, &displaced).unwrap();
+        fs::create_dir(parent).unwrap();
+        fs::rename(displaced.join("user-data"), &requested).unwrap();
+        assert_eq!(binding.verify().unwrap_err(), MANAGED_PARENT_IDENTITY);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_parent_probe_preserves_identity_and_io_refusals() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = EnvGuard::new(&["HOME"]);
+        let home = TempDir::new("managed-parent-probe");
+        fs::create_dir_all(&*home).unwrap();
+        env.set("HOME", home.to_str().unwrap());
+        let app = crate::runtime_profile::runtime_profiles_root()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        fs::write(&app, "synthetic non-directory").unwrap();
+        let Err(identity) = resolve_launch_profile(&LaunchOptions::default()) else {
+            panic!("a non-directory ancestor must refuse");
+        };
+        assert!(identity.starts_with("managed_profile_parent_identity:"));
+        assert!(identity.contains("Chrome launch is blocked"));
+        assert!(identity.contains("remove the obstructing non-directory entry"));
+        let Err(guarded) = prepare_managed_profile_parent(&app) else {
+            panic!("a regular file must refuse the guarded directory open");
+        };
+        assert!(guarded.starts_with("managed_profile_parent_identity:"));
+        assert!(guarded.contains("remove the obstructing non-directory entry"));
+        assert_eq!(fs::read_to_string(&app).unwrap(), "synthetic non-directory");
+
+        if unsafe { libc::geteuid() } != 0 {
+            fs::remove_file(&app).unwrap();
+            fs::create_dir(&app).unwrap();
+            fs::set_permissions(&app, fs::Permissions::from_mode(0o000)).unwrap();
+            let result = resolve_launch_profile(&LaunchOptions::default());
+            fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+            let Err(io) = result else {
+                panic!("an inaccessible ancestor must refuse");
+            };
+            assert_eq!(io, MANAGED_PARENT_IO);
+            assert!(io.contains("Chrome launch is blocked because the filesystem"));
+            assert!(io.contains("check access"));
+            assert!(fs::read_dir(&app).unwrap().next().is_none());
+
+            let (profile, binding) = resolve_launch_profile(&LaunchOptions::default()).unwrap();
+            let parent = profile.user_data_dir.parent().unwrap();
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o000)).unwrap();
+            let result = binding.verify();
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(result.unwrap_err(), MANAGED_PARENT_IO);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_parent_refusals_have_distinct_sanitized_recovery() {
+        use crate::native::guarded_broker::private_receiver::MANAGED_PARENT_OWNERSHIP;
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = EnvGuard::new(&["HOME"]);
+        let fixture = TempDir::new("managed-parent-refusals");
+        fs::create_dir_all(&*fixture).unwrap();
+
+        let missing_home = fixture.join("missing-home");
+        env.set("HOME", missing_home.to_str().unwrap());
+        let Err(io_error) = resolve_launch_profile(&LaunchOptions::default()) else {
+            panic!("missing home must refuse");
+        };
+        assert!(io_error.starts_with("managed_profile_parent_io:"));
+        assert!(io_error.contains("Chrome launch is blocked"));
+        assert!(io_error.contains("restore or remount the missing home directory"));
+        assert!(!missing_home.exists());
+
+        let writable_home = fixture.join("group-writable");
+        fs::create_dir(&writable_home).unwrap();
+        fs::set_permissions(&writable_home, fs::Permissions::from_mode(0o770)).unwrap();
+        env.set("HOME", writable_home.to_str().unwrap());
+        let Err(ownership_error) = resolve_launch_profile(&LaunchOptions::default()) else {
+            panic!("untrusted home permissions must refuse");
+        };
+        assert_eq!(ownership_error, MANAGED_PARENT_OWNERSHIP);
+        assert!(ownership_error.contains("Chrome launch is blocked"));
+        assert!(ownership_error.contains("unexpected owner"));
+        assert!(fs::read_dir(&writable_home).unwrap().next().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fresh_managed_profile_prepares_only_its_parent_and_launches_fake_chrome() {
+        let env = EnvGuard::new(&["HOME"]);
+        let fixture = TempDir::new("fresh-managed-ordinary");
+        fs::create_dir_all(&*fixture).unwrap();
+        let source = fixture.join("fixture.c");
+        let executable = fixture.join("fixture-chrome");
+        // No browser or listener. Emit only the public launch readiness line.
+        fs::write(
+            &source,
+            r#"#include <stdio.h>
+#include <unistd.h>
+int main(void) {
+    fputs("DevTools listening on ws://127.0.0.1:1/devtools/browser/fixture\n", stderr);
+    for (;;) pause();
+}
+"#,
+        )
+        .unwrap();
+        assert!(Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .status()
+            .unwrap()
+            .success());
+
+        fn only_entry(directory: &Path, expected: &Path) {
+            let actual = fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>();
+            assert_eq!(actual, vec![expected.to_path_buf()]);
+        }
+
+        for (profile, name) in [(None, "default"), (Some("fixture-named"), "fixture-named")] {
+            let home = fixture.join(name);
+            fs::create_dir(&home).unwrap();
+            env.set("HOME", home.to_str().unwrap());
+            let external = home.join("external/missing/user-data");
+            let options = LaunchOptions {
+                profile: profile.map(str::to_owned),
+                headless: true,
+                executable_path: Some(executable.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            let external_options = LaunchOptions {
+                profile: Some(external.to_string_lossy().into_owned()),
+                ..options.clone()
+            };
+            assert!(resolve_launch_profile(&external_options).is_err());
+            assert!(fs::read_dir(&home).unwrap().next().is_none());
+            let (resolved, mut binding) = resolve_launch_profile(&options).unwrap();
+            let profiles = crate::runtime_profile::runtime_profiles_root().unwrap();
+            let managed = profiles.join(name);
+            let app_root = profiles.parent().unwrap();
+            only_entry(&home, app_root);
+            only_entry(app_root, &profiles);
+            only_entry(&profiles, &managed);
+            assert!(fs::read_dir(&managed).unwrap().next().is_none());
+            assert_eq!(resolved.user_data_dir, managed.join("user-data"));
+
+            let process = launch_chrome_for_profile(&options, &resolved, &mut binding).unwrap();
+            assert_eq!(process.user_data_dir, resolved.user_data_dir);
+            assert_eq!(process.ws_url, "ws://127.0.0.1:1/devtools/browser/fixture");
+            assert!(process.user_data_dir.is_dir());
+            binding.verify().unwrap();
+            drop(process);
+            assert!(!home.join("external").exists());
+        }
+
+        let aliased_home = fixture.join("aliased-home");
+        let external_target = fixture.join("external-target");
+        fs::create_dir(&aliased_home).unwrap();
+        fs::create_dir(&external_target).unwrap();
+        env.set("HOME", aliased_home.to_str().unwrap());
+        let app = crate::runtime_profile::runtime_profiles_root()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        std::os::unix::fs::symlink(&external_target, app).unwrap();
+        let Err(error) = resolve_launch_profile(&LaunchOptions::default()) else {
+            panic!("an aliased managed parent must stay held");
+        };
+        assert!(
+            error.starts_with("managed_profile_parent_identity:"),
+            "{error}"
+        );
+        assert!(error.contains("verify the symlink and provide the intended directory"));
+        assert!(fs::read_dir(&external_target).unwrap().next().is_none());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_managed_profile_requires_a_prepared_leaf_without_writes() {
+        // The derived selector has already passed its scope check when this
+        // binder runs. Use a disposable path, independent of the real home.
+        let fixture = TempDir::new("prepared-managed-leaf");
+        fs::create_dir_all(&*fixture).unwrap();
+        let requested = fixture.join("user-data");
+        let options = LaunchOptions::default();
+
+        let Err(error) = bind_managed_profile(&options, requested.clone()) else {
+            panic!("automatic creation must remain held");
+        };
+        assert!(error.starts_with("managed_profile_auto_prepare_unsupported:"));
+        assert!(error.contains("Chrome launch is blocked because automatic creation"));
+        assert!(fs::read_dir(&*fixture).unwrap().next().is_none());
+
+        fs::create_dir(&requested).unwrap();
+        let binding = bind_managed_profile(&options, requested.clone()).unwrap();
+        assert_eq!(binding.path(), requested.canonicalize().unwrap());
+        binding.verify().unwrap();
+        let profile = ResolvedProfile {
+            runtime_profile: Some("fixture-named".into()),
+            user_data_dir: binding.path().to_path_buf(),
+        };
+        assert_bound_chrome_args(&options, &profile);
+        assert_eq!(fs::read_dir(&*fixture).unwrap().count(), 1);
+        assert!(fs::read_dir(&requested).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_profile_is_the_only_directory_passed_to_chrome() {
+        for selector in ["fixture-named", "~/fixture-home-relative"] {
+            let options = LaunchOptions {
+                profile: Some(selector.into()),
+                ..LaunchOptions::default()
+            };
+            let declared = resolve_profile(options.profile.as_deref(), None).unwrap();
+            std::fs::create_dir_all(declared.user_data_dir.parent().unwrap()).unwrap();
+            let (profile, binding) = resolve_launch_profile(&options).unwrap();
+            binding.verify().unwrap();
+            assert_bound_chrome_args(&options, &profile);
+        }
+    }
+
+    fn assert_bound_chrome_args(options: &LaunchOptions, profile: &ResolvedProfile) {
+        assert!(profile.user_data_dir.is_absolute());
+        let args = build_chrome_args_for_profile(options, true, profile).unwrap();
+        assert_eq!(args.user_data_dir, profile.user_data_dir);
+        assert_eq!(args.runtime_profile, profile.runtime_profile);
+        let flag = format!("--user-data-dir={}", profile.user_data_dir.display());
+        assert_eq!(
+            args.args
+                .iter()
+                .filter(|value| value.starts_with("--user-data-dir="))
+                .collect::<Vec<_>>(),
+            vec![&flag]
+        );
     }
 
     #[test]
