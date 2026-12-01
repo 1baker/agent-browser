@@ -164,6 +164,7 @@ try {
       'browser_close',
       'browser_command',
       'browser_discover',
+      'service_browser_capability_preflight',
     ].sort()
   );
   const schemaBytes = Buffer.byteLength(JSON.stringify(Object.values(server.tools)));

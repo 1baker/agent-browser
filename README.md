@@ -85,7 +85,7 @@ Page actions require `taskId`. Use `browser_tab` to list, create, select or clos
 task's tabs; repeat a stable `tabKey` when retrying creation. Peer tabs stay outside
 this scope. Use `browser_discover` for one advanced operation's argument schema,
 then `browser_command` with `taskId`, `action` and page arguments in `params`.
-Diagnostic and administrative discovery points to supported CLI/API operations.
+Diagnostic discovery identifies `service_browser_capability_preflight` as the standalone no-launch MCP diagnostic. Other diagnostic and administrative entries point to their supported CLI or API operations.
 Retired lease, recovery, repair and reset MCP tools are unavailable, including
 through advanced dispatch. There is no legacy catalog mode. Contract metadata reports `mcpCatalog` and each named adapter's `mcp.available`; retained CLI/API contract names do not imply callable MCP tools.
 
@@ -6119,7 +6119,7 @@ and `agent-browser://profiles/{profile_id}/allocation`.
 
 Run `pnpm test:service-shutdown-health-live` to validate that a polite browser shutdown failure leaves the persisted service browser record `degraded` after the owned Chrome process is force-killed.
 
-Use `browser_discover` with category `browser` and one operation for page argument metadata, then call `browser_command` with the same `taskId`, selected `action` and `params`. Diagnostics and administration discovery return supported CLI/API entry points. Those operation identifiers are metadata, not additional callable MCP tools.
+Use `browser_discover` with category `browser` and one operation for page argument metadata, then call `browser_command` with the same `taskId`, selected `action` and `params`. Diagnostic discovery identifies the standalone, no-launch MCP tool `service_browser_capability_preflight`. Other diagnostic and administrative entries point to their supported CLI or API operations.
 
 Use `browser_tab` for owned task tabs and a stable `tabKey` for creation retries. A close rejects a selection changed before execution; refresh and select the intended tab again.
 

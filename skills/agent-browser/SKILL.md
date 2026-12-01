@@ -58,7 +58,7 @@ uncertain effects before retrying; never terminate the holder or reset a profile
 
 Selection and Share wait their turn on the same native desktop.
 
-Diagnostic and administrative discovery points to supported CLI/API operations.
+Diagnostic discovery identifies `service_browser_capability_preflight` as a standalone no-launch MCP tool. Other diagnostic and administrative entries point to their supported CLI or API operations.
 Retired lease, recovery, repair and reset MCP tools are unavailable, including
 through advanced dispatch. There is no legacy catalog mode.
 

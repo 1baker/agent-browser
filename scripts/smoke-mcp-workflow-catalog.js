@@ -34,12 +34,13 @@ try {
       'browser_close',
       'browser_command',
       'browser_discover',
+      'service_browser_capability_preflight',
     ].sort(),
-    'the default catalog contains only the complete workflow surface'
+    'the catalog contains the workflow and one standalone no-launch diagnostic'
   );
   assert(bytes <= 15000, 'ordinary selection must not load the service architecture');
   for (const tool of tools.filter(
-    (tool) => !['browser_open', 'browser_discover'].includes(tool.name)
+    (tool) => !['browser_open', 'browser_discover', 'service_browser_capability_preflight'].includes(tool.name)
   )) {
     assert(tool.inputSchema.required.includes('taskId'), `${tool.name} addresses a task`);
     for (const property of ['profileCapability', 'sessionId', 'routeId', 'revision', 'provider']) {
@@ -49,6 +50,14 @@ try {
       );
     }
   }
+  const preflight = tools.find((tool) => tool.name === 'service_browser_capability_preflight');
+  assert.deepEqual(preflight.inputSchema.required, ['browserBuild']);
+  assert(!Object.hasOwn(preflight.inputSchema.properties, 'taskId'));
+  assert.equal(preflight.inputSchema.additionalProperties, false);
+  await assert.rejects(
+    client.send('tools/call', { name: preflight.name, arguments: {} }),
+    /browserBuild is required/
+  );
   await assert.rejects(
     client.send('tools/call', {
       name: 'service_profile_lease_renew',
@@ -143,6 +152,7 @@ try {
     false,
     'contract metadata does not advertise an unavailable generic MCP request'
   );
+  assert.equal(metadata.contracts.serviceBrowserCapabilityPreflightResponse.mcp.available, true);
   assert.deepEqual([...metadata.mcpCatalog.tools].sort(), tools.map((tool) => tool.name).sort());
   for (const category of ['browser', 'diagnostics', 'administration']) {
     const listed = await client.send('tools/call', {
