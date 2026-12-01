@@ -2061,12 +2061,14 @@ async fn handle_connection<S>(
 
                 let mut resp = serialize_daemon_response(response).await;
                 resp.push('\n');
-                if let (true, Some(fence)) = (exits_daemon, &router.ordinary_dispatch_fence) {
-                    // Fence future dispatch now. The serving loop owns listener teardown
-                    // after this connection has finished writing its close reply.
-                    fence.retire().await;
+                if exits_daemon && router.ordinary_dispatch_fence.is_some() {
                     let _ = writer.write_all(resp.as_bytes()).await;
-                    close_notify.notify_one();
+                    // Only the reply for the worker's terminal transition owns teardown.
+                    if lane.stream_server.as_ref().is_some_and(|server| {
+                        server.owns_ordinary_close_reply(&connection_instance_id)
+                    }) {
+                        close_notify.notify_one();
+                    }
                     break;
                 }
                 if writer.write_all(resp.as_bytes()).await.is_err() {
@@ -2799,6 +2801,160 @@ mod tests {
         assert_eq!(response["id"], "close");
         assert_eq!(response["success"], true, "{response}");
         assert!(lifetime.while_listening(|| ()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordinary_rejected_close_cannot_signal_teardown_before_winning_reply() {
+        use std::future::Future;
+        use std::task::Poll;
+        use tokio::sync::oneshot;
+        use tokio::time::{timeout, Duration, Instant};
+
+        let guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_HOME"]);
+        let home = std::env::temp_dir().join(format!("ab-close-owner-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&home).unwrap();
+        guard.set("HOME", home.to_str().unwrap());
+        guard.set(
+            "AGENT_BROWSER_HOME",
+            home.join("agent-home").to_str().unwrap(),
+        );
+        let backend = RuntimeHostBackend {
+            topology: crate::runtime_host_ingress::RuntimeHostTopology::SingleHost,
+            generation_id: "fixture-generation".into(),
+            binary_sha256: "1".repeat(64),
+            host_id: "fixture-host".into(),
+            pid: 117,
+            socket_dir: home.clone(),
+            socket_identity: "fixture-socket".into(),
+        };
+        let fence = Arc::new(OrdinaryDispatchFence::pending(
+            "ordinary".into(),
+            backend.clone(),
+            crate::process_identity::current_boot_epoch().unwrap(),
+        ));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let entered = std::sync::Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release = std::sync::Mutex::new(release_rx);
+        let (stream, client) = StreamServer::start_ordinary(0, "ordinary".into(), move |_| {
+            if let Some(tx) = entered.lock().unwrap().take() {
+                tx.send(()).unwrap();
+                release.lock().unwrap().recv().unwrap();
+            }
+            true
+        })
+        .unwrap();
+        fence.bind_listener(&stream).unwrap();
+        stream.activate_ordinary().unwrap();
+        fence
+            .verify_publication(
+                &RuntimeHostIngressRegistry::new(backend).unwrap(),
+                Instant::now() + Duration::from_secs(2),
+                Instant::now,
+            )
+            .unwrap();
+        let router = RuntimeHostRouter::with_bootstrap(
+            home.clone(),
+            "ordinary",
+            Some(client),
+            Some(Arc::new(stream)),
+            None,
+            RuntimeHostWorkerOptions {
+                service_reconcile_interval_ms: None,
+                service_job_timeout_ms: None,
+                service_monitor_interval_ms: None,
+            },
+            Some(OrdinaryRouterBootstrap {
+                lane: crate::runtime_host::RuntimeLaneConfig::default(),
+                fence,
+            }),
+        )
+        .unwrap();
+
+        let notify = Arc::new(Notify::new());
+        let (mut winner, winner_server) = tokio::io::duplex(128);
+        let (mut loser, loser_server) = tokio::io::duplex(8192);
+        let spawn_close = |server| {
+            tokio::spawn(handle_connection(
+                server,
+                router.clone(),
+                "ordinary",
+                None,
+                None,
+                notify.clone(),
+                Arc::new("fixture-auth".into()),
+            ))
+        };
+        let winner_task = spawn_close(winner_server);
+        let loser_task = spawn_close(loser_server);
+        winner.write_all(b"{\"id\":\"win\",\"action\":\"close\",\"_agentBrowserAuthToken\":\"fixture-auth\"}\n").await.unwrap();
+        timeout(Duration::from_secs(20), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        loser.write_all(b"{\"id\":\"lose\",\"action\":\"close\",\"_agentBrowserAuthToken\":\"fixture-auth\"}\n").await.unwrap();
+        let worker = router.lanes.get("ordinary").unwrap().control_plane.clone();
+        timeout(Duration::from_secs(20), async {
+            while worker.status_response("check").pointer("/data/queue_depth")
+                != Some(&serde_json::json!(1))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        release_tx.send(()).unwrap();
+
+        let mut rejected = String::new();
+        timeout(
+            Duration::from_secs(20),
+            BufReader::new(loser).read_line(&mut rejected),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        timeout(Duration::from_secs(20), loser_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !winner_task.is_finished(),
+            "winning reply must still be blocked"
+        );
+        let notified_early = std::future::poll_fn(|cx| {
+            Poll::Ready(std::pin::pin!(notify.notified()).poll(cx).is_ready())
+        })
+        .await;
+        let mut accepted = String::new();
+        timeout(
+            Duration::from_secs(20),
+            BufReader::new(winner).read_line(&mut accepted),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        timeout(Duration::from_secs(20), winner_task)
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(20), notify.notified())
+            .await
+            .unwrap();
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&rejected).unwrap()["error"],
+            "ordinary_host_lane_closed"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&accepted).unwrap()["success"],
+            true
+        );
+        assert!(
+            !notified_early,
+            "rejected close signalled teardown ahead of the winning reply"
+        );
     }
 
     #[cfg(unix)]

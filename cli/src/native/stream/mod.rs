@@ -109,15 +109,33 @@ type OrdinaryStreamAdmission = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 enum OrdinaryListenerState {
     Reserved,
     Listening,
+    Dispatching,
     Retired,
     Closed,
 }
 
-pub(crate) struct OrdinaryListenerLifetime(watch::Sender<OrdinaryListenerState>);
+pub(crate) struct OrdinaryListenerLifetime {
+    state: watch::Sender<OrdinaryListenerState>,
+    close_reply_owner: std::sync::OnceLock<String>,
+}
+
+struct OrdinaryDispatch<'a>(&'a OrdinaryListenerLifetime);
+
+impl Drop for OrdinaryDispatch<'_> {
+    fn drop(&mut self) {
+        self.0.state.send_if_modified(|state| {
+            if *state != OrdinaryListenerState::Dispatching {
+                return false;
+            }
+            *state = OrdinaryListenerState::Listening;
+            true
+        });
+    }
+}
 
 impl OrdinaryListenerLifetime {
     fn start_listening(&self) -> bool {
-        self.0.send_if_modified(|state| {
+        self.state.send_if_modified(|state| {
             if *state != OrdinaryListenerState::Reserved {
                 return false;
             }
@@ -126,8 +144,20 @@ impl OrdinaryListenerLifetime {
         })
     }
 
+    fn begin_dispatch(&self) -> Option<OrdinaryDispatch<'_>> {
+        self.state
+            .send_if_modified(|state| {
+                if *state != OrdinaryListenerState::Listening {
+                    return false;
+                }
+                *state = OrdinaryListenerState::Dispatching;
+                true
+            })
+            .then(|| OrdinaryDispatch(self))
+    }
+
     pub(crate) fn retire(&self) {
-        self.0.send_if_modified(|state| {
+        self.state.send_if_modified(|state| {
             if matches!(
                 *state,
                 OrdinaryListenerState::Retired | OrdinaryListenerState::Closed
@@ -139,8 +169,21 @@ impl OrdinaryListenerLifetime {
         });
     }
 
+    fn retire_for_close(&self, connection: &str) {
+        let owner = connection.to_owned();
+        self.state.send_if_modified(|state| {
+            if *state != OrdinaryListenerState::Listening
+                || self.close_reply_owner.set(owner).is_err()
+            {
+                return false;
+            }
+            *state = OrdinaryListenerState::Retired;
+            true
+        });
+    }
+
     fn close(&self) {
-        self.0.send_if_modified(|state| {
+        self.state.send_if_modified(|state| {
             let changed = *state != OrdinaryListenerState::Closed;
             *state = OrdinaryListenerState::Closed;
             changed
@@ -148,13 +191,17 @@ impl OrdinaryListenerLifetime {
     }
 
     pub(crate) fn while_listening<T>(&self, operation: impl FnOnce() -> T) -> Option<T> {
-        let state = self.0.borrow();
-        (*state == OrdinaryListenerState::Listening).then(operation)
+        let state = self.state.borrow();
+        matches!(
+            *state,
+            OrdinaryListenerState::Listening | OrdinaryListenerState::Dispatching
+        )
+        .then(operation)
     }
 
     pub(crate) async fn wait_closed(&self) {
         let _ = self
-            .0
+            .state
             .subscribe()
             .wait_for(|state| *state == OrdinaryListenerState::Closed)
             .await;
@@ -231,9 +278,10 @@ impl StreamServer {
         let (activate, ready) = oneshot::channel();
         let reservation = OrdinaryStreamReservation {
             pending: std::sync::Mutex::new(Some((socket, activate))),
-            lifetime: Arc::new(OrdinaryListenerLifetime(
-                watch::channel(OrdinaryListenerState::Reserved).0,
-            )),
+            lifetime: Arc::new(OrdinaryListenerLifetime {
+                state: watch::channel(OrdinaryListenerState::Reserved).0,
+                close_reply_owner: std::sync::OnceLock::new(),
+            }),
         };
         let slot = Arc::new(RwLock::new(None));
         Ok(Self::start_tasks(
@@ -571,37 +619,35 @@ impl StreamServer {
         })
     }
 
-    /// Serialize the first handler poll with retirement and listener loss.
-    /// A handler that has already entered runs without holding the listener guard.
+    /// Claim handler entry under the listener lock, then release it before running the command.
     pub(crate) async fn enter_dispatch<F: std::future::Future>(
         &self,
         execution: F,
     ) -> Option<F::Output> {
-        use std::task::Poll;
-
         let Some(reservation) = &self.ordinary else {
             return Some(execution.await);
         };
-        let mut execution = std::pin::pin!(execution);
-        let mut entered = false;
-        std::future::poll_fn(|cx| {
-            if entered {
-                return execution.as_mut().poll(cx).map(Some);
-            }
-            match reservation
-                .lifetime
-                .while_listening(|| execution.as_mut().poll(cx))
-            {
-                None => Poll::Ready(None),
-                Some(poll) => {
-                    entered = true;
-                    poll.map(Some)
-                }
-            }
-        })
-        .await
+        let _entry = reservation.lifetime.begin_dispatch()?;
+        Some(execution.await)
     }
 
+    pub(crate) fn retire_for_ordinary_close(&self, connection: &str) {
+        if let Some(reservation) = &self.ordinary {
+            reservation.lifetime.retire_for_close(connection);
+        }
+    }
+
+    pub(crate) fn owns_ordinary_close_reply(&self, connection: &str) -> bool {
+        self.ordinary.as_ref().is_some_and(|reservation| {
+            reservation
+                .lifetime
+                .close_reply_owner
+                .get()
+                .is_some_and(|owner| owner == connection)
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn retire_ordinary_dispatch(&self) {
         if let Some(reservation) = &self.ordinary {
             reservation.lifetime.retire();
@@ -806,6 +852,54 @@ mod tests {
             assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
         }
         response
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordinary_retirement_does_not_wait_for_synchronous_handler_work() {
+        use tokio::sync::oneshot;
+        use tokio::time::{timeout, Duration};
+
+        let (server, _) = StreamServer::start_ordinary(0, "ordinary-fixture".into(), |_| true)
+            .expect("fixture listener binds");
+        server.activate_ordinary().unwrap();
+        let server = Arc::new(server);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel();
+        let execution = tokio::spawn({
+            let server = server.clone();
+            async move {
+                server
+                    .enter_dispatch(async move {
+                        entered_tx.send(()).unwrap();
+                        unblock_rx.recv().unwrap();
+                        "entered"
+                    })
+                    .await
+            }
+        });
+        timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (retired_tx, retired_rx) = oneshot::channel();
+        let retirement = std::thread::spawn({
+            let server = server.clone();
+            move || {
+                server.retire_ordinary_dispatch();
+                let _ = retired_tx.send(());
+            }
+        });
+        let retired_while_blocked = timeout(Duration::from_secs(2), retired_rx).await.is_ok();
+        unblock_tx.send(()).unwrap();
+        retirement.join().unwrap();
+        assert_eq!(execution.await.unwrap(), Some("entered"));
+        assert!(!server.permits_dispatch("ordinary-fixture"));
+        server.shutdown().await;
+        assert!(
+            retired_while_blocked,
+            "retirement waited for synchronous handler work"
+        );
     }
 
     #[tokio::test]

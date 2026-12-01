@@ -2111,8 +2111,12 @@ async fn run_worker(
                             .replace(request.cancellation.clone());
                         let server = state.stream_server.clone();
                         let mut dispatch_refused = false;
+                        let mut dispatch_entered = false;
                         let execution = async {
-                            let command = execute_command(&request.command, &mut state);
+                            let command = async {
+                                dispatch_entered = true;
+                                execute_command(&request.command, &mut state).await
+                            };
                             let Some(server) = &server else {
                                 return command.await;
                             };
@@ -2153,9 +2157,11 @@ async fn run_worker(
                             }
                             }
                         };
-                        if ordinary_command_ends_lane(&request.action) {
-                            if let Some(server) = &state.stream_server {
-                                server.retire_ordinary_dispatch();
+                        if dispatch_entered && ordinary_command_ends_lane(&request.action) {
+                            if let (Some(server), Some(connection)) =
+                                (&server, request.provenance.connection_instance_id.as_deref())
+                            {
+                                server.retire_for_ordinary_close(connection);
                             }
                         }
                         if request
