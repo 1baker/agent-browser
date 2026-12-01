@@ -270,6 +270,10 @@ pub(crate) fn attach_daemon_auth_token(cmd: &Value, session: &str) -> Result<Val
     if let Some(config) = cached_runtime_lane_config(session) {
         authenticated = crate::runtime_host::attach_lane_config(authenticated, &config);
     }
+    with_daemon_auth_token(authenticated, token)
+}
+
+fn with_daemon_auth_token(mut authenticated: Value, token: String) -> Result<Value, String> {
     let obj = authenticated
         .as_object_mut()
         .ok_or("Command payload must be a JSON object")?;
@@ -1327,26 +1331,223 @@ fn is_command_response_read_timeout(error: &str) -> bool {
 }
 
 fn send_command_once(cmd: &Value, session: &str) -> Result<Response, String> {
-    let mut stream = connect(session)?;
+    let stream = connect(session)?;
+    let authenticated = attach_daemon_auth_token(cmd, session)?;
+    send_authenticated_command(stream, &authenticated)
+}
 
+fn send_authenticated_command(
+    mut stream: Connection,
+    authenticated: &Value,
+) -> Result<Response, String> {
     stream.set_read_timeout(Some(Duration::from_secs(300))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
 
-    let authenticated_cmd = attach_daemon_auth_token(cmd, session)?;
-    let mut json_str = serde_json::to_string(&authenticated_cmd).map_err(|e| e.to_string())?;
-    json_str.push('\n');
-
+    let mut line = serde_json::to_string(authenticated).map_err(|err| err.to_string())?;
+    line.push('\n');
     stream
-        .write_all(json_str.as_bytes())
-        .map_err(|e| format!("Failed to send: {}", e))?;
+        .write_all(line.as_bytes())
+        .map_err(|err| format!("Failed to send: {err}"))?;
 
     let mut reader = BufReader::new(stream);
-    let mut response_line = String::new();
+    let mut response = String::new();
     reader
-        .read_line(&mut response_line)
-        .map_err(|e| format!("Failed to read: {}", e))?;
+        .read_line(&mut response)
+        .map_err(|err| format!("Failed to read: {err}"))?;
+    serde_json::from_str(&response).map_err(|err| format!("Invalid response: {err}"))
+}
 
-    serde_json::from_str(&response_line).map_err(|e| format!("Invalid response: {}", e))
+/// A stale or inaccessible default endpoint never authorizes a different route.
+#[cfg(target_os = "linux")]
+pub(crate) fn implicit_preflight_needs_worker(socket_dir: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(socket_dir.join("default.sock")) {
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(format!("Cannot inspect default preflight endpoint: {err}")),
+    }
+}
+
+/// Use only the existing managed service worker. No daemon is started and no
+/// request bytes are sent until the connected peer matches the registered PID,
+/// effective owner, and current executable.
+#[cfg(target_os = "linux")]
+pub(crate) fn send_managed_preflight(cmd: &Value, socket_dir: &Path) -> Result<Response, String> {
+    use crate::native::stream::DASHBOARD_SERVICE_BACKEND_SESSION as WORKER;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let uid = unsafe { libc::geteuid() };
+    let root = fs::symlink_metadata(socket_dir)
+        .map_err(|err| format!("Managed preflight socket directory unavailable: {err}"))?;
+    if !root.is_dir() || root.uid() != uid || root.mode() & 0o077 != 0 {
+        return Err("Managed preflight socket directory is not private and owned".into());
+    }
+
+    let endpoint = socket_dir.join(format!("{WORKER}.sock"));
+    let worker_prefix = format!("{WORKER}-");
+    for entry in fs::read_dir(socket_dir)
+        .map_err(|err| format!("Cannot list managed preflight endpoints: {err}"))?
+    {
+        let name = entry
+            .map_err(|err| format!("Cannot inspect managed preflight endpoint: {err}"))?
+            .file_name();
+        if name
+            .as_encoded_bytes()
+            .starts_with(worker_prefix.as_bytes())
+            && name.as_encoded_bytes().ends_with(b".sock")
+        {
+            return Err("Conflicting managed preflight endpoints".into());
+        }
+    }
+
+    let socket = fs::symlink_metadata(&endpoint)
+        .map_err(|err| format!("Managed preflight worker is unavailable: {err}"))?;
+    if !socket.file_type().is_socket()
+        || socket.uid() != uid
+        || socket.mode() & 0o077 != 0
+        || socket.nlink() != 1
+    {
+        return Err("Managed preflight endpoint is not a private owned socket".into());
+    }
+
+    let pid = read_managed_preflight_metadata(&socket_dir.join(format!("{WORKER}.pid")), uid)?
+        .trim()
+        .parse::<libc::pid_t>()
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or("Invalid managed preflight worker PID")?;
+    let token = read_managed_preflight_metadata(&socket_dir.join(format!("{WORKER}.token")), uid)?;
+    let token = token.trim();
+    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invalid managed preflight worker token format".into());
+    }
+
+    // A shared-runtime selection supersedes the per-session fallback.
+    if crate::runtime_host::admission_enabled() || get_socket_dir() != socket_dir {
+        return Err("Preflight socket route changed during qualification".into());
+    }
+    // Recheck the default before opening the fallback connection.
+    if !implicit_preflight_needs_worker(socket_dir)? {
+        return Err("Default preflight endpoint appeared during qualification".into());
+    }
+    let stream = connect_managed_preflight(&endpoint)
+        .map_err(|err| format!("Cannot connect to managed preflight worker: {err}"))?;
+    let mut peer = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut size = std::mem::size_of_val(&peer) as libc::socklen_t;
+    // SO_PEERCRED initializes a ucred for the connected Unix socket.
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut peer).cast(),
+            &mut size,
+        )
+    };
+    if status != 0
+        || size as usize != std::mem::size_of_val(&peer)
+        || peer.uid != uid
+        || peer.pid != pid
+    {
+        return Err("Managed preflight connected peer does not match the registered worker".into());
+    }
+    let installed = fs::metadata("/proc/self/exe")
+        .map_err(|err| format!("Cannot inspect preflight caller executable: {err}"))?;
+    let backend = fs::metadata(format!("/proc/{pid}/exe"))
+        .map_err(|err| format!("Cannot inspect managed preflight worker executable: {err}"))?;
+    if (installed.dev(), installed.ino()) != (backend.dev(), backend.ino()) {
+        return Err("Managed preflight worker does not use the current executable".into());
+    }
+
+    let authenticated = with_daemon_auth_token(cmd.clone(), token.to_string())?;
+    send_authenticated_command(Connection::Unix(stream), &authenticated)
+}
+
+/// Linux can block a Unix stream connect when the listener backlog is
+/// full. Refuse a pending connection before writing any request bytes.
+#[cfg(target_os = "linux")]
+fn connect_managed_preflight(path: &Path) -> std::io::Result<UnixStream> {
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    // Zero is a valid initial representation of the C address and provides
+    // the terminating NUL needed for a pathname socket.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= address.sun_path.len() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid Unix socket path",
+        ));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (target, &byte) in address.sun_path.iter_mut().zip(bytes) {
+        *target = byte as libc::c_char;
+    }
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+
+    // A nonnegative result is a new descriptor. OwnedFd closes it if
+    // connect or the later blocking-mode restoration fails.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(Error::last_os_error());
+    }
+    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+    // The address lives through the syscall and length includes its NUL.
+    let result = unsafe {
+        libc::connect(
+            socket.as_raw_fd(),
+            std::ptr::from_ref(&address).cast(),
+            length as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(Error::last_os_error());
+    }
+    let stream = UnixStream::from(socket);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+#[cfg(target_os = "linux")]
+fn read_managed_preflight_metadata(path: &Path, uid: u32) -> Result<String, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    const MAX_BYTES: u64 = 128;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| format!("Managed preflight worker metadata unavailable: {err}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| format!("Cannot inspect managed preflight worker metadata: {err}"))?;
+    if !metadata.is_file()
+        || metadata.uid() != uid
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > MAX_BYTES
+    {
+        return Err("Managed preflight worker metadata is not private, owned and bounded".into());
+    }
+    let mut value = String::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_string(&mut value)
+        .map_err(|err| format!("Cannot read managed preflight worker metadata: {err}"))?;
+    if value.len() as u64 > MAX_BYTES {
+        return Err("Managed preflight worker metadata exceeded its read bound".into());
+    }
+    Ok(value)
 }
 
 #[cfg(test)]

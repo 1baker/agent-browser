@@ -1465,6 +1465,8 @@ Read-side and service-configuration software clients can import <code>@agent-bro
 
 Browser-capability preflight evaluates effective configured service state, including config-defined browser capability registry records. A manifest-derived default executable is treated as a configured default, not an explicit operator override, so preflight can prove a registry-selected executable before launch.
 
+On Linux, standalone MCP <code>service_browser_capability_preflight</code> can use the qualified <code>dashboard-service-backend</code> for implicit default when per-session sockets are in use and the default socket is absent. Explicit sessions and selected shared runtime hosts keep their route. The call never starts a daemon or a browser.
+
 Set <code>runDueReadinessMonitor: true</code> on <code>acquireServiceLoginProfile()</code> when a software client wants the helper to run an access-plan-recommended due profile-readiness monitor through <code>runServiceAccessPlanMonitorRunDue()</code> and then refresh the returned access plan before submitting browser work. Set <code>runBrowserCapabilityPreflight: true</code> when the same helper should run the final access plan's no-launch browser-capability gate and return <code>browserCapabilityPreflight</code> plus <code>browserCapabilityPreflightRan</code>.
 
 MCP agents can call <code>service_access_plan</code> for the same no-launch access-plan response without constructing an <code>agent-browser://access-plan&#123;?...&#125;</code> resource URI. This is the preferred tool-call entrypoint when an agent needs the broker-owned profile decision before calling <code>service_request</code>.
@@ -1798,7 +1800,7 @@ Named browser-control routes accept the same action fields as the underlying com
 ## MCP shape
 
 Run `agent-browser mcp serve` for the workflow catalog. `tools/list` advertises
-12 tools: open, five common page actions, task-scoped tabs, handoff, continuation,
+12 task tools plus standalone browser capability preflight. The task tools cover open, five common page actions, task-scoped tabs, handoff, continuation,
 close, advanced browser commands and explicit discovery. All page actions use the
 `taskId` returned by `browser_open`; agents do not acquire leases or select routes.
 

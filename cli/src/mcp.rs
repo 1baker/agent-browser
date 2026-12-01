@@ -146,6 +146,7 @@ pub fn run_mcp_command(
     args: &[String],
     json_output: bool,
     session: &str,
+    session_is_explicit: bool,
     configured_service_state: &ServiceState,
 ) -> i32 {
     if args.get(1).map(|value| value.as_str()) == Some("serve") {
@@ -153,6 +154,7 @@ pub fn run_mcp_command(
             io::stdin().lock(),
             io::stdout().lock(),
             session,
+            session_is_explicit,
             configured_service_state.clone(),
         ) {
             Ok(()) => 0,
@@ -713,6 +715,7 @@ fn run_stdio_server<R, W>(
     reader: R,
     mut writer: W,
     session: &str,
+    session_is_explicit: bool,
     configured_service_state: ServiceState,
 ) -> Result<(), String>
 where
@@ -725,9 +728,12 @@ where
             continue;
         }
 
-        if let Some(response) =
-            handle_jsonrpc_line_with_config(&line, session, &configured_service_state)
-        {
+        if let Some(response) = handle_jsonrpc_line_with_config(
+            &line,
+            session,
+            session_is_explicit,
+            &configured_service_state,
+        ) {
             writeln!(
                 writer,
                 "{}",
@@ -745,16 +751,22 @@ where
 
 #[cfg(test)]
 fn handle_jsonrpc_line(line: &str, session: &str) -> Option<Value> {
-    handle_jsonrpc_line_with_config(line, session, &ServiceState::default())
+    handle_jsonrpc_line_with_config(line, session, true, &ServiceState::default())
 }
 
 fn handle_jsonrpc_line_with_config(
     line: &str,
     session: &str,
+    session_is_explicit: bool,
     configured_service_state: &ServiceState,
 ) -> Option<Value> {
     match serde_json::from_str::<Value>(line) {
-        Ok(message) => handle_jsonrpc_message(&message, session, configured_service_state),
+        Ok(message) => handle_jsonrpc_message(
+            &message,
+            session,
+            session_is_explicit,
+            configured_service_state,
+        ),
         Err(err) => Some(jsonrpc_error(
             Value::Null,
             -32700,
@@ -767,6 +779,7 @@ fn handle_jsonrpc_line_with_config(
 fn handle_jsonrpc_message(
     message: &Value,
     session: &str,
+    session_is_explicit: bool,
     configured_service_state: &ServiceState,
 ) -> Option<Value> {
     let Some(object) = message.as_object() else {
@@ -799,6 +812,7 @@ fn handle_jsonrpc_message(
         method,
         object.get("params"),
         session,
+        session_is_explicit,
         configured_service_state,
     ) {
         Ok(result) => Some(json!({
@@ -821,6 +835,7 @@ fn handle_jsonrpc_request(
     method: &str,
     params: Option<&Value>,
     session: &str,
+    session_is_explicit: bool,
     configured_service_state: &ServiceState,
 ) -> Result<Value, JsonRpcError> {
     match method {
@@ -843,7 +858,12 @@ fn handle_jsonrpc_request(
                 .map_err(|err| resource_read_error(uri, err))
         }
         "tools/list" => Ok(json!({ "tools": catalog::tools() })),
-        "tools/call" => call_service_mcp_tool(params, session, configured_service_state),
+        "tools/call" => call_service_mcp_tool(
+            params,
+            session,
+            session_is_explicit,
+            configured_service_state,
+        ),
         "prompts/list" => Ok(json!({ "prompts": [] })),
         _ => Err(JsonRpcError::method_not_found(method)),
     }
@@ -5355,6 +5375,7 @@ fn browser_element_state_tool_schema(
 fn call_service_mcp_tool(
     params: Option<&Value>,
     session: &str,
+    session_is_explicit: bool,
     configured_service_state: &ServiceState,
 ) -> Result<Value, JsonRpcError> {
     let name = params
@@ -5381,6 +5402,9 @@ fn call_service_mcp_tool(
                 )));
             }
         }
+    }
+    if name == SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME {
+        return call_service_browser_capability_preflight(arguments, session, session_is_explicit);
     }
     if name.starts_with("browser_") && !matches!(name, "browser_open" | "browser_discover") {
         required_string_argument(arguments, "taskId")?;
@@ -5468,9 +5492,6 @@ fn dispatch_mcp_adapter(
         "service_provider_delete" => call_service_provider_delete(arguments, session),
         "service_browser_capability_registry_upsert" => {
             call_service_browser_capability_registry_upsert(arguments, session)
-        }
-        SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME => {
-            call_service_browser_capability_preflight(arguments, session)
         }
         SERVICE_REMOTE_VIEW_ROUTE_PREFLIGHT_MCP_TOOL_NAME => {
             call_service_remote_view_route_preflight(arguments, session)
@@ -6066,6 +6087,7 @@ fn call_service_browser_capability_registry_upsert(
 fn call_service_browser_capability_preflight(
     arguments: &Value,
     session: &str,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] session_is_explicit: bool,
 ) -> Result<Value, JsonRpcError> {
     let browser_build = optional_enum_string_argument(
         arguments,
@@ -6084,6 +6106,23 @@ fn call_service_browser_capability_preflight(
         agent_name,
         task_name,
     )?;
+
+    #[cfg(target_os = "linux")]
+    if !session_is_explicit && session == "default" && !crate::runtime_host::admission_enabled() {
+        let socket_dir = crate::connection::get_socket_dir();
+        let tool = SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME;
+        let use_worker = crate::connection::implicit_preflight_needs_worker(&socket_dir)
+            .map_err(|error| queued_tool_transport_error(tool, session, &trace, error))?;
+        if use_worker {
+            return send_queued_tool_command_with_sender(
+                tool,
+                crate::native::stream::DASHBOARD_SERVICE_BACKEND_SESSION,
+                trace,
+                command,
+                |command, _| crate::connection::send_managed_preflight(&command, &socket_dir),
+            );
+        }
+    }
 
     send_queued_tool_command(
         SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME,
@@ -10942,28 +10981,48 @@ fn send_queued_tool_command(
     tool_name: &str,
     session: &str,
     trace: Value,
+    command: Value,
+) -> Result<Value, JsonRpcError> {
+    send_queued_tool_command_with_sender(tool_name, session, trace, command, send_command)
+}
+
+fn send_queued_tool_command_with_sender(
+    tool_name: &str,
+    session: &str,
+    trace: Value,
     mut command: Value,
+    send: impl FnOnce(Value, &str) -> Result<Response, String>,
 ) -> Result<Value, JsonRpcError> {
     if tool_name.starts_with("browser_") {
         copy_target_profile_hints(&trace, &mut command);
     }
     let relay_session = queued_tool_command_session(tool_name, session, &command);
-    let response = send_command(command, &relay_session).map_err(|err| JsonRpcError {
-        code: -32603,
-        message: "Internal error",
-        data: Some(json!({
-            "message": err,
-            "session": relay_session,
-            "tool": tool_name,
-            "trace": trace.clone(),
-        })),
-    })?;
+    let response = send(command, &relay_session)
+        .map_err(|error| queued_tool_transport_error(tool_name, &relay_session, &trace, error))?;
     Ok(tool_response_from_daemon(
         tool_name,
         &relay_session,
         trace,
         response,
     ))
+}
+
+fn queued_tool_transport_error(
+    tool_name: &str,
+    session: &str,
+    trace: &Value,
+    error: String,
+) -> JsonRpcError {
+    JsonRpcError {
+        code: -32603,
+        message: "Internal error",
+        data: Some(json!({
+            "message": error,
+            "session": session,
+            "tool": tool_name,
+            "trace": trace,
+        })),
+    }
 }
 
 fn queued_tool_command_session(tool_name: &str, default_session: &str, command: &Value) -> String {
@@ -11674,6 +11733,247 @@ mod tests {
         assert_eq!(response["error"]["code"], -32602);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_preflight_uses_only_the_qualified_worker_on_implicit_default() {
+        use crate::native::stream::DASHBOARD_SERVICE_BACKEND_SESSION as WORKER;
+        use crate::test_utils::EnvGuard;
+        use std::fs;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::time::Duration;
+
+        let env = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_SESSION",
+            crate::runtime_host::RUNTIME_HOST_ENV,
+            "AGENT_BROWSER_TEST_ALLOW_LIVE_HOME",
+            "HOME",
+        ]);
+        env.set(crate::runtime_host::RUNTIME_HOST_ENV, "0");
+        env.remove("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME");
+        env.remove("AGENT_BROWSER_SESSION");
+        let path = std::env::temp_dir().join(format!("ab521-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        struct FixtureDirectory(std::path::PathBuf);
+        impl Drop for FixtureDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = FixtureDirectory(path.clone());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        env.set("AGENT_BROWSER_SOCKET_DIR", path.to_str().unwrap());
+
+        let home = path.join("home");
+        fs::create_dir(&home).unwrap();
+        env.set("HOME", home.to_str().unwrap());
+        let test_state_home = std::env::temp_dir().join(format!(
+            "agent-browser-test-service-home-{}",
+            std::process::id()
+        ));
+        assert!(crate::native::service_store::default_service_state_path()
+            .unwrap()
+            .starts_with(test_state_home));
+
+        let config = path.join("config.json");
+        fs::write(&config, "{}").unwrap();
+        let args = vec![
+            "--config".into(),
+            config.to_str().unwrap().into(),
+            "mcp".into(),
+            "serve".into(),
+        ];
+        let flags = crate::flags::parse_flags(&args);
+        assert_eq!(flags.session, "default");
+        assert!(!flags.session_is_explicit);
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME,
+                "arguments": {"browserBuild": "stock_chrome"}
+            }
+        });
+        let send = |flags: &crate::flags::Flags| {
+            let input = format!("{request}\n");
+            let mut output = Vec::new();
+            run_stdio_server(
+                input.as_bytes(),
+                &mut output,
+                &flags.session,
+                flags.session_is_explicit,
+                ServiceState::default(),
+            )
+            .unwrap();
+            serde_json::from_slice::<Value>(&output).unwrap()
+        };
+        let invalid = handle_jsonrpc_line(
+            &json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{
+                "name": SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME,
+                "arguments":{"browserBuild":"stock_chrome","unexpected":true}
+            }})
+            .to_string(),
+            "default",
+        )
+        .unwrap();
+        assert_eq!(invalid["error"]["code"], -32602);
+        let missing = send(&flags);
+        assert!(missing["error"]["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("worker is unavailable"));
+
+        let endpoint = path.join(format!("{WORKER}.sock"));
+        let worker = UnixListener::bind(&endpoint).unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        let pid_path = path.join(format!("{WORKER}.pid"));
+        let token_path = path.join(format!("{WORKER}.token"));
+        fs::write(&pid_path, u32::MAX.to_string()).unwrap();
+        fs::write(&token_path, "a".repeat(64)).unwrap();
+        for file in [&pid_path, &token_path] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let bad_pid = send(&flags);
+        assert_eq!(
+            bad_pid["error"]["data"]["message"],
+            "Invalid managed preflight worker PID"
+        );
+
+        let conflict_path = path.join(format!("{WORKER}-other.sock"));
+        let conflict = UnixListener::bind(&conflict_path).unwrap();
+        let ambiguous = send(&flags);
+        assert_eq!(
+            ambiguous["error"]["data"]["message"],
+            "Conflicting managed preflight endpoints"
+        );
+        drop(conflict);
+        fs::remove_file(conflict_path).unwrap();
+
+        fs::write(&pid_path, std::process::id().saturating_add(1).to_string()).unwrap();
+        let mismatch = send(&flags);
+        assert!(mismatch["error"]["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("connected peer does not match"));
+        let (mut rejected, _) = worker.accept().unwrap();
+        let mut byte = [0];
+        assert_eq!(std::io::Read::read(&mut rejected, &mut byte).unwrap(), 0);
+        fs::write(&pid_path, std::process::id().to_string()).unwrap();
+
+        let mut explicit_args = args.clone();
+        explicit_args.extend(["--session".into(), "default".into()]);
+        let explicit = crate::flags::parse_flags(&explicit_args);
+        assert!(explicit.session_is_explicit);
+        let refused = send(&explicit);
+        assert_eq!(refused["error"]["data"]["session"], "default");
+        worker.set_nonblocking(true).unwrap();
+        assert_eq!(
+            worker.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        worker.set_nonblocking(false).unwrap();
+
+        std::thread::scope(|scope| {
+            let responder = scope.spawn(|| {
+                // Keep a regression from blocking the test forever on a missing connection.
+                worker.set_nonblocking(true).unwrap();
+                let until = std::time::Instant::now() + Duration::from_secs(3);
+                let mut stream = loop {
+                    match worker.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < until =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(err) => panic!("fixture did not receive the request: {err}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let command: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(command["action"], "service_browser_capability_preflight");
+                assert_eq!(command["browserBuild"], "stock_chrome");
+                assert_eq!(command["_agentBrowserAuthToken"], "a".repeat(64));
+                writeln!(
+                    stream,
+                    "{}",
+                    json!({
+                        "success": true,
+                        "data": {"wouldLaunch": false}
+                    })
+                )
+                .unwrap();
+            });
+            let response = send(&flags);
+            let payload: Value =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(payload["session"], WORKER);
+            assert_eq!(payload["success"], true);
+            assert_eq!(payload["data"]["wouldLaunch"], false);
+            responder.join().unwrap();
+        });
+
+        // Linux allows one pending connection at backlog zero. Keep the only
+        // slot full until the preflight returns. The watchdog drains the fake
+        // listener if a blocking connect regresses, so the test stays finite.
+        assert_eq!(unsafe { libc::listen(worker.as_raw_fd(), 0) }, 0);
+        let pending = UnixStream::connect(&endpoint).unwrap();
+        let (finished, wait_for_return) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let listener = &worker;
+            let watchdog = scope.spawn(move || {
+                if wait_for_return
+                    .recv_timeout(Duration::from_secs(2))
+                    .is_err()
+                {
+                    drop(listener.accept().unwrap());
+                    let until = std::time::Instant::now() + Duration::from_secs(2);
+                    while std::time::Instant::now() < until {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                drop(stream);
+                                return true;
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(err) => panic!("cannot drain fixture listener: {err}"),
+                        }
+                    }
+                    return true;
+                }
+                false
+            });
+            let result = send(&flags);
+            let _ = finished.send(());
+            assert!(
+                !watchdog.join().unwrap(),
+                "managed connect waited for a slot"
+            );
+            result
+        });
+        let error = result["error"]["data"]["message"].as_str().unwrap();
+        assert!(error.starts_with("Cannot connect to managed preflight worker:"));
+        assert!(error.contains("(os error 11)"), "{error}");
+        drop(pending);
+        let (mut queued, _) = worker.accept().unwrap();
+        assert_eq!(queued.read(&mut [0]).unwrap(), 0);
+        assert_eq!(
+            worker.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
     #[test]
     fn tools_list_returns_only_bounded_workflow_catalog() {
         let response = handle_jsonrpc_line(
@@ -11701,14 +12001,66 @@ mod tests {
                 "browser_open",
                 "browser_screenshot",
                 "browser_snapshot",
-                "browser_tab"
+                "browser_tab",
+                SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME
             ]
         );
         assert!(serde_json::to_vec(tools).unwrap().len() <= 15000);
+
+        let direct = service_contracts_metadata();
+        let resource =
+            read_service_mcp_resource(SERVICE_CONTRACTS_RESOURCE, &ServiceState::default())
+                .unwrap();
+        assert_eq!(resource["contents"], direct);
+        let mut advertised = direct["mcpCatalog"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool.as_str().unwrap())
+            .collect::<Vec<_>>();
+        advertised.sort_unstable();
+        assert_eq!(advertised, names);
+        for contract in direct["contracts"].as_object().unwrap().values() {
+            if let Some(tool) = contract["mcp"]["tool"].as_str() {
+                assert_eq!(
+                    contract["mcp"]["available"],
+                    json!(names.contains(&tool)),
+                    "{tool}"
+                );
+            }
+        }
+        assert_eq!(
+            direct["contracts"]["serviceBrowserCapabilityPreflightResponse"]["mcp"]["available"],
+            true
+        );
+
+        let preflight = tools
+            .iter()
+            .find(|tool| tool["name"] == SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME)
+            .unwrap();
+        let discovery = catalog::discover(
+            &json!({
+                "category": "diagnostics",
+                "operation": SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME,
+            }),
+            "default",
+        )
+        .unwrap();
+        let payload: Value =
+            serde_json::from_str(discovery["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["data"]["inputSchema"], preflight["inputSchema"]);
+        assert_eq!(
+            payload["data"]["execution"]["tool"],
+            SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME
+        );
         for tool in tools {
             if !matches!(
                 tool["name"].as_str(),
-                Some("browser_open" | "browser_discover")
+                Some(
+                    "browser_open"
+                        | "browser_discover"
+                        | SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME
+                )
             ) {
                 assert!(tool["inputSchema"]["required"]
                     .as_array()
@@ -14873,6 +15225,7 @@ mod tests {
             input.as_bytes(),
             &mut output,
             "default",
+            false,
             ServiceState::default(),
         )
         .unwrap();

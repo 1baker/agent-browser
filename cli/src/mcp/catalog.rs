@@ -10,6 +10,10 @@ pub(super) fn tools() -> Vec<Value> {
             Some("browser_click") => "Click an element in this task's current tab.",
             Some("browser_fill") => "Fill an input in this task's current tab.",
             Some("browser_screenshot") => "Capture this task's current page.",
+            Some(super::SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME) => {
+                tools.push(tool);
+                continue;
+            }
             _ => continue,
         };
         tool["description"] = json!(description);
@@ -69,7 +73,7 @@ pub(super) fn tools() -> Vec<Value> {
 }
 
 /// Metadata is loaded only for the requested category or operation. Diagnostic
-/// and administrative effects use the independently supported CLI/API surface.
+/// and administrative operations use their documented execution surface.
 pub(super) fn discover(arguments: &Value, session: &str) -> Result<Value, super::JsonRpcError> {
     let category = super::required_string_argument(arguments, "category")?;
     if category == "playbooks" {
@@ -242,6 +246,14 @@ fn schema_property_is_page_argument(name: &str) -> bool {
 }
 
 fn service_execution(operation: &str) -> Value {
+    if operation == super::SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME {
+        return json!({
+            "tool": operation,
+            "cli": "agent-browser service browser-capability preflight",
+            "api": {"method": "GET", "route": crate::native::service_contracts::SERVICE_BROWSER_CAPABILITY_PREFLIGHT_HTTP_ROUTE},
+            "guidance": "Call the listed MCP tool with the discovered arguments. No task or browser launch is required."
+        });
+    }
     let (cli, method, route) = match operation {
         "service_status" => ("agent-browser service status", "GET", "/api/service/status"),
         "service_resources" => (

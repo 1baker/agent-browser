@@ -4,6 +4,8 @@ pub(crate) mod app_intelligence_supervisor;
 mod cdp_loop;
 pub(crate) mod chat;
 mod dashboard;
+#[cfg(target_os = "linux")]
+pub(crate) use dashboard::DASHBOARD_SERVICE_BACKEND_SESSION;
 mod dashboard_auth;
 mod remote_view_presentation;
 pub(crate) use dashboard_auth::{
