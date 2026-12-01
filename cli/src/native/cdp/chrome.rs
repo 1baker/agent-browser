@@ -1148,7 +1148,7 @@ fn bind_managed_profile(
     match fs::symlink_metadata(&requested) {
         Ok(_) => LaunchProfileBinding::capture_managed(requested),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err("managed_profile_auto_prepare_unsupported: Use an already prepared managed profile or ask the browser owner to prepare it through a supported path.".into())
+            Err("managed_profile_auto_prepare_unsupported: Chrome launch is blocked because automatic creation of a managed profile is unavailable on this platform. Use an already prepared managed profile or ask the browser owner to prepare it through a supported path.".into())
         }
         Err(error) => Err(managed_path_error(error).into()),
     }
@@ -4011,6 +4011,8 @@ mod tests {
             panic!("a non-directory ancestor must refuse");
         };
         assert_eq!(identity, MANAGED_PARENT_IDENTITY);
+        assert!(identity.contains("Chrome launch is blocked"));
+        assert!(identity.contains("is not a directory"));
         assert_eq!(fs::read_to_string(&app).unwrap(), "synthetic non-directory");
 
         if unsafe { libc::geteuid() } != 0 {
@@ -4023,6 +4025,8 @@ mod tests {
                 panic!("an inaccessible ancestor must refuse");
             };
             assert_eq!(io, MANAGED_PARENT_IO);
+            assert!(io.contains("Chrome launch is blocked because the filesystem"));
+            assert!(io.contains("check access"));
             assert!(fs::read_dir(&app).unwrap().next().is_none());
 
             let (profile, binding) = resolve_launch_profile(&LaunchOptions::default()).unwrap();
@@ -4060,6 +4064,8 @@ mod tests {
             panic!("untrusted home permissions must refuse");
         };
         assert_eq!(ownership_error, MANAGED_PARENT_OWNERSHIP);
+        assert!(ownership_error.contains("Chrome launch is blocked"));
+        assert!(ownership_error.contains("unexpected owner"));
         assert!(fs::read_dir(&writable_home).unwrap().next().is_none());
     }
 
@@ -4170,11 +4176,18 @@ int main(void) {
             panic!("automatic creation must remain held");
         };
         assert!(error.starts_with("managed_profile_auto_prepare_unsupported:"));
+        assert!(error.contains("Chrome launch is blocked because automatic creation"));
         assert!(fs::read_dir(&*fixture).unwrap().next().is_none());
 
         fs::create_dir(&requested).unwrap();
         let binding = bind_managed_profile(&options, requested.clone()).unwrap();
         assert_eq!(binding.path(), requested.canonicalize().unwrap());
+        binding.verify().unwrap();
+        let profile = ResolvedProfile {
+            runtime_profile: Some("fixture-named".into()),
+            user_data_dir: binding.path().to_path_buf(),
+        };
+        assert_bound_chrome_args(&options, &profile);
         assert_eq!(fs::read_dir(&*fixture).unwrap().count(), 1);
         assert!(fs::read_dir(&requested).unwrap().next().is_none());
     }
@@ -4191,19 +4204,23 @@ int main(void) {
             std::fs::create_dir_all(declared.user_data_dir.parent().unwrap()).unwrap();
             let (profile, binding) = resolve_launch_profile(&options).unwrap();
             binding.verify().unwrap();
-            assert!(profile.user_data_dir.is_absolute());
-            let args = build_chrome_args_for_profile(&options, true, &profile).unwrap();
-            assert_eq!(args.user_data_dir, profile.user_data_dir);
-            assert_eq!(args.runtime_profile, profile.runtime_profile);
-            let flag = format!("--user-data-dir={}", profile.user_data_dir.display());
-            assert_eq!(
-                args.args
-                    .iter()
-                    .filter(|value| value.starts_with("--user-data-dir="))
-                    .collect::<Vec<_>>(),
-                vec![&flag]
-            );
+            assert_bound_chrome_args(&options, &profile);
         }
+    }
+
+    fn assert_bound_chrome_args(options: &LaunchOptions, profile: &ResolvedProfile) {
+        assert!(profile.user_data_dir.is_absolute());
+        let args = build_chrome_args_for_profile(options, true, profile).unwrap();
+        assert_eq!(args.user_data_dir, profile.user_data_dir);
+        assert_eq!(args.runtime_profile, profile.runtime_profile);
+        let flag = format!("--user-data-dir={}", profile.user_data_dir.display());
+        assert_eq!(
+            args.args
+                .iter()
+                .filter(|value| value.starts_with("--user-data-dir="))
+                .collect::<Vec<_>>(),
+            vec![&flag]
+        );
     }
 
     #[test]

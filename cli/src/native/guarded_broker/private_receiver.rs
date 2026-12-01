@@ -107,12 +107,12 @@ pub(crate) fn managed_path_error(error: std::io::Error) -> &'static str {
 }
 
 pub(crate) const MANAGED_PARENT_IDENTITY: &str =
-    "managed_profile_parent_identity: Ask the browser owner to verify the managed directory and remove unexpected aliases or replacements.";
+    "managed_profile_parent_identity: Chrome launch is blocked because the required managed path is missing, is not a directory, or differs from the verified directory. Ask the browser owner to verify the managed directory and resolve unexpected aliases or replacements.";
 #[cfg(unix)]
 pub(crate) const MANAGED_PARENT_OWNERSHIP: &str =
-    "managed_profile_parent_ownership: Ask the browser owner to verify directory ownership and remove group or other write access.";
+    "managed_profile_parent_ownership: Chrome launch is blocked because the managed directory has an unexpected owner or permits group or other writes. Ask the browser owner to verify ownership and remove group or other write access.";
 pub(crate) const MANAGED_PARENT_IO: &str =
-    "managed_profile_parent_io: Ask the browser owner to check the home filesystem is available, writable and has free space.";
+    "managed_profile_parent_io: Chrome launch is blocked because the filesystem could not complete a required managed directory operation. Ask the browser owner to check access, writability, and free space on the home filesystem.";
 
 #[cfg(unix)]
 pub(crate) struct PreparedLaunchParent {
