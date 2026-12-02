@@ -309,8 +309,19 @@ async fn relay_with_projection(
         return;
     };
 
-    let (mut inbound_tx, mut inbound_rx) = inbound.split();
-    let (mut outbound_tx, mut outbound_rx) = outbound.split();
+    relay_connected(inbound, outbound, projection).await;
+}
+
+async fn relay_connected<V, P>(
+    viewer: tokio_tungstenite::WebSocketStream<V>,
+    producer: tokio_tungstenite::WebSocketStream<P>,
+    projection: impl Fn() -> Result<Box<dyn Send>, String>,
+) where
+    V: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut inbound_tx, mut inbound_rx) = viewer.split();
+    let (mut outbound_tx, mut outbound_rx) = producer.split();
     let mut recheck = tokio::time::interval(std::time::Duration::from_millis(50));
     recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -674,13 +685,19 @@ mod tests {
             }
         });
         let url = format!("ws://{address}/");
-        let result = timeout(Duration::from_secs(2), tokio_tungstenite::connect_async(&url))
-            .await
-            .unwrap();
+        let result = timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(&url),
+        )
+        .await
+        .unwrap();
         assert!(result.is_err(), "held relay accepted a viewer");
-        assert!(timeout(Duration::from_millis(100), upstream.accept())
-            .await
-            .is_err(), "held relay connected to the producer");
+        assert!(
+            timeout(Duration::from_millis(100), upstream.accept())
+                .await
+                .is_err(),
+            "held relay connected to the producer"
+        );
 
         held.store(false, Ordering::Release);
         timeout(Duration::from_secs(2), async {
@@ -688,18 +705,75 @@ mod tests {
                 async {
                     let (socket, _) = upstream.accept().await.unwrap();
                     let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
-                    socket.send(Message::Text("public fixture".into())).await.unwrap();
+                    socket
+                        .send(Message::Text("public fixture".into()))
+                        .await
+                        .unwrap();
                 },
                 async {
                     let (mut viewer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-                    assert_eq!(viewer.next().await.unwrap().unwrap().to_text().unwrap(),
-                               "public fixture");
+                    assert_eq!(
+                        viewer.next().await.unwrap().unwrap().to_text().unwrap(),
+                        "public fixture"
+                    );
                 },
             );
         })
         .await
         .unwrap();
         relay.await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn connected_unix_relay_closes_both_legs_on_revocation() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        use tokio::{net::UnixStream, time::timeout};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (relay_viewer, viewer) = tokio::io::duplex(4096);
+        let (relay_producer, producer) = UnixStream::pair().unwrap();
+        let viewer_side =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(relay_viewer, Role::Server, None)
+                .await;
+        let producer_side =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(relay_producer, Role::Client, None)
+                .await;
+        let mut viewer =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(viewer, Role::Client, None).await;
+        let mut producer =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(producer, Role::Server, None).await;
+        let current = Arc::new(AtomicBool::new(true));
+        let relay = tokio::spawn(relay_connected(viewer_side, producer_side, {
+            let current = Arc::clone(&current);
+            move || {
+                if current.load(Ordering::Acquire) {
+                    Ok(Box::new(()))
+                } else {
+                    Err("fixture_producer_revoked".into())
+                }
+            }
+        }));
+
+        timeout(Duration::from_secs(2), async {
+            producer
+                .send(Message::Text("current".into()))
+                .await
+                .unwrap();
+            assert_eq!(
+                viewer.next().await.unwrap().unwrap().to_text().unwrap(),
+                "current"
+            );
+
+            current.store(false, Ordering::Release);
+            let _ = producer.send(Message::Text("revoked".into())).await;
+            assert!(!matches!(viewer.next().await, Some(Ok(_))));
+            relay.await.unwrap();
+            assert!(!matches!(producer.next().await, Some(Ok(_))));
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
