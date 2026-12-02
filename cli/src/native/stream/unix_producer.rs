@@ -1,24 +1,25 @@
 //! Linux relay admission for a Native producer's private Unix endpoint.
 
 use crate::process_identity::{
-    current_boot_epoch, RecordedProcessIdentity, VerifiedProcessTermination,
+    current_boot_epoch, observe_process, ProcessObservation, RecordedProcessIdentity,
+    VerifiedProcessTermination,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
-        unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
 };
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixStream};
 
 const REFUSED: &str = "stream_producer_binding_unqualified";
 const MAX_RECORD: u64 = 4096;
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Publication {
     schema: u8,
@@ -112,6 +113,35 @@ impl Registry {
         Ok(Some(file))
     }
 
+    fn writer_lock(&self) -> Result<File, &'static str> {
+        self.current()?;
+        let path = self.entry(&format!("{}.lock", self.port));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(REFUSED),
+        }
+        let file = self.metadata("lock")?.ok_or(REFUSED)?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(REFUSED);
+        }
+        let info = file.metadata().map_err(|_| REFUSED)?;
+        let current = self
+            .metadata("lock")?
+            .ok_or(REFUSED)?
+            .metadata()
+            .map_err(|_| REFUSED)?;
+        if (info.dev(), info.ino()) != (current.dev(), current.ino()) {
+            return Err(REFUSED);
+        }
+        Ok(file)
+    }
+
     fn read(&self) -> Result<Option<Publication>, &'static str> {
         let Some(file) = self.metadata("json")? else {
             return Ok(None);
@@ -172,11 +202,124 @@ impl Binding {
     }
 }
 
-pub(super) async fn connect(
-    socket_dir: &Path,
-    port: u16,
-) -> Result<Option<(UnixStream, Binding)>, &'static str> {
-    let path = socket_dir.join("stream-producers");
+pub(super) struct PublishedEndpoint {
+    registry: Registry,
+    record: Publication,
+}
+
+impl PublishedEndpoint {
+    pub(super) fn bind(
+        socket_dir: &Path,
+        port: u16,
+        profile: String,
+    ) -> Result<(UnixListener, Self), &'static str> {
+        if !token(&profile, 64) {
+            return Err(REFUSED);
+        }
+        let path = socket_dir.join("stream-producers");
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(REFUSED),
+        }
+        let registry = open_registry(path, port)?.ok_or(REFUSED)?;
+        let lock = registry.writer_lock()?;
+        let boot = current_boot_epoch().ok_or(REFUSED)?;
+        if let Some(previous) = registry.read()? {
+            let socket = registry.entry(&format!("{}.sock", previous.generation));
+            let still_published = match socket.symlink_metadata() {
+                Ok(_) => true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(_) => return Err(REFUSED),
+            };
+            if previous.boot == boot && still_published {
+                match observe_process(previous.pid) {
+                    ProcessObservation::Missing => {}
+                    ProcessObservation::Observed(process)
+                        if process
+                            .start_token
+                            .as_ref()
+                            .is_some_and(|s| s != &previous.start) => {}
+                    _ => return Err(REFUSED),
+                }
+            }
+        }
+
+        let pid = std::process::id();
+        let ProcessObservation::Observed(process) = observe_process(pid) else {
+            return Err(REFUSED);
+        };
+        let start = process.start_token.ok_or(REFUSED)?;
+        let generation = uuid::Uuid::new_v4().simple().to_string();
+        let socket = registry.entry(&format!("{generation}.sock"));
+        let listener = UnixListener::bind(&socket).map_err(|_| REFUSED)?;
+        let info = fs::symlink_metadata(&socket).map_err(|_| REFUSED)?;
+        let endpoint = Self {
+            registry,
+            record: Publication {
+                schema: 1,
+                boot,
+                pid,
+                start,
+                generation,
+                profile,
+                socket_inode: info.ino(),
+            },
+        };
+        let publish = (|| {
+            fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).map_err(|_| REFUSED)?;
+            let temp = endpoint
+                .registry
+                .entry(&format!("{}.tmp", endpoint.record.generation));
+            let current = endpoint.registry.entry(&format!("{port}.json"));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)
+                .map_err(|_| REFUSED)?;
+            let result: Result<(), &'static str> = (|| {
+                let bytes = serde_json::to_vec(&endpoint.record).map_err(|_| REFUSED)?;
+                file.write_all(&bytes).map_err(|_| REFUSED)?;
+                file.sync_all().map_err(|_| REFUSED)?;
+                endpoint.registry.current()?;
+                fs::rename(&temp, current).map_err(|_| REFUSED)?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(temp);
+            }
+            result
+        })();
+        drop(lock);
+        publish?;
+        Ok((listener, endpoint))
+    }
+}
+
+impl Drop for PublishedEndpoint {
+    fn drop(&mut self) {
+        let socket = self
+            .registry
+            .entry(&format!("{}.sock", self.record.generation));
+        let lock = self.registry.writer_lock();
+        if socket.symlink_metadata().is_ok_and(|m| {
+            m.file_type().is_socket()
+                && m.uid() == self.registry.uid
+                && m.ino() == self.record.socket_inode
+        }) {
+            let _ = fs::remove_file(socket);
+        }
+        if let Ok(_lock) = lock {
+            if self.registry.read().ok().flatten().as_ref() == Some(&self.record) {
+                let _ =
+                    fs::remove_file(self.registry.entry(&format!("{}.json", self.registry.port)));
+            }
+        }
+    }
+}
+
+fn open_registry(path: PathBuf, port: u16) -> Result<Option<Registry>, &'static str> {
     let directory = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -186,7 +329,6 @@ pub(super) async fn connect(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(REFUSED),
     };
-    // SAFETY: geteuid takes no arguments.
     let uid = unsafe { libc::geteuid() };
     let registry = Registry {
         path,
@@ -194,6 +336,18 @@ pub(super) async fn connect(
         uid,
         port,
     };
+    registry.current()?;
+    Ok(Some(registry))
+}
+
+pub(super) async fn connect(
+    socket_dir: &Path,
+    port: u16,
+) -> Result<Option<(UnixStream, Binding)>, &'static str> {
+    let Some(registry) = open_registry(socket_dir.join("stream-producers"), port)? else {
+        return Ok(None);
+    };
+    let uid = registry.uid;
     let Some(lock) = registry.lock()? else {
         return Ok(None);
     };
@@ -291,6 +445,81 @@ mod tests {
             .mode(0o600)
             .open(path)
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn publisher_process_fixture() {
+        let Some(root) = std::env::var_os("AB_UNIX_PRODUCER_FIXTURE_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let requested: u16 = std::env::var("AB_UNIX_PRODUCER_FIXTURE_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let tcp = tokio::net::TcpListener::bind(("127.0.0.1", requested))
+            .await
+            .unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let (_listener, _endpoint) = PublishedEndpoint::bind(&root, port, "a".repeat(64)).unwrap();
+        let ready = root.join("ready");
+        fs::write(root.join("ready.tmp"), port.to_string()).unwrap();
+        fs::rename(root.join("ready.tmp"), ready).unwrap();
+        std::future::pending::<()>().await;
+    }
+
+    #[tokio::test]
+    async fn producer_process_restart_rotates_binding_on_the_same_port() {
+        use std::{process::Stdio, time::Duration};
+
+        let root = std::env::temp_dir().join(format!("relay-process-{}", uuid::Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let fixture = Fixture(root);
+        let marker = fixture.0.join("ready");
+        let start = |port: u16| {
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native::stream::unix_producer::tests::publisher_process_fixture",
+                ])
+                .env("AB_UNIX_PRODUCER_FIXTURE_ROOT", &fixture.0)
+                .env("AB_UNIX_PRODUCER_FIXTURE_PORT", port.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+        };
+        let ready = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match fs::read_to_string(&marker) {
+                        Ok(port) => return port.parse::<u16>().unwrap(),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => panic!("fixture marker: {error}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("publisher fixture did not become ready")
+        };
+
+        let mut first = start(0);
+        let port = ready().await;
+        let (_socket, old) = connect(&fixture.0, port).await.unwrap().unwrap();
+        assert_eq!(old.publication.pid, first.id().unwrap());
+        first.kill().await.unwrap();
+        assert!(old.projection().is_err());
+        fs::remove_file(&marker).unwrap();
+
+        let mut second = start(port);
+        assert_eq!(ready().await, port);
+        let (_socket, current) = connect(&fixture.0, port).await.unwrap().unwrap();
+        assert_eq!(current.publication.pid, second.id().unwrap());
+        assert_ne!(old.publication.generation, current.publication.generation);
+        assert!(old.projection().is_err());
+        second.kill().await.unwrap();
     }
 
     #[tokio::test]

@@ -544,11 +544,21 @@ impl DaemonState {
     }
     /// Update the stream server's CDP client slot when browser is set or cleared.
     pub async fn update_stream_client(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(ref server) = self.stream_server {
+            server
+                .retire_relay_producer(self.browser.as_ref().map(|browser| &browser.client))
+                .await;
+        }
         if let Some(ref slot) = self.stream_client {
             let mut guard = slot.write().await;
             *guard = self.browser.as_ref().map(|m| Arc::clone(&m.client));
         }
         if let Some(ref server) = self.stream_server {
+            #[cfg(target_os = "linux")]
+            if let Some(browser) = self.browser.as_ref() {
+                server.publish_relay_producer(&browser.client).await;
+            }
             let session_id = self
                 .browser
                 .as_ref()

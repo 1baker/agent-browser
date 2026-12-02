@@ -550,6 +550,11 @@ impl CdpClient {
         self.privacy.public_observations_available()
     }
 
+    /// Return the original Native projection scope for a local relay binding.
+    pub fn relay_profile_key(&self) -> Option<&str> {
+        self.privacy.relay_profile_key()
+    }
+
     /// Keep this guard through cached/queued publication, not just a boolean
     /// precheck. It excludes new private entry until the consumer finishes.
     pub fn public_projection_guard(&self) -> Result<Box<dyn Send>, String> {

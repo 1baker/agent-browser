@@ -148,7 +148,7 @@ fn stream_proxy_port(request: &str) -> Option<u16> {
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     stream: tokio::net::TcpStream,
-    addr: SocketAddr,
+    _addr: SocketAddr,
     frame_tx: broadcast::Sender<Projection<String>>,
     client_count: Arc<Mutex<usize>>,
     client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
@@ -194,7 +194,6 @@ async fn handle_connection(
     // They never enter the shared HTTP router or use the peer-stream proxy.
     handle_ws_client(
         stream,
-        addr,
         frame_tx.subscribe(),
         client_count,
         client_slot,
@@ -213,10 +212,10 @@ async fn handle_connection(
     .await;
 }
 
-async fn accept_origin_checked_ws(
-    stream: tokio::net::TcpStream,
+async fn accept_origin_checked_ws<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: S,
     ordinary: Option<&OrdinaryClient>,
-) -> Option<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>> {
+) -> Option<tokio_tungstenite::WebSocketStream<S>> {
     #[allow(clippy::result_large_err)]
     let callback =
         |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
@@ -390,9 +389,8 @@ async fn relay_connected<V, P>(
 }
 
 #[allow(clippy::result_large_err, clippy::too_many_arguments)]
-async fn handle_ws_client(
-    stream: tokio::net::TcpStream,
-    _addr: SocketAddr,
+pub(super) async fn handle_ws_client<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: S,
     mut frame_rx: broadcast::Receiver<Projection<String>>,
     client_count: Arc<Mutex<usize>>,
     client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,

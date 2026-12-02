@@ -337,6 +337,10 @@ struct NativeFence {
     profile: Option<String>,
 }
 impl DurableRestriction for NativeFence {
+    fn relay_profile_key(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
     fn command(&self) -> Result<Box<dyn Send>, &'static str> {
         match &self.profile {
             Some(profile) => Journal::profile_only(self.root.clone(), profile.clone())
@@ -476,6 +480,19 @@ pub(in crate::native) mod projection_fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn spend_relay_epoch(profile: &Path) -> PathBuf {
+        let key = profile_key(profile).unwrap();
+        let original = "d".repeat(64);
+        let journal = Journal::new(
+            root(),
+            journal::ResourceIdentity::captured(key.clone(), "b".repeat(64), "c".repeat(64))
+                .unwrap(),
+        );
+        drop(journal.reserve(&original).unwrap());
+        root().join(key).join(format!("{original}.epoch"))
     }
 
     pub async fn client(
