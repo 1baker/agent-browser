@@ -551,8 +551,8 @@ impl CdpClient {
     }
 
     /// Return the original Native projection scope for a local relay binding.
-    pub fn relay_profile_key(&self) -> Option<&str> {
-        self.privacy.relay_profile_key()
+    pub fn relay_scope(&self) -> Option<(&str, (u64, u64))> {
+        self.privacy.relay_scope()
     }
 
     /// Keep this guard through cached/queued publication, not just a boolean

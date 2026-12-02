@@ -28,6 +28,7 @@ struct Publication {
     start: String,
     generation: String,
     profile: String,
+    journal_namespace: (u64, u64),
     socket_inode: u64,
 }
 
@@ -114,6 +115,10 @@ impl Registry {
     }
 
     fn writer_lock(&self) -> Result<File, &'static str> {
+        self.try_writer_lock()?.ok_or(REFUSED)
+    }
+
+    fn try_writer_lock(&self) -> Result<Option<File>, &'static str> {
         self.current()?;
         let path = self.entry(&format!("{}.lock", self.port));
         match OpenOptions::new()
@@ -128,7 +133,11 @@ impl Registry {
         }
         let file = self.metadata("lock")?.ok_or(REFUSED)?;
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(REFUSED);
+            return if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(REFUSED)
+            };
         }
         let info = file.metadata().map_err(|_| REFUSED)?;
         let current = self
@@ -139,7 +148,7 @@ impl Registry {
         if (info.dev(), info.ino()) != (current.dev(), current.ino()) {
             return Err(REFUSED);
         }
-        Ok(file)
+        Ok(Some(file))
     }
 
     fn read(&self) -> Result<Option<Publication>, &'static str> {
@@ -154,11 +163,12 @@ impl Registry {
             return Err(REFUSED);
         }
         let record: Publication = serde_json::from_slice(&bytes).map_err(|_| REFUSED)?;
-        if record.schema != 1
+        if record.schema != 2
             || record.pid == 0
             || record.start.is_empty()
             || !token(&record.generation, 32)
             || !token(&record.profile, 64)
+            || record.journal_namespace.1 == 0
             || record.socket_inode == 0
         {
             return Err(REFUSED);
@@ -197,6 +207,7 @@ impl Binding {
         }
         let journal = crate::native::guarded_broker::private_receiver::relay_profile_projection(
             &self.publication.profile,
+            self.publication.journal_namespace,
         )?;
         Ok(Box::new((lock, journal)))
     }
@@ -212,8 +223,9 @@ impl PublishedEndpoint {
         socket_dir: &Path,
         port: u16,
         profile: String,
+        journal_namespace: (u64, u64),
     ) -> Result<(UnixListener, Self), &'static str> {
-        if !token(&profile, 64) {
+        if !token(&profile, 64) || journal_namespace.1 == 0 {
             return Err(REFUSED);
         }
         let path = socket_dir.join("stream-producers");
@@ -257,12 +269,13 @@ impl PublishedEndpoint {
         let endpoint = Self {
             registry,
             record: Publication {
-                schema: 1,
+                schema: 2,
                 boot,
                 pid,
                 start,
                 generation,
                 profile,
+                journal_namespace,
                 socket_inode: info.ino(),
             },
         };
@@ -291,30 +304,50 @@ impl PublishedEndpoint {
             }
             result
         })();
+        if publish.is_err() {
+            let _ = endpoint.retire_locked(&lock);
+        }
         drop(lock);
         publish?;
         Ok((listener, endpoint))
     }
-}
 
-impl Drop for PublishedEndpoint {
-    fn drop(&mut self) {
+    pub(super) async fn retire(self) {
+        let _ = tokio::time::timeout(super::PROJECTION_WRITE_TIMEOUT, async {
+            loop {
+                match self.registry.try_writer_lock() {
+                    Ok(Some(lock)) => return self.retire_locked(&lock),
+                    Err(error) => return Err(error),
+                    Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await;
+    }
+
+    fn retire_locked(&self, _lock: &File) -> Result<(), &'static str> {
+        if self.registry.read()?.as_ref() == Some(&self.record) {
+            fs::remove_file(self.registry.entry(&format!("{}.json", self.registry.port)))
+                .map_err(|_| REFUSED)?;
+        }
         let socket = self
             .registry
             .entry(&format!("{}.sock", self.record.generation));
-        let lock = self.registry.writer_lock();
         if socket.symlink_metadata().is_ok_and(|m| {
             m.file_type().is_socket()
                 && m.uid() == self.registry.uid
                 && m.ino() == self.record.socket_inode
         }) {
-            let _ = fs::remove_file(socket);
+            fs::remove_file(socket).map_err(|_| REFUSED)?;
         }
-        if let Ok(_lock) = lock {
-            if self.registry.read().ok().flatten().as_ref() == Some(&self.record) {
-                let _ =
-                    fs::remove_file(self.registry.entry(&format!("{}.json", self.registry.port)));
-            }
+        Ok(())
+    }
+}
+
+impl Drop for PublishedEndpoint {
+    fn drop(&mut self) {
+        if let Ok(Some(lock)) = self.registry.try_writer_lock() {
+            let _ = self.retire_locked(&lock);
         }
     }
 }
@@ -461,7 +494,8 @@ mod tests {
             .await
             .unwrap();
         let port = tcp.local_addr().unwrap().port();
-        let (_listener, _endpoint) = PublishedEndpoint::bind(&root, port, "a".repeat(64)).unwrap();
+        let (_listener, _endpoint) =
+            PublishedEndpoint::bind(&root, port, "a".repeat(64), (1, 1)).unwrap();
         let ready = root.join("ready");
         fs::write(root.join("ready.tmp"), port.to_string()).unwrap();
         fs::rename(root.join("ready.tmp"), ready).unwrap();
@@ -523,6 +557,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retirement_keeps_the_publication_and_socket_together_under_contention() {
+        let path = std::env::temp_dir().join(format!("rp-{}", uuid::Uuid::new_v4().simple()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let fixture = Fixture(path);
+        let port = 4271;
+        let (_listener, endpoint) =
+            PublishedEndpoint::bind(&fixture.0, port, "a".repeat(64), (1, 1)).unwrap();
+        let lock = endpoint.registry.lock().unwrap().unwrap();
+        let directory = fixture.0.join("stream-producers");
+        let socket = directory.join(format!("{}.sock", endpoint.record.generation));
+        let record = directory.join(format!("{port}.json"));
+
+        let retire = endpoint.retire();
+        tokio::pin!(retire);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), &mut retire)
+                .await
+                .is_err()
+        );
+        assert!(socket.exists() && record.exists());
+
+        drop(lock);
+        retire.await;
+        assert!(!socket.exists() && !record.exists());
+
+        let (_listener, endpoint) =
+            PublishedEndpoint::bind(&fixture.0, port, "a".repeat(64), (1, 1)).unwrap();
+        let lock = endpoint.registry.lock().unwrap().unwrap();
+        let socket = directory.join(format!("{}.sock", endpoint.record.generation));
+        drop(endpoint);
+        assert!(socket.exists() && record.exists());
+        drop(lock);
+    }
+
+    #[tokio::test]
     #[allow(
         clippy::await_holding_lock,
         reason = "serialize fixture environment changes"
@@ -562,13 +631,24 @@ mod tests {
         let ProcessObservation::Observed(observed) = observe_process(pid) else {
             panic!("fixture process identity unavailable");
         };
+        let profile_directory = fixture.0.join("profile");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&profile_directory)
+            .unwrap();
+        let fence = crate::native::guarded_broker::private_receiver::fence_for_profile(Some(
+            &profile_directory,
+        ))
+        .unwrap();
+        let (profile, namespace) = fence.relay_scope().unwrap();
         let original = json!({
-            "schema": 1,
+            "schema": 2,
             "boot": current_boot_epoch().unwrap(),
             "pid": pid,
             "start": observed.start_token.unwrap(),
             "generation": generation,
-            "profile": "b".repeat(64),
+            "profile": profile,
+            "journalNamespace": namespace,
             "socketInode": fs::symlink_metadata(&socket).unwrap().ino(),
         });
         let publish = |record: &serde_json::Value| {
@@ -597,6 +677,47 @@ mod tests {
         let (_stream, binding) = connect(&fixture.0, port).await.unwrap().unwrap();
         let (producer, _) = listener.accept().await.unwrap();
         assert!(binding.projection().is_ok());
+
+        let alternate = fixture.0.join("other-authority");
+        env.set(
+            "AGENT_BROWSER_TASK_AUTHORITY_DIR",
+            alternate.to_str().unwrap(),
+        );
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(alternate.join("private-epochs"))
+            .unwrap();
+        assert!(
+            binding.projection().is_err(),
+            "relay accepted another journal"
+        );
+        env.set(
+            "AGENT_BROWSER_TASK_AUTHORITY_DIR",
+            fixture.0.to_str().unwrap(),
+        );
+        assert!(binding.projection().is_ok());
+
+        let root = fixture.0.join("private-epochs");
+        let original_root = fixture.0.join("original-epochs");
+        fs::rename(&root, &original_root).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        assert!(
+            binding.projection().is_err(),
+            "relay accepted a replaced journal"
+        );
+        assert!(
+            fence.projection().is_err(),
+            "producer accepted a replaced journal"
+        );
+        assert!(
+            fence.command().is_err(),
+            "producer command accepted a replaced journal"
+        );
+        fs::remove_dir(&root).unwrap();
+        fs::rename(&original_root, &root).unwrap();
+        assert!(binding.projection().is_ok());
+        assert!(fence.projection().is_ok());
 
         let mut changed = original.clone();
         changed["generation"] = json!("c".repeat(32));

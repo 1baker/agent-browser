@@ -498,7 +498,7 @@ impl StreamServer {
         if producer.is_some() || *self.shutdown_tx.borrow() {
             return;
         }
-        let Some(profile) = client.relay_profile_key() else {
+        let Some((profile, namespace)) = client.relay_scope() else {
             return;
         };
         let current = self.client_slot.read().await;
@@ -512,6 +512,7 @@ impl StreamServer {
             &crate::connection::get_socket_dir(),
             self.port,
             profile.to_owned(),
+            namespace,
         ) else {
             return;
         };
@@ -583,7 +584,7 @@ impl StreamServer {
                 connections.abort_all();
             }
             while connections.join_next().await.is_some() {}
-            drop(endpoint);
+            endpoint.retire().await;
         });
         *producer = Some(RelayProducer {
             client: owner,
