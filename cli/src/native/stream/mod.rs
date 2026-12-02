@@ -131,6 +131,57 @@ impl RelayPort {
 }
 
 #[cfg(target_os = "linux")]
+impl RelayPort {
+    async fn bind(preferred_port: u16, allow_port_fallback: bool) -> Result<TcpListener, String> {
+        if preferred_port != 0 {
+            let port = Self::get(preferred_port);
+            let mut slot = port.slot.lock().await;
+            if slot.as_ref().is_some_and(RelayProducer::is_serving) {
+                if !allow_port_fallback {
+                    return Err("stream_relay_previous_owner_active".into());
+                }
+            } else {
+                RelayProducer::retire(&mut slot)
+                    .await
+                    .map_err(|_| "stream_relay_retirement_pending")?;
+                match Self::reserve_socket(preferred_port).and_then(|socket| socket.listen(1024)) {
+                    Ok(listener) => return Ok(listener),
+                    Err(error) if !allow_port_fallback => {
+                        return Err(format!("Failed to bind stream server: {error}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        // The kernel chooses the port at bind. Reserve it without opening an accept queue.
+        let socket = Self::reserve_socket(0)
+            .map_err(|error| format!("Failed to bind stream server: {error}"))?;
+        let actual = socket
+            .local_addr()
+            .map_err(|error| format!("Failed to get stream address: {error}"))?;
+        let port = Self::get(actual.port());
+        let mut slot = port.slot.lock().await;
+        if slot.as_ref().is_some_and(RelayProducer::is_serving) {
+            return Err("stream_relay_previous_owner_active".into());
+        }
+        RelayProducer::retire(&mut slot)
+            .await
+            .map_err(|_| "stream_relay_retirement_pending")?;
+        socket
+            .listen(1024)
+            .map_err(|error| format!("Failed to bind stream server: {error}"))
+    }
+
+    fn reserve_socket(port: u16) -> std::io::Result<TcpSocket> {
+        let socket = TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.bind((std::net::Ipv4Addr::LOCALHOST, port).into())?;
+        Ok(socket)
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl Drop for RelayPort {
     fn drop(&mut self) {
         let mut ports = RELAY_PORTS
@@ -684,6 +735,14 @@ impl StreamServer {
         }
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) async fn stop_fixture_cdp_loop(&self) {
+        // The fixture client does not answer CDP screencast requests.
+        let task = self.cdp_task.lock().await.take().unwrap();
+        task.abort();
+        let _ = task.await;
+    }
+
     pub(super) fn is_shutting_down(&self) -> bool {
         *self.shutdown_tx.borrow()
     }
@@ -724,31 +783,23 @@ impl StreamServer {
         session_id: String,
         allow_port_fallback: bool,
     ) -> Result<(Self, StreamClientSlot), String> {
-        let addr = format!("127.0.0.1:{}", preferred_port);
-        let listener = match TcpListener::bind(&addr).await {
-            Ok(l) => l,
-            Err(_) if allow_port_fallback && preferred_port != 0 => {
-                TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .map_err(|e| format!("Failed to bind stream server: {}", e))?
-            }
-            Err(e) => return Err(format!("Failed to bind stream server: {}", e)),
-        };
+        #[cfg(target_os = "linux")]
+        let listener = RelayPort::bind(preferred_port, allow_port_fallback).await?;
+        #[cfg(not(target_os = "linux"))]
+        let listener =
+            match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, preferred_port)).await {
+                Ok(listener) => listener,
+                Err(_) if allow_port_fallback && preferred_port != 0 => {
+                    TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .map_err(|e| format!("Failed to bind stream server: {}", e))?
+                }
+                Err(e) => return Err(format!("Failed to bind stream server: {}", e)),
+            };
 
         let actual_addr = listener
             .local_addr()
             .map_err(|e| format!("Failed to get stream address: {}", e))?;
-        #[cfg(target_os = "linux")]
-        {
-            let port = RelayPort::get(actual_addr.port());
-            let mut producer = port.slot.lock().await;
-            if producer.as_ref().is_some_and(RelayProducer::is_serving) {
-                return Err("stream_relay_previous_owner_active".into());
-            }
-            RelayProducer::retire(&mut producer)
-                .await
-                .map_err(|_| "stream_relay_retirement_pending")?;
-        }
         Ok(Self::start_tasks(
             StreamListener::Listening(listener),
             actual_addr.port(),
@@ -1225,7 +1276,7 @@ mod tests {
         std::fs::rename(&held, fixture.0.join("retired-held")).unwrap();
         std::os::unix::fs::symlink(&clear, &held).unwrap();
 
-        timeout(Duration::from_secs(16), async {
+        timeout(Duration::from_secs(20), async {
             let (viewer, _) =
                 StreamServer::start_without_client(0, "relay-viewer-fixture".into(), false)
                     .await
@@ -1289,12 +1340,20 @@ mod tests {
             );
             let pending = "stream_relay_retirement_pending";
             let registry_lock = hold_registry();
-            assert_eq!(
-                handle_stream_disable(&mut state).await.unwrap_err(),
-                pending
-            );
-            assert_eq!(handle_stream_status(&state).await.unwrap_err(), pending);
             let enable = json!({ "port": port });
+            let mut contender = DaemonState::new_for_session_with_stream(
+                "relay-contender",
+                None,
+                None,
+            );
+            let (disabled, enabled) = tokio::join!(
+                handle_stream_disable(&mut state),
+                handle_stream_enable(&enable, &mut contender),
+            );
+            assert_eq!(disabled.unwrap_err(), pending);
+            assert_eq!(enabled.unwrap_err(), pending);
+            assert_eq!(handle_stream_status(&contender).await.unwrap()["enabled"], false);
+            assert_eq!(handle_stream_status(&state).await.unwrap_err(), pending);
             assert_eq!(
                 handle_stream_enable(&enable, &mut state).await.unwrap_err(),
                 pending
@@ -1326,9 +1385,18 @@ mod tests {
             drop(new);
             drop(state);
             assert_eq!(std::fs::read(&publication).unwrap(), successor);
-            let next_attempt =
-                StreamServer::start_without_client(port, "relay-contended".into(), false).await;
-            assert!(matches!(next_attempt, Err(ref err) if err == pending));
+            let next_attempt = StreamServer::start_without_client(port, "relay-contended".into(), false);
+            tokio::pin!(next_attempt);
+            tokio::select! {
+                biased;
+                _ = &mut next_attempt => panic!("successor completed before the retirement deadline"),
+                _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+            }
+            assert!(
+                tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(),
+                "a TCP listener was exposed during pending retirement"
+            );
+            assert!(matches!(next_attempt.await, Err(ref err) if err == pending));
             drop(registry_lock);
 
             let (restarted, slot) =
