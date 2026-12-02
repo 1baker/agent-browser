@@ -546,9 +546,12 @@ impl DaemonState {
     pub async fn update_stream_client(&self) {
         #[cfg(target_os = "linux")]
         if let Some(ref server) = self.stream_server {
-            server
+            if let Err(reason) = server
                 .retire_relay_producer(self.browser.as_ref().map(|browser| &browser.client))
-                .await;
+                .await
+            {
+                eprintln!("[stream] relay retirement incomplete: {reason}");
+            }
         }
         if let Some(ref slot) = self.stream_client {
             let mut guard = slot.write().await;

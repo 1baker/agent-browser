@@ -312,8 +312,8 @@ impl PublishedEndpoint {
         Ok((listener, endpoint))
     }
 
-    pub(super) async fn retire(self) {
-        let _ = tokio::time::timeout(super::PROJECTION_WRITE_TIMEOUT, async {
+    pub(super) async fn retire(&self) -> Result<(), &'static str> {
+        tokio::time::timeout(super::PROJECTION_WRITE_TIMEOUT, async {
             loop {
                 match self.registry.try_writer_lock() {
                     Ok(Some(lock)) => return self.retire_locked(&lock),
@@ -322,7 +322,8 @@ impl PublishedEndpoint {
                 }
             }
         })
-        .await;
+        .await
+        .map_err(|_| REFUSED)?
     }
 
     fn retire_locked(&self, _lock: &File) -> Result<(), &'static str> {
@@ -579,7 +580,7 @@ mod tests {
         assert!(socket.exists() && record.exists());
 
         drop(lock);
-        retire.await;
+        retire.await.unwrap();
         assert!(!socket.exists() && !record.exists());
 
         let (_listener, endpoint) =

@@ -109,7 +109,29 @@ pub struct StreamServer {
 struct RelayProducer {
     client: std::sync::Weak<CdpClient>,
     stop: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<()>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    endpoint: unix_producer::PublishedEndpoint,
+}
+
+#[cfg(target_os = "linux")]
+impl RelayProducer {
+    fn is_serving(&self) -> bool {
+        !*self.stop.borrow() && self.task.as_ref().is_some_and(|task| !task.is_finished())
+    }
+
+    async fn retire(slot: &mut Option<Self>) -> Result<(), &'static str> {
+        if let Some(producer) = slot.as_mut() {
+            let _ = producer.stop.send(true);
+            if let Some(task) = producer.task.as_mut() {
+                let _ = task.await;
+                producer.task = None;
+            }
+            // Keep ownership in the slot even when the registry is contended.
+            producer.endpoint.retire().await?;
+            *slot = None;
+        }
+        Ok(())
+    }
 }
 
 type StreamClientSlot = Arc<RwLock<Option<Arc<CdpClient>>>>;
@@ -475,18 +497,18 @@ impl StreamServer {
 
     /// Retire the old endpoint before the CDP slot can change generations.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn retire_relay_producer(&self, next: Option<&Arc<CdpClient>>) {
+    pub(crate) async fn retire_relay_producer(
+        &self,
+        next: Option<&Arc<CdpClient>>,
+    ) -> Result<(), &'static str> {
         let mut producer = self.relay_producer.lock().await;
         if producer.as_ref().is_some_and(|running| {
             next.is_some_and(|client| running.client.as_ptr() == Arc::as_ptr(client))
-                && !running.task.is_finished()
+                && running.is_serving()
         }) {
-            return;
+            return Ok(());
         }
-        if let Some(old) = producer.take() {
-            let _ = old.stop.send(true);
-            let _ = old.task.await;
-        }
+        RelayProducer::retire(&mut producer).await
     }
 
     #[cfg(target_os = "linux")]
@@ -495,7 +517,14 @@ impl StreamServer {
             return;
         }
         let mut producer = self.relay_producer.lock().await;
-        if producer.is_some() || *self.shutdown_tx.borrow() {
+        if producer.as_ref().is_some_and(RelayProducer::is_serving) {
+            return;
+        }
+        if let Err(reason) = RelayProducer::retire(&mut producer).await {
+            eprintln!("[stream] relay retirement incomplete: {reason}");
+            return;
+        }
+        if *self.shutdown_tx.borrow() {
             return;
         }
         let Some((profile, namespace)) = client.relay_scope() else {
@@ -584,12 +613,12 @@ impl StreamServer {
                 connections.abort_all();
             }
             while connections.join_next().await.is_some() {}
-            endpoint.retire().await;
         });
         *producer = Some(RelayProducer {
             client: owner,
             stop,
-            task,
+            task: Some(task),
+            endpoint,
         });
     }
 
@@ -597,7 +626,9 @@ impl StreamServer {
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         #[cfg(target_os = "linux")]
-        self.retire_relay_producer(None).await;
+        if let Err(reason) = self.retire_relay_producer(None).await {
+            eprintln!("[stream] relay retirement incomplete: {reason}");
+        }
         if let Some(reservation) = &self.ordinary {
             reservation.lifetime.close();
             let mut pending = reservation
@@ -1134,18 +1165,34 @@ mod tests {
             assert!(tokio_tungstenite::connect_async(&url).await.is_err());
             assert_eq!(std::fs::read(&spent_path).unwrap(), spent);
 
-            producer.retire_relay_producer(Some(&current)).await;
+            producer
+                .retire_relay_producer(Some(&current))
+                .await
+                .unwrap();
             *slot.write().await = Some(current.clone());
             producer.publish_relay_producer(&current).await;
             let old = std::fs::read(&publication).unwrap();
             let (mut first, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
             assert!(first.next().await.unwrap().unwrap().is_text());
 
-            producer.retire_relay_producer(Some(&replacement)).await;
+            use std::os::fd::AsRawFd;
+
+            let registry_lock = std::fs::File::open(publication.with_extension("lock")).unwrap();
+            assert_eq!(
+                unsafe { libc::flock(registry_lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+                0
+            );
+            assert!(producer
+                .retire_relay_producer(Some(&replacement))
+                .await
+                .is_err());
+            assert_eq!(std::fs::read(&publication).unwrap(), old);
+            assert!(!matches!(first.next().await, Some(Ok(_))));
+
             *slot.write().await = Some(replacement.clone());
+            drop(registry_lock);
             producer.publish_relay_producer(&replacement).await;
             assert_ne!(std::fs::read(&publication).unwrap(), old);
-            assert!(!matches!(first.next().await, Some(Ok(_))));
             let (mut next, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
             assert!(next.next().await.unwrap().unwrap().is_text());
             producer.shutdown().await;
