@@ -656,6 +656,10 @@ impl ReservedEndpoints {
             let listener = super::StreamServer::listen_reserved_after_retirement(socket).await?;
             streams.insert(lane, listener);
         }
+        // Relay retirement can suspend activation after the initial check.
+        if !self.owns_control_path() {
+            return Err(io::Error::other("passive startup control path changed"));
+        }
         control.listen(1024)?;
         let control = std::os::unix::net::UnixListener::from(OwnedFd::from(control));
         Ok((UnixListener::from_std(control)?, streams))
@@ -971,6 +975,42 @@ mod tests {
         assert!(Startup::load(fixture.startup.drain_path.clone(), None)
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn passive_start_refuses_control_displacement_during_retirement() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        let (fixture, mut endpoints) = Fixture::new();
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        let stream = bind_stream(Domain::IPV4, &address.into()).unwrap();
+        let port = stream
+            .local_addr()
+            .unwrap()
+            .as_socket_ipv4()
+            .unwrap()
+            .port();
+        endpoints.streams.insert("fixture".to_owned(), stream);
+
+        let mut activation = Box::pin(endpoints.activate());
+        super::super::StreamServer::hold_retirement_for_fixture(port, async {
+            poll_fn(|cx| {
+                assert!(activation.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            fs::rename(&fixture.socket, fixture.root.join("original.sock")).unwrap();
+            fs::write(&fixture.socket, b"replacement fixture").unwrap();
+        })
+        .await;
+
+        let outcome = activation.await;
+        assert!(
+            matches!(outcome, Err(error) if error.to_string() == "passive startup control path changed")
+        );
+        drop(endpoints);
+        assert_eq!(fs::read(&fixture.socket).unwrap(), b"replacement fixture");
     }
 
     #[tokio::test]

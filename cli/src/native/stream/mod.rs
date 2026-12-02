@@ -795,6 +795,16 @@ impl StreamServer {
             .await
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) async fn hold_retirement_for_fixture(
+        port: u16,
+        fixture: impl std::future::Future<Output = ()>,
+    ) {
+        let port = RelayPort::get(port);
+        let _retirement = port.slot.lock().await;
+        fixture.await;
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) async fn listen_reserved_after_retirement(
         socket: socket2::Socket,
