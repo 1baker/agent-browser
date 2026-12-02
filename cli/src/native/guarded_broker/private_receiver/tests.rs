@@ -247,10 +247,7 @@ async fn real_cdp_client_reconstructs_durable_hold_before_any_new_socket() {
         root.clone(),
         ResourceIdentity::public_fixture('a', 'b', 'c'),
     );
-    let fence = Arc::new(super::NativeFence {
-        root,
-        profile: Some("a".repeat(64)),
-    });
+    let fence = Arc::new(super::NativeFence::new(root, Some("a".repeat(64))));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -330,10 +327,7 @@ async fn native_default_constructor_consults_durable_store_before_url_or_socket(
     use std::sync::{Arc, OnceLock};
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     fn factory() -> Arc<dyn agent_browser_cdp::client::DurableRestriction> {
-        Arc::new(super::NativeFence {
-            root: ROOT.get().unwrap().clone(),
-            profile: None,
-        })
+        Arc::new(super::NativeFence::new(ROOT.get().unwrap().clone(), None))
     }
     let t = Fixture::new();
     let root = t.0.join("ledger");

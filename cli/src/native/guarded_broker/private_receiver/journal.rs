@@ -81,6 +81,8 @@ pub(super) struct Journal {
     root: PathBuf,
     identity: Option<ResourceIdentity>,
     profile: String,
+    #[cfg(target_os = "linux")]
+    namespace: Option<(u64, u64)>,
 }
 
 /// Owned cross-process activity lock. Closing it changes no durable epoch.
@@ -103,6 +105,8 @@ impl Journal {
             root,
             profile: identity.profile.clone(),
             identity: Some(identity),
+            #[cfg(target_os = "linux")]
+            namespace: None,
         }
     }
 
@@ -113,8 +117,21 @@ impl Journal {
         Ok(Self {
             root,
             identity: None,
+            #[cfg(target_os = "linux")]
+            namespace: None,
             profile,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn profile_in_namespace(
+        root: PathBuf,
+        profile: String,
+        namespace: (u64, u64),
+    ) -> Result<Self, String> {
+        let mut journal = Self::profile_only(root, profile)?;
+        journal.namespace = Some(namespace);
+        Ok(journal)
     }
 
     pub(super) fn ordinary(&self) -> Result<ScopeLease, String> {
@@ -187,11 +204,20 @@ impl Journal {
 
     #[cfg(target_os = "linux")]
     fn lock(&self, exclusive: bool) -> Result<ScopeLease, String> {
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::fs::MetadataExt,
+        };
         if !self.root.is_absolute() || !digest(&self.profile) {
             return Err(HELD.into());
         }
-        let root = open_root(&self.root)?;
+        let root = open_root(&self.root, self.namespace.is_none())?;
+        if let Some(expected) = self.namespace {
+            let info = root.metadata().map_err(|_| HELD)?;
+            if (info.dev(), info.ino()) != expected {
+                return Err(HELD.into());
+            }
+        }
         let name = std::ffi::CString::new(self.profile.as_str()).map_err(|_| HELD)?;
         let created = unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) };
         if created != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
@@ -513,7 +539,12 @@ pub(super) struct RegistryLease {
 }
 
 #[cfg(target_os = "linux")]
-fn open_root(path: &std::path::Path) -> Result<File, String> {
+pub(super) fn open_namespace(path: &std::path::Path) -> Result<File, String> {
+    open_root(path, true)
+}
+
+#[cfg(target_os = "linux")]
+fn open_root(path: &std::path::Path, create: bool) -> Result<File, String> {
     use std::{
         os::{
             fd::{AsRawFd, FromRawFd},
@@ -548,7 +579,8 @@ fn open_root(path: &std::path::Path) -> Result<File, String> {
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         let mut fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
         let mut created = false;
-        if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+        if create && fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+        {
             if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
                 return Err(HELD.into());
             }
@@ -576,7 +608,7 @@ fn open_root(path: &std::path::Path) -> Result<File, String> {
 #[cfg(target_os = "linux")]
 fn registry_lock(path: &std::path::Path, exclusive: bool) -> Result<RegistryLease, String> {
     use std::os::fd::AsRawFd;
-    let root = open_root(path)?;
+    let root = open_root(path, true)?;
     let lock = open_at(&root, ".registry.lock", libc::O_RDWR | libc::O_CREAT)?;
     let mode = if exclusive {
         libc::LOCK_EX

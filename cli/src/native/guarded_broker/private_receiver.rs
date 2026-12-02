@@ -307,10 +307,7 @@ impl LaunchProfileBinding {
 pub(crate) fn default_fence() -> Arc<dyn DurableRestriction> {
     #[cfg(target_os = "linux")]
     {
-        Arc::new(NativeFence {
-            root: root(),
-            profile: None,
-        })
+        Arc::new(NativeFence::new(root(), None))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -335,11 +332,60 @@ impl DurableRestriction for UnsupportedPrivateEpoch {
 struct NativeFence {
     root: PathBuf,
     profile: Option<String>,
+    #[cfg(target_os = "linux")]
+    namespace: std::sync::OnceLock<std::fs::File>,
 }
+
+impl NativeFence {
+    fn new(root: PathBuf, profile: Option<String>) -> Self {
+        Self {
+            root,
+            profile,
+            #[cfg(target_os = "linux")]
+            namespace: std::sync::OnceLock::new(),
+        }
+    }
+
+    // Keep the original directory alive across client and relay operations.
+    #[cfg(target_os = "linux")]
+    fn namespace(&self) -> Result<(u64, u64), String> {
+        if self.namespace.get().is_none() {
+            let directory = journal::open_namespace(&self.root)?;
+            let _ = self.namespace.set(directory);
+        }
+        namespace_identity(self.namespace.get().ok_or(HELD)?)
+    }
+
+    fn profile_journal(&self, profile: &str) -> Result<Journal, String> {
+        #[cfg(target_os = "linux")]
+        {
+            Journal::profile_in_namespace(self.root.clone(), profile.to_owned(), self.namespace()?)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Journal::profile_only(self.root.clone(), profile.to_owned())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn namespace_identity(directory: &std::fs::File) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let info = directory.metadata().map_err(|_| HELD)?;
+    Ok((info.dev(), info.ino()))
+}
+
 impl DurableRestriction for NativeFence {
+    #[cfg(target_os = "linux")]
+    fn relay_scope(&self) -> Option<(&str, (u64, u64))> {
+        Some((self.profile.as_deref()?, self.namespace().ok()?))
+    }
+
     fn command(&self) -> Result<Box<dyn Send>, &'static str> {
         match &self.profile {
-            Some(profile) => Journal::profile_only(self.root.clone(), profile.clone())
+            Some(profile) => self
+                .profile_journal(profile)
                 .and_then(|j| j.ordinary())
                 .map(|lease| Box::new(lease) as Box<dyn Send>)
                 .map_err(|_| HELD),
@@ -350,7 +396,8 @@ impl DurableRestriction for NativeFence {
     }
     fn projection(&self) -> Result<Box<dyn Send>, &'static str> {
         match &self.profile {
-            Some(profile) => Journal::profile_only(self.root.clone(), profile.clone())
+            Some(profile) => self
+                .profile_journal(profile)
                 .and_then(|j| j.projection())
                 .map(|lease| Box::new(lease) as Box<dyn Send>)
                 .map_err(|_| HELD),
@@ -368,10 +415,10 @@ pub(crate) fn fence_for_profile(
 ) -> Result<Arc<dyn DurableRestriction>, String> {
     #[cfg(target_os = "linux")]
     {
-        Ok(Arc::new(NativeFence {
-            root: root(),
-            profile: profile.map(profile_key).transpose()?,
-        }))
+        Ok(Arc::new(NativeFence::new(
+            root(),
+            profile.map(profile_key).transpose()?,
+        )))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -390,6 +437,16 @@ pub(crate) fn command_guard(
 pub(crate) fn unscoped_command_guard() -> Result<Box<dyn Send>, String> {
     default_fence().command().map_err(str::to_owned)
 }
+#[cfg(target_os = "linux")]
+pub(in crate::native) fn relay_profile_projection(
+    profile: &str,
+    namespace: (u64, u64),
+) -> Result<Box<dyn Send>, String> {
+    Journal::profile_in_namespace(root(), profile.to_owned(), namespace)?
+        .projection()
+        .map(|lease| Box::new(lease) as Box<dyn Send>)
+}
+
 pub(crate) fn stream_projection_guard(
     client: Option<&agent_browser_cdp::client::CdpClient>,
 ) -> Result<Box<dyn Send>, String> {
@@ -418,6 +475,67 @@ pub(in crate::native) mod projection_fixture {
                 Ok(Box::new(()))
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub struct RelayJournal {
+        root: PathBuf,
+        original: String,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl RelayJournal {
+        pub fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+
+            let root = std::env::temp_dir().join(format!("public-relay-{}", uuid::Uuid::new_v4()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .unwrap();
+            let original = "d".repeat(64);
+            let journal = Journal::new(
+                root.clone(),
+                journal::ResourceIdentity::public_fixture('a', 'b', 'c'),
+            );
+            drop(journal.reserve(&original).unwrap());
+            Self { root, original }
+        }
+
+        pub fn guard(&self, profile: char) -> Result<Box<dyn Send>, String> {
+            NativeFence::new(self.root.clone(), Some(profile.to_string().repeat(64)))
+                .projection()
+                .map_err(str::to_owned)
+        }
+
+        pub fn spent_record(&self) -> Vec<u8> {
+            std::fs::read(
+                self.root
+                    .join("a".repeat(64))
+                    .join(format!("{}.epoch", self.original)),
+            )
+            .unwrap()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for RelayJournal {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn spend_relay_epoch(profile: &Path) -> PathBuf {
+        let key = profile_key(profile).unwrap();
+        let original = "d".repeat(64);
+        let journal = Journal::new(
+            root(),
+            journal::ResourceIdentity::captured(key.clone(), "b".repeat(64), "c".repeat(64))
+                .unwrap(),
+        );
+        drop(journal.reserve(&original).unwrap());
+        root().join(key).join(format!("{original}.epoch"))
     }
 
     pub async fn client(
@@ -523,10 +641,7 @@ fn read_only_native_fence_cannot_mint_a_private_epoch() {
     let ledger = root.join("epochs");
     fs::create_dir_all(&profile).unwrap();
     let key = profile_key(&profile).unwrap();
-    let fence = NativeFence {
-        root: ledger.clone(),
-        profile: Some(key.clone()),
-    };
+    let fence = NativeFence::new(ledger.clone(), Some(key.clone()));
     // Exercise the real ordinary read-only guard, then try the genuine journal
     // writer using the same profile-only constructor. No fixture writer
     // identity can be obtained through that constructor.

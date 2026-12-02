@@ -20,6 +20,8 @@ mod guacamole_primary_provider;
 mod guacamole_primary_registry;
 mod guacamole_primary_transport;
 mod http;
+#[cfg(target_os = "linux")]
+mod unix_producer;
 mod websocket;
 
 pub use cdp_loop::{ack_screencast_frame, start_screencast, stop_screencast};
@@ -99,6 +101,131 @@ pub struct StreamServer {
     shutdown_tx: watch::Sender<bool>,
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     cdp_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    #[cfg(target_os = "linux")]
+    relay_owner: Arc<()>,
+}
+
+#[cfg(target_os = "linux")]
+type RelaySlot = Mutex<Option<RelayProducer>>;
+
+#[cfg(target_os = "linux")]
+static RELAY_PORTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u16, Arc<RelaySlot>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(target_os = "linux")]
+struct RelayPort {
+    port: u16,
+    slot: Arc<RelaySlot>,
+}
+
+#[cfg(target_os = "linux")]
+impl RelayPort {
+    fn get(port: u16) -> Self {
+        let mut ports = RELAY_PORTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = ports.entry(port).or_default().clone();
+        Self { port, slot }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl RelayPort {
+    async fn bind(preferred_port: u16, allow_port_fallback: bool) -> Result<TcpListener, String> {
+        if preferred_port != 0 {
+            let port = Self::get(preferred_port);
+            let mut slot = port.slot.lock().await;
+            if slot.as_ref().is_some_and(RelayProducer::is_serving) {
+                if !allow_port_fallback {
+                    return Err("stream_relay_previous_owner_active".into());
+                }
+            } else {
+                RelayProducer::retire(&mut slot)
+                    .await
+                    .map_err(|_| "stream_relay_retirement_pending")?;
+                match Self::reserve_socket(preferred_port).and_then(|socket| socket.listen(1024)) {
+                    Ok(listener) => return Ok(listener),
+                    Err(error) if !allow_port_fallback => {
+                        return Err(format!("Failed to bind stream server: {error}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        // The kernel chooses the port at bind. Reserve it without opening an accept queue.
+        let socket = Self::reserve_socket(0)
+            .map_err(|error| format!("Failed to bind stream server: {error}"))?;
+        let actual = socket
+            .local_addr()
+            .map_err(|error| format!("Failed to get stream address: {error}"))?;
+        let port = Self::get(actual.port());
+        let mut slot = port.slot.lock().await;
+        if slot.as_ref().is_some_and(RelayProducer::is_serving) {
+            return Err("stream_relay_previous_owner_active".into());
+        }
+        RelayProducer::retire(&mut slot)
+            .await
+            .map_err(|_| "stream_relay_retirement_pending")?;
+        socket
+            .listen(1024)
+            .map_err(|error| format!("Failed to bind stream server: {error}"))
+    }
+
+    fn reserve_socket(port: u16) -> std::io::Result<TcpSocket> {
+        let socket = TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.bind((std::net::Ipv4Addr::LOCALHOST, port).into())?;
+        Ok(socket)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RelayPort {
+    fn drop(&mut self) {
+        let mut ports = RELAY_PORTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The registry and this handle are the last references to the empty slot.
+        if Arc::strong_count(&self.slot) == 2
+            && self.slot.try_lock().is_ok_and(|slot| slot.is_none())
+        {
+            ports.remove(&self.port);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct RelayProducer {
+    owner: std::sync::Weak<()>,
+    client: std::sync::Weak<CdpClient>,
+    stop: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    endpoint: unix_producer::PublishedEndpoint,
+}
+
+#[cfg(target_os = "linux")]
+impl RelayProducer {
+    fn is_serving(&self) -> bool {
+        self.owner.strong_count() != 0
+            && !*self.stop.borrow()
+            && self.task.as_ref().is_some_and(|task| !task.is_finished())
+    }
+
+    async fn retire(slot: &mut Option<Self>) -> Result<(), &'static str> {
+        if let Some(producer) = slot.as_mut() {
+            let _ = producer.stop.send(true);
+            if let Some(task) = producer.task.as_mut() {
+                let _ = task.await;
+                producer.task = None;
+            }
+            // Keep ownership in the slot even when the registry is contended.
+            producer.endpoint.retire().await?;
+            *slot = None;
+        }
+        Ok(())
+    }
 }
 
 type StreamClientSlot = Arc<RwLock<Option<Arc<CdpClient>>>>;
@@ -462,9 +589,170 @@ impl StreamServer {
         self.broadcast_status(connected, sc, vw, vh, engine).await;
     }
 
+    /// Retire the old endpoint before the CDP slot can change generations.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn retire_relay_producer(
+        &self,
+        next: Option<&Arc<CdpClient>>,
+    ) -> Result<(), &'static str> {
+        let port = RelayPort::get(self.port);
+        let mut producer = port.slot.lock().await;
+        let Some(running) = producer.as_ref() else {
+            return Ok(());
+        };
+        if running.owner.as_ptr() != Arc::as_ptr(&self.relay_owner)
+            || (running.is_serving()
+                && next.is_some_and(|client| running.client.as_ptr() == Arc::as_ptr(client)))
+        {
+            return Ok(());
+        }
+        RelayProducer::retire(&mut producer).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn publish_relay_producer(&self, client: &Arc<CdpClient>) {
+        if self.ordinary.is_some() || *self.shutdown_tx.borrow() {
+            return;
+        }
+        let port = RelayPort::get(self.port);
+        let mut producer = port.slot.lock().await;
+        if producer.as_ref().is_some_and(RelayProducer::is_serving) {
+            return;
+        }
+        if let Err(reason) = RelayProducer::retire(&mut producer).await {
+            eprintln!("[stream] relay retirement incomplete: {reason}");
+            return;
+        }
+        if *self.shutdown_tx.borrow() {
+            return;
+        }
+        let Some((profile, namespace)) = client.relay_scope() else {
+            return;
+        };
+        let current = self.client_slot.read().await;
+        if !current
+            .as_ref()
+            .is_some_and(|selected| Arc::ptr_eq(selected, client))
+        {
+            return;
+        }
+        let Ok((listener, endpoint)) = unix_producer::PublishedEndpoint::bind(
+            &crate::connection::get_socket_dir(),
+            self.port,
+            profile.to_owned(),
+            namespace,
+        ) else {
+            return;
+        };
+        drop(current);
+        let (stop, mut stopped) = watch::channel(false);
+        let stream_shutdown = stopped.clone();
+        let mut server_shutdown = self.shutdown_tx.subscribe();
+        let connection_stop = stop.clone();
+        let owner = Arc::downgrade(client);
+        let check_owner = owner.clone();
+        let slot = self.client_slot.clone();
+        let admit: OrdinaryStreamAdmission = Arc::new(move |_| {
+            slot.try_read().ok().is_some_and(|current| {
+                current
+                    .as_ref()
+                    .is_some_and(|client| check_owner.as_ptr() == Arc::as_ptr(client))
+            })
+        });
+
+        let serve = {
+            let frame_tx = self.frame_tx.clone();
+            let count = self.client_count.clone();
+            let client_slot = self.client_slot.clone();
+            let notify = self.client_notify.clone();
+            let screencasting = self.screencasting.clone();
+            let cdp_session_id = self.cdp_session_id.clone();
+            let width = self.viewport_width.clone();
+            let height = self.viewport_height.clone();
+            let tabs = self.last_tabs.clone();
+            let engine = self.last_engine.clone();
+            let frame = self.last_frame.clone();
+            let recording = self.recording.clone();
+            let session: Arc<str> = Arc::from(self.session_name.as_str());
+            move |socket| {
+                websocket::handle_ws_client(
+                    socket,
+                    frame_tx.subscribe(),
+                    count.clone(),
+                    client_slot.clone(),
+                    notify.clone(),
+                    screencasting.clone(),
+                    cdp_session_id.clone(),
+                    width.clone(),
+                    height.clone(),
+                    tabs.clone(),
+                    engine.clone(),
+                    frame.clone(),
+                    recording.clone(),
+                    stream_shutdown.clone(),
+                    Some((admit.clone(), session.clone())),
+                )
+            }
+        };
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stopped.wait_for(|closed| *closed) => break,
+                    _ = server_shutdown.wait_for(|closed| *closed) => {
+                        connection_stop.send_replace(true);
+                        break;
+                    }
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                    result = listener.accept() => {
+                        let Ok((socket, _)) = result else { break };
+                        if socket.peer_cred().is_ok_and(|peer| peer.uid() == unsafe { libc::geteuid() }) {
+                            connections.spawn(serve(socket));
+                        }
+                    }
+                }
+            }
+            drop(listener);
+            if !*stopped.borrow() {
+                connections.abort_all();
+            }
+            while connections.join_next().await.is_some() {}
+        });
+        *producer = Some(RelayProducer {
+            owner: Arc::downgrade(&self.relay_owner),
+            client: owner,
+            stop,
+            task: Some(task),
+            endpoint,
+        });
+    }
+
     /// Shut down the accept loop and background CDP listener, releasing the bound port.
     pub async fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        if let Err(reason) = self.shutdown_with_result().await {
+            eprintln!("[stream] relay retirement incomplete: {reason}");
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) async fn stop_fixture_cdp_loop(&self) {
+        // The fixture client does not answer CDP screencast requests.
+        let task = self.cdp_task.lock().await.take().unwrap();
+        task.abort();
+        let _ = task.await;
+    }
+
+    pub(super) fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+
+    pub(super) async fn shutdown_with_result(&self) -> Result<(), &'static str> {
+        self.shutdown_tx.send_replace(true);
+        #[cfg(target_os = "linux")]
+        let retirement = self.retire_relay_producer(None).await;
+        #[cfg(not(target_os = "linux"))]
+        let retirement = Ok(());
         if let Some(reservation) = &self.ordinary {
             reservation.lifetime.close();
             let mut pending = reservation
@@ -486,6 +774,7 @@ impl StreamServer {
             let _ = task.await;
             cdp_task.take();
         }
+        retirement
     }
 
     async fn start_inner(
@@ -494,16 +783,19 @@ impl StreamServer {
         session_id: String,
         allow_port_fallback: bool,
     ) -> Result<(Self, StreamClientSlot), String> {
-        let addr = format!("127.0.0.1:{}", preferred_port);
-        let listener = match TcpListener::bind(&addr).await {
-            Ok(l) => l,
-            Err(_) if allow_port_fallback && preferred_port != 0 => {
-                TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .map_err(|e| format!("Failed to bind stream server: {}", e))?
-            }
-            Err(e) => return Err(format!("Failed to bind stream server: {}", e)),
-        };
+        #[cfg(target_os = "linux")]
+        let listener = RelayPort::bind(preferred_port, allow_port_fallback).await?;
+        #[cfg(not(target_os = "linux"))]
+        let listener =
+            match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, preferred_port)).await {
+                Ok(listener) => listener,
+                Err(_) if allow_port_fallback && preferred_port != 0 => {
+                    TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .map_err(|e| format!("Failed to bind stream server: {}", e))?
+                }
+                Err(e) => return Err(format!("Failed to bind stream server: {}", e)),
+            };
 
         let actual_addr = listener
             .local_addr()
@@ -641,6 +933,8 @@ impl StreamServer {
                 shutdown_tx,
                 accept_task: Mutex::new(Some(accept_task)),
                 cdp_task: Mutex::new(Some(cdp_task)),
+                #[cfg(target_os = "linux")]
+                relay_owner: Arc::new(()),
             },
             client_slot,
         )
@@ -917,6 +1211,218 @@ pub fn is_allowed_origin(origin: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "serialize fixture environment changes"
+    )]
+    async fn native_unix_publisher_keeps_holds_across_reconnect_and_port_reuse() {
+        use crate::native::action_runtime::runtime::DaemonState;
+        use crate::native::guarded_broker::private_receiver::{
+            fence_for_profile, projection_fixture,
+        };
+        use crate::native::stream_runtime::{
+            handle_stream_disable, handle_stream_enable, handle_stream_status,
+        };
+        use futures_util::StreamExt;
+        use std::{
+            os::{fd::AsRawFd, unix::fs::DirBuilderExt},
+            path::PathBuf,
+        };
+        use tokio::time::{timeout, Duration};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("relay-public-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let fixture = Fixture(root);
+        let env = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_TASK_AUTHORITY_DIR",
+        ]);
+        for (name, leaf) in [
+            ("AGENT_BROWSER_SOCKET_DIR", "sockets"),
+            ("AGENT_BROWSER_TASK_AUTHORITY_DIR", "authority"),
+        ] {
+            let dir = fixture.0.join(leaf);
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            env.set(name, dir.to_str().unwrap());
+        }
+        let held = fixture.0.join("held");
+        let clear = fixture.0.join("clear");
+        for path in [&held, &clear] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let (original, original_cdp) =
+            projection_fixture::client(fence_for_profile(Some(&held)).unwrap()).await;
+        let (current, current_cdp) =
+            projection_fixture::client(fence_for_profile(Some(&clear)).unwrap()).await;
+        let (replacement, replacement_cdp) =
+            projection_fixture::client(fence_for_profile(Some(&clear)).unwrap()).await;
+        let spent_path = projection_fixture::spend_relay_epoch(&held);
+        let spent = std::fs::read(&spent_path).unwrap();
+        // A path alias can change after the Native fence has bound the client.
+        // The publisher must still use the original held key.
+        std::fs::rename(&held, fixture.0.join("retired-held")).unwrap();
+        std::os::unix::fs::symlink(&clear, &held).unwrap();
+
+        timeout(Duration::from_secs(20), async {
+            let (viewer, _) =
+                StreamServer::start_without_client(0, "relay-viewer-fixture".into(), false)
+                    .await
+                    .unwrap();
+            let (producer, slot) =
+                StreamServer::start_without_client(0, "relay-producer-fixture".into(), false)
+                    .await
+                    .unwrap();
+            let producer = Arc::new(producer);
+            // The fixture CDP peer does not answer screencast requests.
+            let cdp_loop = producer.cdp_task.lock().await.take().unwrap();
+            cdp_loop.abort();
+            let _ = cdp_loop.await;
+            let port = producer.port();
+            let url = format!("ws://127.0.0.1:{}/api/stream/{port}", viewer.port());
+            let publication = fixture
+                .0
+                .join(format!("sockets/stream-producers/{port}.json"));
+            *slot.write().await = Some(original.clone());
+            producer.publish_relay_producer(&original).await;
+            assert!(publication.is_file());
+            assert!(tokio_tungstenite::connect_async(&url).await.is_err());
+            assert_eq!(std::fs::read(&spent_path).unwrap(), spent);
+
+            producer
+                .retire_relay_producer(Some(&current))
+                .await
+                .unwrap();
+            *slot.write().await = Some(current.clone());
+            producer.publish_relay_producer(&current).await;
+            let old = std::fs::read(&publication).unwrap();
+            let (mut first, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            assert!(first.next().await.unwrap().unwrap().is_text());
+
+            let hold_registry = || {
+                let lock = std::fs::File::open(publication.with_extension("lock")).unwrap();
+                assert_eq!(
+                    unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+                    0
+                );
+                lock
+            };
+            let registry_lock = hold_registry();
+            assert!(producer
+                .retire_relay_producer(Some(&replacement))
+                .await
+                .is_err());
+            assert_eq!(std::fs::read(&publication).unwrap(), old);
+            assert!(!matches!(first.next().await, Some(Ok(_))));
+
+            *slot.write().await = Some(replacement.clone());
+            drop(registry_lock);
+            producer.publish_relay_producer(&replacement).await;
+            assert_ne!(std::fs::read(&publication).unwrap(), old);
+            let (mut next, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            assert!(next.next().await.unwrap().unwrap().is_text());
+            let mut state = DaemonState::new_for_session_with_stream(
+                "relay-producer-fixture",
+                Some(slot.clone()),
+                Some(producer.clone()),
+            );
+            let pending = "stream_relay_retirement_pending";
+            let registry_lock = hold_registry();
+            let enable = json!({ "port": port });
+            let mut contender = DaemonState::new_for_session_with_stream(
+                "relay-contender",
+                None,
+                None,
+            );
+            let (disabled, enabled) = tokio::join!(
+                handle_stream_disable(&mut state),
+                handle_stream_enable(&enable, &mut contender),
+            );
+            assert_eq!(disabled.unwrap_err(), pending);
+            assert_eq!(enabled.unwrap_err(), pending);
+            assert_eq!(handle_stream_status(&contender).await.unwrap()["enabled"], false);
+            assert_eq!(handle_stream_status(&state).await.unwrap_err(), pending);
+            assert_eq!(
+                handle_stream_enable(&enable, &mut state).await.unwrap_err(),
+                pending
+            );
+            assert!(!matches!(next.next().await, Some(Ok(_))));
+            drop(registry_lock);
+
+            assert_eq!(
+                handle_stream_disable(&mut state).await.unwrap()["disabled"],
+                true
+            );
+            assert_eq!(
+                handle_stream_enable(&enable, &mut state).await.unwrap()["port"],
+                port
+            );
+            let new = state.stream_server.take().unwrap();
+            let cdp_loop = new.cdp_task.lock().await.take().unwrap();
+            cdp_loop.abort();
+            let _ = cdp_loop.await;
+            *state.stream_client.as_ref().unwrap().write().await = Some(replacement.clone());
+            new.publish_relay_producer(&replacement).await;
+            let successor = std::fs::read(&publication).unwrap();
+            producer.shutdown().await;
+            assert_eq!(std::fs::read(&publication).unwrap(), successor);
+
+            // A lane may drop its last server reference even after a failed shutdown.
+            let registry_lock = hold_registry();
+            assert!(new.shutdown_with_result().await.is_err());
+            drop(new);
+            drop(state);
+            assert_eq!(std::fs::read(&publication).unwrap(), successor);
+            let next_attempt = StreamServer::start_without_client(port, "relay-contended".into(), false);
+            tokio::pin!(next_attempt);
+            tokio::select! {
+                biased;
+                _ = &mut next_attempt => panic!("successor completed before the retirement deadline"),
+                _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+            }
+            assert!(
+                tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(),
+                "a TCP listener was exposed during pending retirement"
+            );
+            assert!(matches!(next_attempt.await, Err(ref err) if err == pending));
+            drop(registry_lock);
+
+            let (restarted, slot) =
+                StreamServer::start_without_client(port, "relay-restart-fixture".into(), false)
+                    .await
+                    .unwrap();
+            // The fixture CDP peer does not answer screencast requests.
+            let cdp_loop = restarted.cdp_task.lock().await.take().unwrap();
+            cdp_loop.abort();
+            let _ = cdp_loop.await;
+            assert_eq!(restarted.port(), port);
+            *slot.write().await = Some(original.clone());
+            restarted.publish_relay_producer(&original).await;
+            assert!(publication.is_file());
+            assert!(tokio_tungstenite::connect_async(&url).await.is_err());
+            assert_eq!(std::fs::read(&spent_path).unwrap(), spent);
+            restarted.shutdown().await;
+            viewer.shutdown().await;
+        })
+        .await
+        .unwrap();
+        for cdp in [original_cdp, current_cdp, replacement_cdp] {
+            cdp.abort();
+            let _ = cdp.await;
+        }
+    }
 
     #[tokio::test]
     async fn ordinary_stream_requires_admission_and_private_projection_clearance() {

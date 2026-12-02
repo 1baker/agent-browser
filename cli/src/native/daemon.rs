@@ -3302,6 +3302,106 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "serialize fixture environment changes"
+    )]
+    async fn managed_lane_close_preserves_pending_relay_retirement() {
+        use crate::native::guarded_broker::private_receiver::{
+            fence_for_profile, projection_fixture,
+        };
+        use std::os::{fd::AsRawFd, unix::fs::DirBuilderExt};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("ab-relay-lane-{}", uuid::Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let root = Fixture(path);
+        let env = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_RUNTIME_HOST",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_TASK_AUTHORITY_DIR",
+        ]);
+        env.set("AGENT_BROWSER_RUNTIME_HOST", "1");
+        env.set("AGENT_BROWSER_SOCKET_DIR", root.0.to_str().unwrap());
+        env.set("AGENT_BROWSER_TASK_AUTHORITY_DIR", root.0.to_str().unwrap());
+        let profile = root.0.join("profile");
+        fs::create_dir(&profile).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let session = "relay-close-fixture";
+            let (server, slot) = StreamServer::start_without_client(0, session.into(), false)
+                .await
+                .unwrap();
+            server.stop_fixture_cdp_loop().await;
+            let port = server.port();
+            let (client, peer) =
+                projection_fixture::client(fence_for_profile(Some(&profile)).unwrap()).await;
+            *slot.write().await = Some(client.clone());
+            server.publish_relay_producer(&client).await;
+            let publication = root.0.join(format!("stream-producers/{port}.json"));
+            let old = fs::read(&publication).unwrap();
+
+            let server = Arc::new(server);
+            let dropped_server = Arc::downgrade(&server);
+            let router = RuntimeHostRouter::new(
+                root.0.clone(),
+                session,
+                Some(slot),
+                Some(server),
+                None,
+                RuntimeHostWorkerOptions {
+                    service_reconcile_interval_ms: None,
+                    service_job_timeout_ms: None,
+                    service_monitor_interval_ms: None,
+                },
+            )
+            .unwrap();
+            let lock = fs::File::open(publication.with_extension("lock")).unwrap();
+            assert_eq!(
+                unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+                0
+            );
+            router.close_lane(session).await;
+            assert!(router.lanes.get(session).is_none());
+            assert!(dropped_server.upgrade().is_none());
+            assert_eq!(fs::read(&publication).unwrap(), old);
+
+            let successor_name = "relay-successor-fixture";
+            let config = crate::runtime_host::RuntimeLaneConfig {
+                stream_port: Some(port),
+                ..Default::default()
+            };
+            let Err(error) = router.lane(successor_name, Some(config.clone())).await else {
+                panic!("managed successor admitted before cleanup");
+            };
+            assert!(error.contains("stream_relay_retirement_pending"));
+            assert!(router.lanes.get(successor_name).is_none());
+            drop(lock);
+
+            let successor = router.lane(successor_name, Some(config)).await.unwrap();
+            let server = successor.stream_server.as_ref().unwrap();
+            assert_eq!(server.port(), port);
+            server.stop_fixture_cdp_loop().await;
+            *successor.stream_client.as_ref().unwrap().write().await = Some(client.clone());
+            server.publish_relay_producer(&client).await;
+            assert_ne!(fs::read(&publication).unwrap(), old);
+            router.close_lane(successor_name).await;
+            assert!(!publication.exists());
+            peer.abort();
+            let _ = peer.await;
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn auth_token_cleanup_preserves_replacement_and_unknown_metadata() {
         let root = std::env::temp_dir().join(format!("ab-auth-cleanup-{}", uuid::Uuid::new_v4()));

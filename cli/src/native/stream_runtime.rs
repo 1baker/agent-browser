@@ -113,6 +113,9 @@ pub(crate) mod action_commands {
             None => 0,
         };
         if let Some(server) = state.stream_server.as_ref() {
+            if server.is_shutting_down() {
+                return Err("stream_relay_retirement_pending".into());
+            }
             if requested_port == 0 || requested_port == server.port() {
                 return Ok(current_stream_status(state).await);
             }
@@ -147,7 +150,10 @@ pub(crate) mod action_commands {
         if server.is_pinned_ordinary() {
             return Err("ordinary_host_stream_pinned".into());
         }
-        server.shutdown().await;
+        server
+            .shutdown_with_result()
+            .await
+            .map_err(|_| "stream_relay_retirement_pending")?;
         state.stream_server = None;
         state.stream_client = None;
         remove_stream_file(&state.session_id)?;
@@ -156,6 +162,13 @@ pub(crate) mod action_commands {
         Ok(json!({ "disabled" : true }))
     }
     pub(crate) async fn handle_stream_status(state: &DaemonState) -> Result<Value, String> {
+        if state
+            .stream_server
+            .as_ref()
+            .is_some_and(|server| server.is_shutting_down())
+        {
+            return Err("stream_relay_retirement_pending".into());
+        }
         Ok(current_stream_status(state).await)
     }
 

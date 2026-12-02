@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 pub trait DurableRestriction: Send + Sync {
     fn command(&self) -> Result<Box<dyn Send>, &'static str>;
     fn projection(&self) -> Result<Box<dyn Send>, &'static str>;
+    fn relay_scope(&self) -> Option<(&str, (u64, u64))> {
+        None
+    }
 }
 
 pub(super) struct PrivacyGate {
@@ -49,6 +52,10 @@ pub(super) struct CommandActivity {
 }
 
 impl PrivacyGate {
+    pub(super) fn relay_scope(&self) -> Option<(&str, (u64, u64))> {
+        self.restriction.as_ref()?.relay_scope()
+    }
+
     pub(super) fn new() -> Arc<Self> {
         Self::with_restriction(None)
     }
