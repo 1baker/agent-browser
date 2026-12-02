@@ -453,6 +453,15 @@ impl<
         S: BrowserLaunchCustodyStore + RemoteViewPoolRequestStore + BrowserIdleRetirementCustodyStore,
     > BrowserSessionEffects for RemoteViewSessionEffects<E, T, S>
 {
+    fn observe_owned_target_url(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+        tab: &ManagedBrowserTab,
+    ) -> Result<String, String> {
+        self.require_operation()?;
+        self.effects.observe_owned_target_url(browser, tab)
+    }
+
     fn native_handoff_assignment_target(
         &mut self,
         target: &RemoteViewTabHandoffTarget,

@@ -141,6 +141,8 @@ pub(crate) struct DaemonState {
     pub(crate) event_rx: Option<broadcast::Receiver<CdpEvent>>,
     pub screencasting: bool,
     pub policy: Option<ActionPolicy>,
+    /// Ephemeral identity of this actual worker state, never a lease or grant.
+    pub(crate) effect_policy_generation: String,
     pub pending_confirmation: Option<PendingConfirmation>,
     pub har_recording: bool,
     pub har_entries: Vec<HarEntry>,
@@ -249,6 +251,7 @@ impl DaemonState {
             event_rx: None,
             screencasting: false,
             policy: ActionPolicy::load_if_exists(),
+            effect_policy_generation: uuid::Uuid::new_v4().to_string(),
             pending_confirmation: None,
             har_recording: false,
             har_entries: Vec::new(),

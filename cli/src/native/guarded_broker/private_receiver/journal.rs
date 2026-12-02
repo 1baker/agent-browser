@@ -19,7 +19,6 @@ pub(crate) struct ResourceIdentity {
 }
 
 impl ResourceIdentity {
-    #[cfg(test)]
     pub(super) fn captured(
         profile: String,
         instance: String,
@@ -99,7 +98,6 @@ pub(super) struct Epoch {
 
 impl Journal {
     /// Pure constructor. Actual owner methods below perform explicit store IO.
-    #[cfg(test)]
     pub(super) fn new(root: PathBuf, identity: ResourceIdentity) -> Self {
         Self {
             root,

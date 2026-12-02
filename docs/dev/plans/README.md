@@ -1,5 +1,9 @@
 # Active plan index
 
+[P264 retained cache preparation](0264-2026-11-10-retained-cache-only-prepare.md),
+1baker/work-tracker#81; restrictive owner `url` Source slice with no recovery or
+launch. Old-holder release and runtime adoption remain separate.
+
 [P263 installed download acceptance](0263-2026-10-21-installed-download-acceptance.md), #284; closed with installed-artifact public MCP qualification and explicit account/provider limits.
 
 [P261 workspace export URLs](0261-2026-10-21-workspace-export-urls.md), #341; bounded diagnostic/chat export repair.

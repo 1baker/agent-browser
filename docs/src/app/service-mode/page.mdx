@@ -101,6 +101,15 @@ The primary connection batches image acknowledgements and checks fresh ownership
 
 ## Forensic failure journal
 
+Owner-controlled cache preparation restricts service action `url` with
+`params.retainedCacheOnly=true`, an existing logical lane and its current formal
+`serviceTabHandle`. Native child policy and the verified recorded live endpoint
+must admit the request before the original worker cache becomes usable. The
+route cannot launch, recover, acquire tabs, focus or navigate, and a failed or
+uncertain worker attempt holds the cache against replay. It supplies no
+owner-transfer or registered identity authority. Existing-owner release remains
+a separate admission.
+
 MCP `service_request` routes a handle-only browser operation using the returned
 `serviceTabHandle.sessionName` or its session-prefixed `browserId`. Keep the
 original handle; there is no need to duplicate its route fields. Explicit route
@@ -1963,3 +1972,36 @@ projection’s `bindingWarnings` report the cause; admitted capacity becomes zer
 and new presentation effects are refused with `inventory_admission`. Restore
 the configured inventory and its ownership evidence to requalify capacity.
 Ordinary browser diagnostics remain available during the outage.
+
+
+## Prepare an existing owner lane before admission
+
+Use a matching reviewed CLI/runtime-host generation under an owner-qualified
+operation. An older host is not a preparation endpoint.
+
+The private CLI command `service owner-admission prepare <private-request.json>`
+uses the exact existing `--session` and authenticated runtime host. Its closed
+`agent-browser.retained-owner-prepare-request.v1` request contains `scope` (the
+existing strict retained-manager scope) and explicit `constructSharedHost` boolean.
+The bounded owner-only single-link file confers no authority. Actual native CLI
+policy, confirmation and domain inputs remain distinct from app configuration.
+
+This is an effectful preparation stop: committing the matching original lane may
+start a control worker and local stream listener and write stream metadata.
+Conflicting/uncommitted configurations refuse. It stops before admission/once,
+retained-cache preparation, URL/CDP observation and browser attachment. It never
+ensures a missing daemon or retries.
+
+With `constructSharedHost=true`, the normal shared-host constructor may initialize
+store/catalog metadata and a runtime thread. A present host can report its actual
+stored lifetime with its Source-generated instance identity, runtime-host process,
+lane generation and configuration fingerprint. With false, an absent host remains
+absent and no lifetime is reported. The request cannot set that lifetime. Neither
+result establishes a retained browser worker, policy allowance, aggregate budget,
+browser currentness or finite admission.
+
+A refusal includes its stage and possible earlier effects; there is no automatic
+rollback or refund after partial construction or a lost response. Keep uncertain
+state and old admission/once history. The existing `effect-policy` command remains
+a non-constructing observation, and no policy query or provider use follows merely
+from preparation.

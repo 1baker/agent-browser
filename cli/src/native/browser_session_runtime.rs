@@ -111,6 +111,13 @@ pub(crate) trait BrowserRuntimeDriver {
         Err("browser_session_idle_effect_readback_unavailable".into())
     }
     fn browser_is_live(&mut self, browser: &ManagedBrowserInstance) -> Result<bool, String>;
+    fn observe_owned_target_url(
+        &mut self,
+        _browser: &ManagedBrowserInstance,
+        _tab: &ManagedBrowserTab,
+    ) -> Result<String, String> {
+        Err("browser_session_owned_url_observation_unsupported".into())
+    }
     fn launch_browser(
         &mut self,
         profile: &BrowserProfileCatalogEntry,
@@ -230,6 +237,13 @@ impl<D: RemoteViewBrowserProcessEffects> RemoteViewBrowserProcessEffects
 }
 
 impl<D: BrowserRuntimeDriver> BrowserSessionEffects for BrowserSessionEffectAdapter<D> {
+    fn observe_owned_target_url(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+        tab: &ManagedBrowserTab,
+    ) -> Result<String, String> {
+        self.runtime.observe_owned_target_url(browser, tab)
+    }
     fn acquire_session_initial_tab(
         &mut self,
         browser: &ManagedBrowserInstance,
@@ -478,6 +492,55 @@ fn create_private_directory(path: &Path) -> Result<(), String> {
 }
 
 enum BrowserRuntimeCommand {
+    InspectEffectPolicy {
+        browser: ManagedBrowserInstance,
+        tab: ManagedBrowserTab,
+        request: super::manager_effect_policy::Request,
+        reply: mpsc::Sender<Result<super::manager_effect_policy::WorkerView, String>>,
+    },
+    ObserveOwnedTargetUrl {
+        browser: ManagedBrowserInstance,
+        tab: ManagedBrowserTab,
+        reply: mpsc::Sender<Result<String, String>>,
+    },
+    PrepareRetainedCache {
+        selection: Box<super::guarded_broker::retained::Selection>,
+        lane: super::daemon::RetainedBrokerLane,
+        command: Value,
+        marker: std::sync::Arc<super::guarded_broker::owner_cache::Preparation>,
+        reply: mpsc::Sender<
+            Result<std::sync::Arc<super::guarded_broker::retained::CachedClient>, String>,
+        >,
+    },
+    #[cfg(test)]
+    RegisterPrepareFixtureProcess {
+        browser_id: String,
+        process: crate::process_identity::ObservedProcessIdentity,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    #[cfg(test)]
+    InstallGuardedFixtureCache {
+        browser_id: String,
+        state: Box<DaemonState>,
+        process: crate::process_identity::ObservedProcessIdentity,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    CaptureGuardedClient {
+        selection: super::guarded_broker::retained::Selection,
+        reply: mpsc::Sender<
+            Result<std::sync::Arc<super::guarded_broker::retained::CachedClient>, String>,
+        >,
+    },
+    CheckGuardedClient {
+        client: std::sync::Arc<super::guarded_broker::retained::CachedClient>,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    AdmitGuardedCommand {
+        client: std::sync::Arc<super::guarded_broker::retained::CachedClient>,
+        command: Value,
+        current_url: String,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     ReconcileProfile {
         profile: BrowserProfileCatalogEntry,
         browser: Option<ManagedBrowserInstance>,
@@ -565,7 +628,230 @@ pub(crate) struct BrowserManagerRuntime {
     idle_retirement_after_check: Option<fn(&ManagedBrowserInstance) -> Result<(), String>>,
 }
 
+/// Substitute only worker replies while keeping the production runtime driver,
+/// effect adapter and wrapper in the host's provider-free admission regression.
+#[cfg(test)]
+pub(crate) fn retained_owner_admission_worker_fixture(
+    expected_browser: ManagedBrowserInstance,
+    expected_tab: ManagedBrowserTab,
+    observation: Result<String, String>,
+) -> (
+    BrowserManagerRuntime,
+    std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+) {
+    let (commands, receiver) = mpsc::channel();
+    let trace = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = trace.clone();
+    let worker = thread::spawn(move || {
+        while let Ok(command) = receiver.recv() {
+            match command {
+                BrowserRuntimeCommand::OperationBaseline { reply, .. } => {
+                    recorded.lock().unwrap().push("baseline");
+                    reply.send(Ok(())).unwrap();
+                }
+                BrowserRuntimeCommand::IsLive { browser, reply } => {
+                    assert_eq!(browser, expected_browser);
+                    recorded.lock().unwrap().push("is_live");
+                    reply.send(Ok(true)).unwrap();
+                }
+                BrowserRuntimeCommand::ObserveOwnedTargetUrl {
+                    browser,
+                    tab,
+                    reply,
+                } => {
+                    assert_eq!(browser, expected_browser);
+                    assert_eq!(tab, expected_tab);
+                    recorded.lock().unwrap().push("owned_url");
+                    reply.send(observation.clone()).unwrap();
+                }
+                BrowserRuntimeCommand::Shutdown => break,
+                _ => panic!("unexpected admission worker command"),
+            }
+        }
+    });
+    (
+        BrowserManagerRuntime {
+            commands,
+            worker: Some(worker),
+            idle_retirement_after_check: None,
+        },
+        trace,
+    )
+}
+
+/// A Source-created handle to the original worker, never a new runtime or
+/// browser. Short cache checks are independent of long broker CDP awaits.
+#[derive(Clone)]
+pub(crate) struct RetainedBrokerRuntime {
+    commands: mpsc::Sender<BrowserRuntimeCommand>,
+}
+
+impl RetainedBrokerRuntime {
+    pub(crate) fn inspect_effect_policy(
+        &self,
+        browser: ManagedBrowserInstance,
+        tab: ManagedBrowserTab,
+        request: super::manager_effect_policy::Request,
+    ) -> Result<super::manager_effect_policy::WorkerView, String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::InspectEffectPolicy {
+                browser,
+                tab,
+                request,
+                reply,
+            },
+            receiver,
+        )
+    }
+
+    pub(crate) fn prepare_cache(
+        &self,
+        selection: super::guarded_broker::retained::Selection,
+        lane: super::daemon::RetainedBrokerLane,
+        command: Value,
+        marker: std::sync::Arc<super::guarded_broker::owner_cache::Preparation>,
+    ) -> Result<std::sync::Arc<super::guarded_broker::retained::CachedClient>, String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::PrepareRetainedCache {
+                selection: Box::new(selection),
+                lane,
+                command,
+                marker,
+                reply,
+            },
+            receiver,
+        )
+    }
+
+    /// Replaces only the physical profile/process association in a disposable
+    /// fixture. The real verified-endpoint creator and worker remain in use.
+    #[cfg(test)]
+    pub(crate) fn register_prepare_fixture_process(
+        &self,
+        browser_id: String,
+        process: crate::process_identity::ObservedProcessIdentity,
+    ) -> Result<(), String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::RegisterPrepareFixtureProcess {
+                browser_id,
+                process,
+                reply,
+            },
+            receiver,
+        )
+    }
+    /// Preload an already connected public loopback client into the original
+    /// worker. Admission and currentness use the production worker branches.
+    #[cfg(test)]
+    pub(crate) fn install_fixture_cache(
+        &self,
+        browser_id: String,
+        manager: BrowserManager,
+        process: crate::process_identity::ObservedProcessIdentity,
+    ) -> Result<(), String> {
+        let mut state = DaemonState::new();
+        state.browser = Some(manager);
+        state.browser_session_manager_owned = true;
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::InstallGuardedFixtureCache {
+                browser_id,
+                state: Box::new(state),
+                process,
+                reply,
+            },
+            receiver,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_effect_policy_fixture(
+        &self,
+        browser_id: String,
+        state: DaemonState,
+    ) -> Result<(), String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::InstallGuardedFixtureCache {
+                browser_id,
+                state: Box::new(state),
+                process: crate::process_identity::ObservedProcessIdentity {
+                    pid: 4242,
+                    start_token: Some("synthetic-start".into()),
+                    executable_path: None,
+                    browser_family: None,
+                    command_line: None,
+                },
+                reply,
+            },
+            receiver,
+        )
+    }
+
+    pub(crate) fn admit(
+        &self,
+        client: std::sync::Arc<super::guarded_broker::retained::CachedClient>,
+        command: Value,
+        current_url: String,
+    ) -> Result<(), String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::AdmitGuardedCommand {
+                client,
+                command,
+                current_url,
+                reply,
+            },
+            receiver,
+        )
+    }
+
+    fn request<T>(
+        &self,
+        command: BrowserRuntimeCommand,
+        reply: mpsc::Receiver<Result<T, String>>,
+    ) -> Result<T, String> {
+        self.commands
+            .send(command)
+            .map_err(|_| "broker_retained_worker_ended")?;
+        reply
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "broker_retained_worker_unavailable")?
+    }
+
+    pub(crate) fn capture(
+        &self,
+        selection: super::guarded_broker::retained::Selection,
+    ) -> Result<std::sync::Arc<super::guarded_broker::retained::CachedClient>, String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::CaptureGuardedClient { selection, reply },
+            receiver,
+        )
+    }
+
+    pub(crate) fn check(
+        &self,
+        client: std::sync::Arc<super::guarded_broker::retained::CachedClient>,
+    ) -> Result<(), String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::CheckGuardedClient { client, reply },
+            receiver,
+        )
+    }
+}
+
 impl BrowserManagerRuntime {
+    pub(crate) fn retained_broker_runtime(&self) -> RetainedBrokerRuntime {
+        RetainedBrokerRuntime {
+            commands: self.commands.clone(),
+        }
+    }
+
     pub(crate) fn start(config: BrowserManagerRuntimeConfig) -> Result<Self, String> {
         let (commands, receiver) = mpsc::channel();
         let (startup_sender, startup_receiver) = mpsc::sync_channel(1);
@@ -706,6 +992,21 @@ impl RemoteViewBrowserProcessEffects for BrowserManagerRuntime {
 }
 
 impl BrowserRuntimeDriver for BrowserManagerRuntime {
+    fn observe_owned_target_url(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+        tab: &ManagedBrowserTab,
+    ) -> Result<String, String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            receiver,
+            BrowserRuntimeCommand::ObserveOwnedTargetUrl {
+                browser: browser.clone(),
+                tab: tab.clone(),
+                reply,
+            },
+        )
+    }
     fn acquire_session_initial_tab(
         &mut self,
         browser: &ManagedBrowserInstance,
@@ -1040,11 +1341,200 @@ fn run_browser_worker(
     mut config: BrowserManagerRuntimeConfig,
 ) {
     let mut browsers = HashMap::<String, DaemonState>::new();
+    let mut cache_preparations = HashMap::<String, RetainedCachePreparation>::new();
     let mut shared_browser_tabs = HashMap::<String, BTreeSet<String>>::new();
     let mut reconciled_targets = HashMap::<(String, String), String>::new();
     let mut next_browser_sequence = 0_u64;
+    #[cfg(test)]
+    let mut fixture_profile_processes = HashMap::new();
     while let Ok(command) = receiver.recv() {
         match command {
+            BrowserRuntimeCommand::InspectEffectPolicy {
+                browser,
+                tab,
+                request,
+                reply,
+            } => {
+                let result = (|| {
+                    if tab.browser_id != browser.id || tab.target_id != request.target_id {
+                        return Err("manager_effect_policy_scope_changed".into());
+                    }
+                    if let Some(prepared) = cache_preparations.get(&browser.id) {
+                        prepared.marker.require_ready()?;
+                    }
+                    let state = browsers
+                        .get(&browser.id)
+                        .ok_or("manager_effect_policy_worker_unavailable")?;
+                    if let Some(manager) = state.browser.as_ref() {
+                        if manager.browser_pid().is_some_and(|pid| pid != browser.pid)
+                            || manager.get_cdp_url() != browser.cdp_endpoint
+                        {
+                            return Err("manager_effect_policy_scope_changed".into());
+                        }
+                    }
+                    super::manager_effect_policy::inspect_worker(state, &request)
+                })();
+                let _ = reply.send(result);
+            }
+            BrowserRuntimeCommand::ObserveOwnedTargetUrl {
+                browser,
+                tab,
+                reply,
+            } => {
+                let result = runtime.block_on(async {
+                    if cache_preparations.contains_key(&browser.id) {
+                        return Err(
+                            "retained_admission_existing_cache_attempt_inspect_original".into()
+                        );
+                    }
+                    let state = browsers
+                        .get_mut(&browser.id)
+                        .ok_or("retained_admission_original_cache_missing")?;
+                    let manager = state
+                        .browser
+                        .as_mut()
+                        .ok_or("retained_admission_original_cache_missing")?;
+                    if !state.browser_session_manager_owned
+                        || tab.browser_id != browser.id
+                        || manager.browser_pid().is_some_and(|pid| pid != browser.pid)
+                        || manager.get_cdp_url() != browser.cdp_endpoint
+                    {
+                        return Err("retained_admission_original_cache_changed".into());
+                    }
+                    let observed = manager
+                        .client
+                        .send_command(
+                            "Target.getTargetInfo",
+                            Some(serde_json::json!({"targetId":tab.target_id})),
+                            None,
+                        )
+                        .await?;
+                    let info = &observed["targetInfo"];
+                    if info["targetId"] != tab.target_id || info["type"] != "page" {
+                        return Err("retained_admission_original_target_changed".into());
+                    }
+                    let url = info["url"]
+                        .as_str()
+                        .filter(|url| !url.is_empty())
+                        .map(str::to_owned)
+                        .ok_or("retained_admission_original_url_unavailable")?;
+                    // Prepare only this existing owned page session on the
+                    // original client; never activate it or clear its marker.
+                    attach_owned_target_if_missing(manager, &tab.target_id).await?;
+                    if manager.page_session_for_target(&tab.target_id).is_none() {
+                        return Err("retained_admission_original_page_session_missing".into());
+                    }
+                    Ok(url)
+                });
+                let _ = reply.send(result);
+            }
+            #[cfg(test)]
+            BrowserRuntimeCommand::RegisterPrepareFixtureProcess {
+                browser_id,
+                process,
+                reply,
+            } => {
+                let result = if fixture_profile_processes.contains_key(&browser_id)
+                    || browsers.contains_key(&browser_id)
+                {
+                    Err("fixture_process_already_present".into())
+                } else {
+                    fixture_profile_processes.insert(browser_id, process);
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            BrowserRuntimeCommand::PrepareRetainedCache {
+                selection,
+                lane,
+                command,
+                marker,
+                reply,
+            } => {
+                let selection = *selection;
+                #[cfg(test)]
+                let selection = match fixture_profile_processes.get(&selection.browser().id) {
+                    Some(process) => selection.with_fixture_profile_process(process.clone()),
+                    None => selection,
+                };
+                let result = prepare_retained_cache(
+                    &runtime,
+                    &mut browsers,
+                    &mut cache_preparations,
+                    selection,
+                    lane,
+                    &command,
+                    marker,
+                );
+                let _ = reply.send(result);
+            }
+            #[cfg(test)]
+            BrowserRuntimeCommand::InstallGuardedFixtureCache {
+                browser_id,
+                state,
+                process,
+                reply,
+            } => {
+                let result = if browsers.contains_key(&browser_id) {
+                    Err("fixture_cache_already_present".into())
+                } else {
+                    fixture_profile_processes.insert(browser_id.clone(), process);
+                    browsers.insert(browser_id, *state);
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            BrowserRuntimeCommand::AdmitGuardedCommand {
+                client,
+                command,
+                current_url,
+                reply,
+            } => {
+                let result =
+                    require_preparation_ready(&cache_preparations, &browsers, client.selection())
+                        .and_then(|()| {
+                            browsers
+                                .get_mut(&client.selection().browser().id)
+                                .ok_or_else(|| "broker_retained_cache_missing".to_string())
+                                .and_then(|state| {
+                                    client.admit_native(state, &command, &current_url)
+                                })
+                        });
+                let _ = reply.send(result);
+            }
+            BrowserRuntimeCommand::CaptureGuardedClient { selection, reply } => {
+                #[cfg(test)]
+                let selection = match fixture_profile_processes.get(&selection.browser().id) {
+                    Some(process) => selection.with_fixture_profile_process(process.clone()),
+                    None => selection,
+                };
+                // Do not call recorded_browser_is_live: its cache-miss path
+                // reconnects. A guarded attachment requires the original cache.
+                let result = require_preparation_ready(&cache_preparations, &browsers, &selection)
+                    .and_then(|()| {
+                        browsers
+                            .get(&selection.browser().id)
+                            .ok_or_else(|| "broker_retained_cache_missing".to_string())
+                            .and_then(|state| {
+                                super::guarded_broker::retained::CachedClient::capture(
+                                    state, selection,
+                                )
+                            })
+                            .map(std::sync::Arc::new)
+                    });
+                let _ = reply.send(result);
+            }
+            BrowserRuntimeCommand::CheckGuardedClient { client, reply } => {
+                let result =
+                    require_preparation_ready(&cache_preparations, &browsers, client.selection())
+                        .and_then(|()| {
+                            browsers
+                                .get(&client.selection().browser().id)
+                                .ok_or_else(|| "broker_retained_cache_missing".to_string())
+                                .and_then(|state| client.require_cached(state))
+                        });
+                let _ = reply.send(result);
+            }
             BrowserRuntimeCommand::OperationBaseline {
                 shared_browser_ids,
                 reply,
@@ -1790,6 +2280,123 @@ async fn attach_current_profile_browser(
     _desktop: Option<RemoteViewFixedDesktop>,
 ) -> Result<Option<(BrowserLaunch, BrowserManager)>, String> {
     Ok(None)
+}
+
+struct RetainedCachePreparation {
+    selection: super::guarded_broker::retained::Selection,
+    lane: super::daemon::RetainedBrokerLane,
+    marker: std::sync::Arc<super::guarded_broker::owner_cache::Preparation>,
+    client: Option<std::sync::Arc<super::guarded_broker::retained::CachedClient>>,
+}
+
+fn require_preparation_ready(
+    preparations: &HashMap<String, RetainedCachePreparation>,
+    browsers: &HashMap<String, DaemonState>,
+    selection: &super::guarded_broker::retained::Selection,
+) -> Result<(), String> {
+    if let Some(prepared) = preparations.get(&selection.browser().id) {
+        prepared.selection.require_current(selection)?;
+        prepared.lane.current_config()?;
+        prepared.marker.require_ready()?;
+        prepared
+            .client
+            .as_ref()
+            .ok_or("retained_cache_prepare_held")?
+            .require_cached(
+                browsers
+                    .get(&selection.browser().id)
+                    .ok_or("broker_retained_cache_missing")?,
+            )?;
+    }
+    Ok(())
+}
+
+fn require_prepare_selection_current(
+    selection: &super::guarded_broker::retained::Selection,
+    command: &Value,
+) -> Result<(), String> {
+    let store = super::browser_session_store::BrowserSessionSqliteStore::default_sqlite()?;
+    let current = super::guarded_broker::retained::Selection::from_state(
+        &store.load_session_state()?,
+        &store.load_profile_catalog()?.catalog,
+        selection.lane(),
+        command,
+        u64::try_from(chrono::Utc::now().timestamp_millis())
+            .map_err(|_| "retained_cache_clock_invalid")?,
+    )?;
+    selection.require_current(&current)
+}
+
+fn prepare_retained_cache(
+    runtime: &tokio::runtime::Runtime,
+    browsers: &mut HashMap<String, DaemonState>,
+    preparations: &mut HashMap<String, RetainedCachePreparation>,
+    selection: super::guarded_broker::retained::Selection,
+    lane: super::daemon::RetainedBrokerLane,
+    command: &Value,
+    marker: std::sync::Arc<super::guarded_broker::owner_cache::Preparation>,
+) -> Result<std::sync::Arc<super::guarded_broker::retained::CachedClient>, String> {
+    let id = selection.browser().id.clone();
+    if let Some(prepared) = preparations.get(&id) {
+        require_preparation_ready(preparations, browsers, &selection)?;
+        if !prepared.lane.same_generation(&lane) {
+            return Err("retained_cache_lane_changed".into());
+        }
+        marker.begin_repeat(prepared.marker.clone())?;
+        let client = prepared
+            .client
+            .as_ref()
+            .ok_or("retained_cache_prepare_held")?;
+        client.require_cached(browsers.get(&id).ok_or("broker_retained_cache_missing")?)?;
+        super::guarded_broker::owner_cache::admit(
+            &lane,
+            &selection,
+            command,
+            client.observed_url(),
+        )?;
+        return Ok(client.clone());
+    }
+    preparations.insert(
+        id.clone(),
+        RetainedCachePreparation {
+            selection: selection.clone(),
+            lane: lane.clone(),
+            marker: marker.clone(),
+            client: None,
+        },
+    );
+    marker.require_pending()?;
+    require_prepare_selection_current(&selection, command)?;
+    let before = selection.observe_profile_process()?;
+    if crate::process_identity::observe_process(before.pid)
+        != crate::process_identity::ProcessObservation::Observed(before.clone())
+    {
+        return Err("retained_cache_process_changed".into());
+    }
+    let url = super::action_runtime::runtime::guarded_service_tab_current_url(command, &selection)?;
+    super::guarded_broker::owner_cache::admit(&lane, &selection, command, &url)?;
+    marker.require_pending()?;
+    // The existing IsLive creator can attach only the recorded, verified live
+    // endpoint. It has no launch/recovery/tab-acquisition branch.
+    if !runtime.block_on(recorded_browser_is_live(browsers, selection.browser()))? {
+        return Err("retained_cache_existing_browser_unavailable".into());
+    }
+    marker.require_pending()?;
+    let client = std::sync::Arc::new(super::guarded_broker::retained::CachedClient::capture(
+        browsers.get(&id).ok_or("broker_retained_cache_missing")?,
+        selection.clone(),
+    )?);
+    if selection.observe_profile_process()? != before {
+        return Err("retained_cache_process_changed".into());
+    }
+    require_prepare_selection_current(&selection, command)?;
+    super::guarded_broker::owner_cache::admit(&lane, &selection, command, client.observed_url())?;
+    client.require_cached(browsers.get(&id).ok_or("broker_retained_cache_missing")?)?;
+    preparations
+        .get_mut(&id)
+        .ok_or("retained_cache_prepare_held")?
+        .client = Some(client.clone());
+    Ok(client)
 }
 
 async fn recorded_browser_is_live(

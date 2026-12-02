@@ -30,6 +30,8 @@ import {
   scaleInDevelopmentPresentation,
   scaleOutDevelopmentPresentation,
 } from './lib/development-presentation-lifecycle.js';
+import { finishDevelopmentTransition, inspectDevelopmentTransition,
+  readDevelopmentTransitionRequest, transitionDevelopmentRuntime } from './lib/development-runtime-transition.js';
 
 const args = process.argv.slice(2).filter((arg) => arg !== '--');
 const command = args.shift() || 'status';
@@ -42,6 +44,21 @@ try {
     const activate = !removeFlag(args, '--no-activate');
     rejectArgs(args);
     result = installDevelopmentRuntime({ binary, activate });
+  } else if (command === 'transition') {
+    const request = takeOption(args, '--request');
+    const apply = removeFlag(args, '--apply');
+    rejectArgs(args);
+    if (!request || !apply) throw new Error('transition requires --request <private-json> --apply');
+    result = transitionDevelopmentRuntime({ request: readDevelopmentTransitionRequest(request) });
+  } else if (command === 'transition-inspect' || command === 'transition-finish') {
+    const transactionId = takeOption(args, '--transaction-id');
+    const apply = removeFlag(args, '--apply');
+    rejectArgs(args);
+    if (!transactionId || (command === 'transition-finish' ? !apply : apply)) {
+      throw new Error(`${command} requires --transaction-id; only transition-finish requires --apply`);
+    }
+    result = command === 'transition-inspect' ? inspectDevelopmentTransition({ transactionId })
+      : finishDevelopmentTransition({ transactionId });
   } else if (command === 'status') {
     rejectArgs(args);
     result = developmentRuntimeStatus();
@@ -152,7 +169,11 @@ function rejectArgs(values) {
 }
 
 function printSummary(command, result) {
-  if (command === 'install') {
+  if (command.startsWith('transition')) {
+    console.log(`Development transition: ${result.state}`);
+    console.log(`Original transaction: ${result.transactionId}`);
+    console.log(`Journal: ${result.journal}`);
+  } else if (command === 'install') {
     console.log(`Installed development generation ${result.generation.generationId}`);
     console.log(`Dashboard: http://127.0.0.1:${result.descriptor.dashboardPort}`);
     console.log(`Production unchanged: ${result.production.unchanged}`);
@@ -207,6 +228,9 @@ function printHelp() {
 
 Commands:
   install [--binary <path>] [--no-activate]  Install and activate an isolated development generation; --no-activate requires stopped units
+  transition --request <private-json> --apply  Drain/retire the exact DEV host; strict by default, explicit graceful-exit needs continuity selectors; leaves drain held
+  transition-inspect --transaction-id <id>    Read the original journal without retrying effects
+  transition-finish --transaction-id <id> --apply  Start the qualified DEV host, bind ingress, then release the original drain
   status                                    Read development runtime identity and health
   doctor                                    Validate units, executable, and manifest identity
   gc [--retain <count>]                     Remove unselected, non-running old generations

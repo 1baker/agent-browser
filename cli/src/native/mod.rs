@@ -74,9 +74,12 @@ pub(crate) mod desktop_evidence;
 pub(crate) mod desktop_evidence_action;
 #[allow(dead_code)]
 pub(crate) mod desktop_evidence_cdp;
+pub(crate) mod manager_effect_policy;
 pub(crate) mod remote_view_application_http;
 mod remote_view_application_store;
 mod remote_view_pool_request_store;
+pub(crate) mod retained_owner_admission;
+pub(crate) mod retained_owner_prepare;
 pub(crate) mod service_authentication_run;
 pub(crate) mod service_challenge_task;
 pub(crate) mod service_connection_lifetime;
