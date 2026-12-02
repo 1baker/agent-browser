@@ -776,6 +776,72 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn relay_preserves_spent_profile_while_an_independent_profile_serves() {
+        use crate::native::guarded_broker::private_receiver::projection_fixture::RelayJournal;
+        use std::time::Duration;
+        use tokio::{net::UnixStream, time::timeout};
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+
+        let journal = RelayJournal::new();
+        let spent = journal.spent_record();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("ws://{}/api/stream/4171", listener.local_addr().unwrap());
+
+        // The public route stays fixed while fresh producer sockets are
+        // supplied to the bridge. Profile selection is synthetic here.
+        for (profile, payload, expected) in [
+            ('a', "held original", None),
+            (
+                'e',
+                "public unrelated frame",
+                Some("public unrelated frame"),
+            ),
+            ('a', "held replacement", None),
+        ] {
+            timeout(Duration::from_secs(3), async {
+                let (relay_producer, producer) = UnixStream::pair().unwrap();
+                let mut producer =
+                    WebSocketStream::from_raw_socket(producer, Role::Server, None).await;
+                producer.send(Message::Text(payload.into())).await.unwrap();
+
+                let ((), ()) = tokio::join!(
+                    async {
+                        let (socket, _) = listener.accept().await.unwrap();
+                        let viewer = accept_origin_checked_ws(socket, None).await.unwrap();
+                        let producer =
+                            WebSocketStream::from_raw_socket(relay_producer, Role::Client, None)
+                                .await;
+                        relay_connected(viewer, producer, || journal.guard(profile)).await;
+                    },
+                    async {
+                        let (mut viewer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+                        let observed = viewer.next().await;
+                        match expected {
+                            Some(text) => {
+                                assert_eq!(observed.unwrap().unwrap().to_text().unwrap(), text)
+                            }
+                            None => assert!(
+                                !matches!(observed, Some(Ok(_))),
+                                "held profile delivered a frame"
+                            ),
+                        }
+                    },
+                );
+            })
+            .await
+            .unwrap();
+            assert_eq!(journal.spent_record(), spent);
+            assert_eq!(
+                journal.guard('a').err().as_deref(),
+                Some("private_epoch_held")
+            );
+        }
+    }
+
     #[tokio::test]
     async fn pending_direct_write_rechecks_privacy_without_a_watcher() {
         use std::sync::atomic::Ordering;

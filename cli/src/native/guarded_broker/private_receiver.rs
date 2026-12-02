@@ -420,6 +420,57 @@ pub(in crate::native) mod projection_fixture {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub struct RelayJournal {
+        root: PathBuf,
+        original: String,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl RelayJournal {
+        pub fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+
+            let root = std::env::temp_dir().join(format!("public-relay-{}", uuid::Uuid::new_v4()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .unwrap();
+            let original = "d".repeat(64);
+            let journal = Journal::new(
+                root.clone(),
+                journal::ResourceIdentity::public_fixture('a', 'b', 'c'),
+            );
+            drop(journal.reserve(&original).unwrap());
+            Self { root, original }
+        }
+
+        pub fn guard(&self, profile: char) -> Result<Box<dyn Send>, String> {
+            NativeFence {
+                root: self.root.clone(),
+                profile: Some(profile.to_string().repeat(64)),
+            }
+            .projection()
+            .map_err(str::to_owned)
+        }
+
+        pub fn spent_record(&self) -> Vec<u8> {
+            std::fs::read(
+                self.root
+                    .join("a".repeat(64))
+                    .join(format!("{}.epoch", self.original)),
+            )
+            .unwrap()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for RelayJournal {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
     pub async fn client(
         restriction: Arc<dyn DurableRestriction>,
     ) -> (
