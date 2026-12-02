@@ -102,11 +102,52 @@ pub struct StreamServer {
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     cdp_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     #[cfg(target_os = "linux")]
-    relay_producer: Mutex<Option<RelayProducer>>,
+    relay_owner: Arc<()>,
+}
+
+#[cfg(target_os = "linux")]
+type RelaySlot = Mutex<Option<RelayProducer>>;
+
+#[cfg(target_os = "linux")]
+static RELAY_PORTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u16, Arc<RelaySlot>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(target_os = "linux")]
+struct RelayPort {
+    port: u16,
+    slot: Arc<RelaySlot>,
+}
+
+#[cfg(target_os = "linux")]
+impl RelayPort {
+    fn get(port: u16) -> Self {
+        let mut ports = RELAY_PORTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = ports.entry(port).or_default().clone();
+        Self { port, slot }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RelayPort {
+    fn drop(&mut self) {
+        let mut ports = RELAY_PORTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The registry and this handle are the last references to the empty slot.
+        if Arc::strong_count(&self.slot) == 2
+            && self.slot.try_lock().is_ok_and(|slot| slot.is_none())
+        {
+            ports.remove(&self.port);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 struct RelayProducer {
+    owner: std::sync::Weak<()>,
     client: std::sync::Weak<CdpClient>,
     stop: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -116,7 +157,9 @@ struct RelayProducer {
 #[cfg(target_os = "linux")]
 impl RelayProducer {
     fn is_serving(&self) -> bool {
-        !*self.stop.borrow() && self.task.as_ref().is_some_and(|task| !task.is_finished())
+        self.owner.strong_count() != 0
+            && !*self.stop.borrow()
+            && self.task.as_ref().is_some_and(|task| !task.is_finished())
     }
 
     async fn retire(slot: &mut Option<Self>) -> Result<(), &'static str> {
@@ -501,11 +544,15 @@ impl StreamServer {
         &self,
         next: Option<&Arc<CdpClient>>,
     ) -> Result<(), &'static str> {
-        let mut producer = self.relay_producer.lock().await;
-        if producer.as_ref().is_some_and(|running| {
-            next.is_some_and(|client| running.client.as_ptr() == Arc::as_ptr(client))
-                && running.is_serving()
-        }) {
+        let port = RelayPort::get(self.port);
+        let mut producer = port.slot.lock().await;
+        let Some(running) = producer.as_ref() else {
+            return Ok(());
+        };
+        if running.owner.as_ptr() != Arc::as_ptr(&self.relay_owner)
+            || (running.is_serving()
+                && next.is_some_and(|client| running.client.as_ptr() == Arc::as_ptr(client)))
+        {
             return Ok(());
         }
         RelayProducer::retire(&mut producer).await
@@ -516,7 +563,8 @@ impl StreamServer {
         if self.ordinary.is_some() || *self.shutdown_tx.borrow() {
             return;
         }
-        let mut producer = self.relay_producer.lock().await;
+        let port = RelayPort::get(self.port);
+        let mut producer = port.slot.lock().await;
         if producer.as_ref().is_some_and(RelayProducer::is_serving) {
             return;
         }
@@ -548,6 +596,8 @@ impl StreamServer {
         drop(current);
         let (stop, mut stopped) = watch::channel(false);
         let stream_shutdown = stopped.clone();
+        let mut server_shutdown = self.shutdown_tx.subscribe();
+        let connection_stop = stop.clone();
         let owner = Arc::downgrade(client);
         let check_owner = owner.clone();
         let slot = self.client_slot.clone();
@@ -599,6 +649,10 @@ impl StreamServer {
                 tokio::select! {
                     biased;
                     _ = stopped.wait_for(|closed| *closed) => break,
+                    _ = server_shutdown.wait_for(|closed| *closed) => {
+                        connection_stop.send_replace(true);
+                        break;
+                    }
                     _ = connections.join_next(), if !connections.is_empty() => {}
                     result = listener.accept() => {
                         let Ok((socket, _)) = result else { break };
@@ -615,6 +669,7 @@ impl StreamServer {
             while connections.join_next().await.is_some() {}
         });
         *producer = Some(RelayProducer {
+            owner: Arc::downgrade(&self.relay_owner),
             client: owner,
             stop,
             task: Some(task),
@@ -624,11 +679,21 @@ impl StreamServer {
 
     /// Shut down the accept loop and background CDP listener, releasing the bound port.
     pub async fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
-        #[cfg(target_os = "linux")]
-        if let Err(reason) = self.retire_relay_producer(None).await {
+        if let Err(reason) = self.shutdown_with_result().await {
             eprintln!("[stream] relay retirement incomplete: {reason}");
         }
+    }
+
+    pub(super) fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+
+    pub(super) async fn shutdown_with_result(&self) -> Result<(), &'static str> {
+        self.shutdown_tx.send_replace(true);
+        #[cfg(target_os = "linux")]
+        let retirement = self.retire_relay_producer(None).await;
+        #[cfg(not(target_os = "linux"))]
+        let retirement = Ok(());
         if let Some(reservation) = &self.ordinary {
             reservation.lifetime.close();
             let mut pending = reservation
@@ -650,6 +715,7 @@ impl StreamServer {
             let _ = task.await;
             cdp_task.take();
         }
+        retirement
     }
 
     async fn start_inner(
@@ -672,6 +738,17 @@ impl StreamServer {
         let actual_addr = listener
             .local_addr()
             .map_err(|e| format!("Failed to get stream address: {}", e))?;
+        #[cfg(target_os = "linux")]
+        {
+            let port = RelayPort::get(actual_addr.port());
+            let mut producer = port.slot.lock().await;
+            if producer.as_ref().is_some_and(RelayProducer::is_serving) {
+                return Err("stream_relay_previous_owner_active".into());
+            }
+            RelayProducer::retire(&mut producer)
+                .await
+                .map_err(|_| "stream_relay_retirement_pending")?;
+        }
         Ok(Self::start_tasks(
             StreamListener::Listening(listener),
             actual_addr.port(),
@@ -806,7 +883,7 @@ impl StreamServer {
                 accept_task: Mutex::new(Some(accept_task)),
                 cdp_task: Mutex::new(Some(cdp_task)),
                 #[cfg(target_os = "linux")]
-                relay_producer: Mutex::new(None),
+                relay_owner: Arc::new(()),
             },
             client_slot,
         )
@@ -1091,11 +1168,18 @@ mod tests {
         reason = "serialize fixture environment changes"
     )]
     async fn native_unix_publisher_keeps_holds_across_reconnect_and_port_reuse() {
+        use crate::native::action_runtime::runtime::DaemonState;
         use crate::native::guarded_broker::private_receiver::{
             fence_for_profile, projection_fixture,
         };
+        use crate::native::stream_runtime::{
+            handle_stream_disable, handle_stream_enable, handle_stream_status,
+        };
         use futures_util::StreamExt;
-        use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
+        use std::{
+            os::{fd::AsRawFd, unix::fs::DirBuilderExt},
+            path::PathBuf,
+        };
         use tokio::time::{timeout, Duration};
 
         struct Fixture(PathBuf);
@@ -1141,7 +1225,7 @@ mod tests {
         std::fs::rename(&held, fixture.0.join("retired-held")).unwrap();
         std::os::unix::fs::symlink(&clear, &held).unwrap();
 
-        timeout(Duration::from_secs(10), async {
+        timeout(Duration::from_secs(16), async {
             let (viewer, _) =
                 StreamServer::start_without_client(0, "relay-viewer-fixture".into(), false)
                     .await
@@ -1150,6 +1234,7 @@ mod tests {
                 StreamServer::start_without_client(0, "relay-producer-fixture".into(), false)
                     .await
                     .unwrap();
+            let producer = Arc::new(producer);
             // The fixture CDP peer does not answer screencast requests.
             let cdp_loop = producer.cdp_task.lock().await.take().unwrap();
             cdp_loop.abort();
@@ -1175,13 +1260,15 @@ mod tests {
             let (mut first, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
             assert!(first.next().await.unwrap().unwrap().is_text());
 
-            use std::os::fd::AsRawFd;
-
-            let registry_lock = std::fs::File::open(publication.with_extension("lock")).unwrap();
-            assert_eq!(
-                unsafe { libc::flock(registry_lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
-                0
-            );
+            let hold_registry = || {
+                let lock = std::fs::File::open(publication.with_extension("lock")).unwrap();
+                assert_eq!(
+                    unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+                    0
+                );
+                lock
+            };
+            let registry_lock = hold_registry();
             assert!(producer
                 .retire_relay_producer(Some(&replacement))
                 .await
@@ -1195,8 +1282,54 @@ mod tests {
             assert_ne!(std::fs::read(&publication).unwrap(), old);
             let (mut next, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
             assert!(next.next().await.unwrap().unwrap().is_text());
-            producer.shutdown().await;
+            let mut state = DaemonState::new_for_session_with_stream(
+                "relay-producer-fixture",
+                Some(slot.clone()),
+                Some(producer.clone()),
+            );
+            let pending = "stream_relay_retirement_pending";
+            let registry_lock = hold_registry();
+            assert_eq!(
+                handle_stream_disable(&mut state).await.unwrap_err(),
+                pending
+            );
+            assert_eq!(handle_stream_status(&state).await.unwrap_err(), pending);
+            let enable = json!({ "port": port });
+            assert_eq!(
+                handle_stream_enable(&enable, &mut state).await.unwrap_err(),
+                pending
+            );
             assert!(!matches!(next.next().await, Some(Ok(_))));
+            drop(registry_lock);
+
+            assert_eq!(
+                handle_stream_disable(&mut state).await.unwrap()["disabled"],
+                true
+            );
+            assert_eq!(
+                handle_stream_enable(&enable, &mut state).await.unwrap()["port"],
+                port
+            );
+            let new = state.stream_server.take().unwrap();
+            let cdp_loop = new.cdp_task.lock().await.take().unwrap();
+            cdp_loop.abort();
+            let _ = cdp_loop.await;
+            *state.stream_client.as_ref().unwrap().write().await = Some(replacement.clone());
+            new.publish_relay_producer(&replacement).await;
+            let successor = std::fs::read(&publication).unwrap();
+            producer.shutdown().await;
+            assert_eq!(std::fs::read(&publication).unwrap(), successor);
+
+            // A lane may drop its last server reference even after a failed shutdown.
+            let registry_lock = hold_registry();
+            assert!(new.shutdown_with_result().await.is_err());
+            drop(new);
+            drop(state);
+            assert_eq!(std::fs::read(&publication).unwrap(), successor);
+            let next_attempt =
+                StreamServer::start_without_client(port, "relay-contended".into(), false).await;
+            assert!(matches!(next_attempt, Err(ref err) if err == pending));
+            drop(registry_lock);
 
             let (restarted, slot) =
                 StreamServer::start_without_client(port, "relay-restart-fixture".into(), false)
