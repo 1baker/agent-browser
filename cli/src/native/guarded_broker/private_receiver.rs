@@ -1,10 +1,137 @@
 //! Durable restriction mechanics. No transport, custody or action grant.
-mod journal;
-#[cfg(all(test, unix))]
+// Pure wire mechanics only; the production private carrier is not bound.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "private carrier remains unbound")
+)]
+mod channel;
+pub(super) mod journal;
+#[cfg(test)]
+mod massive_carrier;
+#[cfg(target_os = "linux")]
+pub(crate) mod massive_handoff;
+#[cfg(test)]
+mod massive_signup;
+#[cfg(test)]
 mod tests;
 
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "private semantic carrier remains unbound")
+)]
+mod semantics {
+    use super::{
+        channel::{self, Header, Held},
+        journal::Phase,
+    };
+    use serde::Deserialize;
+
+    const FACTOR_PERIOD_MS: u64 = 30_000;
+    const FACTOR_USABLE_WINDOW_MS: u64 = FACTOR_PERIOD_MS - 5_000;
+    const MAX_SAFE_JS_INTEGER: u64 = (1 << 53) - 1;
+
+    // These carry private values and deliberately lack Debug and Serialize.
+    pub(super) enum UseBody {
+        Password(PasswordBody),
+        Factor(FactorBody),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct PasswordBody {
+        pub(super) username: String,
+        pub(super) password: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub(super) struct FactorBody {
+        pub(super) code: String,
+        pub(super) valid_from: u64,
+        pub(super) valid_until: u64,
+    }
+
+    /// The owner supplies the outstanding header and current durable phase.
+    /// Decoding does not reserve, transition, authorize input, or prove time.
+    pub(super) fn decode_use(
+        wire: &[u8],
+        expected: &Header,
+        phase: Phase,
+    ) -> Result<UseBody, Held> {
+        if expected.direction != "host-to-native" {
+            return Err(Held);
+        }
+        let mut payload = channel::decode(wire, expected)?.payload;
+        let result = decode_body(&payload, &expected.operation, phase);
+        payload.fill(0);
+        result
+    }
+
+    fn decode_body(payload: &[u8], operation: &str, phase: Phase) -> Result<UseBody, Held> {
+        // Serde's struct decoder also accepts positional arrays; this ABI only
+        // accepts objects. Allow just the four JSON whitespace bytes.
+        if payload
+            .iter()
+            .copied()
+            .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+            != Some(b'{')
+        {
+            return Err(Held);
+        }
+        match (operation, phase) {
+            ("PASSWORD_USE", Phase::Reserved) => {
+                let body: PasswordBody = serde_json::from_slice(payload).map_err(|_| Held)?;
+                if body.username.is_empty()
+                    || body.username.encode_utf16().count() > 512
+                    || body
+                        .username
+                        .chars()
+                        .any(|c| matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'))
+                    || body.password.is_empty()
+                    || body.password.encode_utf16().count() > 4096
+                {
+                    return Err(Held);
+                }
+                Ok(UseBody::Password(body))
+            }
+            ("FACTOR_USE", Phase::PasswordAcknowledged) => {
+                let body: FactorBody = serde_json::from_slice(payload).map_err(|_| Held)?;
+                if body.code.len() != 6
+                    || !body.code.bytes().all(|byte| byte.is_ascii_digit())
+                    || !body.valid_from.is_multiple_of(FACTOR_PERIOD_MS)
+                    || body.valid_until > MAX_SAFE_JS_INTEGER
+                    || body.valid_from.checked_add(FACTOR_USABLE_WINDOW_MS)
+                        != Some(body.valid_until)
+                {
+                    return Err(Held);
+                }
+                Ok(UseBody::Factor(body))
+            }
+            _ => Err(Held),
+        }
+    }
+
+    /// The owner binds this body to the outstanding reply and obtains the
+    /// phase from trusted bookkeeping. A request cannot supply a phase or ACK.
+    pub(super) fn reply_body(operation: &str, phase: Phase) -> Result<&'static [u8], Held> {
+        match (operation, phase) {
+            ("PASSWORD_USE", Phase::PasswordAcknowledged) => {
+                Ok(br#"{"released":true,"authenticated":false}"#)
+            }
+            ("FACTOR_USE", Phase::FactorAcknowledged) => {
+                Ok(br#"{"private_input_ack":true,"private_submit_ack":true}"#)
+            }
+            // A safe journal terminal alone cannot prove B3 authentication.
+            ("TERMINAL_READ" | "RECONCILE_READ", _) => {
+                Ok(br#"{"terminal":false,"authenticated":false,"released":false}"#)
+            }
+            _ => Err(Held),
+        }
+    }
+}
+
 use agent_browser_cdp::client::DurableRestriction;
-use journal::Journal;
+use journal::{Journal, ResourceIdentity};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Component, Path, PathBuf},
@@ -13,11 +140,7 @@ use std::{
 const HELD: &str = "private_epoch_held";
 
 fn root() -> PathBuf {
-    std::env::var_os("AGENT_BROWSER_TASK_AUTHORITY_DIR")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".agent-browser/task-authority")))
-        .unwrap_or_else(|| PathBuf::from(".agent-browser/task-authority"))
-        .join("private-epochs")
+    super::authority::task_authority_ledger_root().join("private-epochs")
 }
 
 fn hash(parts: &[&str]) -> String {
@@ -657,4 +780,57 @@ fn read_only_native_fence_cannot_mint_a_private_epoch() {
             .ends_with(".epoch")
     }));
     fs::remove_dir_all(root).unwrap();
+}
+
+/// CapturedClient is minted from actual retained tables, cache and process/boot
+/// observations. This digest object is not deserialized and grants no authority.
+pub(crate) fn identity_for_cached(
+    client: &super::retained::CachedClient,
+) -> Result<ResourceIdentity, String> {
+    let (profile, process, boot) = client.private_epoch_observation();
+    let profile = profile_key(profile)?;
+    let start = process
+        .start_token
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .ok_or(HELD)?;
+    let executable = process
+        .executable_path
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .ok_or(HELD)?;
+    if process.pid == 0 || boot.is_empty() {
+        return Err(HELD.into());
+    }
+    let selection = client.selection();
+    let instance = hash(&[
+        "native-private-instance/v1",
+        &profile,
+        &process.pid.to_string(),
+        start,
+        boot,
+        executable,
+    ]);
+    let generation = hash(&[
+        "native-private-generation/v1",
+        &instance,
+        &selection.browser().id,
+        &selection.tab().id,
+        &selection.tab().target_id,
+        &selection.tab().created_at_ms.to_string(),
+        selection.session_id(),
+    ]);
+    ResourceIdentity::captured(profile, instance, generation)
+}
+
+fn journal_for_cached(client: &super::retained::CachedClient) -> Result<Journal, String> {
+    Ok(Journal::new(root(), identity_for_cached(client)?))
+}
+
+pub(crate) fn cached_command_guard(
+    client: &super::retained::CachedClient,
+) -> Result<Box<dyn Send>, String> {
+    journal_for_cached(client)?
+        .ordinary()
+        .map(|guard| Box::new(guard) as Box<dyn Send>)
 }

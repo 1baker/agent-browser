@@ -198,6 +198,16 @@ pub trait BrowserSessionEffects {
 
     fn browser_is_live(&mut self, browser: &ManagedBrowserInstance) -> Result<bool, String>;
 
+    /// Read the original owned target URL without focus, marker cleanup,
+    /// navigation or tab acquisition. Admission cannot substitute ordinary input.
+    fn observe_owned_target_url(
+        &mut self,
+        _browser: &ManagedBrowserInstance,
+        _tab: &ManagedBrowserTab,
+    ) -> Result<String, String> {
+        Err("browser_session_owned_url_observation_unsupported".into())
+    }
+
     fn launch_browser(
         &mut self,
         profile: &BrowserProfileCatalogEntry,

@@ -372,7 +372,10 @@ pub(crate) fn action_skips_browser_launch(action: &str) -> bool {
     )
 }
 
-fn active_manual_seeding_cdp_blocker(cmd: &Value, state: &DaemonState) -> Option<String> {
+pub(crate) fn active_manual_seeding_cdp_blocker(
+    cmd: &Value,
+    state: &DaemonState,
+) -> Option<String> {
     let repository =
         crate::native::service_store::LockedServiceStateRepository::default_json().ok()?;
     let service_state =

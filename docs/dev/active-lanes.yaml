@@ -1,6 +1,134 @@
 schema_version: 1
 work_item_tracking: required
 lanes:
+  - id: LP294-NP
+    product_lane: PL-PLATFORM
+    objective: Match the accepted private-pipe JS wire bytes in a pure Native codec
+    plan: docs/dev/contracts/authelia-private-receiver.v1.md
+    branch: platform/lastpass-native-pipe-codec-294-20261128
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#294]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: [LP294-DE]
+    overlaps: []
+    reconciled_overlaps: ["LastPass sole writer under claim7232313577; only private_receiver module declaration, new channel/tests and own contract/catalog entries. JS serializer/golden and all original private/runtime/Root authority bodies are read-only. Completed PR28/29/30 Source preserved."]
+    validation_status: "Current exact test/review/merge evidence is on work-tracker#294; this entry records pure wire scope only. It is not an installed carrier or private/clock/F3/B3/live admission."
+    updated_at: 2026-11-28
+
+  - id: LP294-DE
+    product_lane: PL-PLATFORM
+    objective: Preserve private target-generation restrictions across Native restart and fresh client construction
+    plan: docs/dev/contracts/authelia-private-receiver.v1.md
+    branch: platform/lastpass-durable-epoch-294-20261127
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#294]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: [LP294-RF]
+    overlaps: []
+    reconciled_overlaps: ["LastPass owns exact claim7231123744 plus startup, websocket and inspect consumer addenda. PM released historical shared DEV to archived bytes; shared checkout and Root recovery.rs remain untouched. Writer mechanics remain unbound to a production private carrier."]
+    validation_status: "Invocation-pinned public RED/GREEN and affected checks in progress; independent exact-head Native review pending. No install, private admission, capture/clock proof or live sign-in."
+    updated_at: 2026-11-27
+
+  - id: LP294-RF
+    product_lane: PL-PLATFORM
+    objective: Prevent same-process CDP reconnect from clearing a private transport fence
+    plan: docs/dev/contracts/private-receiver-cdp-window.v1.md
+    branch: platform/lastpass-reconnect-fence-294-20261127
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#294]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: []
+    overlaps: []
+    reconciled_overlaps: ["LastPass owns only browser.rs reconnect publication, CDP client/privacy reservation, this contract and one catalog entry after PM verified archive/release. Root recovery.rs is excluded. PR28 codec stays frozen in its separate retained review candidate."]
+    validation_status: "Source PR29 merged d9f4facd0edd4034694ab17d76db3b8fb7858aad after independent Native Standards/Spec PASS, actual32 affected checks and verified Chief HIGH receipt. LP294-DE owns the durable successor; no private receiving/live acceptance."
+    updated_at: 2026-11-27
+
+  - id: AU81-PI
+    product_lane: PL-PLATFORM
+    objective: Stop same-owner lane initialization before admission and report same-instance stored lifetime
+    plan: docs/dev/retained-owner-prepare-20261114.md
+    branch: platform/preclaim-owner-prepare-81-20261114
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#81]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: [AU81-MP]
+    overlaps: [AU81-MP, AU81-RS]
+    reconciled_overlaps: ["Browser is sole writer for explicit prepare-only constructor, scoped ownership stamp, transport/parser, shared-host witness and matching docs/tests. Root R7 and admission/once semantics are excluded. Sealed predecessor Source checkouts remain unchanged."]
+    validation_status: Parser and actual-worker predecessor RED retained; 53 focused retained-owner tests (including 12 prepare tests), separate 9 manager-policy tests and affected checks pass; final exact-head independent grades tracked on personal PR22; no live runtime initialization or admission selected
+    updated_at: 2026-11-14
+
+  - id: AU81-MP
+    product_lane: PL-PLATFORM
+    objective: Export actual retained-manager effective policy evidence without consuming an admission
+    plan: docs/dev/native-manager-effect-policy-20261113.md
+    branch: platform/manager-effect-policy-81-20261113
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#81]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: [AU81-RS]
+    overlaps: [AU81-RS, AU81-CO]
+    reconciled_overlaps: ["Browser owns only current manager-policy inspection and matching CLI/tests/docs; Root owns full-caller accounting. Native admission/once and consumer/enrollment bodies are reuse-only; sealed candidates and foreign dirty trees remain unchanged."]
+    validation_status: Predecessor CLI RED retained; nine focused public synthetic tests, formatting, strict workspace Clippy and architecture/docs checks pass; same-snapshot lane binding correction; exact-head native and actual Claude delta review pending; no runtime query/admission selected
+    updated_at: 2026-11-13
+
+  - id: AU81-RS
+    product_lane: PL-PLATFORM
+    objective: Support one explicit parent-linked retained-owner successor without resetting consumed history
+    plan: docs/dev/retained-owner-successor-admission-20261112.md
+    branch: platform/retained-successor-admission-20261112
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#167, 1baker/work-tracker#81]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: [AU81-GB]
+    overlaps: [AU81-GB, AU81-CO]
+    reconciled_overlaps: ["Browser owns only retained admission/parser and focused tests/docs; Root caller/consumer, secret-input and existing-connector hunks remain excluded. Original candidate checkout and dirty overlays stay untouched."]
+    validation_status: Predecessor RED, 37 focused admission tests, format check and workspace Clippy pass; exact-head native/Claude review pending; no runtime/admission/Send selected
+    updated_at: 2026-11-12
+
+  - id: AU81-CO
+    product_lane: PL-PLATFORM
+    objective: Prepare the original retained managed cache through a restrictive read-only owner route
+    plan: docs/dev/plans/0264-2026-11-10-retained-cache-only-prepare.md
+    branch: platform/auracall-cache-only-prepare-20261110
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#81]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: [AU81-GB]
+    overlaps: [AU81-GB]
+    reconciled_overlaps: ["Root owns this selected successor Source slice at frozen 3622f714; original PR4 branch stays unchanged. Producer, consumer, Auth and incumbent dirty sources are excluded."]
+    validation_status: Corrective 44 native-broker and 13 daemon tests, fmt and production workspace Clippy pass; earlier unchanged 37 normalization cases retained; independent receiving and actual owner/runtime admission remain separate
+    updated_at: 2026-11-10
+
+  - id: AU81-GB
+    product_lane: PL-PLATFORM
+    objective: Restore the guarded native broker required for the original local AuraCall exchange
+    plan: docs/dev/local-native-broker-compat-20261109.md
+    branch: platform/auracall-native-broker-compat-20261109
+    target: platform/ask-matt-dev-workflow-20261021
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#81]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: []
+    overlaps: []
+    reconciled_overlaps: ["Claude owns inventory, native identity/name projection and model DTO; Root owns private broker dispatch, cached runtime adapter and guarded protocol. Incumbent dirty Source and existing issuer/home/capture bodies remain untouched."]
+    validation_status: Protocol implementation in progress; no runtime or exchange acceptance
+    updated_at: 2026-11-09
+
   - id: P263
     product_lane: PL-BUGFIX
     objective: Requalify installed existing-profile original-file retrieval through public MCP

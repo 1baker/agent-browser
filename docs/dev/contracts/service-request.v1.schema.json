@@ -138,6 +138,10 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
+        "retainedCacheOnly": {
+          "const": true,
+          "description": "Restricts url to preparing the original managed worker cache from an existing Source lane, current formal/logical service handle, native child policy and verified live recorded endpoint. Refuses launch, recovery, tab creation/acquisition, focus, navigation, changed lane configuration and uncertain prior preparation. Does not supply owner transfer or registered identity authority."
+        },
         "operatorClose": {
           "type": "boolean",
           "description": "Explicit authenticated dashboard tab_close mode. Requires one targetId, managed browserId, current tab_close_any permission and server-issued exact-owner authority. Ordinary agent tab_close requests omit this field."
@@ -196,6 +200,21 @@
     "cdpAttachmentAllowed": {
       "type": "boolean",
       "description": "Planner marker copied from an access-plan serviceRequest. False means the current service request surface must not queue a CDP-backed launch."
+    },
+    "taskAuthority": {
+      "type": "object",
+      "description": "Broker-issued task envelope, command-only and at most 65536 serialized UTF-8 bytes. Requires taskStepId and taskEvidenceBytes; the native issuer independently authenticates and consumes it before effects. Never trace metadata or routing authority."
+    },
+    "taskStepId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Exact consumed plan step. Nonblank, no NUL; requires the other native task context members."
+    },
+    "taskEvidenceBytes": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Positive evidence reservation consumed by the genuine native task authority, never a permission grant."
     },
     "serviceTabHandle": {
       "$ref": "service-tab-record.v1.schema.json#/$defs/serviceTabHandle",

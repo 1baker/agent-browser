@@ -2241,3 +2241,12 @@ agent-browser screenshot output.png
 ```
 
 The `--allow-file-access` flag enables JavaScript to access other local files. Chromium only.
+
+
+### Private retained-manager policy evidence
+
+`agent-browser --session existing-owner --json service owner-admission effect-policy /private/policy-request.json` reads the actual existing committed lane and retained browser worker policies through the authenticated local runtime host. It does not start a host, load a missing native/cache state, attach a browser, renew a lease, create a task or consume an admission.
+
+The closed `agent-browser.retained-manager-effect-policy-request.v1` selects exact `sessionName`, `sessionId`, `browserId`, `profileId`, `tabId`, `targetId`, `serviceName`, `agentName`, `taskName`, bounded `actions`/HTTP(S) `origins` and optional expected lane/worker generations. The input must be an owner-only regular file no larger than 64 KiB. Missing, changed or unreadable policy/state refuses.
+
+The response reports both actual policy layers, scoped confirmation/domain decisions and generation/fingerprint values. A caller configuration cannot replace the worker policy. Metadata grants no admission, browser/account currentness, aggregate effect allowance or Send authority; all live per-use guards remain mandatory.

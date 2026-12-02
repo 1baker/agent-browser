@@ -16,6 +16,14 @@ Creation context is retained once. Later polling or Share does not replace it. C
 
 ## MCP task workflow
 
+For an explicitly selected owner-controlled bootstrap, service action `url` with
+`params.retainedCacheOnly=true` can prepare the existing logical lane's original
+worker cache using its current formal `serviceTabHandle`. It verifies native
+child policy and the recorded live endpoint without launch, recovery, tab
+acquisition, focus or navigation. It supplies no owner-transfer or registered
+identity authority. Preserve any failed/unknown preparation hold; do not retry it
+through an ordinary `url` or another lane.
+
 Use `browser_open` with `{ "profile": "editorial", "profileMode": "persistent", "taskKey": "editing", "url": "https://example.com" }`. It creates or reuses the profile and returns `data.taskId`, `profileId`, `browserId`, `tabId`, and `url` in the MCP text payload. Pass `taskId` to subsequent page actions. Replay the same `taskKey` to return its current page and preserve edits without navigating again; use distinct keys for independent tasks. End only your task with `browser_close({ "taskId": "<returned-task-id>" })`.
 
 Use `profileMode: "existing"` to require an existing profile. Use `profileMode: "disposable"` without `profile` for temporary work. Profile creation, session selection, replay, and scoped closure happen inside the workflow operation.
@@ -43,6 +51,28 @@ path in `params`. Existing-profile tasks use the current browser; clients do not
 establish ownership or repair stale internal records before downloading.
 Ordinary continuation reconciles interrupted publication using the current live
 profile browser, preserving the task and authenticated state.
+For default Linux DEV generation replacement with a retained browser, the
+operator-only `scripts/development-runtime.js transition` holds native admission
+closed through exact old-host retirement and stopped-unit publication. Inspect
+the original transaction after uncertainty. Finish starts the qualified passive
+host, verifies the same successor through ingress publication and preserves the
+original drain as release evidence. Owner admission follows separately.
+Strict mode still requires the installed legacy-writer holder. An explicitly
+selected private request may use `retirementMode: "graceful-exit"`, with nonempty
+`continuity.targetIds` and `continuity.historyFiles` path/SHA-256 selectors.
+This permits shutdown work before normal host exit; it promises no pre-exit
+writer exclusion. The original Chrome/profile, live selected target identities
+and URL digests, and private history bytes must remain unchanged. The operator
+must qualify coverage of all relevant once/carry/UNKNOWN histories separately.
+History files must be owner-private or single-link, user-owned files directly
+inside a verified user-owned private directory. Unchanged atomic persistence
+may replace a file during shutdown; original path, contents and parent identity
+stay bound, and the latest file identity is rechecked during ingress commit.
+Do not select mutable observations or SQLite WAL files as immutable ledgers.
+Each selected file's fixed `-wal` sibling must be absent or an empty qualified
+regular file at observation and final commit; pending or unqualified WAL refuses.
+Missing evidence or changed state holds the same transaction without replay.
+Do not call these commands as a substitute for ordinary task continuation.
 A new ordinary task command refreshes stale clean session state before acting;
 unpublished effects remain held for reconciliation without command replay.
 
@@ -139,3 +169,74 @@ Use `browser_discover` for advanced MCP metadata.
 ### Dashboard summary diagnostics
 
 For subsystem health, workspace inventory or embedded-viewer failures, read [Dashboard summary diagnostics](references/cli-and-service.md#dashboard-summary-diagnostics). A prepared handoff or reachable service alone does not prove a connected Native display. For a failed embedded page, read [failure guidance](references/cli-and-service.md#embedded-native-desktop-failure-guidance) before retrying.
+
+
+## Explicit preparation before owner admission
+
+`agent-browser-dev --session existing-owner --json service owner-admission prepare /private/prepare-request.json`
+
+Use a matching reviewed CLI/runtime-host generation within an owner-qualified
+operation. An older host is not a preparation endpoint.
+
+This private command is explicitly effectful. It requires an existing authenticated
+runtime host and matching native/formal owner records. Its closed
+`agent-browser.retained-owner-prepare-request.v1` contains `scope` (the strict
+retained-manager scope request) and required boolean `constructSharedHost`.
+The file must be owner-only, single-link, no-follow and at most 64 KiB.
+Scope actions/origins describe context, not permission. Do not supply an expiry,
+admission ID, lifetime, script or allow flag. An expected browser-worker generation
+is refused because this path does not qualify that actor.
+
+The actual native CLI policy/confirmation/domain inputs are preserved. The exact
+original session/profile config commits through the existing guarded constructor,
+with no local-launch profile and reconciliation/monitoring disabled. Conflicting
+or uncommitted lanes refuse. Construction may start a control worker and local
+stream listener and write stream metadata. It never starts a daemon, retries,
+attaches a browser, prepares a retained cache, observes a URL, consumes a Native
+once or issues admission.
+
+When `constructSharedHost` is true, an absent shared host may initialize/migrate
+store/catalog metadata and start its runtime thread. That separate construction
+is not metadata-only. When false, absence stays absent. A present host returns
+its Source-generated instance identity and actual stored `sessionIdleTimeoutMs`,
+bound to the runtime-host process, lane generation and config fingerprint. It is
+not a default inferred by the caller or a requested lifetime. A runtime thread is
+not a qualified retained browser worker. Policy-allow, browser currentness,
+aggregate allowance and admission remain unqualified.
+
+The result reports its stage and possible partial construction effects. A later
+error or lost response does not undo earlier work: do not automatically retry,
+reset once records, replace another lane or claim rollback. The existing
+`effect-policy` inspection remains non-constructing; preparation does not select
+another policy query or any provider submission. See
+`docs/dev/retained-owner-prepare-20261114.md` for the Source contract.
+
+## Explicit admission of a retained native owner
+
+Use the existing native owner when its browser is running but has no service-owned tab binding. After installing a matching reviewed DEV candidate, the owner can explicitly admit that exact process, profile, session and tab:
+
+```bash
+agent-browser-dev --session existing-owner --json service owner-admission admit /private/owner-request.json
+agent-browser-dev --json service owner-admission inspect original-admission-id
+```
+
+In plain English: the first command creates a finite, policy-checked service binding for the browser already owned by Agent Browser. It does not start a daemon, launch a browser, create a tab, select a page, enter text or grant permission to Send. The second command reads the original saved result after a lost response; it does not retry or renew the operation.
+
+The request is an owner-only regular file with mode `0600`. Its closed schema is `agent-browser.retained-owner-admission-request.v1`. Supply `admissionId`, the original `sessionName`, `sessionId`, `browserId`, `profileId`, `tabId`, `targetId`, the verified `expectedPid`, `expectedStartToken` and `expectedExecutableSha256`, absolute `expiresAtMs`, positive `minimumRemainingMs`, and the exact `serviceName`, `agentName` and `taskName` of the receiving child. These values select facts to check; JSON validity or assurance labels cannot create authority. No credentials belong in the request.
+
+The managed host verifies the original profile/process and reads the exact target URL through its existing worker without focus, navigation or task-marker cleanup. `profileId` resolves to its named catalog entry or to the native disposable allocation recorded for the same `sessionName`; the same ID in both sources, another lane's allocation, or another profile aliasing its path refuses, and nothing is registered or copied. Current profile policy must permit local observation and control of the admitted child. Restricted/exclusive policies and conflicting owners refuse. Every subsequent child call must use the same service, agent and task labels; task-name changes are not equivalent subjects.
+
+The requested remaining lifetime and minimum whole-call horizon must fit the actual configured native owner lifetime. Its default is five minutes; a larger SDK watchdog does not extend it. This command does not change configuration, borrow previous rights or reset task/once/UNKNOWN history. An uncertain or consumed admission is readback-only, including when a different admission ID selects the same original resource. Historical readback is not fresh authority; revalidate actual handles before use.
+
+Retained profile verification keeps the public `browser_session_profile_process_identity_unavailable` error. Private diagnostic logs add a closed observation kind without paths, arguments or FD targets. On Linux, only a classified permission obstruction may use the bounded same-executable user-manager observer; it must prove the same PID/start/executable, UID and caller-anchored canonical profile directory. An unavailable root anchor, changed identity, partial observation or wrong profile still refuses. Admission also requires its supplied executable SHA256: the same observation context hashes the selected kernel executable, checks its image identity and process/profile currentness before and after, and returns no observed digest or bytes. Image verification accepts at most 640 MiB using a fixed 64 KiB buffer within the unchanged helper deadline; oversized, unavailable or partial reads refuse. This read-only observation does not launch a browser, renew a lease or authorize retry/Send.
+
+
+The private owner can inspect current action, confirmation and domain policy with `agent-browser --session existing-owner --json service owner-admission effect-policy /private/policy-request.json`. The closed `agent-browser.retained-manager-effect-policy-request.v1` request selects exact native/formal session, browser, profile, tab, target and service/agent/task labels, bounded `actions` and HTTP(S) `origins`, with optional expected lane/worker generations. It is an owner-only regular file (maximum 64 KiB); no script, expiry, capability or allowance is accepted. Only an already-committed lane, loaded native host, published formal subject and existing browser worker can answer. Missing, changed or unreadable state refuses without startup, attach, activity/lease renewal or once consumption.
+
+Both actual policy layers are returned separately with scoped decisions, fingerprints and generation values; caller flags cannot substitute for either. A separate confirmation requirement or blocked origin is not an allow. The result grants no admission, browser/account currentness, aggregate effect allowance or Send authority. Ordinary per-use guards remain authoritative. See `docs/dev/native-manager-effect-policy-20261113.md` for the bounded contract and its limitations.
+
+For an expired **completed** admission only, the operator may explicitly select one continuation with `service owner-admission continue <private-request.json>` on the same exact `--session`. Use the closed `agent-browser.retained-owner-admission-continuation-request.v1` schema: retain the original subject/resource/process fields, choose a distinct `admissionId` and fresh finite `expiresAtMs`/`minimumRemainingMs`, and add `originalAdmissionId` plus `originalTerminalSha256` (the `terminalSha256` returned by original `inspect`, hashing the original terminal file bytes). This is not a general renewal or permission to retry an uncertain admission. The original pending record, completed receipt and resource-once file remain immutable. One separate continuation intent is consumed before effects; failure or uncertainty cannot refund it, and a different ID cannot obtain another continuation. The result uses `agent-browser.retained-owner-admission-continuation-result.v1`, links the original ID/digest, and is inspected by the same historical `inspect` command.
+
+After one expired **COMPLETED continuation**, the local owner may explicitly select one `service owner-admission successor <private-request.json>` on the same exact `--session`. The closed `agent-browser.retained-owner-admission-successor-request.v1` retains the continuation's 18 fields and original-root links, and adds `successor: { parentAdmissionId, parentTerminalSha256, nextUseId }`. The parent must be that completed continuation with its exact terminal digest and consumed continuation marker. The private owner invocation and current policy remain mandatory; `nextUseId` binds one receiving use for audit, and cannot assert approval, assurance or Send authority. Physical identity, unchanged native/Service parent lease, target, subject and current permission bounds are revalidated. A fixed same-resource successor-once record is consumed before effects, independent of request/use IDs. No recursive successors, automatic renewal or refund are supported. The new `agent-browser.retained-owner-admission-successor-result.v1` preserves the original links and adds `parentAdmissionId`, `parentTerminalSha256` and `nextUseId`; strict receivers must explicitly support this new 11-field result. Native and Service finite deadlines advance together through the existing durable operation; partial publication stays consumed/inspect-only. All original and continuation claims/terminals and caller UNKNOWN history remain unchanged. Application retries, receiver arming and Send require their separate actual authorization.
+
+Continuation rechecks the same physical owner/target, exact published records and current profile policy without broader permissions or stronger assurance. It advances only the selected native finite expiry/activity bookkeeping and the expired ServiceState lease to the same deadline within the existing finite policy. IDs, profile, conversation/history, unrelated native fields and all original receipts remain unchanged. Native persistence and currentness checks precede service publication; failed or partial publication stays consumed and inspect-only, never COMPLETED. The broker still rejects expired native and service leases. Root's unused original request and an already-waiting receiver remain external operational release gates; this native operation does not prove global provider non-use or authorize Send. No automatic continuation occurs.

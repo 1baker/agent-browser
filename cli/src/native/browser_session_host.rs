@@ -7,8 +7,9 @@ use agent_browser_service_model::{
     BrowserDisposableProfilePolicy, BrowserLaunchCustodyStore, BrowserLaunchIntent,
     BrowserProfileCatalog, BrowserSessionEffects, BrowserSessionManager,
     BrowserSessionManagerConfig, BrowserSessionState, CloseBrowserSessionResult,
-    CloseBrowserTabResult, OpenBrowserSession, OpenBrowserSessionResult, ReapBrowserSessionsResult,
-    RemoteViewDesktopCandidate, SessionEndReason,
+    CloseBrowserTabResult, ManagedBrowserInstance, ManagedBrowserTab, OpenBrowserSession,
+    OpenBrowserSessionResult, ReapBrowserSessionsResult, RemoteViewDesktopCandidate,
+    SessionEndReason,
 };
 
 use super::browser_session_runtime::{
@@ -30,6 +31,212 @@ pub(crate) type DefaultBrowserSessionHost = BrowserSessionHost<
 
 pub(crate) type SharedBrowserSessionHost =
     std::sync::Arc<std::sync::Mutex<Option<DefaultBrowserSessionHost>>>;
+
+#[cfg(test)]
+pub(crate) fn effect_policy_fixture_host(
+    state: BrowserSessionState,
+    catalog: BrowserProfileCatalog,
+) -> DefaultBrowserSessionHost {
+    let runtime = BrowserManagerRuntime::start(BrowserManagerRuntimeConfig::default()).unwrap();
+    let retained_broker_runtime = Some(runtime.retained_broker_runtime());
+    BrowserSessionHost {
+        persistence: BrowserSessionSqliteStore::launch_custody_fixture(
+            rusqlite::Connection::open_in_memory().unwrap(),
+            true,
+        )
+        .unwrap(),
+        effects: super::browser_session_remote_view::RuntimeSessionEffects::Local(
+            BrowserSessionEffectAdapter::new(runtime),
+        ),
+        catalog,
+        state: state.clone(),
+        persisted_state: state,
+        manager_config: BrowserSessionManagerConfig::default(),
+        instance_generation: uuid::Uuid::new_v4().to_string(),
+        exact_url_history_maximum_bytes: 1024,
+        native_use_cursor: 0,
+        retained_broker_runtime,
+    }
+}
+
+/// Metadata lookup only: do not load a missing host, refresh durable state,
+/// select a command, acquire a tab or renew an expired owner's activity.
+pub(crate) fn existing_effect_policy_context(
+    shared: &SharedBrowserSessionHost,
+    request: &super::manager_effect_policy::Request,
+) -> Result<
+    (
+        super::browser_session_runtime::RetainedBrokerRuntime,
+        ManagedBrowserInstance,
+        ManagedBrowserTab,
+        String,
+    ),
+    String,
+> {
+    let shared = shared
+        .try_lock()
+        .map_err(|_| "manager_effect_policy_host_busy")?;
+    let host = shared
+        .as_ref()
+        .ok_or("manager_effect_policy_host_unavailable")?;
+    if host.state != host.persisted_state {
+        return Err("manager_effect_policy_host_unsettled".into());
+    }
+    let stamp = super::manager_effect_policy::native_scope_fingerprint(&host.state, request)?;
+    let browser = host
+        .state
+        .browsers
+        .get(&request.browser_id)
+        .ok_or("manager_effect_policy_scope_unavailable")?;
+    let tab = host
+        .state
+        .tabs
+        .get(&request.tab_id)
+        .ok_or("manager_effect_policy_scope_unavailable")?;
+    let runtime = host
+        .retained_broker_runtime
+        .clone()
+        .ok_or("manager_effect_policy_worker_unavailable")?;
+    Ok((runtime, browser.clone(), tab.clone(), stamp))
+}
+
+/// An explicit construction stage, unlike the existing-only inspection above.
+/// Store/catalog initialization and a runtime thread may be created, but no
+/// retained browser/cache/URL operation or finite admission is performed.
+pub(crate) fn prepare_shared_host_witness(
+    shared: &SharedBrowserSessionHost,
+    scope: &super::manager_effect_policy::Request,
+    construct: bool,
+) -> Result<Option<super::retained_owner_prepare::SharedHostWitness>, String> {
+    let mut shared = shared
+        .try_lock()
+        .map_err(|_| "retained_owner_prepare_host_busy")?;
+    let constructed_now = shared.is_none() && construct;
+    if constructed_now {
+        *shared = Some(load_default_browser_session_host()?);
+    }
+    let Some(host) = shared.as_ref() else {
+        return Ok(None);
+    };
+    if host.state != host.persisted_state {
+        return Err("retained_owner_prepare_host_unsettled".into());
+    }
+    let stamp = super::manager_effect_policy::native_scope_fingerprint(&host.state, scope)?;
+    Ok(Some(super::retained_owner_prepare::SharedHostWitness {
+        instance_generation: host.instance_generation.clone(),
+        session_idle_timeout_ms: host.manager_config.session_idle_timeout_ms,
+        native_scope_sha256: stamp,
+        constructed_now,
+        runtime_thread_present: host.retained_broker_runtime.is_some(),
+    }))
+}
+
+/// Load metadata and its original worker only; this route never runs ordinary
+/// command selection, recovery, activity renewal or tab acquisition.
+pub(crate) fn select_shared_cache_owner(
+    shared: &SharedBrowserSessionHost,
+    lane: &str,
+    command: &serde_json::Value,
+    previous: Option<&super::guarded_broker::retained::Selection>,
+) -> Result<
+    (
+        super::browser_session_runtime::RetainedBrokerRuntime,
+        super::guarded_broker::retained::Selection,
+    ),
+    String,
+> {
+    let mut shared = shared
+        .lock()
+        .map_err(|_| "browser_session_host_lock_poisoned")?;
+    if shared.is_none() {
+        *shared = Some(load_default_browser_session_host()?);
+    }
+    let host = shared.as_mut().ok_or("broker_retained_host_missing")?;
+    host.refresh_before_ordinary_command()?;
+    let selection = super::guarded_broker::retained::Selection::from_state(
+        &host.state,
+        &host.catalog,
+        lane,
+        command,
+        current_unix_ms(),
+    )?;
+    if let Some(previous) = previous {
+        previous.require_current(&selection)?;
+    }
+    let runtime = host
+        .retained_broker_runtime
+        .clone()
+        .ok_or("broker_retained_runtime_missing")?;
+    Ok((runtime, selection))
+}
+
+/// Source-owned retained cache acquisition only. Missing hosts refuse; they
+/// are never loaded, migrated, launched or recovered by this private route.
+pub(crate) async fn capture_shared_guarded_client(
+    shared: SharedBrowserSessionHost,
+    lane: String,
+    command: serde_json::Value,
+) -> Result<
+    (
+        super::browser_session_runtime::RetainedBrokerRuntime,
+        std::sync::Arc<super::guarded_broker::retained::CachedClient>,
+    ),
+    String,
+> {
+    tokio::task::spawn_blocking(move || {
+        let (runtime, selection) = {
+            let mut shared = shared
+                .lock()
+                .map_err(|_| "browser_session_host_lock_poisoned")?;
+            let host = shared.as_mut().ok_or("broker_retained_host_missing")?;
+            host.refresh_before_ordinary_command()?;
+            let runtime = host
+                .retained_broker_runtime
+                .clone()
+                .ok_or("broker_retained_runtime_missing")?;
+            let selection = super::guarded_broker::retained::Selection::from_state(
+                &host.state,
+                &host.catalog,
+                &lane,
+                &command,
+                current_unix_ms(),
+            )?;
+            (runtime, selection)
+        };
+        let client = runtime.capture(selection)?;
+        Ok((runtime, client))
+    })
+    .await
+    .map_err(|_| "broker_retained_join_failed")?
+}
+
+pub(crate) async fn check_shared_guarded_client(
+    shared: SharedBrowserSessionHost,
+    runtime: super::browser_session_runtime::RetainedBrokerRuntime,
+    client: std::sync::Arc<super::guarded_broker::retained::CachedClient>,
+    command: serde_json::Value,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        {
+            let mut shared = shared
+                .lock()
+                .map_err(|_| "browser_session_host_lock_poisoned")?;
+            let host = shared.as_mut().ok_or("broker_retained_host_missing")?;
+            host.refresh_before_ordinary_command()?;
+            let current = super::guarded_broker::retained::Selection::from_state(
+                &host.state,
+                &host.catalog,
+                client.selection().lane(),
+                &command,
+                current_unix_ms(),
+            )?;
+            client.selection().require_current(&current)?;
+        }
+        runtime.check(client)
+    })
+    .await
+    .map_err(|_| "broker_retained_join_failed")?
+}
 
 /// Validate pending-human configuration before any owner or browser effect.
 /// Zero selects no automatic deadline; ordinary agent work has no human hold.
@@ -123,6 +330,45 @@ pub(crate) async fn shared_managed_request_selected(
     .map_err(|_| "browser_session_host_join_failed")?
 }
 
+/// The executable that launches `build`, as the launch path selects it.
+/// Shared with response-time retained build evidence so both bind builds to
+/// executables the same way. Unsupported or unavailable builds are errors.
+pub(crate) fn browser_build_executable(build: &str) -> Result<PathBuf, String> {
+    match build {
+        "stock_chrome" => {
+            let launcher = super::cdp::chrome::find_chrome()
+                .ok_or("browser_build_executable_unavailable:stock_chrome")?
+                .canonicalize()
+                .map_err(|_| "browser_build_executable_unavailable:stock_chrome")?;
+            // Linux Google Chrome discovery can return its shell wrapper.
+            // Launch the sibling browser binary so the process proof binds
+            // the executable itself rather than the wrapper script.
+            let binary = launcher.parent().map(|parent| parent.join("chrome"));
+            Ok(
+                if launcher
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("google-chrome"))
+                    && binary.as_ref().is_some_and(|path| path.is_file())
+                {
+                    binary.ok_or("browser_build_executable_unavailable:stock_chrome")?
+                } else {
+                    launcher
+                },
+            )
+        }
+        "stealthcdp_chromium" => {
+            let flags = crate::flags::parse_flags(&["agent-browser".into()]);
+            let manifest = flags
+                .browser_build_manifest_status
+                .get("stealthcdp_chromium")
+                .filter(|status| status["ready"] == true)
+                .ok_or("browser_build_manifest_unavailable:stealthcdp_chromium")?;
+            Ok(PathBuf::from(required_string(manifest, "executablePath")?))
+        }
+        _ => Err("browser_build_selector_unsupported".into()),
+    }
+}
+
 /// Observe an executable through the existing cross-namespace process adapter.
 /// Retained browsers can outlive the runtime host that launched them.
 fn shared_browser_executable(pid: u32) -> Result<Option<PathBuf>, String> {
@@ -182,40 +428,9 @@ pub(crate) async fn execute_shared_remote_view_open(
         require_managed_runtime_admission("launch", &command)?;
         validate_handoff_ttl(&command, current_unix_ms(), &agent_browser_service_model::BrowserRetentionPolicy::default())?;
         let selected_build = optional_string(&command, "browserBuild");
-        let selected_executable = match selected_build {
-            None => None,
-            Some("stock_chrome") => {
-                let launcher = super::cdp::chrome::find_chrome()
-                    .ok_or("browser_build_executable_unavailable:stock_chrome")?
-                    .canonicalize()
-                    .map_err(|_| "browser_build_executable_unavailable:stock_chrome")?;
-                // Linux Google Chrome discovery can return its shell wrapper.
-                // Launch the sibling browser binary so the process proof binds
-                // the executable itself rather than the wrapper script.
-                let binary = launcher.parent().map(|parent| parent.join("chrome"));
-                Some(
-                    if launcher
-                        .file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with("google-chrome"))
-                        && binary.as_ref().is_some_and(|path| path.is_file())
-                    {
-                        binary.ok_or("browser_build_executable_unavailable:stock_chrome")?
-                    } else {
-                        launcher
-                    },
-                )
-            }
-            Some("stealthcdp_chromium") => {
-                let flags = crate::flags::parse_flags(&["agent-browser".into()]);
-                let manifest = flags
-                    .browser_build_manifest_status
-                    .get("stealthcdp_chromium")
-                    .filter(|status| status["ready"] == true)
-                    .ok_or("browser_build_manifest_unavailable:stealthcdp_chromium")?;
-                Some(PathBuf::from(required_string(manifest, "executablePath")?))
-            }
-            Some(_) => return Err("browser_build_selector_unsupported".into()),
-        };
+        let selected_executable = selected_build
+            .map(browser_build_executable)
+            .transpose()?;
         if let Some(path) = &selected_executable {
             let expected = path
                 .canonicalize()
@@ -475,6 +690,7 @@ pub(crate) fn load_default_browser_session_host() -> Result<DefaultBrowserSessio
         maximum_browser_processes: None,
         remote_view_desktop_contexts: Vec::new(),
     })?;
+    let retained_broker_runtime = runtime.retained_broker_runtime();
     let effects = super::browser_session_remote_view::runtime_effects(
         BrowserSessionEffectAdapter::new(runtime),
         remote_view,
@@ -496,6 +712,7 @@ pub(crate) fn load_default_browser_session_host() -> Result<DefaultBrowserSessio
             exact_url_history_maximum_bytes: 64 * 1024 * 1024,
         },
     )?;
+    host.retained_broker_runtime = Some(retained_broker_runtime);
     let mut policy = host.state.retention_policy.clone();
     if std::env::var_os("AGENT_BROWSER_DURABLE_HANDOFF_TTL_MS").is_some() {
         let ttl = configured_u64("AGENT_BROWSER_DURABLE_HANDOFF_TTL_MS", 0)?;
@@ -693,11 +910,22 @@ pub(crate) struct BrowserSessionHost<P, E> {
     state: BrowserSessionState,
     persisted_state: BrowserSessionState,
     manager_config: BrowserSessionManagerConfig,
+    instance_generation: String,
     exact_url_history_maximum_bytes: u64,
     native_use_cursor: usize,
+    retained_broker_runtime: Option<super::browser_session_runtime::RetainedBrokerRuntime>,
 }
 
 impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<P, E> {
+    #[cfg(test)]
+    pub(crate) fn retained_runtime_for_fixture(
+        &self,
+    ) -> super::browser_session_runtime::RetainedBrokerRuntime {
+        self.retained_broker_runtime
+            .clone()
+            .expect("existing runtime")
+    }
+
     pub(crate) fn load(
         mut persistence: P,
         effects: E,
@@ -745,8 +973,10 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
                 session_idle_timeout_ms: config.session_idle_timeout_ms,
                 remote_view_desktops: config.remote_view_desktops,
             },
+            instance_generation: uuid::Uuid::new_v4().to_string(),
             exact_url_history_maximum_bytes: config.exact_url_history_maximum_bytes,
             native_use_cursor: 0,
+            retained_broker_runtime: None,
         })
     }
 
@@ -1408,6 +1638,96 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         self.reap(current_unix_ms())
     }
 
+    /// Explicit local operator admission. All page observation uses this host's
+    /// existing worker; no launch, recovery, focus, navigation or task is created.
+    fn admit_retained_service<R, O, C>(
+        &mut self,
+        request: &super::retained_owner_admission::Request,
+        repository: &R,
+        receipt_root: &Path,
+        observe: O,
+        clock: C,
+    ) -> Result<serde_json::Value, String>
+    where
+        E: ManagedBrowserCommandEffects,
+        R: super::service_store::ServiceStateRepository,
+        O: Fn(
+            &super::retained_owner_admission::Selected,
+            &super::retained_owner_admission::Request,
+        ) -> Result<(), String>,
+        C: Fn() -> u64,
+    {
+        use super::retained_owner_admission as admission;
+        request.check_lifetime(clock(), self.manager_config.session_idle_timeout_ms)?;
+        if self.state != self.persisted_state
+            || self.effects.pending_launch_intent().is_some()
+            || !self.effects.pending_idle_retirement_ids().is_empty()
+            || !self.effects.pending_browser_activity_ids().is_empty()
+        {
+            return Err("retained_admission_existing_operation_unsettled".into());
+        }
+        let original = self.persisted_state.clone();
+        let selected = admission::select(&original, &self.catalog, request)?;
+        observe(&selected, request)?;
+        let continuation = request
+            .is_parent_linked()
+            .then(|| admission::Continuation::load(receipt_root, request))
+            .transpose()?;
+        if let Some(continuation) = &continuation {
+            continuation.check(&repository.load_snapshot()?, &selected, clock())?;
+        } else {
+            admission::preflight(&repository.load_snapshot()?, &selected, request)?;
+        }
+        let claim = admission::Claim::create(receipt_root, request)?;
+        let result = (|| {
+            self.effects.begin_operation(&original)?;
+            if !self.effects.browser_is_live(&selected.browser)? {
+                return Err("retained_admission_existing_browser_unavailable".into());
+            }
+            let url = self
+                .effects
+                .observe_owned_target_url(&selected.browser, &selected.tab)?;
+            observe(&selected, request)?;
+            request.check_lifetime(clock(), self.manager_config.session_idle_timeout_ms)?;
+            if self.persistence.load_session_state()? != original {
+                return Err("retained_admission_native_publication_conflict".into());
+            }
+            // Admission and its explicit continuation publish the same finite
+            // deadline in native and Service State. Preserve all other native
+            // identity/task/history fields; failures remain consumed/inspect-only.
+            let session = self
+                .state
+                .sessions
+                .get_mut(&request.session_id)
+                .ok_or("retained_admission_owner_missing")?;
+            session.last_activity_at_ms = clock();
+            session.expires_at_ms = request.expires_at_ms;
+            self.commit_state()?;
+            let admitted_native = self.persisted_state.clone();
+            // Repository retries can repeat only pure checks and publication,
+            // never endpoint observation or native lease effects.
+            repository.mutate(|state| {
+                if self.persistence.load_session_state()? != admitted_native {
+                    return Err("retained_admission_native_publication_conflict".into());
+                }
+                observe(&selected, request)?;
+                request.check_lifetime(clock(), self.manager_config.session_idle_timeout_ms)?;
+                if let Some(continuation) = &continuation {
+                    // Re-read the immutable predecessor before publication; a
+                    // changed receipt cannot be accepted after intent consumption.
+                    admission::Continuation::load(receipt_root, request)?;
+                    continuation.publish(state, &selected, request, &url, clock())
+                } else {
+                    admission::publish(state, &selected, request, &url, clock())
+                }
+            })
+        })();
+        // A failed terminal write leaves the original durable claim uncertain.
+        // It must be inspected and never replayed automatically.
+        claim.finish(&result)?;
+        result
+    }
+
     pub(crate) fn handle_command(&mut self, command: &serde_json::Value) -> serde_json::Value
     where
         E: ManagedBrowserCommandEffects,
@@ -1445,6 +1765,7 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         }
         require_managed_runtime_admission(
             match action {
+                "browser_session_admit_service" => "launch",
                 "browser_session_status" => "service_status",
                 "browser_session_open" | "remote_view_open" => "launch",
                 "browser_session_navigate" => "navigate",
@@ -1458,6 +1779,22 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
             .and_then(serde_json::Value::as_u64)
             .unwrap_or_else(current_unix_ms);
         match action {
+            "browser_session_admit_service" => {
+                let request =
+                    super::retained_owner_admission::Request::parse(command["request"].clone())?;
+                if command["sessionName"].as_str() != Some(request.session_name.as_str()) {
+                    return Err("retained_admission_transport_session_mismatch".into());
+                }
+                let repository =
+                    super::service_store::LockedServiceStateRepository::default_json()?;
+                self.admit_retained_service(
+                    &request,
+                    &repository,
+                    &super::retained_owner_admission::default_receipt_root()?,
+                    super::retained_owner_admission::observe,
+                    current_unix_ms,
+                )
+            }
             "service_remote_view_handoff_resolve" => {
                 let handoff_id = required_string(command, "handoffId")?;
                 if self.persistence.load_session_state()? != self.persisted_state {
@@ -2980,9 +3317,19 @@ mod tests {
         navigation_failure: bool,
         navigation_attempts: std::rc::Rc<std::cell::Cell<u32>>,
         acknowledgements: std::rc::Rc<std::cell::Cell<u32>>,
+        owner_url_observations: std::rc::Rc<std::cell::Cell<u32>>,
     }
 
     impl BrowserRuntimeDriver for FixtureRuntime {
+        fn observe_owned_target_url(
+            &mut self,
+            _browser: &ManagedBrowserInstance,
+            _tab: &ManagedBrowserTab,
+        ) -> Result<String, String> {
+            self.owner_url_observations
+                .set(self.owner_url_observations.get() + 1);
+            Ok("https://example.test/original".into())
+        }
         fn pending_launch_intent(&self) -> Option<BrowserLaunchIntent> {
             self.pending_intent.clone()
         }
@@ -3116,6 +3463,688 @@ mod tests {
         }
     }
 
+    fn retained_owner_admission_fixture(
+        directory: &TempDirectory,
+    ) -> (
+        BrowserSessionHost<BrowserSessionJsonStore, BrowserSessionEffectAdapter<FixtureRuntime>>,
+        super::super::retained_owner_admission::Request,
+    ) {
+        let (request, state, catalog) = super::super::retained_owner_admission::tests::fixture();
+        let store = BrowserSessionJsonStore::new(&directory.0);
+        store.save_session_state(&state).unwrap();
+        let host = BrowserSessionHost {
+            persistence: store,
+            effects: BrowserSessionEffectAdapter::new(FixtureRuntime {
+                live: true,
+                ..FixtureRuntime::default()
+            }),
+            catalog,
+            state: state.clone(),
+            persisted_state: state,
+            manager_config: BrowserSessionManagerConfig {
+                session_idle_timeout_ms: 300000,
+                remote_view_desktops: vec![],
+            },
+            instance_generation: uuid::Uuid::new_v4().to_string(),
+            exact_url_history_maximum_bytes: 1024,
+            native_use_cursor: 0,
+            retained_broker_runtime: None,
+        };
+        (host, request)
+    }
+
+    #[test]
+    fn retained_owner_admission_host_joins_real_repository_and_http_without_launch_or_history_reset(
+    ) {
+        use super::super::service_store::{
+            JsonServiceStateStore, LockedServiceStateRepository, ServiceStateRepository,
+        };
+        let directory = TempDirectory::new();
+        let (mut host, request) = retained_owner_admission_fixture(&directory);
+        let original = host.state.clone();
+        let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
+            directory.0.join("service.json"),
+        ));
+        let result = host
+            .admit_retained_service(
+                &request,
+                &repository,
+                &directory.0.join("admissions"),
+                |_, _| Ok(()),
+                || 1000000,
+            )
+            .unwrap();
+        assert_eq!(result["state"], "ADMITTED_AT_RECORDED_TIME");
+        let state = repository.load_snapshot().unwrap();
+        assert_eq!(state.browsers.len(), 1);
+        assert_eq!(state.tabs.len(), 1);
+        let response =
+            super::super::browser_navigation::managed_observation::service_browsers_response(
+                &state,
+                Some(&host.state),
+                1000000,
+            );
+        assert_eq!(
+            response["browsers"][0]["tabHandles"][0]["logicalSessionName"],
+            request.session_name
+        );
+        let mut expected = original;
+        let session = expected.sessions.get_mut(&request.session_id).unwrap();
+        session.last_activity_at_ms = 1000000;
+        session.expires_at_ms = request.expires_at_ms;
+        assert_eq!(
+            host.state, expected,
+            "no old task, target, history or once state may change"
+        );
+        assert!(host
+            .admit_retained_service(
+                &request,
+                &repository,
+                &directory.0.join("admissions"),
+                |_, _| Ok(()),
+                || 1000000
+            )
+            .is_err());
+        let readback = super::super::retained_owner_admission::inspect(
+            &directory.0.join("admissions"),
+            &request.admission_id,
+        )
+        .unwrap();
+        assert_eq!(readback["state"], "COMPLETED");
+        assert_eq!(readback["freshAuthority"], false);
+    }
+
+    #[test]
+    fn retained_owner_admission_continuation_is_receivable_with_coherent_finite_leases() {
+        use super::super::{
+            retained_owner_admission as admission,
+            service_store::{
+                JsonServiceStateStore, LockedServiceStateRepository, ServiceStateRepository,
+            },
+        };
+        use sha2::{Digest, Sha256};
+        let directory = TempDirectory::new();
+        let (mut host, original) = retained_owner_admission_fixture(&directory);
+        let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
+            directory.0.join("service.json"),
+        ));
+        let root = directory.0.join("admissions");
+        host.admit_retained_service(&original, &repository, &root, |_, _| Ok(()), || 1000000)
+            .unwrap();
+        let old_files: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        let terminal =
+            std::fs::read(root.join(format!("{}.terminal.json", original.admission_id))).unwrap();
+        let mut value = serde_json::to_value(&original).unwrap();
+        value["schemaVersion"] = serde_json::json!(admission::CONTINUATION_SCHEMA);
+        value["admissionId"] = serde_json::json!("synthetic-continuation-001");
+        value["originalAdmissionId"] = serde_json::json!(original.admission_id);
+        value["originalTerminalSha256"] =
+            serde_json::json!(format!("{:x}", Sha256::digest(&terminal)));
+        value["expiresAtMs"] = serde_json::json!(1600000);
+        let request = admission::Request::parse(value).unwrap();
+        let mut expected_native = host.persisted_state.clone();
+        let expired_native = expected_native.clone();
+        let result = host
+            .admit_retained_service(&request, &repository, &root, |_, _| Ok(()), || 1300001)
+            .unwrap();
+        assert_eq!(
+            result["schemaVersion"],
+            "agent-browser.retained-owner-admission-continuation-result.v1"
+        );
+        assert_eq!(result["originalAdmissionId"], original.admission_id);
+        let command = serde_json::json!({"serviceTabHandle":result["serviceTabHandle"]});
+        use super::super::guarded_broker::retained::Selection;
+        assert!(
+            Selection::from_state(
+                &expired_native,
+                &host.catalog,
+                &request.session_name,
+                &command,
+                1300001
+            )
+            .is_err(),
+            "expired native lease remains refused"
+        );
+        Selection::from_state(
+            &host.state,
+            &host.catalog,
+            &request.session_name,
+            &command,
+            1300001,
+        )
+        .expect("continued admission must pass actual native broker selection");
+        assert!(
+            Selection::from_state(
+                &host.state,
+                &host.catalog,
+                &request.session_name,
+                &command,
+                request.expires_at_ms
+            )
+            .is_err(),
+            "new finite expiry remains enforced"
+        );
+        let session = expected_native
+            .sessions
+            .get_mut(&request.session_id)
+            .unwrap();
+        session.last_activity_at_ms = 1300001;
+        session.expires_at_ms = request.expires_at_ms;
+        assert_eq!(
+            host.persisted_state, expected_native,
+            "only selected finite lease bookkeeping changes"
+        );
+        assert_eq!(host.state, expected_native);
+        for (path, bytes) in old_files {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        let state = repository.load_snapshot().unwrap();
+        assert_eq!(state.sessions.len(), 1);
+        assert_eq!(state.browsers.len(), 1);
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(
+            state.sessions[&request.session_id].expires_at.as_deref(),
+            Some("1970-01-01T00:26:40+00:00")
+        );
+        assert!(host
+            .admit_retained_service(&request, &repository, &root, |_, _| Ok(()), || 1600001)
+            .is_err());
+        let readback = admission::inspect(&root, &request.admission_id).unwrap();
+        assert_eq!(readback["state"], "COMPLETED");
+        assert_eq!(readback["freshAuthority"], false);
+    }
+
+    #[test]
+    fn retained_owner_admission_successor_preserves_parent_and_is_receivable() {
+        use super::super::{
+            guarded_broker::retained::Selection,
+            retained_owner_admission as admission,
+            service_store::{
+                JsonServiceStateStore, LockedServiceStateRepository, ServiceStateRepository,
+            },
+        };
+        use sha2::{Digest, Sha256};
+        let directory = TempDirectory::new();
+        let (mut host, original) = retained_owner_admission_fixture(&directory);
+        let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
+            directory.0.join("service.json"),
+        ));
+        let root = directory.0.join("admissions");
+        host.admit_retained_service(&original, &repository, &root, |_, _| Ok(()), || 1000000)
+            .unwrap();
+        let original_terminal =
+            std::fs::read(root.join(format!("{}.terminal.json", original.admission_id))).unwrap();
+        let mut value = serde_json::to_value(&original).unwrap();
+        value["schemaVersion"] = serde_json::json!(admission::CONTINUATION_SCHEMA);
+        value["admissionId"] = serde_json::json!("synthetic-continuation-001");
+        value["originalAdmissionId"] = serde_json::json!(original.admission_id);
+        value["originalTerminalSha256"] =
+            serde_json::json!(format!("{:x}", Sha256::digest(&original_terminal)));
+        value["expiresAtMs"] = serde_json::json!(1600000);
+        let continuation = admission::Request::parse(value.clone()).unwrap();
+        host.admit_retained_service(&continuation, &repository, &root, |_, _| Ok(()), || 1300001)
+            .unwrap();
+        let parent_terminal =
+            std::fs::read(root.join(format!("{}.terminal.json", continuation.admission_id)))
+                .unwrap();
+        let parent_digest = format!("{:x}", Sha256::digest(&parent_terminal));
+        let parent_files: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        let mut expected_native = host.persisted_state.clone();
+        let expired_native = expected_native.clone();
+        value["schemaVersion"] =
+            serde_json::json!("agent-browser.retained-owner-admission-successor-request.v1");
+        value["admissionId"] = serde_json::json!("synthetic-successor-001");
+        value["expiresAtMs"] = serde_json::json!(1900000);
+        value["successor"] = serde_json::json!({
+            "parentAdmissionId":continuation.admission_id,
+            "parentTerminalSha256":parent_digest,
+            "nextUseId":"synthetic-receiving-use-001"
+        });
+        let request = admission::Request::parse(value).unwrap();
+        let result = host
+            .admit_retained_service(&request, &repository, &root, |_, _| Ok(()), || 1600001)
+            .unwrap();
+        assert_eq!(
+            result["schemaVersion"],
+            "agent-browser.retained-owner-admission-successor-result.v1"
+        );
+        assert_eq!(result["originalAdmissionId"], original.admission_id);
+        assert_eq!(result["parentAdmissionId"], continuation.admission_id);
+        assert_eq!(result["parentTerminalSha256"], parent_digest);
+        assert_eq!(result["nextUseId"], "synthetic-receiving-use-001");
+        let command = serde_json::json!({"serviceTabHandle":result["serviceTabHandle"]});
+        assert!(Selection::from_state(
+            &expired_native,
+            &host.catalog,
+            &request.session_name,
+            &command,
+            1600001,
+        )
+        .is_err());
+        Selection::from_state(
+            &host.state,
+            &host.catalog,
+            &request.session_name,
+            &command,
+            1600001,
+        )
+        .expect("successor must pass the unchanged native broker selector");
+        assert!(Selection::from_state(
+            &host.state,
+            &host.catalog,
+            &request.session_name,
+            &command,
+            1900000,
+        )
+        .is_err());
+        let session = expected_native
+            .sessions
+            .get_mut(&request.session_id)
+            .unwrap();
+        session.last_activity_at_ms = 1600001;
+        session.expires_at_ms = 1900000;
+        assert_eq!(host.persisted_state, expected_native);
+        let service = repository.load_snapshot().unwrap();
+        assert_eq!(
+            service.sessions[&request.session_id].expires_at.as_deref(),
+            Some("1970-01-01T00:31:40+00:00")
+        );
+        for (path, bytes) in parent_files {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        let readback = admission::inspect(&root, &request.admission_id).unwrap();
+        assert_eq!(readback["state"], "COMPLETED");
+        assert_eq!(readback["freshAuthority"], false);
+    }
+
+    #[test]
+    fn retained_owner_admission_successor_partial_publication_is_consumed_and_inspect_only() {
+        use super::super::{
+            retained_owner_admission as admission,
+            service_store::{
+                JsonServiceStateStore, LockedServiceStateRepository, ServiceStateRepository,
+            },
+        };
+        for failure_call in [2, 3] {
+            let directory = TempDirectory::new();
+            let (mut host, original) = retained_owner_admission_fixture(&directory);
+            let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
+                directory.0.join("service.json"),
+            ));
+            let root = directory.0.join("admissions");
+            host.admit_retained_service(&original, &repository, &root, |_, _| Ok(()), || 1000000)
+                .unwrap();
+            let original_receipt = admission::inspect(&root, &original.admission_id).unwrap();
+            let mut value = serde_json::to_value(&original).unwrap();
+            value["schemaVersion"] = serde_json::json!(admission::CONTINUATION_SCHEMA);
+            value["admissionId"] = serde_json::json!("synthetic-parent");
+            value["originalAdmissionId"] = serde_json::json!(original.admission_id);
+            value["originalTerminalSha256"] = original_receipt["terminalSha256"].clone();
+            value["expiresAtMs"] = serde_json::json!(1600000);
+            let parent = admission::Request::parse(value.clone()).unwrap();
+            host.admit_retained_service(&parent, &repository, &root, |_, _| Ok(()), || 1300001)
+                .unwrap();
+            let parent_receipt = admission::inspect(&root, &parent.admission_id).unwrap();
+            value["schemaVersion"] = serde_json::json!(admission::SUCCESSOR_SCHEMA);
+            value["admissionId"] = serde_json::json!("synthetic-failed-successor");
+            value["expiresAtMs"] = serde_json::json!(1900000);
+            value["successor"] = serde_json::json!({"parentAdmissionId":parent.admission_id,
+                "parentTerminalSha256":parent_receipt["terminalSha256"],"nextUseId":"synthetic-next-use"});
+            let request = admission::Request::parse(value).unwrap();
+            let service_before = repository.load_snapshot().unwrap();
+            let mut native_before = host.persisted_state.clone();
+            let calls = std::cell::Cell::new(0);
+            let error = host
+                .admit_retained_service(
+                    &request,
+                    &repository,
+                    &root,
+                    |_, _| {
+                        calls.set(calls.get() + 1);
+                        if calls.get() == failure_call {
+                            Err("synthetic_physical_owner_changed".into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || 1600001,
+                )
+                .unwrap_err();
+            assert_eq!(error, "synthetic_physical_owner_changed");
+            if failure_call == 3 {
+                let session = native_before.sessions.get_mut(&request.session_id).unwrap();
+                session.last_activity_at_ms = 1600001;
+                session.expires_at_ms = 1900000;
+            }
+            assert_eq!(host.persisted_state, native_before);
+            assert_eq!(repository.load_snapshot().unwrap(), service_before);
+            assert_eq!(
+                admission::inspect(&root, &original.admission_id).unwrap(),
+                original_receipt
+            );
+            assert_eq!(
+                admission::inspect(&root, &parent.admission_id).unwrap(),
+                parent_receipt
+            );
+            assert_eq!(
+                admission::inspect(&root, &request.admission_id).unwrap()["state"],
+                "FAILED_OR_HELD"
+            );
+            let resource =
+                serde_json::to_vec(&(&request.session_id, &request.browser_id, &request.tab_id))
+                    .unwrap();
+            use sha2::{Digest, Sha256};
+            assert!(root
+                .join(format!(
+                    "resource-{:x}.successor.once",
+                    Sha256::digest(resource)
+                ))
+                .is_file());
+            let mut retry = request.clone();
+            retry.admission_id = "synthetic-other-successor".into();
+            retry.successor.as_mut().unwrap().next_use_id = "synthetic-other-use".into();
+            assert!(host
+                .admit_retained_service(&retry, &repository, &root, |_, _| Ok(()), || 1600001)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn retained_owner_admission_continuation_partial_publication_stays_consumed_and_incomplete() {
+        use super::super::{
+            retained_owner_admission as admission,
+            service_store::{
+                JsonServiceStateStore, LockedServiceStateRepository, ServiceStateRepository,
+            },
+        };
+        for failure_call in [2, 3] {
+            let directory = TempDirectory::new();
+            let (mut host, original) = retained_owner_admission_fixture(&directory);
+            let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
+                directory.0.join("service.json"),
+            ));
+            let root = directory.0.join("admissions");
+            host.admit_retained_service(&original, &repository, &root, |_, _| Ok(()), || 1000000)
+                .unwrap();
+            let receipt = admission::inspect(&root, &original.admission_id).unwrap();
+            let mut request = original.clone();
+            request.schema_version = admission::CONTINUATION_SCHEMA.into();
+            request.admission_id = "synthetic-failed-continuation".into();
+            request.original_admission_id = Some(original.admission_id.clone());
+            request.original_terminal_sha256 =
+                Some(receipt["terminalSha256"].as_str().unwrap().into());
+            request.expires_at_ms = 1600000;
+            let mut expected_native = host.persisted_state.clone();
+            let service = repository.load_snapshot().unwrap();
+            let calls = std::cell::Cell::new(0);
+            let result = host.admit_retained_service(
+                &request,
+                &repository,
+                &root,
+                |_, _| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() < failure_call {
+                        Ok(())
+                    } else {
+                        Err("synthetic_physical_owner_changed".into())
+                    }
+                },
+                || 1300001,
+            );
+            assert_eq!(result.unwrap_err(), "synthetic_physical_owner_changed");
+            if failure_call == 3 {
+                let session = expected_native
+                    .sessions
+                    .get_mut(&request.session_id)
+                    .unwrap();
+                session.last_activity_at_ms = 1300001;
+                session.expires_at_ms = request.expires_at_ms;
+            }
+            assert_eq!(host.persisted_state, expected_native);
+            assert_eq!(
+                admission::inspect(&root, &original.admission_id).unwrap(),
+                receipt
+            );
+            assert_eq!(repository.load_snapshot().unwrap(), service);
+            assert_eq!(
+                admission::inspect(&root, &request.admission_id).unwrap()["state"],
+                "FAILED_OR_HELD"
+            );
+            request.admission_id = "synthetic-retry-continuation".into();
+            assert!(host
+                .admit_retained_service(&request, &repository, &root, |_, _| Ok(()), || 1300001)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn retained_owner_admission_production_wrapper_publishes_or_preserves_worker_refusal() {
+        use super::super::browser_session_remote_view::RuntimeSessionEffects;
+        use super::super::browser_session_runtime::retained_owner_admission_worker_fixture;
+        use super::super::service_store::{
+            JsonServiceStateStore, LockedServiceStateRepository, ServiceStateRepository,
+        };
+        for remote in [false, true] {
+            for observation in [
+                Ok("https://example.test/original".into()),
+                Err("synthetic_original_target_changed".into()),
+                Err("browser_session_owned_url_observation_unsupported".into()),
+            ] {
+                let directory = TempDirectory::new();
+                let (request, state, catalog) =
+                    super::super::retained_owner_admission::tests::fixture();
+                let persistence = BrowserSessionSqliteStore::launch_custody_fixture(
+                    rusqlite::Connection::open_in_memory().unwrap(),
+                    true,
+                )
+                .unwrap();
+                persistence.save_session_state(&state).unwrap();
+                persistence.save_profile_catalog(&catalog).unwrap();
+                let (runtime, trace) = retained_owner_admission_worker_fixture(
+                    state.browsers[&request.browser_id].clone(),
+                    state.tabs[&request.tab_id].clone(),
+                    observation.clone(),
+                );
+                let local = BrowserSessionEffectAdapter::new(runtime);
+                let effects = if remote {
+                    let store = BrowserSessionSqliteStore::launch_custody_fixture(
+                        rusqlite::Connection::open_in_memory().unwrap(),
+                        true,
+                    )
+                    .unwrap();
+                    let adapter = agent_browser_service_model::RemoteViewApplicationAdapter::new(
+                        "synthetic".into(),
+                        super::super::remote_view_application_http::RemoteViewApplicationHttp::new(
+                            "http://127.0.0.1:1",
+                            std::time::Duration::from_secs(1),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    RuntimeSessionEffects::Remote(Box::new(
+                        agent_browser_service_model::RemoteViewSessionEffects::new(
+                            local,
+                            adapter,
+                            store,
+                            vec![],
+                            || "synthetic-intent".into(),
+                        )
+                        .unwrap(),
+                    ))
+                } else {
+                    RuntimeSessionEffects::Local(local)
+                };
+                let mut host: DefaultBrowserSessionHost = BrowserSessionHost {
+                    persistence,
+                    effects,
+                    catalog,
+                    state: state.clone(),
+                    persisted_state: state.clone(),
+                    manager_config: BrowserSessionManagerConfig {
+                        session_idle_timeout_ms: 300000,
+                        remote_view_desktops: vec![],
+                    },
+                    instance_generation: uuid::Uuid::new_v4().to_string(),
+                    exact_url_history_maximum_bytes: 1024,
+                    native_use_cursor: 0,
+                    retained_broker_runtime: None,
+                };
+                let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
+                    directory.0.join("service.json"),
+                ));
+                let result = host.admit_retained_service(
+                    &request,
+                    &repository,
+                    &directory.0.join("admissions"),
+                    |_, _| Ok(()),
+                    || 1000000,
+                );
+                match &observation {
+                    Ok(url) => {
+                        assert_eq!(result.unwrap()["state"], "ADMITTED_AT_RECORDED_TIME");
+                        let published = repository.load_snapshot().unwrap();
+                        assert_eq!(
+                            published.tabs[&request.tab_id].url.as_deref(),
+                            Some(url.as_str())
+                        );
+                        let response = super::super::browser_navigation::managed_observation::service_browsers_response(
+                        &published, Some(&host.state), 1000000,
+                    );
+                        assert_eq!(response["browsers"][0]["tabHandles"][0]["valid"], true);
+                    }
+                    Err(error) => {
+                        assert_eq!(result.unwrap_err(), *error);
+                        assert!(repository.load_snapshot().unwrap().browsers.is_empty());
+                        assert_eq!(host.persistence.load_session_state().unwrap(), state);
+                        let readback = super::super::retained_owner_admission::inspect(
+                            &directory.0.join("admissions"),
+                            &request.admission_id,
+                        )
+                        .unwrap();
+                        assert_eq!(readback["state"], "FAILED_OR_HELD");
+                    }
+                }
+                assert_eq!(*trace.lock().unwrap(), ["baseline", "is_live", "owned_url"]);
+            }
+        }
+    }
+
+    #[test]
+    fn retained_owner_admission_host_refuses_changed_physical_owner_before_service_grant() {
+        use super::super::service_store::{
+            JsonServiceStateStore, LockedServiceStateRepository, ServiceStateRepository,
+        };
+        let directory = TempDirectory::new();
+        let (mut host, request) = retained_owner_admission_fixture(&directory);
+        let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
+            directory.0.join("service.json"),
+        ));
+        let calls = std::cell::Cell::new(0);
+        let result = host.admit_retained_service(
+            &request,
+            &repository,
+            &directory.0.join("admissions"),
+            |_, _| {
+                calls.set(calls.get() + 1);
+                if calls.get() >= 3 {
+                    Err("synthetic_original_process_changed".into())
+                } else {
+                    Ok(())
+                }
+            },
+            || 1000000,
+        );
+        assert_eq!(result.unwrap_err(), "synthetic_original_process_changed");
+        assert!(repository.load_snapshot().unwrap().browsers.is_empty());
+        assert!(host
+            .admit_retained_service(
+                &request,
+                &repository,
+                &directory.0.join("admissions"),
+                |_, _| Ok(()),
+                || 1000000
+            )
+            .is_err());
+        let readback = super::super::retained_owner_admission::inspect(
+            &directory.0.join("admissions"),
+            &request.admission_id,
+        )
+        .unwrap();
+        assert_eq!(readback["state"], "FAILED_OR_HELD");
+    }
+
+    #[test]
+    fn retained_owner_admission_host_does_not_claim_or_renew_when_full_wait_cannot_fit() {
+        use super::super::service_store::{JsonServiceStateStore, LockedServiceStateRepository};
+        let directory = TempDirectory::new();
+        let (mut host, mut request) = retained_owner_admission_fixture(&directory);
+        request.expires_at_ms = 10000000;
+        request.minimum_remaining_ms = 9000000;
+        let original = host.state.clone();
+        let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
+            directory.0.join("service.json"),
+        ));
+        let root = directory.0.join("admissions");
+        let result = host.admit_retained_service(
+            &request,
+            &repository,
+            &root,
+            |_, _| panic!("physical/effect work before finite policy admission"),
+            || 1000000,
+        );
+        assert!(result
+            .unwrap_err()
+            .contains("lifetime_outside_owner_policy"));
+        assert_eq!(host.state, original);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn retained_owner_admission_host_preserves_an_existing_unpublished_operation() {
+        use super::super::service_store::{JsonServiceStateStore, LockedServiceStateRepository};
+        let directory = TempDirectory::new();
+        let (mut host, request) = retained_owner_admission_fixture(&directory);
+        host.state
+            .sessions
+            .get_mut(&request.session_id)
+            .unwrap()
+            .last_activity_at_ms += 1;
+        let pending = host.state.clone();
+        let original = host.persisted_state.clone();
+        let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
+            directory.0.join("service.json"),
+        ));
+        let root = directory.0.join("admissions");
+        let result = host.admit_retained_service(
+            &request,
+            &repository,
+            &root,
+            |_, _| panic!("existing unsettled owner must refuse before physical/effect work"),
+            || 1000000,
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "retained_admission_existing_operation_unsettled"
+        );
+        assert_eq!(host.state, pending);
+        assert_eq!(host.persisted_state, original);
+        assert!(!root.exists());
+    }
+
     #[test]
     fn host_publishes_observed_launch_and_aggregate_atomically_before_acknowledgement() {
         use agent_browser_service_model::{LaunchCustodyAdmission, RemoteViewFixedDesktop};
@@ -3171,8 +4200,10 @@ mod tests {
             state: initial.clone(),
             persisted_state: initial.clone(),
             manager_config: BrowserSessionManagerConfig::default(),
+            instance_generation: uuid::Uuid::new_v4().to_string(),
             exact_url_history_maximum_bytes: 1024,
             native_use_cursor: 0,
+            retained_broker_runtime: None,
         };
         host.state.browsers.insert(
             launch.browser_id.clone(),

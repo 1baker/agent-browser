@@ -80,6 +80,14 @@ impl Default for FrameMetadata {
     }
 }
 
+#[cfg(target_os = "linux")]
+tokio::task_local! {
+    // Startup and synchronous lane preloads run in the host's startup future.
+    // Request handlers spawned from the accept loops never inherit this scope.
+    static PREBOUND_STARTUP_STREAMS:
+        std::cell::RefCell<std::collections::BTreeMap<String, TcpListener>>;
+}
+
 pub struct StreamServer {
     port: u16,
     ordinary: Option<OrdinaryStreamReservation>,
@@ -777,6 +785,37 @@ impl StreamServer {
         retirement
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) async fn with_prebound_startup_streams<F: std::future::Future>(
+        listeners: std::collections::BTreeMap<String, TcpListener>,
+        startup: F,
+    ) -> F::Output {
+        PREBOUND_STARTUP_STREAMS
+            .scope(std::cell::RefCell::new(listeners), startup)
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn listen_reserved_after_retirement(
+        socket: socket2::Socket,
+    ) -> std::io::Result<TcpListener> {
+        let address = socket
+            .local_addr()?
+            .as_socket_ipv4()
+            .filter(|address| *address.ip() == std::net::Ipv4Addr::LOCALHOST && address.port() != 0)
+            .ok_or_else(|| std::io::Error::other("runtime_host_passive_stream_binding_changed"))?;
+        let port = RelayPort::get(address.port());
+        let mut slot = port.slot.lock().await;
+        if slot.as_ref().is_some_and(RelayProducer::is_serving) {
+            return Err(std::io::Error::other("stream_relay_previous_owner_active"));
+        }
+        RelayProducer::retire(&mut slot)
+            .await
+            .map_err(|_| std::io::Error::other("stream_relay_retirement_pending"))?;
+        socket.listen(1024)?;
+        TcpListener::from_std(socket.into())
+    }
+
     async fn start_inner(
         preferred_port: u16,
         client_slot: StreamClientSlot,
@@ -784,7 +823,24 @@ impl StreamServer {
         allow_port_fallback: bool,
     ) -> Result<(Self, StreamClientSlot), String> {
         #[cfg(target_os = "linux")]
-        let listener = RelayPort::bind(preferred_port, allow_port_fallback).await?;
+        let listener = match PREBOUND_STARTUP_STREAMS
+            .try_with(|listeners| {
+                listeners
+                    .borrow_mut()
+                    .remove(&session_id)
+                    .filter(|listener| {
+                        listener
+                            .local_addr()
+                            .is_ok_and(|addr| addr.port() == preferred_port)
+                    })
+                    .ok_or("runtime_host_passive_stream_binding_changed")
+            })
+            .ok()
+            .transpose()?
+        {
+            Some(listener) => listener,
+            None => RelayPort::bind(preferred_port, allow_port_fallback).await?,
+        };
         #[cfg(not(target_os = "linux"))]
         let listener =
             match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, preferred_port)).await {
@@ -1210,6 +1266,34 @@ pub fn is_allowed_origin(origin: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reserved_passive_stream_waits_for_the_port_retirement_slot() {
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+            .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        let address = socket.local_addr().unwrap().as_socket().unwrap();
+        let port = RelayPort::get(address.port());
+        let retirement = port.slot.lock().await;
+        let mut activation = Box::pin(StreamServer::listen_reserved_after_retirement(socket));
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut activation)
+                .await
+                .is_err()
+        );
+        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+
+        drop(retirement);
+        let listener = activation.await.unwrap();
+        assert_eq!(listener.local_addr().unwrap(), address);
+        assert!(tokio::net::TcpStream::connect(address).await.is_ok());
+    }
+
     use super::*;
 
     #[cfg(target_os = "linux")]

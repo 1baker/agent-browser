@@ -73,6 +73,29 @@ fn serialize_json_value(value: &serde_json::Value) -> String {
     })
 }
 
+/// Original-name retained-owner routing preserves the actual parsed CLI
+/// restrictions. It never substitutes an app profile alias for native policy.
+fn retained_owner_lane_config(
+    flags: &Flags,
+    profile_id: Option<&str>,
+) -> runtime_host::RuntimeLaneConfig {
+    runtime_host::RuntimeLaneConfig {
+        runtime_profile: profile_id.map(str::to_owned),
+        session_name: Some(flags.session.clone()),
+        allowed_domains: flags
+            .allowed_domains
+            .as_ref()
+            .map(|domains| domains.join(",")),
+        action_policy: flags.action_policy.clone(),
+        confirm_actions: flags.confirm_actions.clone(),
+        no_auto_dialog: flags.no_auto_dialog,
+        engine: flags.engine.clone(),
+        service_reconcile_interval_ms: Some(0),
+        service_monitor_interval_ms: Some(0),
+        ..runtime_host::RuntimeLaneConfig::default()
+    }
+}
+
 fn print_json_value(value: serde_json::Value) {
     println!("{}", serialize_json_value(&value));
 }
@@ -2060,6 +2083,23 @@ fn main() {
     }
 
     #[cfg(target_os = "linux")]
+    {
+        use native::guarded_broker::private_receiver::massive_handoff;
+        if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(massive_handoff::ENTRY)) {
+            // No qualified launch producer is bound to this private entry yet.
+            print!("{}", massive_handoff::HOLD);
+            exit(78);
+        }
+    }
+
+    if let Err(error) = agent_browser_cdp::client::install_native_restriction_factory(
+        native::guarded_broker::private_receiver::default_fence,
+    ) {
+        eprintln!("{error}");
+        exit(1);
+    }
+
+    #[cfg(target_os = "linux")]
     if let Some(result) = process_identity::run_namespace_observer_entry(
         &env::args().collect::<Vec<_>>(),
     )
@@ -2527,6 +2567,104 @@ fn main() {
         flags.session = session;
     }
     apply_browser_session_manager_route(&mut cmd, &flags);
+
+    if cmd["action"] == "retained_manager_effect_policy" {
+        let result =
+            connection::inspect_manager_effect_policy(&cmd, &flags.session).and_then(|response| {
+                if response.success {
+                    response
+                        .data
+                        .ok_or_else(|| "manager_effect_policy_result_missing".to_string())
+                } else {
+                    Err(response
+                        .error
+                        .unwrap_or_else(|| "manager_effect_policy_failed".into()))
+                }
+            });
+        match result {
+            Ok(data) => print_json_value(json!({"success":true,"data":data})),
+            Err(error) => {
+                print_json_error(&error);
+                exit(1);
+            }
+        }
+        return;
+    }
+
+    if cmd["action"] == "retained_owner_prepare" {
+        connection::register_runtime_lane_config(
+            &flags.session,
+            retained_owner_lane_config(&flags, cmd["request"]["scope"]["profileId"].as_str()),
+        );
+        match connection::prepare_retained_owner(&cmd, &flags.session) {
+            Ok(response) => {
+                let succeeded = response.success;
+                // Preserve the server's partial-stage data even on refusal.
+                print_json_value(json!({"id":response.id,"success":response.success,
+                    "data":response.data,"error":response.error}));
+                if !succeeded {
+                    exit(1);
+                }
+            }
+            Err(error) => {
+                // A missing/uncertain reply cannot undo construction that the
+                // host may already have completed. Never invite a retry.
+                print_json_value(json!({"success":false,"error":error,"data":{
+                    "schemaVersion":native::retained_owner_prepare::RESULT_SCHEMA,
+                    "stage":"transport","partialStatePossible":true,
+                    "responseUncertain":true,"rollbackPerformed":false,
+                    "admissionGranted":false
+                }}));
+                exit(1);
+            }
+        }
+        return;
+    }
+
+    // Owner admission never starts/reconnects a daemon or enters the legacy
+    // close/force/retry paths. An uncertain response is original-readback only.
+    if matches!(
+        cmd["action"].as_str(),
+        Some("browser_session_admit_service" | "retained_owner_admission_inspect")
+    ) {
+        let result = if cmd["action"] == "retained_owner_admission_inspect" {
+            native::retained_owner_admission::default_receipt_root().and_then(|root| {
+                native::retained_owner_admission::inspect(
+                    &root,
+                    cmd["admissionId"].as_str().unwrap_or(""),
+                )
+            })
+        } else if !daemon_ready(&flags.session) {
+            Err("retained_admission_existing_daemon_not_ready".into())
+        } else {
+            // Commit an actual original-name lane through the normal native
+            // constructor, without ensure_daemon or a preliminary client.
+            // Preserve CLI policy restrictions and keep background work off.
+            connection::register_runtime_lane_config(
+                &flags.session,
+                retained_owner_lane_config(&flags, cmd["request"]["profileId"].as_str()),
+            );
+            connection::send_command_once(&cmd, &flags.session).and_then(|response| {
+                if response.success {
+                    response
+                        .data
+                        .ok_or_else(|| "retained_admission_result_missing".into())
+                } else {
+                    Err(response
+                        .error
+                        .unwrap_or_else(|| "retained_admission_failed".into()))
+                }
+            })
+        };
+        match result {
+            Ok(data) => print_json_value(json!({"success":true,"data":data})),
+            Err(error) => {
+                print_json_error(&error);
+                exit(1);
+            }
+        }
+        return;
+    }
 
     // Handle --password-stdin for auth save
     if cmd.get("action").and_then(|v| v.as_str()) == Some("auth_save") {

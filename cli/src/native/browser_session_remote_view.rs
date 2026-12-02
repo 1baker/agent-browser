@@ -367,6 +367,17 @@ pub(super) fn reconcile_pending_recoveries<E: RemoteViewBrowserProcessEffects>(
 }
 
 impl BrowserSessionEffects for RuntimeSessionEffects {
+    fn observe_owned_target_url(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+        tab: &ManagedBrowserTab,
+    ) -> Result<String, String> {
+        match self {
+            Self::Local(effects) => effects.observe_owned_target_url(browser, tab),
+            Self::Remote(effects) => effects.observe_owned_target_url(browser, tab),
+        }
+    }
+
     fn native_handoff_assignment_target(
         &mut self,
         target: &RemoteViewTabHandoffTarget,
@@ -706,6 +717,26 @@ impl ManagedBrowserCommandEffects for RuntimeSessionEffects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_owner_admission_local_factory_forwards_to_original_worker() {
+        let runtime = BrowserManagerRuntime::start(
+            super::super::browser_session_runtime::BrowserManagerRuntimeConfig::default(),
+        )
+        .unwrap();
+        let mut effects = runtime_effects(BrowserSessionEffectAdapter::new(runtime), None).unwrap();
+        let (_, native, _) = super::super::retained_owner_admission::tests::fixture();
+        let browser = native.browsers.values().next().unwrap();
+        let tab = native.tabs.values().next().unwrap();
+
+        // The real empty test worker refuses before any browser connection.
+        // This proves factory/driver dispatch independently of fixture replies.
+        assert_eq!(
+            effects.observe_owned_target_url(browser, tab),
+            Err("retained_admission_original_cache_missing".into())
+        );
+    }
+
     #[test]
     fn browser_session_runtime_configuration_performs_no_provider_request() {
         assert!(runtime_context(None, None, None, None).unwrap().is_none());

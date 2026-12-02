@@ -12,6 +12,32 @@ const ENTRY: &str = "--internal-process-observation";
 const MAX_BYTES: u64 = 8192;
 
 pub(super) fn run_entry(args: &[String]) -> Option<Result<(), String>> {
+    if args.get(1).map(String::as_str) == Some(PROFILE_ENTRY) {
+        return Some((|| {
+            use std::io::BufRead;
+            if args.len() != 2 {
+                return Err("profile_observer_arguments_invalid".into());
+            }
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .lock()
+                .take(MAX_BYTES)
+                .read_until(b'\n', &mut bytes)
+                .map_err(|_| "profile_observer_request_unavailable")?;
+            if bytes.len() as u64 >= MAX_BYTES || bytes.last() != Some(&b'\n') {
+                return Err("profile_observer_request_invalid".into());
+            }
+            let output = super::profile_observer::answer(&bytes)?;
+            if output.len() as u64 >= MAX_BYTES {
+                return Err("profile_observer_response_too_large".into());
+            }
+            println!(
+                "{}",
+                String::from_utf8(output).map_err(|_| "profile_observer_response_invalid")?
+            );
+            Ok(())
+        })());
+    }
     if args.get(1).map(String::as_str) != Some(ENTRY) {
         return None;
     }
@@ -209,4 +235,112 @@ mod tests {
             Ok(ProcessObservation::Missing)
         );
     }
+}
+
+const PROFILE_ENTRY: &str = "--internal-profile-observation";
+
+/// Same executable and user-manager context as process observation. The fixed
+/// profile request travels over a bounded pipe, never in argv or diagnostics.
+pub(super) fn observe_profile(input: &[u8]) -> Result<Vec<u8>, String> {
+    use std::os::fd::AsRawFd;
+    if cfg!(test) {
+        return Err("profile_observer_transport_disabled_in_unit_tests".into());
+    }
+    if input.len() as u64 + 1 >= MAX_BYTES {
+        return Err("profile_observer_request_too_large".into());
+    }
+    let mut framed = input.to_vec();
+    framed.push(b'\n');
+    let input = framed.as_slice();
+    // The kernel reference pins this running image even if its installed name
+    // is replaced. A manager unable to execute it must refuse, not pick another
+    // binary. The helper also checks the request's running-image identity.
+    let executable = format!("/proc/{}/exe", std::process::id());
+    let mut child = Command::new("/usr/bin/systemd-run")
+        .args([
+            "--user",
+            "--quiet",
+            "--wait",
+            "--pipe",
+            "--collect",
+            "--unit",
+            &format!("agent-browser-profile-observe-{}", uuid::Uuid::new_v4()),
+            "--property=NoNewPrivileges=true",
+            "--property=PrivateTmp=false",
+            "--property=RuntimeMaxSec=2s",
+            "--property=TimeoutStopSec=1s",
+        ])
+        .arg(executable)
+        .arg(PROFILE_ENTRY)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "profile_observer_start_failed")?;
+    let result = (|| {
+        let mut stdin = child.stdin.take().ok_or("profile_observer_input_missing")?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or("profile_observer_output_missing")?;
+        for fd in [stdin.as_raw_fd(), stdout.as_raw_fd()] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err("profile_observer_pipe_unavailable");
+            }
+        }
+        let mut input = input;
+        let mut input_pipe = Some(&mut stdin);
+        let mut output = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            if let Some(pipe) = input_pipe.as_mut() {
+                match std::io::Write::write(*pipe, input) {
+                    Ok(0) => return Err("profile_observer_write_failed"),
+                    Ok(written) => input = &input[written..],
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+                    Err(_) => return Err("profile_observer_write_failed"),
+                }
+                if input.is_empty() {
+                    input_pipe = None;
+                    // The helper reads one newline-terminated request; closing
+                    // stdin is not needed to delimit it through systemd's pipe.
+                }
+            }
+            let mut buffer = [0; 1024];
+            let eof = match stdout.read(&mut buffer) {
+                Ok(0) => true,
+                Ok(count) => {
+                    output.extend_from_slice(&buffer[..count]);
+                    if output.len() as u64 >= MAX_BYTES {
+                        return Err("profile_observer_response_too_large");
+                    }
+                    false
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+                Err(_) => return Err("profile_observer_read_failed"),
+            };
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|_| "profile_observer_wait_failed")?
+            {
+                if !status.success() {
+                    return Err("profile_observer_exit_failed");
+                }
+                if eof && input.is_empty() {
+                    return Ok(output);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err("profile_observer_timeout");
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result.map_err(str::to_owned)
 }

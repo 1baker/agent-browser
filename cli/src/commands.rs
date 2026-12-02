@@ -4048,6 +4048,60 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
                 }))
             }
             Some("access-plan") => parse_service_access_plan(id, &rest, flags),
+            Some("owner-admission") => {
+                if rest.len() == 3 && rest[1] == "prepare" {
+                    let request = crate::native::retained_owner_prepare::read_request(std::path::Path::new(rest[2]))
+                        .map_err(|message| ParseError::InvalidValue { message, usage: "service owner-admission prepare <private-request.json>" })?;
+                    if request.scope.session_name != flags.session {
+                        return Err(ParseError::InvalidValue {
+                            message: "Owner preparation requires the exact retained --session".into(),
+                            usage: "--session <existing-name> service owner-admission prepare <private-request.json>",
+                        });
+                    }
+                    return Ok(json!({"id":id,"action":"retained_owner_prepare","request":request}));
+                }
+                if rest.len() == 3 && rest[1] == "effect-policy" {
+                    let request = crate::native::manager_effect_policy::read_request(std::path::Path::new(rest[2]))
+                        .map_err(|message| ParseError::InvalidValue { message, usage: "service owner-admission effect-policy <private-request.json>" })?;
+                    if request.session_name != flags.session {
+                        return Err(ParseError::InvalidValue {
+                            message: "Manager policy inspection requires the exact existing --session".into(),
+                            usage: "--session <existing-name> service owner-admission effect-policy <private-request.json>",
+                        });
+                    }
+                    return Ok(json!({"id":id,"action":"retained_manager_effect_policy","request":request}));
+                }
+                if rest.len() != 3 || !matches!(rest[1], "admit" | "continue" | "successor" | "inspect") {
+                    return Err(ParseError::InvalidValue {
+                        message: "Expected owner-admission prepare|admit|continue|successor|effect-policy <private-request.json> or inspect <admission-id>".into(),
+                        usage: "service owner-admission <prepare|admit|continue|successor|effect-policy private-request.json|inspect admission-id>",
+                    });
+                }
+                if rest[1] == "inspect" {
+                    return Ok(json!({"id":id,"action":"retained_owner_admission_inspect","admissionId":rest[2]}));
+                }
+                let request = crate::native::retained_owner_admission::read_request(std::path::Path::new(rest[2]))
+                    .map_err(|message| ParseError::InvalidValue { message, usage: "service owner-admission admit <private-request.json>" })?;
+                let schema_matches_verb = match rest[1] {
+                    "admit" => request.schema_version == crate::native::retained_owner_admission::REQUEST_SCHEMA,
+                    "continue" => request.is_continuation(),
+                    "successor" => request.is_successor(),
+                    _ => false,
+                };
+                if !schema_matches_verb {
+                    return Err(ParseError::InvalidValue {
+                        message: "Owner admission verb must match the explicit admit, continuation or successor request schema".into(),
+                        usage: "service owner-admission <admit|continue|successor> <private-request.json>",
+                    });
+                }
+                if request.session_name != flags.session {
+                    return Err(ParseError::InvalidValue {
+                        message: "Owner admission requires --session to equal the exact retained logical session".into(),
+                        usage: "--session <existing-name> service owner-admission admit <private-request.json>",
+                    });
+                }
+                Ok(json!({"id":id,"action":"browser_session_admit_service","sessionName":request.session_name,"request":request}))
+            }
             Some("browser-capability") => match rest.get(1).copied() {
                 Some("preflight") => parse_service_browser_capability_preflight(id, &rest, flags),
                 Some("guide") => parse_service_browser_capability_guide(id, &rest, flags),
@@ -6786,6 +6840,153 @@ pub fn shell_words_split(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_owner_admission_cli_requires_explicit_continuation_verb() {
+        use std::os::unix::fs::PermissionsExt;
+        let (original, _, _) = crate::native::retained_owner_admission::tests::fixture();
+        let mut flags = default_flags();
+        flags.session = original.session_name.clone();
+        let path =
+            std::env::temp_dir().join(format!("continuation-cli-{}.json", uuid::Uuid::new_v4()));
+        let mut value = serde_json::to_value(&original).unwrap();
+        value["schemaVersion"] =
+            json!(crate::native::retained_owner_admission::CONTINUATION_SCHEMA);
+        value["admissionId"] = json!("synthetic-continuation");
+        value["originalAdmissionId"] = json!(original.admission_id);
+        value["originalTerminalSha256"] = json!("b".repeat(64));
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let command = |verb: &str| {
+            vec![
+                "service".into(),
+                "owner-admission".into(),
+                verb.into(),
+                path.to_string_lossy().into_owned(),
+            ]
+        };
+        let parsed = parse_command(&command("continue"), &flags).unwrap();
+        assert_eq!(parsed["action"], "browser_session_admit_service");
+        assert_eq!(parsed["request"], value);
+        assert!(parse_command(&command("admit"), &flags).is_err());
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        assert!(parse_command(&command("continue"), &flags).is_err());
+        assert!(parse_command(&command("admit"), &flags).is_ok());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_owner_admission_successor_cli_requires_its_verb_and_original_lane() {
+        use std::os::unix::fs::PermissionsExt;
+        let (original, _, _) = crate::native::retained_owner_admission::tests::fixture();
+        let mut flags = default_flags();
+        flags.session = original.session_name.clone();
+        let mut value = serde_json::to_value(&original).unwrap();
+        value["schemaVersion"] = json!(crate::native::retained_owner_admission::SUCCESSOR_SCHEMA);
+        value["admissionId"] = json!("synthetic-successor");
+        value["originalAdmissionId"] = json!(original.admission_id);
+        value["originalTerminalSha256"] = json!("a".repeat(64));
+        value["successor"] = json!({"parentAdmissionId":"synthetic-continuation",
+            "parentTerminalSha256":"b".repeat(64),"nextUseId":"synthetic-next-use"});
+        let path =
+            std::env::temp_dir().join(format!("successor-cli-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let command = |verb: &str| {
+            vec![
+                "service".into(),
+                "owner-admission".into(),
+                verb.into(),
+                path.to_string_lossy().into_owned(),
+            ]
+        };
+        let parsed = parse_command(&command("successor"), &flags).unwrap();
+        assert_eq!(parsed["action"], "browser_session_admit_service");
+        assert_eq!(parsed["request"], value);
+        assert!(parse_command(&command("admit"), &flags).is_err());
+        assert!(parse_command(&command("continue"), &flags).is_err());
+        flags.session = "foreign-owner".into();
+        assert!(parse_command(&command("successor"), &flags).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manager_effect_policy_cli_is_a_distinct_private_metadata_request() {
+        use std::os::unix::fs::PermissionsExt;
+        let (owner, _, _) = crate::native::retained_owner_admission::tests::fixture();
+        let mut flags = default_flags();
+        flags.session = owner.session_name.clone();
+        let value = json!({
+            "schemaVersion":"agent-browser.retained-manager-effect-policy-request.v1",
+            "sessionName":owner.session_name,"sessionId":owner.session_id,
+            "browserId":owner.browser_id,"profileId":owner.profile_id,
+            "tabId":owner.tab_id,"targetId":owner.target_id,
+            "serviceName":owner.service_name,"agentName":owner.agent_name,
+            "taskName":owner.task_name,
+            "actions":["evaluate","task_authority_issue","confirm","tab_handle_refresh","broker_attach"],
+            "origins":["https://example.test"]
+        });
+        let path =
+            std::env::temp_dir().join(format!("manager-policy-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let parsed = parse_command(
+            &[
+                "service".into(),
+                "owner-admission".into(),
+                "effect-policy".into(),
+                path.to_string_lossy().into_owned(),
+            ],
+            &flags,
+        );
+        std::fs::remove_file(path).unwrap();
+        let parsed =
+            parsed.expect("owner can request policy evidence without an admission request");
+        assert_eq!(parsed["action"], "retained_manager_effect_policy");
+        assert_eq!(parsed["request"], value);
+        assert!(parsed.get("expiresAtMs").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_owner_prepare_cli_stops_before_admission() {
+        use std::os::unix::fs::PermissionsExt;
+        let (owner, _, _) = crate::native::retained_owner_admission::tests::fixture();
+        let mut flags = default_flags();
+        flags.session = owner.session_name.clone();
+        let value = json!({
+            "schemaVersion":"agent-browser.retained-owner-prepare-request.v1",
+            "scope":{
+                "schemaVersion":"agent-browser.retained-manager-effect-policy-request.v1",
+                "sessionName":owner.session_name,"sessionId":owner.session_id,
+                "browserId":owner.browser_id,"profileId":owner.profile_id,
+                "tabId":owner.tab_id,"targetId":owner.target_id,
+                "serviceName":owner.service_name,"agentName":owner.agent_name,
+                "taskName":owner.task_name,"actions":["evaluate"],
+                "origins":["https://example.test"]
+            },
+            "constructSharedHost":true
+        });
+        let path =
+            std::env::temp_dir().join(format!("retained-prepare-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let command = vec![
+            "service".into(),
+            "owner-admission".into(),
+            "prepare".into(),
+            path.to_string_lossy().into_owned(),
+        ];
+        let parsed = parse_command(&command, &flags);
+        std::fs::remove_file(&path).unwrap();
+        let parsed = parsed.expect("explicit prepare must not require or dispatch admission");
+        assert_eq!(parsed["action"], "retained_owner_prepare");
+        assert_eq!(parsed["request"], value);
+        assert!(parsed.get("expiresAtMs").is_none());
+    }
 
     fn default_flags() -> Flags {
         Flags {
