@@ -20,6 +20,8 @@ mod guacamole_primary_provider;
 mod guacamole_primary_registry;
 mod guacamole_primary_transport;
 mod http;
+#[cfg(target_os = "linux")]
+mod unix_producer;
 mod websocket;
 
 pub use cdp_loop::{ack_screencast_frame, start_screencast, stop_screencast};

@@ -268,15 +268,34 @@ async fn handle_ws_stream_proxy(
     port: u16,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let relay = relay_with_projection(stream, port, || {
-        crate::native::guarded_broker::private_receiver::stream_projection_guard(None)
-    });
+    let relay = route_stream_relay(stream, port);
     // Cancel the entire connection, including handshakes and pending writes.
     tokio::select! {
         biased;
         _ = shutdown.wait_for(|stopped| *stopped) => {}
         _ = relay => {}
     }
+}
+
+async fn route_stream_relay(stream: tokio::net::TcpStream, port: u16) {
+    #[cfg(target_os = "linux")]
+    match super::unix_producer::connect(&crate::connection::get_socket_dir(), port).await {
+        Ok(Some((producer, binding))) => {
+            relay_with_projection(stream, || binding.projection(), async {
+                tokio_tungstenite::client_async("ws://localhost/", producer).await
+            })
+            .await;
+            return;
+        }
+        Err(_) => return,
+        Ok(None) => {}
+    }
+    relay_with_projection(
+        stream,
+        || crate::native::guarded_broker::private_receiver::stream_projection_guard(None),
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/")),
+    )
+    .await;
 }
 
 async fn poll_relay_io<F: std::future::Future>(
@@ -293,11 +312,21 @@ async fn poll_relay_io<F: std::future::Future>(
     .await
 }
 
-async fn relay_with_projection(
+async fn relay_with_projection<P>(
     stream: tokio::net::TcpStream,
-    port: u16,
     projection: impl Fn() -> Result<Box<dyn Send>, String>,
-) {
+    upstream: impl std::future::Future<
+        Output = Result<
+            (
+                tokio_tungstenite::WebSocketStream<P>,
+                tokio_tungstenite::tungstenite::handshake::client::Response,
+            ),
+            tokio_tungstenite::tungstenite::Error,
+        >,
+    >,
+) where
+    P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let Ok(Some(Some(inbound))) = tokio::time::timeout(
         PROJECTION_WRITE_TIMEOUT,
         poll_relay_io(&projection, accept_origin_checked_ws(stream, None)),
@@ -308,10 +337,7 @@ async fn relay_with_projection(
     };
     let Ok(Some(Ok((outbound, _)))) = tokio::time::timeout(
         PROJECTION_WRITE_TIMEOUT,
-        poll_relay_io(
-            &projection,
-            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/")),
-        ),
+        poll_relay_io(&projection, upstream),
     )
     .await
     else {
@@ -682,13 +708,17 @@ mod tests {
             async move {
                 for _ in 0..2 {
                     let (stream, _) = listener.accept().await.unwrap();
-                    relay_with_projection(stream, port, || {
-                        if held.load(Ordering::Acquire) {
-                            Err("private_epoch_held".into())
-                        } else {
-                            Ok(Box::new(()))
-                        }
-                    })
+                    relay_with_projection(
+                        stream,
+                        || {
+                            if held.load(Ordering::Acquire) {
+                                Err("private_epoch_held".into())
+                            } else {
+                                Ok(Box::new(()))
+                            }
+                        },
+                        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/")),
+                    )
                     .await;
                 }
             }

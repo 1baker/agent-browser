@@ -390,6 +390,13 @@ pub(crate) fn command_guard(
 pub(crate) fn unscoped_command_guard() -> Result<Box<dyn Send>, String> {
     default_fence().command().map_err(str::to_owned)
 }
+#[cfg(target_os = "linux")]
+pub(in crate::native) fn relay_profile_projection(profile: &str) -> Result<Box<dyn Send>, String> {
+    Journal::profile_only(root(), profile.to_owned())?
+        .projection()
+        .map(|lease| Box::new(lease) as Box<dyn Send>)
+}
+
 pub(crate) fn stream_projection_guard(
     client: Option<&agent_browser_cdp::client::CdpClient>,
 ) -> Result<Box<dyn Send>, String> {
