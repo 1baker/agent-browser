@@ -186,7 +186,7 @@ async fn handle_connection(
             return;
         }
         if let Some(proxy_port) = stream_proxy_port(&request) {
-            handle_ws_stream_proxy(stream, proxy_port).await;
+            handle_ws_stream_proxy(stream, proxy_port, shutdown_rx).await;
             return;
         }
     }
@@ -263,11 +263,20 @@ async fn accept_origin_checked_ws(
         .ok()
 }
 
-async fn handle_ws_stream_proxy(stream: tokio::net::TcpStream, port: u16) {
-    relay_with_projection(stream, port, || {
+async fn handle_ws_stream_proxy(
+    stream: tokio::net::TcpStream,
+    port: u16,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let relay = relay_with_projection(stream, port, || {
         crate::native::guarded_broker::private_receiver::stream_projection_guard(None)
-    })
-    .await;
+    });
+    // Cancel the entire connection, including handshakes and pending writes.
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stopped| *stopped) => {}
+        _ = relay => {}
+    }
 }
 
 async fn poll_relay_io<F: std::future::Future>(
@@ -722,6 +731,79 @@ mod tests {
         .await
         .unwrap();
         relay.await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "serialize fixture environment changes"
+    )]
+    async fn shared_relay_closes_on_owner_shutdown() {
+        use std::{os::unix::fs::DirBuilderExt, path::PathBuf, time::Duration};
+        use tokio::{net::TcpListener, time::timeout};
+
+        struct AuthorityFixture(PathBuf);
+        impl Drop for AuthorityFixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("relay-shutdown-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let fixture = AuthorityFixture(root);
+        let env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_TASK_AUTHORITY_DIR"]);
+        env.set(
+            "AGENT_BROWSER_TASK_AUTHORITY_DIR",
+            fixture.0.to_str().unwrap(),
+        );
+
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (server, _) = super::super::StreamServer::start_without_client(
+            0,
+            "relay-shutdown-fixture".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{}/api/stream/{}",
+            server.port(),
+            upstream.local_addr().unwrap().port(),
+        );
+        timeout(Duration::from_secs(4), async {
+            let (viewer, producer) = tokio::join!(tokio_tungstenite::connect_async(url), async {
+                let (socket, _) = upstream.accept().await.unwrap();
+                tokio_tungstenite::accept_async(socket).await.unwrap()
+            },);
+            let (mut viewer, _) = viewer.unwrap();
+            let mut producer = producer;
+            producer
+                .send(Message::Text("before shutdown".into()))
+                .await
+                .unwrap();
+            assert_eq!(
+                viewer.next().await.unwrap().unwrap().into_text().unwrap(),
+                "before shutdown"
+            );
+
+            server.shutdown().await;
+            let _ = producer.send(Message::Text("after shutdown".into())).await;
+            assert!(
+                !matches!(viewer.next().await, Some(Ok(_))),
+                "retired relay delivered a message"
+            );
+            assert!(
+                !matches!(producer.next().await, Some(Ok(_))),
+                "retired relay retained the producer"
+            );
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(target_os = "linux")]
