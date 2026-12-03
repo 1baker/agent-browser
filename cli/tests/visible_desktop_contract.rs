@@ -9,6 +9,7 @@ struct Selection {
     lease_generation: u64,
     build: &'static str,
     desktop: Desktop,
+    opened_at: u64,
     deadline: u64,
 }
 
@@ -20,8 +21,15 @@ struct Desktop {
 }
 
 #[derive(Clone, Copy)]
+struct DesktopProof {
+    binding: Selection,
+    observed_at: u64,
+    expires_at: u64,
+}
+
+#[derive(Clone, Copy)]
 struct Observation {
-    desktop_proof: Option<Selection>,
+    desktop_proof: Option<DesktopProof>,
     current: Selection,
     profile_busy: bool,
     time: u64,
@@ -51,26 +59,43 @@ struct Presentation {
 struct LaunchObservation {
     process: Option<Process>,
     presented: Option<Presentation>,
+    received_at: u64,
+}
+
+#[derive(Default)]
+struct AttemptSlot {
+    started: Option<(Selection, Option<Process>)>,
 }
 
 fn attempt(
+    slot: &mut AttemptSlot,
     selected: Selection,
     observation: Observation,
-    launch: impl FnOnce() -> LaunchObservation,
+    launch: impl FnOnce(Selection) -> LaunchObservation,
 ) -> Outcome {
-    if observation.desktop_proof != Some(selected)
+    let Some(proof) = observation.desktop_proof else {
+        return Outcome::Refused;
+    };
+    if slot.started.is_some()
+        || proof.binding != selected
+        || proof.observed_at < selected.opened_at
+        || proof.observed_at > observation.time
+        || observation.time >= proof.expires_at
         || observation.current != selected
         || observation.profile_busy
         || observation.time >= selected.deadline
     {
         return Outcome::Refused;
     }
-    let result = launch();
+    slot.started = Some((selected, None));
+    let result = launch(selected);
+    slot.started = Some((selected, result.process));
     if let (Some(process), Some(presentation)) = (result.process, result.presented) {
         if presentation.process == process
             && presentation.binding == selected
             && presentation.time >= observation.time
-            && presentation.time < selected.deadline
+            && presentation.time <= result.received_at
+            && result.received_at < selected.deadline
         {
             return Outcome::Ready(process, selected);
         }
@@ -90,10 +115,15 @@ fn qualified() -> (Selection, Observation) {
             compositor_instance: 21,
             display_endpoint: (31, 41),
         },
+        opened_at: 30,
         deadline: 50,
     };
     let observation = Observation {
-        desktop_proof: Some(selected),
+        desktop_proof: Some(DesktopProof {
+            binding: selected,
+            observed_at: 35,
+            expires_at: 48,
+        }),
         current: selected,
         profile_busy: false,
         time: 40,
@@ -106,10 +136,16 @@ fn a_matching_endpoint_without_trusted_presentation_proof_never_launches() {
     let (selected, mut observation) = qualified();
     observation.desktop_proof = None;
     let mut launches = 0;
-    let outcome = attempt(selected, observation, || {
-        launches += 1;
-        LaunchObservation::default()
-    });
+    let outcome = attempt(
+        &mut AttemptSlot::default(),
+        selected,
+        observation,
+        |binding| {
+            assert_eq!(binding, selected);
+            launches += 1;
+            LaunchObservation::default()
+        },
+    );
     assert_eq!((outcome, launches), (Outcome::Refused, 0));
 }
 
@@ -176,7 +212,10 @@ fn a_stale_or_wrong_preflight_refuses_before_the_only_launch() {
         (
             "reused proof",
             Observation {
-                desktop_proof: Some(previous_request),
+                desktop_proof: Some(DesktopProof {
+                    binding: previous_request,
+                    ..qualified.desktop_proof.unwrap()
+                }),
                 ..qualified
             },
         ),
@@ -197,10 +236,16 @@ fn a_stale_or_wrong_preflight_refuses_before_the_only_launch() {
     ];
     for (case, observation) in refused {
         let mut launches = 0;
-        let outcome = attempt(selected, observation, || {
-            launches += 1;
-            LaunchObservation::default()
-        });
+        let outcome = attempt(
+            &mut AttemptSlot::default(),
+            selected,
+            observation,
+            |binding| {
+                assert_eq!(binding, selected);
+                launches += 1;
+                LaunchObservation::default()
+            },
+        );
         assert_eq!((outcome, launches), (Outcome::Refused, 0), "{case}");
     }
 }
@@ -231,13 +276,101 @@ fn a_launched_process_needs_matching_timely_presentation() {
         (Some(presented), Outcome::Ready(process, selected)),
     ] {
         let mut launches = 0;
-        let outcome = attempt(selected, observation, || {
-            launches += 1;
+        let outcome = attempt(
+            &mut AttemptSlot::default(),
+            selected,
+            observation,
+            |binding| {
+                assert_eq!(binding, selected);
+                launches += 1;
+                LaunchObservation {
+                    process: Some(process),
+                    presented: evidence,
+                    received_at: 46,
+                }
+            },
+        );
+        assert_eq!((outcome, launches), (expected, 1));
+    }
+}
+
+#[test]
+fn same_binding_proof_must_be_fresh_at_dispatch() {
+    let (selected, qualified) = qualified();
+    let proof = qualified.desktop_proof.unwrap();
+    for (observed_at, expires_at) in [(29, 48), (35, 40), (41, 48)] {
+        let observation = Observation {
+            desktop_proof: Some(DesktopProof {
+                observed_at,
+                expires_at,
+                ..proof
+            }),
+            ..qualified
+        };
+        let mut slot = AttemptSlot::default();
+        let result = attempt(&mut slot, selected, observation, |_| {
+            panic!("stale or future proof must refuse before dispatch")
+        });
+        assert_eq!(result, Outcome::Refused);
+        assert_eq!(slot.started, None);
+    }
+}
+
+#[test]
+fn matching_presentation_received_at_deadline_retains_custody() {
+    let (selected, observation) = qualified();
+    let process = Process { pid: 20, start: 55 };
+    let mut slot = AttemptSlot::default();
+    let outcome = attempt(&mut slot, selected, observation, |binding| {
+        assert_eq!(binding, selected);
+        LaunchObservation {
+            process: Some(process),
+            presented: Some(Presentation {
+                process,
+                binding,
+                time: 45,
+            }),
+            received_at: selected.deadline,
+        }
+    });
+    assert_eq!(outcome, Outcome::Held(Some(process)));
+    assert_eq!(slot.started, Some((selected, Some(process))));
+}
+
+#[test]
+fn uncertain_launch_retains_the_attempt_with_or_without_process_readback() {
+    let (selected, observation) = qualified();
+    let process = Process { pid: 20, start: 55 };
+    let mut wrong_profile = selected;
+    wrong_profile.profile_inode += 1;
+    for (observed, presented) in [
+        (None, None),
+        (
+            Some(process),
+            Some(Presentation {
+                process,
+                binding: wrong_profile,
+                time: 45,
+            }),
+        ),
+    ] {
+        let mut slot = AttemptSlot::default();
+        let outcome = attempt(&mut slot, selected, observation, |binding| {
+            assert_eq!(binding, selected);
             LaunchObservation {
-                process: Some(process),
-                presented: evidence,
+                process: observed,
+                presented,
+                received_at: 46,
             }
         });
-        assert_eq!((outcome, launches), (expected, 1));
+        assert_eq!(outcome, Outcome::Held(observed));
+        assert_eq!(slot.started, Some((selected, observed)));
+        assert_eq!(
+            attempt(&mut slot, selected, observation, |_| panic!(
+                "duplicate launch"
+            )),
+            Outcome::Refused
+        );
+        assert_eq!(slot.started, Some((selected, observed)));
     }
 }
