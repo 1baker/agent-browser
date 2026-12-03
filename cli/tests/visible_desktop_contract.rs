@@ -227,8 +227,12 @@ fn a_stale_or_wrong_preflight_refuses_before_the_only_launch() {
             },
         ),
         (
-            "deadline",
+            "deadline with a still-valid proof",
             Observation {
+                desktop_proof: Some(DesktopProof {
+                    expires_at: selected.deadline + 1,
+                    ..qualified.desktop_proof.unwrap()
+                }),
                 time: selected.deadline,
                 ..qualified
             },
