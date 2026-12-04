@@ -456,7 +456,7 @@ fn extract_zip(bytes: Vec<u8>, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn sha256_bytes(bytes: &[u8]) -> String {
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
 
     let mut hasher = Sha256::new();
@@ -4030,7 +4030,7 @@ fn doctor_file_sha256(path: &Path, size_bytes: Option<u64>) -> Result<String, St
     file_sha256(path)
 }
 
-fn file_sha256(path: &Path) -> Result<String, String> {
+pub(crate) fn file_sha256(path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
 
     let mut file =

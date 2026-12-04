@@ -104,6 +104,10 @@ Use a separate task/session and tab for each workflow. Shared profiles share log
 
 ## CLI fallback
 
+Use the no-launch service status to check browser build manifests. Only a
+ready manifest supplies an executable. For `chromiumQ.artifact.v1`, the
+executable and smoke file SHA-256 digests must match the manifest.
+
 If `browser_open` is absent from the client's callable tools, report missing
 Agent Browser MCP integration. Register the installed `agent-browser mcp serve`
 stdio command in that client and reconnect to refresh its cached catalog. Use
