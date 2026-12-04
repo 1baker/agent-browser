@@ -677,6 +677,20 @@ fn resolve_browser_build_manifests(
         .collect()
 }
 
+fn chromiumq_artifact_file(root: &Path, relative: &str) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let relative = Path::new(relative);
+    if !relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    let path = root.join(relative).canonicalize().ok()?;
+    (path.starts_with(root) && path.is_file()).then_some(path)
+}
+
 fn resolve_browser_build_manifest(
     build: &str,
     config: &BrowserBuildManifestConfig,
@@ -762,19 +776,33 @@ fn resolve_browser_build_manifest(
         .unwrap_or_else(|| PathBuf::from("."));
     let schema = value_string(&manifest, "/schema");
     let chromiumq = schema.as_deref() == Some("chromiumQ.artifact.v1");
+    let chromiumq_root = if chromiumq {
+        let root = if artifact_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &artifact_dir
+        };
+        root.canonicalize().ok()
+    } else {
+        None
+    };
+    let resolve_artifact_path = |relative: &str| {
+        if chromiumq {
+            chromiumq_root
+                .as_deref()
+                .and_then(|root| chromiumq_artifact_file(root, relative))
+        } else {
+            Some(artifact_dir.join(relative))
+        }
+    };
     let executable_relative = value_string(&manifest, "/executable/relativePath");
     let executable_path = executable_relative
-        .as_ref()
-        .map(|relative| artifact_dir.join(relative));
+        .as_deref()
+        .and_then(resolve_artifact_path);
     let executable_exists = executable_path.as_ref().is_some_and(|path| path.is_file());
     let smoke_relative = value_string(&manifest, "/smoke/relativePath");
-    let smoke_path = smoke_relative
-        .as_ref()
-        .map(|relative| artifact_dir.join(relative));
-    let smoke_bytes = smoke_path
-        .as_ref()
-        .filter(|path| !chromiumq || path.is_file())
-        .and_then(|path| fs::read(path).ok());
+    let smoke_path = smoke_relative.as_deref().and_then(resolve_artifact_path);
+    let smoke_bytes = smoke_path.as_ref().and_then(|path| fs::read(path).ok());
     let smoke_value = smoke_bytes
         .as_deref()
         .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
@@ -810,6 +838,13 @@ fn resolve_browser_build_manifest(
         }));
     }
     if chromiumq {
+        if executable_path.is_none() || smoke_path.is_none() {
+            warnings.push(json!({
+                "code": "browser_build_manifest_artifact_path_invalid",
+                "severity": "warning",
+                "message": "ChromiumQ requires relative executable and smoke files inside the artifact directory"
+            }));
+        }
         let executable_sha256 = executable_path
             .as_deref()
             .filter(|_| executable_exists)
@@ -2624,10 +2659,11 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let chrome = dir.join("chrome-linux/chrome");
+        let artifact_dir = dir.join("artifact");
+        let chrome = artifact_dir.join("chrome-linux/chrome");
         fs::create_dir_all(chrome.parent().unwrap()).unwrap();
-        let smoke_path = dir.join("smoke.json");
-        let manifest_path = dir.join("manifest.json");
+        let smoke_path = artifact_dir.join("smoke.json");
+        let manifest_path = artifact_dir.join("manifest.json");
         let config = BrowserBuildManifestConfig {
             manifest_path: Some(manifest_path.to_str().unwrap().into()),
         };
@@ -2645,7 +2681,7 @@ mod tests {
             "patchset": {"repoSha": "synthetic", "patchQueueSha256": "synthetic", "dirty": false},
             "executable": {"relativePath": "chrome-linux/chrome", "sha256": hex::encode(Sha256::digest(executable))},
             "smoke": {"relativePath": "smoke.json", "sha256": hex::encode(Sha256::digest(smoke))},
-            "patches": {"relativePath": "patches", "sha256List": []}
+            "patches": {"relativePath": "patches/", "sha256List": "patches.sha256"}
         });
         let build = "stealthcdp_chromium";
         let inspect = |manifest: &Value| {
@@ -2673,8 +2709,36 @@ mod tests {
             manifest_executable_path(&ready, build)
                 .as_deref()
                 .map(Path::new),
-            Some(chrome.as_path())
+            Some(chrome.canonicalize().unwrap().as_path())
         );
+
+        let external_executable = dir.join("external-chrome");
+        let external_smoke = dir.join("external-smoke.json");
+        fs::write(&external_executable, executable).unwrap();
+        fs::write(&external_smoke, smoke).unwrap();
+        let mut escaping = manifest.clone();
+        escaping["executable"]["relativePath"] = json!(external_executable);
+        let status = inspect(&escaping);
+        check_refused(&status, "browser_build_manifest_artifact_path_invalid");
+        assert!(status[build]["executablePath"].is_null());
+        escaping["executable"]["relativePath"] = manifest["executable"]["relativePath"].clone();
+        escaping["smoke"]["relativePath"] = json!("../external-smoke.json");
+        let status = inspect(&escaping);
+        check_refused(&status, "browser_build_manifest_artifact_path_invalid");
+        assert!(status[build]["smokeSuccess"].is_null());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&external_executable, artifact_dir.join("chrome-link"))
+                .unwrap();
+            std::os::unix::fs::symlink(&external_smoke, artifact_dir.join("smoke-link")).unwrap();
+            escaping["executable"]["relativePath"] = json!("chrome-link");
+            escaping["smoke"]["relativePath"] = json!("smoke-link");
+            let status = inspect(&escaping);
+            check_refused(&status, "browser_build_manifest_artifact_path_invalid");
+            assert!(status[build]["executablePath"].is_null());
+            assert!(status[build]["smokeSuccess"].is_null());
+        }
 
         fs::write(&chrome, b"changed executable").unwrap();
         check_refused(
