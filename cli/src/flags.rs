@@ -2674,7 +2674,7 @@ mod tests {
             "schema": "chromiumQ.artifact.v1",
             "buildRecipeSha256": "synthetic",
             "artifactName": "158.0.8127.36+chromiumq.fixture",
-            "platform": "linux-x64",
+            "platform": "linux",
             "promotedAt": "2026-01-01T00:00:00Z",
             "chromeVersion": "Chromium 158.0.8127.36",
             "chromium": {"sourceSha": "synthetic", "upstreamRevision": "synthetic", "sourceOut": "out/test", "dirty": false},
