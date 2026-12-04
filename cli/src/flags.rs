@@ -677,6 +677,20 @@ fn resolve_browser_build_manifests(
         .collect()
 }
 
+fn chromiumq_artifact_file(root: &Path, relative: &str) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let relative = Path::new(relative);
+    if !relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    let path = root.join(relative).canonicalize().ok()?;
+    (path.starts_with(root) && path.is_file()).then_some(path)
+}
+
 fn resolve_browser_build_manifest(
     build: &str,
     config: &BrowserBuildManifestConfig,
@@ -760,19 +774,38 @@ fn resolve_browser_build_manifest(
         .parent()
         .map(|path| path.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
+    let schema = value_string(&manifest, "/schema");
+    let chromiumq = schema.as_deref() == Some("chromiumQ.artifact.v1");
+    let chromiumq_root = if chromiumq {
+        let root = if artifact_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &artifact_dir
+        };
+        root.canonicalize().ok()
+    } else {
+        None
+    };
+    let resolve_artifact_path = |relative: &str| {
+        if chromiumq {
+            chromiumq_root
+                .as_deref()
+                .and_then(|root| chromiumq_artifact_file(root, relative))
+        } else {
+            Some(artifact_dir.join(relative))
+        }
+    };
     let executable_relative = value_string(&manifest, "/executable/relativePath");
     let executable_path = executable_relative
-        .as_ref()
-        .map(|relative| artifact_dir.join(relative));
+        .as_deref()
+        .and_then(resolve_artifact_path);
     let executable_exists = executable_path.as_ref().is_some_and(|path| path.is_file());
     let smoke_relative = value_string(&manifest, "/smoke/relativePath");
-    let smoke_path = smoke_relative
-        .as_ref()
-        .map(|relative| artifact_dir.join(relative));
-    let smoke_value = smoke_path
-        .as_ref()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let smoke_path = smoke_relative.as_deref().and_then(resolve_artifact_path);
+    let smoke_bytes = smoke_path.as_ref().and_then(|path| fs::read(path).ok());
+    let smoke_value = smoke_bytes
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
     let smoke_success = smoke_value
         .as_ref()
         .and_then(|value| value.get("success"))
@@ -784,8 +817,7 @@ fn resolve_browser_build_manifest(
         .map(|value| value.to_string());
 
     let mut warnings = Vec::new();
-    let schema = value_string(&manifest, "/schema");
-    if schema.as_deref() != Some("chromium-stealthcdp.artifact.v1") {
+    if !chromiumq && schema.as_deref() != Some("chromium-stealthcdp.artifact.v1") {
         warnings.push(json!({
             "code": "browser_build_manifest_schema_unsupported",
             "severity": "warning",
@@ -804,6 +836,37 @@ fn resolve_browser_build_manifest(
             "severity": "warning",
             "message": "browser build manifest executable path does not exist"
         }));
+    }
+    if chromiumq {
+        if executable_path.is_none() || smoke_path.is_none() {
+            warnings.push(json!({
+                "code": "browser_build_manifest_artifact_path_invalid",
+                "severity": "warning",
+                "message": "ChromiumQ requires relative executable and smoke files inside the artifact directory"
+            }));
+        }
+        let executable_sha256 = executable_path
+            .as_deref()
+            .filter(|_| executable_exists)
+            .and_then(|path| crate::install::file_sha256(path).ok());
+        if executable_sha256.is_none()
+            || executable_sha256 != value_string(&manifest, "/executable/sha256")
+        {
+            warnings.push(json!({
+                "code": "browser_build_manifest_executable_sha256_mismatch",
+                "severity": "warning",
+                "message": "ChromiumQ executable SHA-256 could not be verified against the manifest"
+            }));
+        }
+        // Hash the same bytes used for the smoke checks.
+        let smoke_sha256 = smoke_bytes.as_deref().map(crate::install::sha256_bytes);
+        if smoke_sha256.is_none() || smoke_sha256 != value_string(&manifest, "/smoke/sha256") {
+            warnings.push(json!({
+                "code": "browser_build_manifest_smoke_sha256_mismatch",
+                "severity": "warning",
+                "message": "ChromiumQ smoke SHA-256 could not be verified against the manifest"
+            }));
+        }
     }
     if smoke_success != Some(true) || navigator_webdriver.as_deref() != Some("false") {
         warnings.push(json!({
@@ -838,12 +901,14 @@ fn resolve_browser_build_manifest(
     )
 }
 
+/// Select an executable only after the manifest passes its readiness checks.
 fn manifest_executable_path(
     manifest_status: &BTreeMap<String, Value>,
     build: &str,
 ) -> Option<String> {
     manifest_status
         .get(build)
+        .filter(|status| status.get("ready").and_then(Value::as_bool) == Some(true))
         .and_then(|status| status.get("executablePath"))
         .and_then(|path| path.as_str())
         .map(|path| path.to_string())
@@ -2580,6 +2645,139 @@ mod tests {
         )));
         let _ = std::fs::remove_file(config_path);
         assert_eq!(flags.executable_path, None);
+    }
+
+    #[test]
+    fn test_chromiumq_manifest_requires_verified_bytes_before_selection() {
+        use sha2::{Digest, Sha256};
+
+        let dir = env::temp_dir().join(format!(
+            "agent-browser-chromiumq-manifest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let artifact_dir = dir.join("artifact");
+        let chrome = artifact_dir.join("chrome-linux/chrome");
+        fs::create_dir_all(chrome.parent().unwrap()).unwrap();
+        let smoke_path = artifact_dir.join("smoke.json");
+        let manifest_path = artifact_dir.join("manifest.json");
+        let config = BrowserBuildManifestConfig {
+            manifest_path: Some(manifest_path.to_str().unwrap().into()),
+        };
+        let executable = b"synthetic Chromium executable";
+        let smoke = br#"{"success":true,"checks":{"navigatorWebdriver":"false"}}"#;
+        let stale_smoke = br#"{"success":false,"checks":{"navigatorWebdriver":"false"}}"#;
+        let mut manifest = json!({
+            "schema": "chromiumQ.artifact.v1",
+            "buildRecipeSha256": "synthetic",
+            "artifactName": "158.0.8127.36+chromiumq.fixture",
+            "platform": "linux",
+            "promotedAt": "2026-01-01T00:00:00Z",
+            "chromeVersion": "Chromium 158.0.8127.36",
+            "chromium": {"sourceSha": "synthetic", "upstreamRevision": "synthetic", "sourceOut": "out/test", "dirty": false},
+            "patchset": {"repoSha": "synthetic", "patchQueueSha256": "synthetic", "dirty": false},
+            "executable": {"relativePath": "chrome-linux/chrome", "sha256": hex::encode(Sha256::digest(executable))},
+            "smoke": {"relativePath": "smoke.json", "sha256": hex::encode(Sha256::digest(smoke))},
+            "patches": {"relativePath": "patches/", "sha256List": "patches.sha256"}
+        });
+        let build = "stealthcdp_chromium";
+        let inspect = |manifest: &Value| {
+            fs::write(&manifest_path, serde_json::to_vec(manifest).unwrap()).unwrap();
+            BTreeMap::from([resolve_browser_build_manifest(build, &config)])
+        };
+        let check_refused = |status: &BTreeMap<String, Value>, code: &str| {
+            assert_eq!(status[build]["ready"], false, "{status:?}");
+            assert!(
+                status[build]["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|warning| warning["code"] == code),
+                "{status:?}"
+            );
+            assert_eq!(manifest_executable_path(status, build), None);
+        };
+
+        fs::write(&chrome, executable).unwrap();
+        fs::write(&smoke_path, smoke).unwrap();
+        let ready = inspect(&manifest);
+        assert_eq!(ready[build]["ready"], true, "{ready:?}");
+        assert_eq!(
+            manifest_executable_path(&ready, build)
+                .as_deref()
+                .map(Path::new),
+            Some(chrome.canonicalize().unwrap().as_path())
+        );
+
+        let external_executable = dir.join("external-chrome");
+        let external_smoke = dir.join("external-smoke.json");
+        fs::write(&external_executable, executable).unwrap();
+        fs::write(&external_smoke, smoke).unwrap();
+        let mut escaping = manifest.clone();
+        escaping["executable"]["relativePath"] = json!(external_executable);
+        let status = inspect(&escaping);
+        check_refused(&status, "browser_build_manifest_artifact_path_invalid");
+        assert!(status[build]["executablePath"].is_null());
+        escaping["executable"]["relativePath"] = manifest["executable"]["relativePath"].clone();
+        escaping["smoke"]["relativePath"] = json!("../external-smoke.json");
+        let status = inspect(&escaping);
+        check_refused(&status, "browser_build_manifest_artifact_path_invalid");
+        assert!(status[build]["smokeSuccess"].is_null());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&external_executable, artifact_dir.join("chrome-link"))
+                .unwrap();
+            std::os::unix::fs::symlink(&external_smoke, artifact_dir.join("smoke-link")).unwrap();
+            escaping["executable"]["relativePath"] = json!("chrome-link");
+            escaping["smoke"]["relativePath"] = json!("smoke-link");
+            let status = inspect(&escaping);
+            check_refused(&status, "browser_build_manifest_artifact_path_invalid");
+            assert!(status[build]["executablePath"].is_null());
+            assert!(status[build]["smokeSuccess"].is_null());
+        }
+
+        fs::write(&chrome, b"changed executable").unwrap();
+        check_refused(
+            &inspect(&manifest),
+            "browser_build_manifest_executable_sha256_mismatch",
+        );
+        fs::write(&chrome, executable).unwrap();
+        fs::write(&smoke_path, stale_smoke).unwrap();
+        check_refused(
+            &inspect(&manifest),
+            "browser_build_manifest_smoke_sha256_mismatch",
+        );
+        manifest["smoke"]["sha256"] = json!(hex::encode(Sha256::digest(stale_smoke)));
+        check_refused(
+            &inspect(&manifest),
+            "browser_build_manifest_smoke_not_fresh",
+        );
+
+        fs::write(&smoke_path, smoke).unwrap();
+        manifest["smoke"]["sha256"] = json!(hex::encode(Sha256::digest(smoke)));
+        manifest["schema"] = json!("chromiumQ.artifact.v2");
+        check_refused(
+            &inspect(&manifest),
+            "browser_build_manifest_schema_unsupported",
+        );
+        manifest.as_object_mut().unwrap().remove("schema");
+        check_refused(
+            &inspect(&manifest),
+            "browser_build_manifest_schema_unsupported",
+        );
+
+        manifest["schema"] = json!("chromium-stealthcdp.artifact.v1");
+        fs::write(&smoke_path, stale_smoke).unwrap();
+        check_refused(
+            &inspect(&manifest),
+            "browser_build_manifest_smoke_not_fresh",
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
