@@ -41,6 +41,48 @@ pub(super) fn operation<'a>(method: &str, target: &'a str, websocket: bool) -> O
     }
 }
 
+const MAX_HEAD_BYTES: usize = 8192;
+
+fn request_operation(head: &[u8]) -> Option<Operation<'_>> {
+    if head.len() > MAX_HEAD_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(head).ok()?.strip_suffix("\r\n\r\n")?;
+    let mut lines = text.split("\r\n");
+    let mut request = lines.next()?.split(' ');
+    let method = request.next()?;
+    let target = request.next()?;
+    if request.next() != Some("HTTP/1.1") || request.next().is_some() {
+        return None;
+    }
+    let mut upgrade = false;
+    let mut connection_upgrade = false;
+    for line in lines {
+        let (name, value) = line.split_once(':')?;
+        if name.is_empty()
+            || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            || value.bytes().any(|byte| byte.is_ascii_control() && byte != b'\t')
+        {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("upgrade") {
+            if upgrade || !value.trim().eq_ignore_ascii_case("websocket") {
+                return None;
+            }
+            upgrade = true;
+        }
+        if name.eq_ignore_ascii_case("connection")
+            && value.split(',').any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        {
+            connection_upgrade = true;
+        }
+    }
+    if upgrade != connection_upgrade {
+        return None;
+    }
+    operation(method, target, upgrade)
+}
+
 #[cfg(target_os = "linux")]
 const SOCKET_LEAF: &str = "chromiumq-ingress.sock";
 
@@ -150,6 +192,24 @@ mod tests {
             assert!(!super::matches_main_pid(123, output));
         }
         assert!(!super::matches_main_pid(0, b"0\n"));
+    }
+
+    #[test]
+    fn dedicated_baker_request_head_requires_exact_http_and_upgrade_agreement() {
+        let target = "/api/baker/chromiumq/sessions/0123456789abcdef0123456789abcdef/stream";
+        let head = format!(
+            "GET {target} HTTP/1.1\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        );
+        assert!(matches!(super::request_operation(head.as_bytes()), Some(Operation::Stream(_))));
+        for head in [
+            format!("GET {target} HTTP/1.1\r\nUpgrade: websocket\r\n\r\n"),
+            format!("GET {target} HTTP/1.0\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"),
+            format!("GET {target} HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nUpgrade: websocket\r\n\r\n"),
+        ] {
+            assert_eq!(super::request_operation(head.as_bytes()), None);
+        }
+        let create = b"POST /api/baker/chromiumq/sessions HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(super::request_operation(create), Some(Operation::Create));
     }
 
     #[test]
