@@ -13,9 +13,111 @@ pub(super) fn is_reserved(target: &str) -> bool {
 pub(super) const HTTP_REFUSED: &[u8] =
     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Operation<'a> {
+    Create,
+    View(&'a str),
+    Input(&'a str),
+    Stream(&'a str),
+}
+
+/// Select an operation only from its canonical origin-form request target.
+pub(super) fn operation<'a>(method: &str, target: &'a str, websocket: bool) -> Option<Operation<'a>> {
+    let tail = target.strip_prefix(ROOT)?.strip_prefix("/sessions")?;
+    if tail.is_empty() {
+        return (method == "POST" && !websocket).then_some(Operation::Create);
+    }
+    let (id, action) = tail.strip_prefix('/')?.split_once('/')?;
+    if id.len() != 32
+        || !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    match (method, action, websocket) {
+        ("GET", "view", false) => Some(Operation::View(id)),
+        ("POST", "input", false) => Some(Operation::Input(id)),
+        ("GET", "stream", true) => Some(Operation::Stream(id)),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn is_current_proxy_peer(socket: &tokio::net::UnixStream) -> bool {
+    let Ok(peer) = socket.peer_cred() else {
+        return false;
+    };
+    let Some(pid) = peer.pid().and_then(|pid| u32::try_from(pid).ok()) else {
+        return false;
+    };
+    if peer.uid() != unsafe { libc::geteuid() } {
+        return false;
+    }
+    let mut command = tokio::process::Command::new("systemctl");
+    command
+        .args([
+            "--user",
+            "show",
+            "agent-browser-viewer-proxy.service",
+            "--property=MainPID",
+            "--value",
+            "--no-pager",
+        ])
+        .kill_on_drop(true);
+    let Ok(Ok(output)) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), command.output()).await
+    else {
+        return false;
+    };
+    output.status.success() && matches_main_pid(pid, &output.stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn matches_main_pid(peer_pid: u32, reported: &[u8]) -> bool {
+    let expected = peer_pid.to_string();
+    peer_pid != 0 && reported.strip_suffix(b"\n") == Some(expected.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_reserved;
+    use super::{is_reserved, operation, Operation};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dedicated_baker_peer_requires_exact_nonzero_current_main_pid() {
+        assert!(super::matches_main_pid(123, b"123\n"));
+        for output in [b"".as_slice(), b"0\n", b"124\n", b"123\n124\n", b" 123\n"] {
+            assert!(!super::matches_main_pid(123, output));
+        }
+        assert!(!super::matches_main_pid(0, b"0\n"));
+    }
+
+    #[test]
+    fn dedicated_baker_operations_enforce_canonical_method_and_transport() {
+        let base = "/api/baker/chromiumq/sessions";
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(operation("POST", base, false), Some(Operation::Create));
+        for (method, action, upgrade, expected) in [
+            ("GET", "view", false, Operation::View(id)),
+            ("POST", "input", false, Operation::Input(id)),
+            ("GET", "stream", true, Operation::Stream(id)),
+        ] {
+            let path = format!("{base}/{id}/{action}");
+            assert_eq!(operation(method, &path, upgrade), Some(expected));
+            assert_eq!(operation(method, &path, !upgrade), None);
+            assert_eq!(operation("DELETE", &path, upgrade), None);
+            assert_eq!(operation(method, &format!("{path}?x=1"), upgrade), None);
+        }
+        for tail in [
+            "/",
+            "/BAD/view",
+            "/0123456789ABCDEF0123456789ABCDEF/view",
+            "/0123456789abcdef0123456789abcdef//view",
+            "?x=1",
+        ] {
+            assert_eq!(operation("GET", &format!("{base}{tail}"), false), None);
+        }
+    }
+
 
     #[test]
     fn dedicated_baker_namespace_stays_off_the_ordinary_transport() {
