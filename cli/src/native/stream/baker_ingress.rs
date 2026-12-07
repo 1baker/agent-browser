@@ -42,6 +42,36 @@ pub(super) fn operation<'a>(method: &str, target: &'a str, websocket: bool) -> O
 }
 
 #[cfg(target_os = "linux")]
+const SOCKET_LEAF: &str = "chromiumq-ingress.sock";
+
+#[cfg(target_os = "linux")]
+pub(super) fn bind_private_listener(
+    runtime_dir: &std::path::Path,
+) -> std::io::Result<tokio::net::UnixListener> {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(runtime_dir)?;
+    let metadata = dir.metadata()?;
+    if !runtime_dir.is_absolute()
+        || metadata.mode() & 0o7777 != 0o700
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unqualified Baker ingress runtime directory",
+        ));
+    }
+    let pinned_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    // Binding must never remove or replace a socket that another owner holds.
+    tokio::net::UnixListener::bind(pinned_path.join(SOCKET_LEAF))
+}
+
+#[cfg(target_os = "linux")]
 pub(super) async fn is_current_proxy_peer(socket: &tokio::net::UnixStream) -> bool {
     let Ok(peer) = socket.peer_cred() else {
         return false;
@@ -80,6 +110,37 @@ fn matches_main_pid(peer_pid: u32, reported: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{is_reserved, operation, Operation};
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dedicated_baker_listener_requires_private_directory_and_refuses_replacement() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = std::env::temp_dir().join(format!("baker-ingress-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let fixture = Fixture(directory);
+        let directory = fixture.0.as_path();
+        let link = directory.join("alias");
+        std::os::unix::fs::symlink(directory, &link).unwrap();
+        assert!(super::bind_private_listener(&link).is_err());
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(super::bind_private_listener(directory).is_err());
+
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let listener = super::bind_private_listener(directory).unwrap();
+        let socket = directory.join(super::SOCKET_LEAF);
+        assert!(std::fs::symlink_metadata(socket).unwrap().file_type().is_socket());
+        assert!(super::bind_private_listener(directory).is_err());
+        drop(listener);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
