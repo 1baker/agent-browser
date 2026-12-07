@@ -83,6 +83,44 @@ fn request_operation(head: &[u8]) -> Option<Operation<'_>> {
     operation(method, target, upgrade)
 }
 
+/// Read one bounded header without consuming any body or WebSocket frame.
+async fn read_request_head<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut head = Vec::new();
+    while head.len() < MAX_HEAD_BYTES {
+        head.push(stream.read_u8().await?);
+        if head.ends_with(b"\r\n\r\n") {
+            return request_operation(&head)
+                .is_some()
+                .then_some(head)
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData));
+        }
+    }
+    Err(std::io::ErrorKind::InvalidData.into())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn accept_private_request(
+    listener: &tokio::net::UnixListener,
+) -> std::io::Result<(tokio::net::UnixStream, Vec<u8>)> {
+    let (mut socket, _) = listener.accept().await?;
+    if !is_current_proxy_peer(&socket).await {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let head =
+        tokio::time::timeout(std::time::Duration::from_secs(2), read_request_head(&mut socket))
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+    // A proxy can exit between accept and the last byte of the request.
+    if !is_current_proxy_peer(&socket).await {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok((socket, head))
+}
+
 #[cfg(target_os = "linux")]
 const SOCKET_LEAF: &str = "chromiumq-ingress.sock";
 
@@ -192,6 +230,21 @@ mod tests {
             assert!(!super::matches_main_pid(123, output));
         }
         assert!(!super::matches_main_pid(0, b"0\n"));
+    }
+
+    #[tokio::test]
+    async fn dedicated_baker_read_head_preserves_the_body_and_refuses_oversize() {
+        let head = b"POST /api/baker/chromiumq/sessions HTTP/1.1\r\nContent-Length: 2\r\n\r\n";
+        let wire = [head.as_slice(), b"{}"].concat();
+        let mut stream = wire.as_slice();
+        assert_eq!(super::read_request_head(&mut stream).await.unwrap(), head);
+        assert_eq!(stream, b"{}");
+
+        let oversized = vec![b'X'; super::MAX_HEAD_BYTES + 1];
+        let mut stream = oversized.as_slice();
+        let error = super::read_request_head(&mut stream).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(stream, b"X");
     }
 
     #[test]
