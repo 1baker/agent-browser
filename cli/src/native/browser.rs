@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex};
 
 use super::cdp::chrome::{
-    auto_connect_cdp, launch_chrome_for_profile, resolve_launch_profile, ChromeProcess,
-    LaunchOptions, ProcessShutdownOutcome,
+    auto_connect_cdp, launch_chrome_for_profile, require_sandbox_executable, resolve_launch_profile,
+    ChromeProcess, LaunchOptions, ProcessShutdownOutcome,
 };
 use super::cdp::discovery::discover_cdp_url;
 use super::cdp::lightpanda::{launch_lightpanda, LightpandaLaunchOptions, LightpandaProcess};
@@ -586,6 +586,7 @@ impl BrowserManager {
         engine: Option<&str>,
         sandbox_required: bool,
     ) -> Result<Self, String> {
+        require_sandbox_executable(sandbox_required, options.executable_path.as_deref())?;
         if sandbox_required && engine.unwrap_or("chrome") != "chrome" {
             return Err("browser_sandbox_required".into());
         }
@@ -3243,6 +3244,20 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::time::sleep;
     use tokio_tungstenite::tungstenite::Message;
+
+    #[tokio::test]
+    async fn sandbox_required_direct_manager_refuses_before_profile_validation() {
+        for executable_path in [None, Some("relative/chrome".into())] {
+            let options = LaunchOptions {
+                executable_path,
+                profile: Some("fixture-profile".into()),
+                storage_state: Some("fixture-state".into()),
+                ..LaunchOptions::default()
+            };
+            let result = BrowserManager::launch_with_sandbox_policy(options, Some("chrome"), true).await;
+            assert!(matches!(result, Err(error) if error == "browser_sandbox_required_executable_missing"));
+        }
+    }
 
     /// Opt-in physical oracle on a fresh task-owned Xvfb/Openbox desktop.
     /// The private namespace driver owns the display and process cleanup.

@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use super::action_runtime::runtime::DaemonState;
 use super::browser::{BrowserManager, WaitUntil};
-use super::cdp::chrome::LaunchOptions;
+use super::cdp::chrome::{require_sandbox_executable, LaunchOptions};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BrowserManagerRuntimeConfig {
@@ -860,11 +860,7 @@ impl BrowserManagerRuntime {
         config: BrowserManagerRuntimeConfig,
         sandbox_required: bool,
     ) -> Result<Self, String> {
-        if sandbox_required
-            && !config.executable_path.as_deref().is_some_and(|path| Path::new(path).is_absolute())
-        {
-            return Err("browser_sandbox_required_executable_missing".into());
-        }
+        require_sandbox_executable(sandbox_required, config.executable_path.as_deref())?;
         let (commands, receiver) = mpsc::channel();
         let (startup_sender, startup_receiver) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()

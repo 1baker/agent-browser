@@ -1248,12 +1248,25 @@ fn validate_managed_profile_args(options: &LaunchOptions) -> Result<(), String> 
     Ok(())
 }
 
+/// Require a caller-selected executable before a sandbox-required launch
+/// can enter the ordinary executable discovery or profile preparation paths.
+pub(in crate::native) fn require_sandbox_executable(
+    sandbox_required: bool,
+    executable_path: Option<&str>,
+) -> Result<(), String> {
+    if sandbox_required && !executable_path.is_some_and(|path| Path::new(path).is_absolute()) {
+        return Err("browser_sandbox_required_executable_missing".into());
+    }
+    Ok(())
+}
+
 pub(in crate::native) fn launch_chrome_for_profile(
     options: &LaunchOptions,
     profile: &ResolvedProfile,
     binding: &mut LaunchProfileBinding,
     sandbox_required: bool,
 ) -> Result<ChromeProcess, String> {
+    require_sandbox_executable(sandbox_required, options.executable_path.as_deref())?;
     validate_managed_profile_args(options)?;
     binding.verify()?;
     let chrome_path = match &options.executable_path {
@@ -3891,6 +3904,20 @@ mod tests {
         assert!(!x_display_lock_pid_matches_display(child.id(), 90));
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn sandbox_required_direct_chrome_refuses_before_profile_validation() {
+        let (profile, mut binding) = resolve_launch_profile(&LaunchOptions::default()).unwrap();
+        for executable_path in [None, Some("relative/chrome".into())] {
+            let options = LaunchOptions {
+                executable_path,
+                args: vec!["--user-data-dir=invalid".into()],
+                ..LaunchOptions::default()
+            };
+            let result = launch_chrome_for_profile(&options, &profile, &mut binding, true);
+            assert!(matches!(result, Err(error) if error == "browser_sandbox_required_executable_missing"));
+        }
     }
 
     #[test]
