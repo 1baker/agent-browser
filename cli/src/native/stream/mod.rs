@@ -1,6 +1,7 @@
 pub(crate) mod app_intelligence;
 pub(crate) mod app_intelligence_schema;
 pub(crate) mod app_intelligence_supervisor;
+mod baker_ingress;
 mod cdp_loop;
 pub(crate) mod chat;
 mod dashboard;
