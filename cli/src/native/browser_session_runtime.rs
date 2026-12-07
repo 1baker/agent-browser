@@ -853,6 +853,18 @@ impl BrowserManagerRuntime {
     }
 
     pub(crate) fn start(config: BrowserManagerRuntimeConfig) -> Result<Self, String> {
+        Self::start_with_sandbox_policy(config, false)
+    }
+
+    pub(crate) fn start_with_sandbox_policy(
+        config: BrowserManagerRuntimeConfig,
+        sandbox_required: bool,
+    ) -> Result<Self, String> {
+        if sandbox_required
+            && !config.executable_path.as_deref().is_some_and(|path| Path::new(path).is_absolute())
+        {
+            return Err("browser_sandbox_required_executable_missing".into());
+        }
         let (commands, receiver) = mpsc::channel();
         let (startup_sender, startup_receiver) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
@@ -860,7 +872,7 @@ impl BrowserManagerRuntime {
             .spawn(move || match super::daemon::build_runtime(2) {
                 Ok(runtime) => {
                     let _ = startup_sender.send(Ok(()));
-                    run_browser_worker(runtime, receiver, config);
+                    run_browser_worker(runtime, receiver, config, sandbox_required);
                 }
                 Err(error) => {
                     let _ = startup_sender.send(Err(error));
@@ -1339,6 +1351,7 @@ fn run_browser_worker(
     runtime: tokio::runtime::Runtime,
     receiver: mpsc::Receiver<BrowserRuntimeCommand>,
     mut config: BrowserManagerRuntimeConfig,
+    sandbox_required: bool,
 ) {
     let mut browsers = HashMap::<String, DaemonState>::new();
     let mut cache_preparations = HashMap::<String, RetainedCachePreparation>::new();
@@ -1665,8 +1678,12 @@ fn run_browser_worker(
                 let _ = reply.send(result);
             }
             BrowserRuntimeCommand::SelectExecutable { path, reply } => {
-                config.executable_path = Some(path);
-                let _ = reply.send(Ok(()));
+                if sandbox_required {
+                    let _ = reply.send(Err("browser_sandbox_required_executable_locked".into()));
+                } else {
+                    config.executable_path = Some(path);
+                    let _ = reply.send(Ok(()));
+                }
             }
             BrowserRuntimeCommand::IsLive { browser, reply } => {
                 let result = runtime.block_on(recorded_browser_is_live(&mut browsers, &browser));
@@ -1680,7 +1697,11 @@ fn run_browser_worker(
                 reply,
             } => {
                 let result = runtime.block_on(async {
-                    if recovery_browser.is_none() && environment.is_none() && desktop.is_none() {
+                    if !sandbox_required
+                        && recovery_browser.is_none()
+                        && environment.is_none()
+                        && desktop.is_none()
+                    {
                         if let Some((launch, manager)) =
                             attach_current_profile_browser(&profile, None, None).await?
                         {
@@ -1719,7 +1740,7 @@ fn run_browser_worker(
                         config.maximum_browser_processes,
                     )?;
                     let display = remote_display.or_else(|| config.display.clone());
-                    let mut manager = BrowserManager::launch(
+                    let mut manager = BrowserManager::launch_with_sandbox_policy(
                         LaunchOptions {
                             headless: config.headless && display.is_none(),
                             executable_path: config.executable_path.clone(),
@@ -1730,6 +1751,7 @@ fn run_browser_worker(
                             ..LaunchOptions::default()
                         },
                         Some("chrome"),
+                        sandbox_required,
                     )
                     .await?;
                     manager.approve_lifecycle_close();
@@ -2859,6 +2881,34 @@ fn tab_acquisition(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn sandbox_required_managed_runtime_needs_an_explicit_locked_executable() {
+        for executable_path in [None, Some("relative/chromiumQ/chrome".into())] {
+            let result = BrowserManagerRuntime::start_with_sandbox_policy(
+                BrowserManagerRuntimeConfig {
+                    executable_path,
+                    ..BrowserManagerRuntimeConfig::default()
+                },
+                true,
+            );
+            assert!(matches!(result, Err(error) if error == "browser_sandbox_required_executable_missing"));
+        }
+
+        let mut runtime = BrowserManagerRuntime::start_with_sandbox_policy(
+            BrowserManagerRuntimeConfig {
+                executable_path: Some("/fixture/chromiumQ/chrome".into()),
+                ..BrowserManagerRuntimeConfig::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            runtime.select_browser_executable("/fixture/other/chrome".into()),
+            Err("browser_sandbox_required_executable_locked".into())
+        );
+    }
+
 
     #[derive(Default)]
     struct FakeRuntime;

@@ -934,13 +934,14 @@ fn build_chrome_args(
         options.profile.as_deref(),
         options.runtime_profile.as_deref(),
     )?;
-    build_chrome_args_for_profile(options, remote_debugging, &profile)
+    build_chrome_args_for_profile(options, remote_debugging, &profile, false)
 }
 
 fn build_chrome_args_for_profile(
     options: &LaunchOptions,
     remote_debugging: bool,
     resolved_profile: &ResolvedProfile,
+    sandbox_required: bool,
 ) -> Result<ChromeArgs, String> {
     let manual_login_mode = options.manual_login && !options.headless;
     let mut args = if manual_login_mode {
@@ -1054,9 +1055,7 @@ fn build_chrome_args_for_profile(
 
     args.extend(options.args.iter().cloned());
 
-    if should_disable_sandbox(&args) {
-        args.push("--no-sandbox".to_string());
-    }
+    configure_sandbox(&mut args, sandbox_required)?;
 
     if should_disable_dev_shm(&args) {
         args.push("--disable-dev-shm-usage".to_string());
@@ -1081,7 +1080,7 @@ fn apply_private_launch_environment(command: &mut Command, options: &LaunchOptio
 #[cfg(test)]
 fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
     let (profile, mut binding) = resolve_launch_profile(options)?;
-    launch_chrome_for_profile(options, &profile, &mut binding)
+    launch_chrome_for_profile(options, &profile, &mut binding, false)
 }
 
 pub(in crate::native) fn resolve_launch_profile(
@@ -1253,6 +1252,7 @@ pub(in crate::native) fn launch_chrome_for_profile(
     options: &LaunchOptions,
     profile: &ResolvedProfile,
     binding: &mut LaunchProfileBinding,
+    sandbox_required: bool,
 ) -> Result<ChromeProcess, String> {
     validate_managed_profile_args(options)?;
     binding.verify()?;
@@ -1272,7 +1272,11 @@ pub(in crate::native) fn launch_chrome_for_profile(
         })?,
     };
     validate_profile_browser_family(options, &chrome_path)?;
-    let max_attempts = if options.private_launch_environment.is_some() {
+    #[cfg(target_os = "linux")]
+    if sandbox_required && is_wsl_mounted_windows_executable(&chrome_path) {
+        return Err("browser_sandbox_required".into());
+    }
+    let max_attempts = if sandbox_required || options.private_launch_environment.is_some() {
         1
     } else {
         3
@@ -1284,7 +1288,7 @@ pub(in crate::native) fn launch_chrome_for_profile(
 
     for attempt in 1..=max_attempts {
         binding.verify()?;
-        let args = build_chrome_args_for_profile(options, true, profile)?;
+        let args = build_chrome_args_for_profile(options, true, profile, sandbox_required)?;
         binding.pin_created_directory()?;
         cleanup_stale_profile_lock(&args.user_data_dir);
         ensure_profile_not_in_use(&args.user_data_dir)?;
@@ -2818,6 +2822,26 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 
 /// Returns true if Chrome's sandbox should be disabled because the environment
 /// doesn't support it (containers, VMs, CI runners, running as root).
+fn configure_sandbox(args: &mut Vec<String>, required: bool) -> Result<(), String> {
+    if required {
+        if !cfg!(target_os = "linux")
+            || args.iter().any(|arg| {
+                matches!(
+                    arg.split('=').next().unwrap_or(arg),
+                    "--no-sandbox" | "--disable-setuid-sandbox" | "--disable-namespace-sandbox"
+                        | "--disable-seccomp-filter-sandbox" | "--disable-gpu-sandbox" | "--single-process"
+                )
+            })
+            || should_disable_sandbox(args)
+        {
+            return Err("browser_sandbox_required".into());
+        }
+    } else if should_disable_sandbox(args) {
+        args.push("--no-sandbox".to_string());
+    }
+    Ok(())
+}
+
 fn should_disable_sandbox(existing_args: &[String]) -> bool {
     if existing_args.iter().any(|a| a == "--no-sandbox") {
         return false; // already set by user
@@ -3870,6 +3894,32 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_required_rejects_disabling_arguments_without_rewriting_them() {
+        for flag in [
+            "--no-sandbox",
+            "--no-sandbox=true",
+            "--disable-setuid-sandbox",
+            "--disable-namespace-sandbox",
+            "--disable-seccomp-filter-sandbox",
+            "--disable-gpu-sandbox",
+            "--single-process",
+        ] {
+            let mut args = vec![flag.to_string()];
+            assert_eq!(configure_sandbox(&mut args, true), Err("browser_sandbox_required".into()));
+            assert_eq!(args, [flag]);
+        }
+    }
+
+    #[test]
+    fn sandbox_required_never_appends_no_sandbox() {
+        let mut args = vec!["--no-first-run".to_string()];
+        let fallback = should_disable_sandbox(&args);
+        let result = configure_sandbox(&mut args, true);
+        assert_eq!(result.is_ok(), cfg!(target_os = "linux") && !fallback);
+        assert_eq!(args, ["--no-first-run"]);
+    }
+
+    #[test]
     fn test_should_disable_sandbox_skips_if_already_set() {
         let args = vec!["--headless=new".to_string(), "--no-sandbox".to_string()];
         assert!(!should_disable_sandbox(&args));
@@ -4175,7 +4225,7 @@ int main(void) {
             assert!(fs::read_dir(&managed).unwrap().next().is_none());
             assert_eq!(resolved.user_data_dir, managed.join("user-data"));
 
-            let process = launch_chrome_for_profile(&options, &resolved, &mut binding).unwrap();
+            let process = launch_chrome_for_profile(&options, &resolved, &mut binding, false).unwrap();
             assert_eq!(process.user_data_dir, resolved.user_data_dir);
             assert_eq!(process.ws_url, "ws://127.0.0.1:1/devtools/browser/fixture");
             assert!(process.user_data_dir.is_dir());
@@ -4254,7 +4304,7 @@ int main(void) {
 
     fn assert_bound_chrome_args(options: &LaunchOptions, profile: &ResolvedProfile) {
         assert!(profile.user_data_dir.is_absolute());
-        let args = build_chrome_args_for_profile(options, true, profile).unwrap();
+        let args = build_chrome_args_for_profile(options, true, profile, false).unwrap();
         assert_eq!(args.user_data_dir, profile.user_data_dir);
         assert_eq!(args.runtime_profile, profile.runtime_profile);
         let flag = format!("--user-data-dir={}", profile.user_data_dir.display());

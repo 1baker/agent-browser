@@ -578,11 +578,22 @@ impl BrowserManager {
     }
     /// Launch a browser and durably journal any failure before returning it.
     pub async fn launch(options: LaunchOptions, engine: Option<&str>) -> Result<Self, String> {
+        Self::launch_with_sandbox_policy(options, engine, false).await
+    }
+
+    pub(crate) async fn launch_with_sandbox_policy(
+        options: LaunchOptions,
+        engine: Option<&str>,
+        sandbox_required: bool,
+    ) -> Result<Self, String> {
+        if sandbox_required && engine.unwrap_or("chrome") != "chrome" {
+            return Err("browser_sandbox_required".into());
+        }
         let engine_name = engine.unwrap_or("chrome").to_string();
         let profile_configured = options.profile.is_some();
         let headed = !options.headless;
         let private_launch = options.private_launch_environment.is_some();
-        let result = Self::launch_inner(options, engine).await.map_err(|error| {
+        let result = Self::launch_inner(options, engine, sandbox_required).await.map_err(|error| {
             if private_launch {
                 "browser_private_launch_outcome_unknown".to_string()
             } else {
@@ -608,7 +619,7 @@ impl BrowserManager {
         result
     }
 
-    async fn launch_inner(options: LaunchOptions, engine: Option<&str>) -> Result<Self, String> {
+    async fn launch_inner(options: LaunchOptions, engine: Option<&str>, sandbox_required: bool) -> Result<Self, String> {
         let engine = engine.unwrap_or("chrome");
         let bootstrap_mode = if engine == "chrome" {
             CdpBootstrapMode::for_local_launch()?
@@ -669,7 +680,7 @@ impl BrowserManager {
                 let (profile, mut binding) = profile.ok_or("Missing resolved Chrome profile")?;
                 let (chrome, activity, binding) = tokio::task::spawn_blocking(move || {
                     // The blocking launch can outlive cancellation of its caller.
-                    let chrome = launch_chrome_for_profile(&options, &profile, &mut binding)?;
+                    let chrome = launch_chrome_for_profile(&options, &profile, &mut binding, sandbox_required)?;
                     Ok::<_, String>((chrome, activity, binding))
                 })
                 .await
