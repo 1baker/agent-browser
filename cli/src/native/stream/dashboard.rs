@@ -315,6 +315,10 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     let first_line = header_str.lines().next().unwrap_or("").to_string();
     let method = first_line.split_whitespace().next().unwrap_or("GET");
     let raw_path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    if super::baker_ingress::is_reserved(raw_path) {
+        let _ = stream.write_all(super::baker_ingress::HTTP_REFUSED).await;
+        return;
+    }
     let (path, query) = split_path_query(raw_path);
     let headers = dashboard_auth::parse_headers(header_str);
     let secure_cookie = dashboard_auth::request_is_secure(&headers);
@@ -4075,6 +4079,21 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn dedicated_baker_namespace_refuses_ordinary_dashboard_http() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(server.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (connection, _) = server.accept().await.unwrap();
+        let request = b"OPTIONS /api/baker/chromiumq/sessions HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        client.write_all(request).await.unwrap();
+        handle_dashboard_connection(connection).await;
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, super::super::baker_ingress::HTTP_REFUSED);
+    }
 
     #[cfg(unix)]
     #[tokio::test]

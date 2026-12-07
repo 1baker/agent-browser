@@ -220,9 +220,11 @@ async fn accept_origin_checked_ws<S: tokio::io::AsyncRead + tokio::io::AsyncWrit
     let callback =
         |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
          resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
-            if ordinary.is_some_and(|(admit, lane)| {
-                !admit(lane) || req.uri().path_and_query().map(|path| path.as_str()) != Some("/")
-            }) {
+            if super::baker_ingress::is_reserved(req.uri().path())
+                || ordinary.is_some_and(|(admit, lane)| {
+                    !admit(lane) || req.uri().path_and_query().map(|path| path.as_str()) != Some("/")
+                })
+            {
                 let mut refused =
                     tokio_tungstenite::tungstenite::handshake::server::ErrorResponse::new(None);
                 *refused.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
@@ -689,6 +691,25 @@ mod tests {
         client, Restriction,
     };
     use std::sync::atomic::AtomicBool;
+
+    #[tokio::test]
+    async fn dedicated_baker_stream_never_upgrades_on_ordinary_websocket() {
+        use tokio_tungstenite::tungstenite::Error;
+
+        let (server, client) = tokio::io::duplex(4096);
+        let (server, client) = tokio::join!(
+            accept_origin_checked_ws(server, None),
+            tokio_tungstenite::client_async(
+                "ws://localhost/api/baker/chromiumq/sessions/0123456789abcdef0123456789abcdef/stream",
+                client,
+            ),
+        );
+        assert!(server.is_none());
+        let Err(Error::Http(response)) = client else {
+            panic!("expected a pre-upgrade refusal");
+        };
+        assert_eq!(response.status(), 403);
+    }
 
     #[tokio::test]
     async fn unqualified_relay_refuses_under_hold_and_delivers_when_clear() {

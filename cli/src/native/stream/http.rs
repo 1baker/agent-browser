@@ -227,6 +227,10 @@ pub(super) async fn handle_guarded_http_request(
     let first_line = request.lines().next().unwrap_or("");
     let method = first_line.split_whitespace().next().unwrap_or("GET");
     let raw_path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    if super::baker_ingress::is_reserved(raw_path) {
+        let _ = stream.write_all(super::baker_ingress::HTTP_REFUSED).await;
+        return;
+    }
     let (path, query) = split_path_query(raw_path);
     let headers = dashboard_auth::parse_headers(&request);
     let secure_cookie = dashboard_auth::request_is_secure(&headers);
