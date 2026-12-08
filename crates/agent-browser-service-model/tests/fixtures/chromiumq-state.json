@@ -1,0 +1,50 @@
+{
+  "displayAllocations": {
+    "display-fixture": {
+      "id": "display-fixture",
+      "browserBuild": "chromiumQ"
+    },
+    "other-display": {
+      "id": "other-display",
+      "browserBuild": "fixture-browser"
+    }
+  },
+  "profiles": {
+    "profile-fixture": {
+      "id": "profile-fixture",
+      "browserBuild": "chromiumQ",
+      "browserCompatibilityEvidence": [
+        {
+          "browserBuild": "chromiumQ"
+        }
+      ]
+    }
+  },
+  "remoteViewAcquisitionLeases": {
+    "lease-fixture": {
+      "id": "lease-fixture",
+      "previousDisplayAllocation": {
+        "id": "display-fixture",
+        "browserBuild": "chromiumQ"
+      }
+    }
+  },
+  "browserCapabilityRegistry": {
+    "browserExecutables": [
+      {
+        "buildLabel": "chromiumQ",
+        "note": "chromiumQ"
+      }
+    ],
+    "browserPreferenceBindings": [
+      {
+        "browserBuild": "chromiumQ"
+      }
+    ],
+    "browserCapabilities": [
+      {
+        "browserBuild": "chromiumQ"
+      }
+    ]
+  }
+}

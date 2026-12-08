@@ -7999,7 +7999,7 @@ Options:
   -q, --quiet                Show only AI text responses (hide tool calls)
   --config <path>            Use a custom config file (or AGENT_BROWSER_CONFIG env)
   --debug                    Debug output
-  --version, -V              Show version
+  --version, -V              Show version (add --json for build provenance)
 
 Configuration:
   agent-browser looks for agent-browser.json in these locations (lowest to highest priority):
@@ -8415,8 +8415,27 @@ fn print_screenshot_diff(data: &serde_json::Map<String, serde_json::Value>) {
     );
 }
 
-pub fn print_version() {
-    println!("agent-browser {}", env!("CARGO_PKG_VERSION"));
+/// Print package version and, in JSON mode, embedded build provenance.
+pub fn print_version(json: bool) {
+    let version = env!("CARGO_PKG_VERSION");
+    if json {
+        let dirty = match env!("AGENT_BROWSER_BUILD_SOURCE_TREE_STATE") {
+            "clean" => serde_json::json!(false),
+            "dirty" => serde_json::json!(true),
+            _ => serde_json::json!("unknown"),
+        };
+        println!(
+            "{}",
+            serde_json::json!({
+                "version": version,
+                "sourceRevision": option_env!("AGENT_BROWSER_BUILD_SOURCE_REVISION").unwrap_or("unknown"),
+                "sourceBranch": option_env!("AGENT_BROWSER_BUILD_SOURCE_BRANCH").unwrap_or("unknown"),
+                "dirty": dirty,
+            })
+        );
+    } else {
+        println!("agent-browser {version}");
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Provider-free durable presentation records and deterministic record behavior.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
 use crate::BrowserHost;
@@ -108,6 +108,7 @@ pub struct DisplayAllocation {
     pub owner_browser_id: Option<String>,
     pub owner_session_id: Option<String>,
     pub profile_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_display_browser_build")]
     pub browser_build: Option<String>,
     pub host: Option<BrowserHost>,
     pub state: String,
@@ -117,6 +118,20 @@ pub struct DisplayAllocation {
     pub updated_at: Option<String>,
     pub last_health_check_at: Option<String>,
     pub readiness: Option<Value>,
+}
+
+fn deserialize_display_browser_build<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let build = Option::<String>::deserialize(deserializer)?;
+    Ok(build.map(|value| {
+        if value == "chromiumQ" {
+            "stealthcdp_chromium".to_owned()
+        } else {
+            value
+        }
+    }))
 }
 
 impl Default for DisplayAllocation {

@@ -50,6 +50,22 @@ fn run_validator(state_path: &Path, home: &Path) -> std::process::Output {
 }
 
 #[test]
+fn validator_accepts_legacy_chromiumq_fixture_without_rewriting_it() {
+    let root = TempRoot::new();
+    let state_path = root.path.join("state.json");
+    let fixture = include_bytes!(
+        "../../crates/agent-browser-service-model/tests/fixtures/chromiumq-state.json"
+    );
+    fs::write(&state_path, fixture).unwrap();
+
+    let output = run_validator(&state_path, &root.path);
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{response}");
+    assert_eq!(response["data"]["accepted"], true);
+    assert_eq!(fs::read(&state_path).unwrap(), fixture);
+}
+
+#[test]
 fn installed_validator_accepts_exact_bytes_without_runtime_writes() {
     let root = TempRoot::new();
     let home = root.path.join("home");

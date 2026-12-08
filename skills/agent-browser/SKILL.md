@@ -104,6 +104,8 @@ Use a separate task/session and tab for each workflow. Shared profiles share log
 
 ## CLI fallback
 
+Use `agent-browser --version --json` to identify the binary under inspection. It reports `version`, `sourceRevision`, `sourceBranch`, and `dirty`. Missing Git provenance is reported as `"unknown"`.
+
 Use the no-launch service status to check browser build manifests. Only a
 ready manifest supplies an executable. For `chromiumQ.artifact.v1`, the
 executable and smoke files must resolve inside the artifact directory and

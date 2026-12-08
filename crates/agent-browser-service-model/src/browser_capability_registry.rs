@@ -1,6 +1,6 @@
 //! Passive, advisory browser capability registry contracts.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 /// Draft browser capability registry carried by service config and service state.
@@ -12,12 +12,43 @@ use serde_json::Value;
 #[serde(default, rename_all = "camelCase")]
 pub struct BrowserCapabilityRegistry {
     pub browser_hosts: Vec<Value>,
+    #[serde(deserialize_with = "deserialize_browser_executables")]
     pub browser_executables: Vec<Value>,
     pub browser_capabilities: Vec<Value>,
     pub profile_compatibility: Vec<Value>,
+    #[serde(deserialize_with = "deserialize_browser_preference_bindings")]
     pub browser_preference_bindings: Vec<Value>,
     pub validation_evidence: Vec<Value>,
     pub generated_at: Option<String>,
+}
+
+fn deserialize_browser_executables<'de, D>(deserializer: D) -> Result<Vec<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_build_labels(deserializer, "buildLabel")
+}
+
+fn deserialize_browser_preference_bindings<'de, D>(deserializer: D) -> Result<Vec<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_build_labels(deserializer, "browserBuild")
+}
+
+fn deserialize_build_labels<'de, D>(deserializer: D, field: &str) -> Result<Vec<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let mut records = Vec::<Value>::deserialize(deserializer)?;
+    for record in &mut records {
+        if let Some(label) = record.get_mut(field) {
+            if label.as_str() == Some("chromiumQ") {
+                *label = Value::String("stealthcdp_chromium".to_owned());
+            }
+        }
+    }
+    Ok(records)
 }
 
 impl BrowserCapabilityRegistry {

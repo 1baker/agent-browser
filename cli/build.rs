@@ -30,6 +30,11 @@ fn main() {
             .and_then(|out| String::from_utf8(out.stdout).ok())
             .map(|text| text.trim().to_string())
     };
+    // A source archive may be unpacked inside an unrelated Git checkout.
+    if git(&["rev-parse", "--show-prefix"]).as_deref() != Some("") {
+        println!("cargo:rustc-env=AGENT_BROWSER_BUILD_SOURCE_TREE_STATE=unknown");
+        return;
+    }
     if let Some(revision) = git(&["rev-parse", "HEAD"])
         .filter(|value| value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()))
     {
@@ -39,8 +44,15 @@ fn main() {
         .map(|status| if status.is_empty() { "clean" } else { "dirty" })
         .unwrap_or("unknown");
     println!("cargo:rustc-env=AGENT_BROWSER_BUILD_SOURCE_TREE_STATE={tree}");
-    let mut paths = vec!["HEAD".to_string(), "packed-refs".to_string()];
+    let mut paths = vec![
+        "HEAD".to_string(),
+        "packed-refs".to_string(),
+        "index".to_string(),
+    ];
     if let Some(reference) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        if let Some(branch) = reference.strip_prefix("refs/heads/") {
+            println!("cargo:rustc-env=AGENT_BROWSER_BUILD_SOURCE_BRANCH={branch}");
+        }
         paths.push(reference);
     }
     for path in paths {

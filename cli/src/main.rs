@@ -2305,7 +2305,7 @@ fn main() {
     }
 
     if has_version {
-        print_version();
+        print_version(flags.json);
         return;
     }
 

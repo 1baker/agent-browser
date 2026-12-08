@@ -31,6 +31,10 @@ For source-checkout capacity work, `AGENT_BROWSER_RDP_ROUTE_USER_POOL_JSON` may 
 npm, Homebrew, and Cargo are not authoritative release channels for this fork.
 Use GitHub release binaries or build from source.
 
+## Build provenance
+
+Run `agent-browser --version --json` to read the CLI version and embedded Git provenance. The output includes `sourceRevision`, `sourceBranch`, and `dirty`. The dirty flag records the source tree at build time. Builds without Git metadata report `"unknown"` for provenance fields. A detached checkout reports `"unknown"` for the branch.
+
 ## From source
 
 ```bash

@@ -859,3 +859,18 @@ lanes:
     overlaps: []
     validation_status: Source checkpoints and paired Previews PR tracked on work-tracker issue 1846
     updated_at: 2026-12-08
+
+  - id: WT1846-S0A
+    product_lane: PL-PLATFORM
+    objective: Read retained ChromiumQ build labels and expose CLI build provenance
+    plan: https://github.com/1baker/work-tracker/issues/1846#issuecomment-7507714811
+    branch: platform/1846-s0a
+    target: main
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#1846]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: []
+    overlaps: []
+    validation_status: Source-only fixture and build evidence tracked on work-tracker issue 1846
+    updated_at: 2026-12-08

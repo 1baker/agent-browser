@@ -34,6 +34,7 @@ pub const SERVICE_PROFILE_READINESS_VALUES: [&str; 6] = [
 #[serde(rename_all = "snake_case")]
 pub enum BrowserBuild {
     StockChrome,
+    #[serde(alias = "chromiumQ")]
     StealthcdpChromium,
     CdpFreeHeaded,
 }
