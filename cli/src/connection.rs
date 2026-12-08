@@ -155,7 +155,7 @@ pub(crate) fn get_socket_path(session: &str) -> PathBuf {
     ))
 }
 
-fn get_pid_path(session: &str) -> PathBuf {
+pub(crate) fn get_pid_path(session: &str) -> PathBuf {
     get_socket_dir().join(format!(
         "{}.pid",
         crate::runtime_host::endpoint_key(session)
@@ -169,7 +169,7 @@ fn get_version_path(session: &str) -> PathBuf {
     ))
 }
 
-fn get_executable_sha_path(session: &str) -> PathBuf {
+pub(crate) fn get_executable_sha_path(session: &str) -> PathBuf {
     get_socket_dir().join(format!(
         "{}.sha256",
         crate::runtime_host::endpoint_key(session)
@@ -249,12 +249,36 @@ pub fn write_daemon_process_identity(
         .map_err(|error| format!("Failed to secure daemon process identity: {error}"))
 }
 
-pub fn load_daemon_process_identity(session: &str) -> Result<RecordedProcessIdentity, String> {
+pub(crate) enum DaemonIdentityReadError {
+    Missing(String),
+    Unavailable(String),
+}
+
+pub(crate) fn read_daemon_process_identity(
+    session: &str,
+) -> Result<RecordedProcessIdentity, DaemonIdentityReadError> {
     let path = get_daemon_identity_path(session);
-    let bytes = fs::read(&path)
-        .map_err(|error| format!("daemon process identity is unavailable: {error}"))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|error| format!("daemon process identity is invalid: {error}"))
+    let bytes = fs::read(&path).map_err(|error| {
+        let message = format!("daemon process identity is unavailable: {error}");
+        if error.kind() == std::io::ErrorKind::NotFound
+            && fs::symlink_metadata(&path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            DaemonIdentityReadError::Missing(message)
+        } else {
+            DaemonIdentityReadError::Unavailable(message)
+        }
+    })?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        DaemonIdentityReadError::Unavailable(format!("daemon process identity is invalid: {error}"))
+    })
+}
+
+pub fn load_daemon_process_identity(session: &str) -> Result<RecordedProcessIdentity, String> {
+    read_daemon_process_identity(session).map_err(|error| match error {
+        DaemonIdentityReadError::Missing(message)
+        | DaemonIdentityReadError::Unavailable(message) => message,
+    })
 }
 
 fn load_daemon_auth_token(session: &str) -> Result<String, String> {

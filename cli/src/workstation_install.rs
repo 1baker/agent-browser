@@ -3175,7 +3175,7 @@ fn run_workstation_install_with_observer(
         Ok(root) => root,
         Err(error) => fail(&error, parsed.json),
     };
-    let progress_observer = progress_observer.or_else(|| {
+    let mut progress_observer = progress_observer.or_else(|| {
         args.iter()
             .any(|arg| arg == "--progress-json")
             .then(|| progress::Observer::start().unwrap_or_else(|error| fail(&error, parsed.json)))
@@ -3426,6 +3426,13 @@ fn run_workstation_install_with_observer(
             phases.push("candidate-dashboard-shadow-ready");
         }
         if let Err(error) = activate_prepared_payload_transaction(prepared, &paths, isolated_root) {
+            // Flush the failed operation snapshot before rollback replaces it and
+            // the installer exits. The observer's existing output budget applies.
+            if error.starts_with("idle_runtime_retirement_failed:") {
+                if let Some(observer) = progress_observer.take() {
+                    let _ = observer.finish();
+                }
+            }
             if crate::runtime_replacement::requires_forward_recovery(&prepared.transaction)
                 .unwrap_or(true)
             {
@@ -8334,7 +8341,7 @@ fn transfer_discovered_runtimes(
             continue;
         }
         match prepare_runtime_handoff_with_alias_fallback(
-            &old_binary,
+            paths,
             &service_state,
             migration,
             &source_session,
@@ -8664,12 +8671,8 @@ fn transfer_discovered_runtimes(
                             migration.logical_browser_id
                         )
                     })?;
-                    let reason = match retire_idle_runtime(&source_session)? {
-                        IdleRuntimeRetirement::SharedLaneDeferred => {
-                            "idle_shared_lane_deferred_to_host_cutover"
-                        }
-                        IdleRuntimeRetirement::StandaloneDaemonRetired => "idle_daemon_retired",
-                    };
+                    let reason =
+                        retire_idle_runtime(&source_session, &paths.generations_dir)?.reason_code();
                     migration.reason_codes.push(reason.to_string());
                 }
             }
@@ -8829,6 +8832,47 @@ fn preserve_runtime_without_live_source(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleRuntimeRetirement {
+    SharedLaneDeferred,
+    StandaloneDaemonRetired,
+    StaleSessionFiles,
+}
+
+impl IdleRuntimeRetirement {
+    fn reason_code(self) -> &'static str {
+        match self {
+            Self::SharedLaneDeferred => "idle_shared_lane_deferred_to_host_cutover",
+            Self::StandaloneDaemonRetired => "idle_daemon_retired",
+            Self::StaleSessionFiles => "stale_session_files",
+        }
+    }
+}
+
+/// An idle lane on the selected shared host does not own the host process.
+/// Leave it in the old host until generation cutover retires that host once.
+/// Only a standalone daemon has process-level retirement authority here.
+fn retire_idle_runtime(
+    session: &str,
+    generations_dir: &Path,
+) -> Result<IdleRuntimeRetirement, String> {
+    progress::idle_retirement(session, "started");
+    let retirement = if crate::runtime_host::endpoint_key(session)
+        == crate::runtime_host::RUNTIME_HOST_ENDPOINT_KEY
+    {
+        Ok(IdleRuntimeRetirement::SharedLaneDeferred)
+    } else {
+        retire_standalone_idle_runtime(session, generations_dir)
+    };
+    progress::idle_retirement(
+        session,
+        retirement
+            .as_ref()
+            .map_or("failed", |result| result.reason_code()),
+    );
+    retirement.map_err(|error| format!("idle_runtime_retirement_failed:{session}:{error}"))
+}
+
 /// Stops a census-proven browserless daemon while the admission drain prevents
 /// new effect work. The recorded process identity prevents PID-reuse signals.
 /// A Linux daemon whose executable was replaced after launch is reconciled
@@ -8837,36 +8881,33 @@ fn preserve_runtime_without_live_source(
 /// A daemon that does not complete graceful shutdown within the bounded grace
 /// period is force-stopped through the same verified process handle. No browser
 /// process is signaled or closed.
-fn retire_idle_daemon(session: &str) -> Result<(), String> {
-    retire_idle_runtime(session).map(|_| ())
-}
+fn retire_standalone_idle_runtime(
+    session: &str,
+    generations_dir: &Path,
+) -> Result<IdleRuntimeRetirement, String> {
+    use crate::connection::DaemonIdentityReadError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IdleRuntimeRetirement {
-    SharedLaneDeferred,
-    StandaloneDaemonRetired,
-}
-
-/// An idle lane on the selected shared host does not own the host process.
-/// Leave it in the old host until generation cutover retires that host once.
-/// Only a standalone daemon has process-level retirement authority here.
-fn retire_idle_runtime(session: &str) -> Result<IdleRuntimeRetirement, String> {
-    if crate::runtime_host::endpoint_key(session) == crate::runtime_host::RUNTIME_HOST_ENDPOINT_KEY
-    {
-        return Ok(IdleRuntimeRetirement::SharedLaneDeferred);
-    }
-
-    let mut identity = crate::connection::load_daemon_process_identity(session)?;
+    let (identity, recorded) = match crate::connection::read_daemon_process_identity(session) {
+        Ok(identity) => (identity, true),
+        Err(DaemonIdentityReadError::Unavailable(error)) => return Err(error),
+        Err(DaemonIdentityReadError::Missing(original_error)) => {
+            match missing_idle_daemon_identity(session, generations_dir)
+                .map_err(|error| format!("{original_error}; {error}"))?
+            {
+                Some(identity) => (identity, false),
+                None => return Ok(IdleRuntimeRetirement::StaleSessionFiles),
+            }
+        }
+    };
     let process = match crate::process_identity::VerifiedProcessTermination::open(&identity) {
-        Ok(process) => process,
-        Err(original_error) => {
+        Err(original_error) if recorded => {
             let Some(reconciled) = reconcile_deleted_idle_daemon_identity(session, &identity)?
             else {
                 return Err(original_error);
             };
-            identity = reconciled;
-            crate::process_identity::VerifiedProcessTermination::open(&identity)?
+            crate::process_identity::VerifiedProcessTermination::open(&reconciled)?
         }
+        result => result?,
     };
     let Some(process) = process else {
         if crate::connection::daemon_ready(session) {
@@ -8883,6 +8924,102 @@ fn retire_idle_runtime(session: &str) -> Result<IdleRuntimeRetirement, String> {
         return Err(format!("idle_daemon_session_rebound:{session}"));
     }
     Ok(IdleRuntimeRetirement::StandaloneDaemonRetired)
+}
+
+fn missing_idle_daemon_identity(
+    session: &str,
+    generations_dir: &Path,
+) -> Result<Option<crate::process_identity::RecordedProcessIdentity>, String> {
+    use crate::process_identity::{observe_process, ProcessObservation};
+
+    let pid_path = crate::connection::get_pid_path(session);
+    match fs::read_to_string(&pid_path) {
+        Ok(pid) => {
+            let pid = pid
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|pid| *pid > 0 && *pid <= i32::MAX as u32)
+                .ok_or_else(|| "idle_legacy_daemon_pid_invalid".to_string())?;
+            match observe_process(pid) {
+                ProcessObservation::Missing => {}
+                ProcessObservation::Failed { reason } => return Err(reason),
+                ProcessObservation::Observed(observed) => {
+                    return prove_idle_legacy_daemon_identity(
+                        pid,
+                        observed,
+                        session,
+                        generations_dir,
+                    )
+                    .map(Some);
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("idle_legacy_daemon_pid_unavailable:{error}")),
+    }
+
+    #[cfg(not(unix))]
+    if crate::connection::daemon_ready(session) {
+        return Err("idle_legacy_daemon_listener_without_live_pid".to_string());
+    }
+    // A failed connection is absence evidence only for a missing or stale
+    // Unix socket. Permission and other inspection failures are ambiguous.
+    #[cfg(unix)]
+    match std::os::unix::net::UnixStream::connect(crate::connection::get_socket_path(session)) {
+        Ok(_) => return Err("idle_legacy_daemon_listener_without_live_pid".to_string()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) => {}
+        Err(error) => return Err(format!("idle_legacy_daemon_listener_unverified:{error}")),
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn prove_idle_legacy_daemon_identity(
+    pid: u32,
+    observed: crate::process_identity::ObservedProcessIdentity,
+    session: &str,
+    generations_dir: &Path,
+) -> Result<crate::process_identity::RecordedProcessIdentity, String> {
+    if pid == std::process::id() || observed.browser_family.is_some() {
+        return Err("idle_legacy_daemon_pid_is_not_a_daemon".to_string());
+    }
+    let start_token = observed
+        .start_token
+        .ok_or_else(|| "idle_legacy_daemon_start_token_unavailable".to_string())?;
+    let executable_path = observed
+        .executable_path
+        .ok_or_else(|| "idle_legacy_daemon_executable_unavailable".to_string())?;
+    let digest_path = crate::connection::get_executable_sha_path(session);
+    let recorded_digest = fs::read_to_string(&digest_path).map_err(display_io(
+        "read idle legacy daemon executable digest",
+        &digest_path,
+    ))?;
+    let authorized = authorized_runtime_generation_binary_hashes(generations_dir)?;
+    let live_digest = workstation_file_sha256(&PathBuf::from(format!("/proc/{pid}/exe")))?;
+    if live_digest != recorded_digest.trim() || !authorized.contains(&live_digest) {
+        return Err("idle_legacy_daemon_executable_provenance_mismatch".to_string());
+    }
+    Ok(crate::process_identity::RecordedProcessIdentity {
+        pid,
+        start_token,
+        executable_path: Some(executable_path),
+        browser_family: None,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prove_idle_legacy_daemon_identity(
+    _pid: u32,
+    _observed: crate::process_identity::ObservedProcessIdentity,
+    _session: &str,
+    _generations_dir: &Path,
+) -> Result<crate::process_identity::RecordedProcessIdentity, String> {
+    Err("idle_legacy_daemon_executable_proof_unavailable".to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -9194,13 +9331,14 @@ fn process_parent_pid(_pid: u32) -> Option<u32> {
 }
 
 fn prepare_runtime_handoff_with_alias_fallback(
-    old_binary: &Path,
+    paths: &InstallPaths,
     service_state: &crate::native::service_model::ServiceState,
     migration: &crate::runtime_adoption::RuntimeMigrationRecord,
     primary_session: &str,
     source_socket_dir: &Path,
     source_is_runtime_host: bool,
 ) -> Result<(String, Value, Vec<String>), (String, RuntimeTransactionCommandFailure)> {
+    let old_binary = paths.current_selector.join("bin/agent-browser");
     let mut candidates = vec![primary_session.to_string()];
     candidates.extend(
         alternate_runtime_source_sessions(
@@ -9222,7 +9360,7 @@ fn prepare_runtime_handoff_with_alias_fallback(
                     message,
                 })?;
             let prepared = run_agent_json_detailed_in_socket_dir(
-                old_binary,
+                &old_binary,
                 session,
                 &["handoff", "prepare"],
                 source_is_runtime_host.then_some((source_socket_dir, true)),
@@ -9240,7 +9378,7 @@ fn prepare_runtime_handoff_with_alias_fallback(
             // next prepare because its cached owner binding is stale. Reuse
             // the exact descriptor-backed CAS abort before retrying once.
             if abort_one_prepared_runtime_handoff(
-                old_binary,
+                &old_binary,
                 source_socket_dir,
                 source_is_runtime_host,
                 session,
@@ -9250,13 +9388,13 @@ fn prepare_runtime_handoff_with_alias_fallback(
                 return Err(error);
             }
             run_agent_json_detailed_in_socket_dir(
-                old_binary,
+                &old_binary,
                 session,
                 &["handoff", "prepare"],
                 source_is_runtime_host.then_some((source_socket_dir, true)),
             )
         },
-        retire_idle_daemon,
+        |session| retire_idle_runtime(session, &paths.generations_dir).map(|_| ()),
     )
 }
 
@@ -14558,6 +14696,139 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn retire_idle_runtime_preserves_token_only_session() {
+        let root = env::temp_dir().join(format!("ab-idle-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let guard = EnvGuard::new(&[
+            crate::runtime_host::RUNTIME_HOST_ENV,
+            "AGENT_BROWSER_SOCKET_DIR",
+        ]);
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "0");
+        guard.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
+        let token = root.join("stale-idle.token");
+        fs::write(&token, "fixture").unwrap();
+
+        let (retirement, progress) = progress::capture(|| retire_idle_runtime("stale-idle", &root));
+        assert_eq!(
+            retirement.unwrap(),
+            IdleRuntimeRetirement::StaleSessionFiles
+        );
+        assert_eq!(progress["sessionKey"], "stale-idle");
+        assert_eq!(progress["operationResult"], "stale_session_files");
+        assert_eq!(fs::read_to_string(token).unwrap(), "fixture");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retire_idle_runtime_rejects_corrupt_identity_and_unproven_listener() {
+        let root = env::temp_dir().join(format!("ab-idle-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let guard = EnvGuard::new(&[
+            crate::runtime_host::RUNTIME_HOST_ENV,
+            "AGENT_BROWSER_SOCKET_DIR",
+        ]);
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "0");
+        guard.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
+
+        let identity_file = root.join("invalid-idle.identity.json");
+        fs::write(&identity_file, "not json").unwrap();
+        assert!(retire_idle_runtime("invalid-idle", &root)
+            .unwrap_err()
+            .contains(
+                "idle_runtime_retirement_failed:invalid-idle:daemon process identity is invalid"
+            ));
+
+        let listener =
+            std::os::unix::net::UnixListener::bind(root.join("listener-idle.sock")).unwrap();
+        let (result, progress) = progress::capture(|| retire_idle_runtime("listener-idle", &root));
+        let error = result.unwrap_err();
+        assert!(error.starts_with("idle_runtime_retirement_failed:listener-idle:"));
+        assert!(error.contains("idle_legacy_daemon_listener_without_live_pid"));
+        assert_eq!(progress["sessionKey"], "listener-idle");
+        assert_eq!(progress["operationResult"], "failed");
+
+        drop(listener);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retire_idle_runtime_requires_both_legacy_hashes_before_terminating() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let root = env::temp_dir().join(format!("ab-idle-{}", uuid::Uuid::new_v4()));
+        let socket_dir = root.join("sockets");
+        let generations_dir = root.join("generations");
+        let generation = generations_dir.join("retained");
+        let retained_binary = generation.join("bin/agent-browser");
+        let fixture_binary = root.join("legacy-fixture");
+        fs::create_dir_all(&socket_dir).unwrap();
+        fs::create_dir_all(retained_binary.parent().unwrap()).unwrap();
+        fs::copy("/bin/sleep", &fixture_binary).unwrap();
+        fs::copy("/bin/true", &retained_binary).unwrap();
+        let guard = EnvGuard::new(&[
+            crate::runtime_host::RUNTIME_HOST_ENV,
+            "AGENT_BROWSER_SOCKET_DIR",
+        ]);
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "0");
+        guard.set("AGENT_BROWSER_SOCKET_DIR", socket_dir.to_str().unwrap());
+        let write_manifest = || {
+            fs::write(
+                generation.join("generation.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "schemaVersion": "agent-browser.runtime-generation.v1",
+                    "generationId": "retained",
+                    "binarySha256": workstation_file_sha256(&retained_binary).unwrap(),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            seal_generation_tree(&generation).unwrap();
+        };
+        write_manifest();
+
+        let mut child = Command::new(&fixture_binary).arg("30").spawn().unwrap();
+        fs::write(socket_dir.join("legacy-idle.pid"), child.id().to_string()).unwrap();
+        let digest = workstation_file_sha256(&fixture_binary).unwrap();
+        let sidecar = socket_dir.join("legacy-idle.sha256");
+        fs::write(&sidecar, &digest).unwrap();
+        let unauthorized = retire_idle_runtime("legacy-idle", &generations_dir);
+        let alive_after_unauthorized = child.try_wait().unwrap().is_none();
+
+        remove_generation_tree(&generation).unwrap();
+        fs::create_dir_all(retained_binary.parent().unwrap()).unwrap();
+        fs::copy(&fixture_binary, &retained_binary).unwrap();
+        write_manifest();
+        fs::write(&sidecar, "0".repeat(64)).unwrap();
+        let wrong_sidecar = retire_idle_runtime("legacy-idle", &generations_dir);
+        let alive_after_wrong_sidecar = child.try_wait().unwrap().is_none();
+
+        fs::write(&sidecar, &digest).unwrap();
+        let matching = retire_idle_runtime("legacy-idle", &generations_dir);
+        let exit = child.try_wait().unwrap();
+        if exit.is_none() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        remove_generation_tree(&generation).unwrap();
+        fs::remove_dir_all(root).unwrap();
+
+        for error in [unauthorized.unwrap_err(), wrong_sidecar.unwrap_err()] {
+            assert!(error.starts_with("idle_runtime_retirement_failed:legacy-idle:"));
+            assert!(error.contains("idle_legacy_daemon_executable_provenance_mismatch"));
+        }
+        assert!(alive_after_unauthorized);
+        assert!(alive_after_wrong_sidecar);
+        assert_eq!(
+            matching.unwrap(),
+            IdleRuntimeRetirement::StandaloneDaemonRetired
+        );
+        assert_eq!(exit.unwrap().signal(), Some(libc::SIGTERM));
+    }
+
     #[test]
     fn shared_runtime_host_idle_lanes_do_not_retire_the_host_process() {
         let root = env::temp_dir().join(format!(
@@ -14573,11 +14844,11 @@ mod tests {
         guard.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
 
         assert_eq!(
-            retire_idle_runtime("shared-idle-alpha").unwrap(),
+            retire_idle_runtime("shared-idle-alpha", &root).unwrap(),
             IdleRuntimeRetirement::SharedLaneDeferred
         );
         assert_eq!(
-            retire_idle_runtime("shared-idle-beta").unwrap(),
+            retire_idle_runtime("shared-idle-beta", &root).unwrap(),
             IdleRuntimeRetirement::SharedLaneDeferred
         );
 

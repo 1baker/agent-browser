@@ -126,6 +126,18 @@ pub(super) fn transaction(transaction: &crate::runtime_adoption::UpgradeTransact
     }));
 }
 
+pub(super) fn idle_retirement(session: &str, result: &str) {
+    CURRENT.with(|slot| {
+        if let Some(snapshot) = slot.borrow().as_ref() {
+            if let Ok(mut current) = snapshot.lock() {
+                current["operation"] = json!("retire_idle_runtime");
+                current["sessionKey"] = json!(session);
+                current["operationResult"] = json!(result);
+            }
+        }
+    });
+}
+
 fn replace(value: Value) {
     CURRENT.with(|slot| {
         if let Some(snapshot) = slot.borrow().as_ref() {
@@ -270,6 +282,35 @@ mod tests {
         assert_eq!(receipt["state"], "output_backpressure");
         assert!(elapsed < Duration::from_secs(1));
         assert!(!CURRENT.with(|slot| slot.borrow().is_some()));
+    }
+
+    #[test]
+    fn observer_finish_emits_failed_idle_retirement_session_key() {
+        #[derive(Clone, Default)]
+        struct Output(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Output::default();
+        let observer = Observer::start_with_output(output.clone()).unwrap();
+        idle_retirement("blocked-idle", "failed");
+        assert_eq!(observer.finish()["state"], "finished");
+
+        let bytes = output.0.lock().unwrap();
+        let last_line = std::str::from_utf8(&bytes).unwrap().lines().last().unwrap();
+        let event: Value = serde_json::from_str(last_line).unwrap();
+        assert_eq!(event["event"], "observer_finished");
+        assert_eq!(event["operation"], "retire_idle_runtime");
+        assert_eq!(event["operationResult"], "failed");
+        assert_eq!(event["sessionKey"], "blocked-idle");
     }
 
     #[test]
