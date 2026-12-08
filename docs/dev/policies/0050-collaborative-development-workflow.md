@@ -49,12 +49,7 @@
   deployment effect, durable plan locator when applicable, validation evidence,
   and unresolved overlap. Draft status may communicate incomplete work but does
   not excuse stale remote custody or hidden scope.
-- A second human review is optional unless another repository, security,
-  financial, legal, or live-effect rule explicitly requires it. The accountable
-  author may self-check and merge their own pull request after CI and applicable
-  checks pass. Self-check means inspecting the published diff, validation, base,
-  scope, and deployment effect; it is not represented as a separate GitHub
-  approval by the author.
+- Follow [WORKFLOW.md’s exact-head review and merge gate](https://github.com/1baker/work-tracker/blob/main/WORKFLOW.md#review-and-merge-baker-2026-12-07) for source pull requests.
 - Close the work item only when its stated outcome is complete. Link the merged
   pull request and record any deferred work separately. A closed issue, merged
   pull request, successful test, deployment, or observed outcome proves only its
@@ -101,7 +96,7 @@ For a small team, the minimum useful flow is:
 2. create a scoped branch in an isolated checkout;
 3. publish the branch and link its pull request;
 4. run CI and self-check the published diff;
-5. merge without waiting for peer review when no separate approval applies;
+5. complete the review and merge gate;
 6. deploy only the exact verified canonical remote commit.
 
 Use repository-local guidance for the canonical ref, contributor names, branch
