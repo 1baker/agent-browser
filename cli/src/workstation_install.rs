@@ -49,6 +49,7 @@ use crate::runtime_replacement::{
 mod current_selection;
 mod progress;
 mod retention_hold;
+pub(crate) mod stable_path_preflight;
 mod unit_adoption;
 
 const INSTALL_SCHEMA_VERSION: &str = "agent-browser.workstation-install.v1";
@@ -1869,7 +1870,7 @@ fn recover_operator_required_upgrade_for_root(
             )?;
             return Err(error);
         }
-        cleanup_accepted_unit_backup(&paths, &transaction);
+        cleanup_accepted_adoption_backups(&paths, &transaction);
         return Ok(serde_json::json!({
             "schemaVersion": "agent-browser.workstation-upgrade-recovery.v1",
             "success": true,
@@ -2008,7 +2009,8 @@ fn recover_operator_required_upgrade_for_root(
             | UpgradeTransactionState::BlockedAmbiguousRuntime
     );
     if changed {
-        unit_adoption::UnitAdoptions::new(&paths, &transaction.transaction_id)?.restore(&paths)?;
+        unit_adoption::StablePathAdoptions::new(&paths, &transaction.transaction_id)?
+            .restore(&paths)?;
         let checkpoint = if pre_admission_census_block {
             "pre_admission_census_block_recovered"
         } else {
@@ -8875,8 +8877,14 @@ fn record_pre_transaction_stable_binary(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn regular_stable_binary_sha256(path: &Path) -> Result<Option<String>, String> {
+    Ok(regular_stable_binary_fingerprint(path)?.map(|(sha256, _)| sha256))
+}
+
+#[cfg(target_os = "linux")]
+fn regular_stable_binary_fingerprint(
+    path: &Path,
+) -> Result<Option<(String, fs::Metadata)>, String> {
     use std::os::unix::fs::OpenOptionsExt;
 
     // The stable entrypoint normally points into a sealed generation.
@@ -8892,18 +8900,19 @@ fn regular_stable_binary_sha256(path: &Path) -> Result<Option<String>, String> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(display_io("open stable binary for hashing", path))?;
-    if !file
+    let metadata = file
         .metadata()
-        .map_err(display_io("inspect open stable binary", path))?
-        .is_file()
-    {
+        .map_err(display_io("inspect open stable binary", path))?;
+    if !metadata.is_file() {
         return Ok(None);
     }
-    workstation_open_file_sha256(file, path).map(Some)
+    Ok(Some((workstation_open_file_sha256(file, path)?, metadata)))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn regular_stable_binary_sha256(_path: &Path) -> Result<Option<String>, String> {
+fn regular_stable_binary_fingerprint(
+    _path: &Path,
+) -> Result<Option<(String, fs::Metadata)>, String> {
     Ok(None)
 }
 
@@ -11227,13 +11236,14 @@ fn commit_prepared_payload_transaction_unfenced(
     }
     if let Err(error) = commit_prepared_service_state_migration(&mut prepared.transaction) {
         let selector = restore_generation_selector(paths, prepared.previous_selector.as_deref());
-        let units = unit_adoption::UnitAdoptions::new(paths, &prepared.transaction.transaction_id)
-            .and_then(|adoptions| adoptions.restore(paths));
+        let adoptions =
+            unit_adoption::StablePathAdoptions::new(paths, &prepared.transaction.transaction_id)
+                .and_then(|adoptions| adoptions.restore(paths));
         let ingress = rollback_runtime_host_ingress(&prepared.transaction);
         return Err(format!(
-            "{error}; generation selector rollback={}; unit adoption rollback={}; runtime host ingress rollback={}",
+            "{error}; generation selector rollback={}; stable path adoption rollback={}; runtime host ingress rollback={}",
             selector.err().unwrap_or_else(|| "restored".to_string()),
-            units.err().unwrap_or_else(|| "restored".to_string()),
+            adoptions.err().unwrap_or_else(|| "restored".to_string()),
             ingress.err().unwrap_or_else(|| "restored".to_string())
         ));
     }
@@ -11975,13 +11985,13 @@ fn accept_prepared_payload_transaction(
         )?;
         return Err(error);
     }
-    cleanup_accepted_unit_backup(paths, &prepared.transaction);
+    cleanup_accepted_adoption_backups(paths, &prepared.transaction);
     Ok(())
 }
 
 /// Remove rollback evidence only after acceptance and drain completion, while
 /// the workstation lock still protects the verified generation selector.
-fn cleanup_accepted_unit_backup(
+fn cleanup_accepted_adoption_backups(
     paths: &InstallPaths,
     transaction: &crate::runtime_adoption::UpgradeTransaction,
 ) {
@@ -12001,10 +12011,10 @@ fn cleanup_accepted_unit_backup(
         return;
     }
 
-    if let Err(error) = unit_adoption::UnitAdoptions::new(paths, &transaction.transaction_id)
+    if let Err(error) = unit_adoption::StablePathAdoptions::new(paths, &transaction.transaction_id)
         .and_then(|adoptions| adoptions.remove_backup())
     {
-        eprintln!("Unable to clean up the accepted workstation unit backup: {error}");
+        eprintln!("Unable to clean up the accepted workstation adoption backups: {error}");
     }
 }
 
@@ -12402,7 +12412,7 @@ fn rollback_prepared_payload_transaction(
         Ok(())
     };
     let unit_adoption_result =
-        unit_adoption::UnitAdoptions::new(paths, &prepared.transaction.transaction_id)
+        unit_adoption::StablePathAdoptions::new(paths, &prepared.transaction.transaction_id)
             .and_then(|adoptions| adoptions.restore(paths));
     let state_migration_result = if after_generation_commit {
         prepared
@@ -13302,13 +13312,13 @@ fn commit_staged_payload_generation(
 ) -> Result<(), String> {
     validate_sealed_generation_tree(&staged.generation_path)?;
     ensure_workstation_state(paths, args)?;
-    let adoptions = unit_adoption::UnitAdoptions::new(paths, &transaction.transaction_id)?;
+    let adoptions = unit_adoption::StablePathAdoptions::new(paths, &transaction.transaction_id)?;
     let mut created_links = Vec::new();
     let result = prepare_stable_generation_links(
         paths,
         &staged.rendered_units,
         &adoptions,
-        transaction.old_generation_id.as_deref(),
+        transaction,
         args.dashboard_port,
         &mut created_links,
     )
@@ -13317,7 +13327,7 @@ fn commit_staged_payload_generation(
         remove_created_links(&created_links);
         return Err(match adoptions.restore(paths) {
             Ok(()) => error,
-            Err(rollback) => format!("{error}; unit adoption rollback failed: {rollback}"),
+            Err(rollback) => format!("{error}; stable path adoption rollback failed: {rollback}"),
         });
     }
     Ok(())
@@ -13922,17 +13932,26 @@ fn remove_generation_tree(path: &Path) -> Result<(), String> {
 fn prepare_stable_generation_links(
     paths: &InstallPaths,
     units: &[(&'static str, String)],
-    adoptions: &unit_adoption::UnitAdoptions,
-    old_generation: Option<&str>,
+    adoptions: &unit_adoption::StablePathAdoptions,
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
     dashboard_port: u16,
     created: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    let binary_target = Path::new("../lib/agent-browser/current/bin/agent-browser");
-    if ensure_stable_symlink(&paths.binary, binary_target)? {
+    let binary_digest = StableBinaryProvenance::from_transaction(paths, transaction)
+        .map(|provenance| provenance.digest);
+    let binary_target = Path::new(unit_adoption::STABLE_BINARY_TARGET);
+    if !adoptions.prepare_binary(paths, binary_digest)?
+        && ensure_stable_symlink(&paths.binary, binary_target)?
+    {
         created.push(paths.binary.clone());
     }
     for (name, _) in units {
-        if adoptions.prepare(paths, name, old_generation, dashboard_port)? {
+        if adoptions.prepare(
+            paths,
+            name,
+            transaction.old_generation_id.as_deref(),
+            dashboard_port,
+        )? {
             continue;
         }
         let link = paths.unit_dir.join(name);
@@ -17048,6 +17067,167 @@ mod tests {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        mod stable_binary {
+            use super::*;
+
+            const ORIGINAL_BINARY: &[u8] = b"incumbent executable";
+            const BINARY_MODE: u32 = 0o751;
+
+            fn fixture_with_proven_binary() -> Fixture {
+                let mut fixture = Fixture::new();
+                fs::write(&fixture.paths.binary, ORIGINAL_BINARY).unwrap();
+                fs::set_permissions(
+                    &fixture.paths.binary,
+                    fs::Permissions::from_mode(BINARY_MODE),
+                )
+                .unwrap();
+                record_pre_transaction_stable_binary(&fixture.paths, &mut fixture.transaction)
+                    .unwrap();
+                fixture
+            }
+
+            fn binary_backup(fixture: &Fixture) -> PathBuf {
+                fixture.paths.binary.with_file_name(format!(
+                    ".agent-browser-binary-{}",
+                    fixture.transaction.transaction_id
+                ))
+            }
+
+            fn assert_regular_binary(path: &Path, bytes: &[u8]) {
+                let metadata = fs::symlink_metadata(path).unwrap();
+                assert!(metadata.is_file());
+                assert_eq!(metadata.permissions().mode() & 0o7777, BINARY_MODE);
+                assert_eq!(fs::read(path).unwrap(), bytes);
+            }
+
+            #[test]
+            fn stable_binary_adoption_commits_matching_regular_file() {
+                let fixture = fixture_with_proven_binary();
+
+                fixture.commit().unwrap();
+
+                assert_eq!(
+                    fs::read_link(&fixture.paths.binary).unwrap(),
+                    Path::new("../lib/agent-browser/current/bin/agent-browser")
+                );
+                assert_eq!(
+                    selected_generation_id(&fixture.paths).as_deref(),
+                    Some("candidate")
+                );
+
+                let directory = binary_backup(&fixture);
+                assert_eq!(
+                    fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+                assert_regular_binary(&directory.join("agent-browser"), ORIGINAL_BINARY);
+                let record: Value = serde_json::from_slice(
+                    &fs::read(directory.join("agent-browser.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(record["sha256"], workstation_bytes_sha256(ORIGINAL_BINARY));
+                assert_eq!(record["mode"], BINARY_MODE);
+            }
+
+            #[test]
+            fn stable_binary_adoption_refuses_missing_or_stale_proof() {
+                for missing in [false, true] {
+                    let mut fixture = fixture_with_proven_binary();
+                    let changed = b"replacement after provenance capture";
+                    fs::write(&fixture.paths.binary, changed).unwrap();
+                    if missing {
+                        fixture
+                            .transaction
+                            .successor_fields
+                            .remove(PRE_TRANSACTION_STABLE_BINARY_SHA256);
+                    }
+
+                    assert!(fixture
+                        .commit()
+                        .unwrap_err()
+                        .contains("occupied by mutable payload"));
+
+                    assert_regular_binary(&fixture.paths.binary, changed);
+                    assert_eq!(
+                        selected_generation_id(&fixture.paths).as_deref(),
+                        Some("old")
+                    );
+                    assert!(!binary_backup(&fixture).exists());
+                }
+            }
+
+            #[test]
+            fn stable_binary_adoption_restores_exact_file_on_selector_failure() {
+                let mut fixture = fixture_with_proven_binary();
+                fixture.staged.generation_id = "missing-candidate".into();
+
+                assert!(fixture
+                    .commit()
+                    .unwrap_err()
+                    .contains("cannot select missing runtime generation"));
+
+                assert_regular_binary(&fixture.paths.binary, ORIGINAL_BINARY);
+                assert_eq!(
+                    selected_generation_id(&fixture.paths).as_deref(),
+                    Some("old")
+                );
+                assert!(!binary_backup(&fixture).join("agent-browser").exists());
+            }
+
+            #[test]
+            fn stable_binary_adoption_retries_after_move_and_restores_after_commit() {
+                let fixture = fixture_with_proven_binary();
+                let adoptions = unit_adoption::StablePathAdoptions::new(
+                    &fixture.paths,
+                    &fixture.transaction.transaction_id,
+                )
+                .unwrap();
+                adoptions
+                    .prepare_binary(
+                        &fixture.paths,
+                        Some(&workstation_bytes_sha256(ORIGINAL_BINARY)),
+                    )
+                    .unwrap();
+                fs::remove_file(&fixture.paths.binary).unwrap();
+
+                fixture.commit().unwrap();
+                assert!(fs::symlink_metadata(&fixture.paths.binary)
+                    .unwrap()
+                    .is_symlink());
+                restore_generation_selector(&fixture.paths, Some(Path::new("generations/old")))
+                    .unwrap();
+                adoptions.restore(&fixture.paths).unwrap();
+                adoptions.restore(&fixture.paths).unwrap();
+
+                assert_regular_binary(&fixture.paths.binary, ORIGINAL_BINARY);
+                assert_eq!(
+                    selected_generation_id(&fixture.paths).as_deref(),
+                    Some("old")
+                );
+            }
+
+            #[test]
+            fn stable_binary_backup_cleanup_requires_acceptance_and_exact_selector() {
+                use crate::runtime_adoption::UpgradeTransactionState;
+                let mut fixture = fixture_with_proven_binary();
+                fixture.commit().unwrap();
+                cleanup_accepted_adoption_backups(&fixture.paths, &fixture.transaction);
+                assert!(binary_backup(&fixture).is_dir());
+
+                fixture.transaction.state = UpgradeTransactionState::Accepted;
+                fixture.transaction.terminal_result = Some("accepted".into());
+                restore_generation_selector(&fixture.paths, Some(Path::new("generations/old")))
+                    .unwrap();
+                cleanup_accepted_adoption_backups(&fixture.paths, &fixture.transaction);
+                assert!(binary_backup(&fixture).is_dir());
+
+                select_generation(&fixture.paths, "candidate").unwrap();
+                cleanup_accepted_adoption_backups(&fixture.paths, &fixture.transaction);
+                assert!(!binary_backup(&fixture).exists());
+            }
+        }
+
         #[test]
         fn dashboard_unit_adoption_commits_historical_regular_file() {
             let fixture = Fixture::new();
@@ -17138,7 +17318,7 @@ mod tests {
             ] {
                 fixture.transaction.state = state;
                 fixture.transaction.terminal_result = Some("accepted".into());
-                cleanup_accepted_unit_backup(&fixture.paths, &fixture.transaction);
+                cleanup_accepted_adoption_backups(&fixture.paths, &fixture.transaction);
                 assert_eq!(
                     fs::read(fixture.backup_directory().join(DASHBOARD)).unwrap(),
                     fixture.legacy,
@@ -17158,7 +17338,7 @@ mod tests {
 
             for target in [None, Some("generations/old"), Some("unrelated/candidate")] {
                 restore_generation_selector(&fixture.paths, target.map(Path::new)).unwrap();
-                cleanup_accepted_unit_backup(&fixture.paths, &fixture.transaction);
+                cleanup_accepted_adoption_backups(&fixture.paths, &fixture.transaction);
                 assert_eq!(
                     fs::read(fixture.backup_directory().join(DASHBOARD)).unwrap(),
                     fixture.legacy,
@@ -17170,7 +17350,7 @@ mod tests {
         #[test]
         fn dashboard_unit_adoption_retries_from_an_interrupted_link_creation() {
             let fixture = Fixture::new();
-            let adoptions = unit_adoption::UnitAdoptions::new(
+            let adoptions = unit_adoption::StablePathAdoptions::new(
                 &fixture.paths,
                 &fixture.transaction.transaction_id,
             )

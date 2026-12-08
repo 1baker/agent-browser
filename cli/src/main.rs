@@ -2114,6 +2114,16 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
+    let mut entry_args = env::args_os().skip(1);
+    if entry_args.next().is_some_and(|arg| arg == "install")
+        && entry_args.next().is_some_and(|arg| arg == "doctor")
+        && workstation_install::stable_path_preflight::run_if_requested(
+            &env::args().skip(1).collect::<Vec<_>>(),
+        )
+    {
+        return;
+    }
+
     // The one-shot authority bootstrap is entered only by the interactive
     // privileged installer. It is deliberately not exposed through the
     // passwordless helper and runs before user-scoped environment loading.

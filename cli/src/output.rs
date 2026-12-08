@@ -5785,6 +5785,7 @@ Usage: agent-browser install [--with-deps] [--with-remote-view-privileges]
        agent-browser install transactions <resume|rollback|close> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]
        agent-browser install stealthcdp-chromium [--force]
        agent-browser install doctor [--json]
+       agent-browser install doctor --preflight --json [--expected-stable-binary-sha256 <hex>] [--dashboard-port <port>]
 
 Downloads and installs browser binaries required for automation. The doctor is
 no-launch and also reports service-status, runtime multiplicity, duplicate
@@ -5802,6 +5803,11 @@ For a generation-managed workstation, inspect data.workstationCutover.ready in
 install doctor --json. It checks the selected generation, stable unit links,
 HTTP 200 at the installed dashboard ingress, and the selected backend manifest.
 The command exit code continues to report overall install-doctor health.
+Before pausing a live workstation upgrade, run install doctor --preflight --json.
+It reads only the binary, generation unit links and current selector and exits
+nonzero when any stable path is blocking. Supply the approved incumbent binary
+SHA-256 to verify a regular executable and use the planned dashboard port if
+it differs from 4848. Results are in data.stablePathPreflight.
 Workstation status reports recorded phase start, elapsed milliseconds, last
 checkpoint time, and the runtime-host convergence deadline. Status observation
 is separate from progress; an older unproven phase start remains null.

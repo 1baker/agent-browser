@@ -1,36 +1,44 @@
-//! Rollback evidence for regular unit files replaced by generation links.
+//! Transaction backups for regular files replaced by stable generation links.
 
 use super::{
-    create_generation_symlink, display_io, stable_symlink_targets_equivalent,
-    valid_upgrade_transaction_id, workstation_bytes_sha256, write_private_json_atomic,
-    InstallPaths, WORKSTATION_GENERATION_UNITS,
+    create_generation_symlink, display_io, regular_stable_binary_fingerprint,
+    stable_symlink_targets_equivalent, valid_upgrade_transaction_id, workstation_bytes_sha256,
+    write_private_json_atomic, InstallPaths, WORKSTATION_GENERATION_UNITS,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub(super) const STABLE_BINARY_TARGET: &str = "../lib/agent-browser/current/bin/agent-browser";
+
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-struct OriginalUnit {
+struct OriginalFile {
     sha256: String,
     mode: u32,
 }
 
-pub(super) struct UnitAdoptions {
-    directory: PathBuf,
+type InspectOriginal = fn(&Path) -> Result<Option<OriginalFile>, String>;
+
+pub(super) struct StablePathAdoptions {
+    unit_directory: PathBuf,
+    binary_directory: PathBuf,
 }
 
-impl UnitAdoptions {
+impl StablePathAdoptions {
     pub(super) fn new(paths: &InstallPaths, transaction_id: &str) -> Result<Self, String> {
         if !valid_upgrade_transaction_id(transaction_id) {
             return Err("unit_adoption_transaction_id_invalid".into());
         }
         Ok(Self {
-            // Keep the original inode on the unit filesystem, even when
-            // the generation store is mounted separately.
-            directory: paths
+            // Keep each original inode on its own filesystem, even when the
+            // generation store, user unit directory and bin are mounted separately.
+            unit_directory: paths
                 .unit_dir
                 .join(format!(".agent-browser-units-{transaction_id}")),
+            binary_directory: paths
+                .binary
+                .with_file_name(format!(".agent-browser-binary-{transaction_id}")),
         })
     }
 
@@ -41,115 +49,183 @@ impl UnitAdoptions {
         old_generation: Option<&str>,
         dashboard_port: u16,
     ) -> Result<bool, String> {
-        let link = paths.unit_dir.join(name);
-        let target = stable_unit_target(name);
-        let backup = self.directory.join(name);
-        let record_path = self.directory.join(format!("{name}.json"));
+        let entry = self.unit(paths, name);
+        entry.prepare(
+            || recognized_regular_unit(paths, name, old_generation, dashboard_port),
+            |_| true,
+        )
+    }
 
-        let original = match self.read_record(&record_path)? {
-            Some(original) => original,
-            None => {
-                let Some(metadata) = entry_metadata(&link)?.filter(|metadata| metadata.is_file())
-                else {
-                    return Ok(false);
-                };
-                let Ok(bytes) = fs::read(&link) else {
-                    return Ok(false);
-                };
-                let recognized = matches_old_unit(paths, name, old_generation, &bytes)
-                    || (name == "agent-browser-dashboard.service"
-                        && bytes
-                            == legacy_dashboard_unit(&paths.binary, dashboard_port).as_bytes());
-                if !recognized {
-                    return Ok(false);
+    pub(super) fn prepare_binary(
+        &self,
+        paths: &InstallPaths,
+        expected_digest: Option<&str>,
+    ) -> Result<bool, String> {
+        self.binary(paths).prepare(
+            || {
+                if expected_digest.is_none() {
+                    return Ok(None);
                 }
-                if entry_metadata(&backup)?.is_some() {
+                inspect_binary(&paths.binary)
+            },
+            |original| expected_digest == Some(original.sha256.as_str()),
+        )
+    }
+
+    pub(super) fn remove_backup(&self) -> Result<(), String> {
+        finish_all(
+            [&self.unit_directory, &self.binary_directory].map(|directory| {
+                if let Some(metadata) = entry_metadata(directory)? {
+                    verify_private_directory(directory, &metadata)?;
+                    fs::remove_dir_all(directory)
+                        .map_err(display_io("remove accepted adoption backup", directory))?;
+                }
+                Ok(())
+            }),
+        )
+    }
+
+    pub(super) fn restore(&self, paths: &InstallPaths) -> Result<(), String> {
+        finish_all(
+            WORKSTATION_GENERATION_UNITS
+                .into_iter()
+                .rev()
+                .map(|name| self.unit(paths, name).restore())
+                .chain(std::iter::once_with(|| self.binary(paths).restore())),
+        )
+    }
+
+    fn unit<'a>(&'a self, paths: &InstallPaths, name: &str) -> AdoptionEntry<'a> {
+        AdoptionEntry {
+            directory: &self.unit_directory,
+            link: paths.unit_dir.join(name),
+            target: stable_unit_target(name),
+            backup: self.unit_directory.join(name),
+            record: self.unit_directory.join(format!("{name}.json")),
+            inspect: inspect_unit,
+        }
+    }
+
+    fn binary<'a>(&'a self, paths: &InstallPaths) -> AdoptionEntry<'a> {
+        AdoptionEntry {
+            directory: &self.binary_directory,
+            link: paths.binary.clone(),
+            target: PathBuf::from(STABLE_BINARY_TARGET),
+            backup: self.binary_directory.join("agent-browser"),
+            record: self.binary_directory.join("agent-browser.json"),
+            inspect: inspect_binary,
+        }
+    }
+}
+
+struct AdoptionEntry<'a> {
+    directory: &'a Path,
+    link: PathBuf,
+    target: PathBuf,
+    backup: PathBuf,
+    record: PathBuf,
+    inspect: InspectOriginal,
+}
+
+impl AdoptionEntry<'_> {
+    fn prepare(
+        &self,
+        recognize: impl FnOnce() -> Result<Option<OriginalFile>, String>,
+        authorized: impl Fn(&OriginalFile) -> bool,
+    ) -> Result<bool, String> {
+        let original = match self.read_record()? {
+            Some(original) if authorized(&original) => original,
+            Some(_) => {
+                return Err(format!(
+                    "adoption record has no matching transaction proof: {}",
+                    self.link.display()
+                ))
+            }
+            None => {
+                let Some(original) = recognize()?.filter(&authorized) else {
+                    return Ok(false);
+                };
+                if entry_metadata(&self.backup)?.is_some() {
                     return Err(format!(
-                        "unit adoption backup has no record: {}",
-                        backup.display()
+                        "adoption backup has no record: {}",
+                        self.backup.display()
                     ));
                 }
-                let original = OriginalUnit {
-                    sha256: workstation_bytes_sha256(&bytes),
-                    mode: mode(&metadata)?,
-                };
-                create_private_directory(&self.directory)?;
-                // Publish the evidence first so a retry can distinguish every
-                // interrupted state of the move and link creation.
-                write_private_json_atomic(&record_path, &original)?;
+                create_private_directory(self.directory)?;
+                // Record the original before moving it so a retry can
+                // distinguish an interrupted move from an interrupted link.
+                write_private_json_atomic(&self.record, &original)?;
                 original
             }
         };
 
-        if entry_metadata(&backup)?.is_none() {
-            verify_original(&link, &original)?;
-            fs::rename(&link, &backup).map_err(display_io("back up regular unit", &link))?;
+        if entry_metadata(&self.backup)?.is_none() {
+            self.verify_original(&self.link, &original)?;
+            fs::rename(&self.link, &self.backup)
+                .map_err(display_io("back up regular stable file", &self.link))?;
         }
-        verify_original(&backup, &original)?;
+        self.verify_original(&self.backup, &original)?;
 
-        if !expected_link_present(&link, &target)? {
-            create_generation_symlink(&target, &link)
-                .map_err(display_io("link adopted generation unit", &link))?;
+        if !expected_link_present(&self.link, &self.target)? {
+            create_generation_symlink(&self.target, &self.link)
+                .map_err(display_io("link adopted generation file", &self.link))?;
         }
         Ok(true)
     }
 
-    pub(super) fn remove_backup(&self) -> Result<(), String> {
-        if let Some(metadata) = entry_metadata(&self.directory)? {
-            verify_private_directory(&self.directory, &metadata)?;
-            fs::remove_dir_all(&self.directory).map_err(display_io(
-                "remove accepted unit adoption backup",
-                &self.directory,
-            ))?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn restore(&self, paths: &InstallPaths) -> Result<(), String> {
-        let errors: Vec<_> = WORKSTATION_GENERATION_UNITS
-            .into_iter()
-            .rev()
-            .filter_map(|name| self.restore_unit(paths, name).err())
-            .collect();
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; "))
-        }
-    }
-
-    fn restore_unit(&self, paths: &InstallPaths, name: &str) -> Result<(), String> {
-        let backup = self.directory.join(name);
-        let record_path = self.directory.join(format!("{name}.json"));
-        let Some(original) = self.read_record(&record_path)? else {
+    fn restore(&self) -> Result<(), String> {
+        let Some(original) = self.read_record()? else {
             return Ok(());
         };
-        let link = paths.unit_dir.join(name);
-        if entry_metadata(&backup)?.is_none() {
+        if entry_metadata(&self.backup)?.is_none() {
             // The move was never made, or rollback was already completed.
-            return verify_original(&link, &original);
+            return self.verify_original(&self.link, &original);
         }
 
-        verify_original(&backup, &original)?;
-        expected_link_present(&link, &stable_unit_target(name))?;
-        fs::rename(&backup, &link).map_err(display_io("restore original unit", &link))
+        self.verify_original(&self.backup, &original)?;
+        expected_link_present(&self.link, &self.target)?;
+        fs::rename(&self.backup, &self.link)
+            .map_err(display_io("restore original stable file", &self.link))
     }
 
-    fn read_record(&self, path: &Path) -> Result<Option<OriginalUnit>, String> {
-        let Some(directory) = entry_metadata(&self.directory)? else {
+    fn read_record(&self) -> Result<Option<OriginalFile>, String> {
+        let Some(directory) = entry_metadata(self.directory)? else {
             return Ok(None);
         };
-        verify_private_directory(&self.directory, &directory)?;
-        let Some(metadata) = entry_metadata(path)? else {
+        verify_private_directory(self.directory, &directory)?;
+        let Some(metadata) = entry_metadata(&self.record)? else {
             return Ok(None);
         };
         if !metadata.is_file() {
-            return Err(format!("invalid unit adoption record: {}", path.display()));
+            return Err(format!(
+                "invalid adoption record: {}",
+                self.record.display()
+            ));
         }
-        let body = fs::read(path).map_err(display_io("read unit adoption record", path))?;
+        let body =
+            fs::read(&self.record).map_err(display_io("read adoption record", &self.record))?;
         serde_json::from_slice(&body)
             .map(Some)
-            .map_err(|error| format!("invalid unit adoption record {}: {error}", path.display()))
+            .map_err(|error| format!("invalid adoption record {}: {error}", self.record.display()))
+    }
+
+    fn verify_original(&self, path: &Path, original: &OriginalFile) -> Result<(), String> {
+        if (self.inspect)(path)?.as_ref() == Some(original) {
+            return Ok(());
+        }
+        Err(format!(
+            "original file bytes or mode changed: {}",
+            path.display()
+        ))
+    }
+}
+
+fn finish_all(results: impl IntoIterator<Item = Result<(), String>>) -> Result<(), String> {
+    let errors: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
     }
 }
 
@@ -161,22 +237,67 @@ fn entry_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(display_io("inspect unit adoption entry", path)(error)),
+        Err(error) => Err(display_io("inspect adoption entry", path)(error)),
     }
 }
 
-fn verify_original(path: &Path, original: &OriginalUnit) -> Result<(), String> {
-    if let Some(metadata) = entry_metadata(path)?.filter(|metadata| metadata.is_file()) {
-        let bytes = fs::read(path).map_err(display_io("read backed-up unit", path))?;
-        if mode(&metadata)? == original.mode && workstation_bytes_sha256(&bytes) == original.sha256
-        {
-            return Ok(());
-        }
+fn inspect_binary(path: &Path) -> Result<Option<OriginalFile>, String> {
+    regular_stable_binary_fingerprint(path)?
+        .map(|(sha256, metadata)| {
+            Ok(OriginalFile {
+                sha256,
+                mode: mode(&metadata)?,
+            })
+        })
+        .transpose()
+}
+
+fn inspect_unit(path: &Path) -> Result<Option<OriginalFile>, String> {
+    let Some(metadata) = entry_metadata(path)?.filter(|metadata| metadata.is_file()) else {
+        return Ok(None);
+    };
+    let bytes = fs::read(path).map_err(display_io("read backed-up unit", path))?;
+    Ok(Some(OriginalFile {
+        sha256: workstation_bytes_sha256(&bytes),
+        mode: mode(&metadata)?,
+    }))
+}
+
+fn recognized_regular_unit(
+    paths: &InstallPaths,
+    name: &str,
+    old_generation: Option<&str>,
+    dashboard_port: u16,
+) -> Result<Option<OriginalFile>, String> {
+    let link = paths.unit_dir.join(name);
+    let Some(metadata) = entry_metadata(&link)?.filter(|metadata| metadata.is_file()) else {
+        return Ok(None);
+    };
+    let Ok(bytes) = fs::read(&link) else {
+        return Ok(None);
+    };
+    let recognized = matches_old_unit(paths, name, old_generation, &bytes)
+        || (name == "agent-browser-dashboard.service"
+            && bytes == legacy_dashboard_unit(&paths.binary, dashboard_port).as_bytes());
+    if !recognized {
+        return Ok(None);
     }
-    Err(format!(
-        "original unit bytes or mode changed: {}",
-        path.display()
-    ))
+    Ok(Some(OriginalFile {
+        sha256: workstation_bytes_sha256(&bytes),
+        mode: mode(&metadata)?,
+    }))
+}
+
+pub(super) fn recognized_regular_unit_sha256(
+    paths: &InstallPaths,
+    name: &str,
+    old_generation: Option<&str>,
+    dashboard_port: u16,
+) -> Result<Option<String>, String> {
+    Ok(
+        recognized_regular_unit(paths, name, old_generation, dashboard_port)?
+            .map(|original| original.sha256),
+    )
 }
 
 fn expected_link_present(path: &Path, target: &Path) -> Result<bool, String> {
@@ -184,17 +305,20 @@ fn expected_link_present(path: &Path, target: &Path) -> Result<bool, String> {
         None => Ok(false),
         Some(metadata) if metadata.file_type().is_symlink() => {
             let existing =
-                fs::read_link(path).map_err(display_io("read adopted unit link", path))?;
+                fs::read_link(path).map_err(display_io("read adopted generation link", path))?;
             if existing == target || stable_symlink_targets_equivalent(path, &existing, target) {
                 Ok(true)
             } else {
                 Err(format!(
-                    "adopted unit link target changed: {}",
+                    "adopted generation link target changed: {}",
                     path.display()
                 ))
             }
         }
-        Some(_) => Err(format!("adopted unit path is occupied: {}", path.display())),
+        Some(_) => Err(format!(
+            "adopted generation path is occupied: {}",
+            path.display()
+        )),
     }
 }
 
@@ -243,7 +367,7 @@ fn verify_private_directory(path: &Path, metadata: &fs::Metadata) -> Result<(), 
         Ok(())
     } else {
         Err(format!(
-            "unit adoption backup directory is not private: {}",
+            "adoption backup directory is not private: {}",
             path.display()
         ))
     }
@@ -268,12 +392,10 @@ fn create_private_directory(path: &Path) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let metadata = fs::symlink_metadata(path)
-                .map_err(display_io("inspect unit adoption backup directory", path))?;
+                .map_err(display_io("inspect adoption backup directory", path))?;
             verify_private_directory(path, &metadata)
         }
-        Err(error) => Err(display_io("create unit adoption backup directory", path)(
-            error,
-        )),
+        Err(error) => Err(display_io("create adoption backup directory", path)(error)),
     }
 }
 
