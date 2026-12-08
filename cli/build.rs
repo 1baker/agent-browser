@@ -74,7 +74,7 @@ const PREFLIGHT_PARITY_INPUTS: &[(&str, &str)] = &[
     ),
     (
         "cli/src/native/guarded_broker/private_receiver.rs",
-        "38d5d47b6b5cb8355609921a17d3d22957c4d2e1",
+        "f7b2038f417fb96c0071b82dc3dab0e1b9e70c8f",
     ),
     (
         "cli/src/native/guarded_broker/private_receiver/journal.rs",
@@ -82,7 +82,7 @@ const PREFLIGHT_PARITY_INPUTS: &[(&str, &str)] = &[
     ),
     (
         "cli/src/native/guarded_broker/private_receiver/preflight.rs",
-        "2b61ac75666c8a74a70f4761c3deb54d3dcea261",
+        "32edb46848b188e03776825e318f361b190323b1",
     ),
 ];
 

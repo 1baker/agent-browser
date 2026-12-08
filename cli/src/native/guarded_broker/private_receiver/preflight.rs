@@ -9,7 +9,9 @@ pub(crate) fn observe(
 ) -> (Vec<Value>, Option<Value>, Option<String>) {
     #[cfg(target_os = "linux")]
     {
-        linux::observe(profile, proc_root, &super::root(), support_root)
+        super::without_guard_effects(|| {
+            linux::observe(profile, proc_root, &super::root(), support_root)
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -640,6 +642,16 @@ mod linux {
             without_guard_effects, BEFORE_BINDING_VERIFY,
         };
         use std::os::unix::fs::PermissionsExt;
+
+        #[test]
+        #[should_panic(expected = "guard effect during inspection")]
+        fn preflight_effect_adapter_refuses_before_calling_primitive() {
+            without_guard_effects(|| {
+                crate::native::guarded_broker::private_receiver::guard_effect(|| {
+                    panic!("effectful primitive called");
+                });
+            });
+        }
 
         fn replace_directory(path: &Path) {
             fs::rename(path, path.with_extension("previous")).unwrap();

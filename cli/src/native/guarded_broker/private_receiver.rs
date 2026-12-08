@@ -5,21 +5,21 @@
     allow(dead_code, reason = "private carrier remains unbound")
 )]
 mod channel;
-#[cfg(test)]
+#[cfg(target_os = "linux")]
 thread_local! {
     static REJECT_GUARD_EFFECTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The syscall adapter for the guard's effectful operations. Fixture inspection
-/// tests can replace the permission to issue an effect with a panic.
+/// Keep effectful guard syscalls behind a single adapter. Observation disables
+/// this adapter before invoking any shared guard predicates.
 pub(in crate::native) fn guard_effect<T>(effect: impl FnOnce() -> T) -> T {
-    #[cfg(test)]
+    #[cfg(target_os = "linux")]
     REJECT_GUARD_EFFECTS.with(|reject| assert!(!reject.get(), "guard effect during inspection"));
     effect()
 }
 
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn without_guard_effects<T>(inspect: impl FnOnce() -> T) -> T {
+#[cfg(target_os = "linux")]
+fn without_guard_effects<T>(inspect: impl FnOnce() -> T) -> T {
     struct Reset(bool);
     impl Drop for Reset {
         fn drop(&mut self) {
