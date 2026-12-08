@@ -49,6 +49,7 @@ use crate::runtime_replacement::{
 mod current_selection;
 mod progress;
 mod retention_hold;
+mod unit_adoption;
 
 const INSTALL_SCHEMA_VERSION: &str = "agent-browser.workstation-install.v1";
 const DEFAULT_DASHBOARD_PORT: u16 = 4848;
@@ -2006,6 +2007,7 @@ fn recover_operator_required_upgrade_for_root(
             | UpgradeTransactionState::BlockedAmbiguousRuntime
     );
     if changed {
+        unit_adoption::UnitAdoptions::new(&paths, &transaction.transaction_id)?.restore(&paths)?;
         let checkpoint = if pre_admission_census_block {
             "pre_admission_census_block_recovered"
         } else {
@@ -10913,7 +10915,9 @@ fn commit_prepared_payload_transaction_unfenced(
 ) -> Result<(), String> {
     crate::runtime_adoption::require_runtime_host_convergence_deadline(&prepared.transaction)?;
     commit_candidate_runtime_host_ingress(&prepared.transaction)?;
-    if let Err(error) = commit_staged_payload_generation(paths, args, &prepared.staged) {
+    if let Err(error) =
+        commit_staged_payload_generation(paths, args, &prepared.staged, &prepared.transaction)
+    {
         let rollback = rollback_runtime_host_ingress(&prepared.transaction);
         return Err(rollback.err().map_or(error.clone(), |rollback| {
             format!("{error}; runtime host ingress rollback failed: {rollback}")
@@ -10921,10 +10925,13 @@ fn commit_prepared_payload_transaction_unfenced(
     }
     if let Err(error) = commit_prepared_service_state_migration(&mut prepared.transaction) {
         let selector = restore_generation_selector(paths, prepared.previous_selector.as_deref());
+        let units = unit_adoption::UnitAdoptions::new(paths, &prepared.transaction.transaction_id)
+            .and_then(|adoptions| adoptions.restore(paths));
         let ingress = rollback_runtime_host_ingress(&prepared.transaction);
         return Err(format!(
-            "{error}; generation selector rollback={}; runtime host ingress rollback={}",
+            "{error}; generation selector rollback={}; unit adoption rollback={}; runtime host ingress rollback={}",
             selector.err().unwrap_or_else(|| "restored".to_string()),
+            units.err().unwrap_or_else(|| "restored".to_string()),
             ingress.err().unwrap_or_else(|| "restored".to_string())
         ));
     }
@@ -12062,6 +12069,9 @@ fn rollback_prepared_payload_transaction(
     } else {
         Ok(())
     };
+    let unit_adoption_result =
+        unit_adoption::UnitAdoptions::new(paths, &prepared.transaction.transaction_id)
+            .and_then(|adoptions| adoptions.restore(paths));
     let state_migration_result = if after_generation_commit {
         prepared
             .transaction
@@ -12087,6 +12097,7 @@ fn rollback_prepared_payload_transaction(
     let runtime_host_ingress_result = rollback_runtime_host_ingress(&prepared.transaction);
     let dashboard_ingress_result = if after_generation_commit
         && selector_result.is_ok()
+        && unit_adoption_result.is_ok()
         && dashboard_result.is_ok()
         && state_migration_result.is_ok()
         && dirs::home_dir().as_deref() == Some(paths.root.as_path())
@@ -12097,6 +12108,7 @@ fn rollback_prepared_payload_transaction(
         Ok(())
     };
     if selector_result.is_ok()
+        && unit_adoption_result.is_ok()
         && dashboard_result.is_ok()
         && dashboard_process_result.is_ok()
         && handoff_result.is_ok()
@@ -12121,8 +12133,11 @@ fn rollback_prepared_payload_transaction(
             "operator_recovery_required",
         )?;
         Err(format!(
-            "runtime transaction rollback requires operator recovery: selector={}, stateMigration={}, dashboard={}, dashboardProcess={}, handoffs={}, candidateHost={}, runtimeHostIngress={}, dashboardIngress={}",
+            "runtime transaction rollback requires operator recovery: selector={}, unitAdoption={}, stateMigration={}, dashboard={}, dashboardProcess={}, handoffs={}, candidateHost={}, runtimeHostIngress={}, dashboardIngress={}",
             selector_result
+                .err()
+                .unwrap_or_else(|| "restored".to_string()),
+            unit_adoption_result
                 .err()
                 .unwrap_or_else(|| "restored".to_string()),
             state_migration_result
@@ -12951,13 +12966,27 @@ fn commit_staged_payload_generation(
     paths: &InstallPaths,
     args: &WorkstationInstallArgs,
     staged: &StagedWorkstationGeneration,
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
 ) -> Result<(), String> {
     validate_sealed_generation_tree(&staged.generation_path)?;
     ensure_workstation_state(paths, args)?;
-    let created_links = prepare_stable_generation_links(paths, &staged.rendered_units)?;
-    if let Err(error) = select_generation(paths, &staged.generation_id) {
+    let adoptions = unit_adoption::UnitAdoptions::new(paths, &transaction.transaction_id)?;
+    let mut created_links = Vec::new();
+    let result = prepare_stable_generation_links(
+        paths,
+        &staged.rendered_units,
+        &adoptions,
+        transaction.old_generation_id.as_deref(),
+        args.dashboard_port,
+        &mut created_links,
+    )
+    .and_then(|()| select_generation(paths, &staged.generation_id));
+    if let Err(error) = result {
         remove_created_links(&created_links);
-        return Err(error);
+        return Err(match adoptions.restore(paths) {
+            Ok(()) => error,
+            Err(rollback) => format!("{error}; unit adoption rollback failed: {rollback}"),
+        });
     }
     Ok(())
 }
@@ -13561,27 +13590,25 @@ fn remove_generation_tree(path: &Path) -> Result<(), String> {
 fn prepare_stable_generation_links(
     paths: &InstallPaths,
     units: &[(&'static str, String)],
-) -> Result<Vec<PathBuf>, String> {
-    let mut created = Vec::new();
-    let binary_target = PathBuf::from("../lib/agent-browser/current/bin/agent-browser");
-    match ensure_stable_symlink(&paths.binary, &binary_target) {
-        Ok(true) => created.push(paths.binary.clone()),
-        Ok(false) => {}
-        Err(error) => return Err(error),
+    adoptions: &unit_adoption::UnitAdoptions,
+    old_generation: Option<&str>,
+    dashboard_port: u16,
+    created: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let binary_target = Path::new("../lib/agent-browser/current/bin/agent-browser");
+    if ensure_stable_symlink(&paths.binary, binary_target)? {
+        created.push(paths.binary.clone());
     }
     for (name, _) in units {
+        if adoptions.prepare(paths, name, old_generation, dashboard_port)? {
+            continue;
+        }
         let link = paths.unit_dir.join(name);
-        let target = PathBuf::from("../../../.local/lib/agent-browser/current/units").join(name);
-        match ensure_stable_symlink(&link, &target) {
-            Ok(true) => created.push(link),
-            Ok(false) => {}
-            Err(error) => {
-                remove_created_links(&created);
-                return Err(error);
-            }
+        if ensure_stable_symlink(&link, &unit_adoption::stable_unit_target(name))? {
+            created.push(link);
         }
     }
-    Ok(created)
+    Ok(())
 }
 
 fn ensure_stable_symlink(link: &Path, target: &Path) -> Result<bool, String> {
@@ -16185,6 +16212,237 @@ mod tests {
         fs::remove_file(unexpected).unwrap();
         fs::remove_file(target).unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    mod dashboard_unit_adoption {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        const DASHBOARD: &str = "agent-browser-dashboard.service";
+        const BACKEND: &str = "agent-browser-dashboard-backend.service";
+        const ORIGINAL_MODE: u32 = 0o640;
+        const DROP_IN: &[u8] = b"[Unit]\nConditionPathExists=/fixture/keep\n";
+
+        struct Fixture {
+            paths: InstallPaths,
+            staged: StagedWorkstationGeneration,
+            args: WorkstationInstallArgs,
+            transaction: crate::runtime_adoption::UpgradeTransaction,
+            unit: PathBuf,
+            legacy: Vec<u8>,
+            drop_in: PathBuf,
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                let root = env::temp_dir().join(format!(
+                    "agent-browser-unit-adoption-{}",
+                    uuid::Uuid::new_v4()
+                ));
+                let paths = install_paths(&root);
+                let args = parse_workstation_install_args(&["--apply".into()]).unwrap();
+                let generation_path = paths.generations_dir.join("candidate");
+                let rendered_units = render_units(
+                    paths.binary.to_str().unwrap(),
+                    &paths.support_dir,
+                    &paths.guacamole_secret_file,
+                    args.dashboard_port,
+                );
+                for generation in [&paths.generations_dir.join("old"), &generation_path] {
+                    fs::create_dir_all(generation.join("units")).unwrap();
+                    for (name, contents) in &rendered_units {
+                        fs::write(generation.join("units").join(name), contents).unwrap();
+                    }
+                    seal_generation_tree(generation).unwrap();
+                }
+                select_generation(&paths, "old").unwrap();
+                fs::create_dir_all(&paths.unit_dir).unwrap();
+                fs::create_dir_all(paths.binary.parent().unwrap()).unwrap();
+                // Independent literal from the pre-ingress renderer, using a
+                // disposable executable path in place of the host's path.
+                let legacy = format!(
+                    "[Unit]\nDescription=agent-browser dashboard\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nEnvironmentFile=-%h/.agent-browser/.env\nEnvironment=AGENT_BROWSER_DASHBOARD=1\nEnvironment=AGENT_BROWSER_DASHBOARD_PORT=4848\nExecStart={}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
+                    paths.binary.display(),
+                ).into_bytes();
+                let unit = paths.unit_dir.join(DASHBOARD);
+                fs::write(&unit, &legacy).unwrap();
+                fs::set_permissions(&unit, fs::Permissions::from_mode(ORIGINAL_MODE)).unwrap();
+                create_generation_symlink(
+                    &Path::new("../../../.local/lib/agent-browser/current/units").join(BACKEND),
+                    &paths.unit_dir.join(BACKEND),
+                )
+                .unwrap();
+                let drop_in = paths.unit_dir.join(format!("{DASHBOARD}.d/10-keep.conf"));
+                fs::create_dir_all(drop_in.parent().unwrap()).unwrap();
+                fs::write(&drop_in, DROP_IN).unwrap();
+                let staged = StagedWorkstationGeneration {
+                    generation_id: "candidate".into(),
+                    generation_path,
+                    binary_sha256: "fixture".into(),
+                    support_manifest_sha256: "fixture".into(),
+                    rendered_units,
+                };
+                let transaction = new_upgrade_transaction(
+                    &paths,
+                    staged.generation_id.clone(),
+                    staged.binary_sha256.clone(),
+                    staged.support_manifest_sha256.clone(),
+                );
+                Self {
+                    paths,
+                    staged,
+                    args,
+                    transaction,
+                    unit,
+                    legacy,
+                    drop_in,
+                }
+            }
+
+            fn commit(&self) -> Result<(), String> {
+                commit_staged_payload_generation(
+                    &self.paths,
+                    &self.args,
+                    &self.staged,
+                    &self.transaction,
+                )
+            }
+
+            fn backup_directory(&self) -> PathBuf {
+                self.paths.unit_dir.join(format!(
+                    ".agent-browser-units-{}",
+                    self.transaction.transaction_id
+                ))
+            }
+
+            fn assert_stable_link(&self) {
+                assert_eq!(
+                    fs::read_link(&self.unit).unwrap(),
+                    Path::new("../../../.local/lib/agent-browser/current/units").join(DASHBOARD),
+                );
+                assert_eq!(fs::read(&self.drop_in).unwrap(), DROP_IN);
+            }
+
+            fn assert_original(&self, bytes: &[u8]) {
+                let metadata = fs::symlink_metadata(&self.unit).unwrap();
+                assert!(metadata.is_file());
+                assert_eq!(metadata.permissions().mode() & 0o7777, ORIGINAL_MODE);
+                assert_eq!(fs::read(&self.unit).unwrap(), bytes);
+                assert_eq!(fs::read(&self.drop_in).unwrap(), DROP_IN);
+                assert_eq!(selected_generation_id(&self.paths).as_deref(), Some("old"));
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = remove_generation_tree(&self.paths.root);
+            }
+        }
+
+        #[test]
+        fn dashboard_unit_adoption_commits_historical_regular_file() {
+            let fixture = Fixture::new();
+            fixture.commit().unwrap();
+            fixture.assert_stable_link();
+            assert_eq!(
+                selected_generation_id(&fixture.paths).as_deref(),
+                Some("candidate")
+            );
+            assert!(fs::read_to_string(&fixture.unit)
+                .unwrap()
+                .contains("AGENT_BROWSER_DASHBOARD_INGRESS=1"));
+            let directory = fixture.backup_directory();
+            assert_eq!(
+                fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(fs::read(directory.join(DASHBOARD)).unwrap(), fixture.legacy);
+            let record: Value = serde_json::from_slice(
+                &fs::read(directory.join(format!("{DASHBOARD}.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(record["sha256"], workstation_bytes_sha256(&fixture.legacy));
+            assert_eq!(record["mode"], ORIGINAL_MODE);
+        }
+
+        #[test]
+        fn dashboard_unit_adoption_accepts_the_selected_generation_unit() {
+            let fixture = Fixture::new();
+            let old_unit = fixture
+                .paths
+                .generations_dir
+                .join("old/units")
+                .join(DASHBOARD);
+            let original = fs::read(old_unit).unwrap();
+            assert_ne!(original, fixture.legacy);
+            fs::write(&fixture.unit, &original).unwrap();
+
+            fixture.commit().unwrap();
+
+            fixture.assert_stable_link();
+            assert_eq!(
+                fs::read(fixture.backup_directory().join(DASHBOARD)).unwrap(),
+                original
+            );
+        }
+
+        #[test]
+        fn dashboard_unit_adoption_refuses_an_edited_unit() {
+            let fixture = Fixture::new();
+            let mut edited = fixture.legacy.clone();
+            edited.extend_from_slice(b"# Hand-edited\n");
+            fs::write(&fixture.unit, &edited).unwrap();
+
+            let error = fixture.commit().unwrap_err();
+
+            assert!(error.contains("occupied by mutable payload"));
+            fixture.assert_original(&edited);
+            assert!(!fixture.backup_directory().exists());
+        }
+
+        #[test]
+        fn dashboard_unit_adoption_restores_bytes_and_mode_on_selector_failure() {
+            let mut fixture = Fixture::new();
+            fixture.staged.generation_id = "missing-candidate".into();
+
+            let error = fixture.commit().unwrap_err();
+
+            assert!(error.contains("cannot select missing runtime generation"));
+            fixture.assert_original(&fixture.legacy);
+            assert!(!fixture.backup_directory().join(DASHBOARD).exists());
+            assert!(fixture
+                .backup_directory()
+                .join(format!("{DASHBOARD}.json"))
+                .is_file());
+        }
+
+        #[test]
+        fn dashboard_unit_adoption_retries_from_an_interrupted_link_creation() {
+            let fixture = Fixture::new();
+            let adoptions = unit_adoption::UnitAdoptions::new(
+                &fixture.paths,
+                &fixture.transaction.transaction_id,
+            )
+            .unwrap();
+            adoptions
+                .prepare(
+                    &fixture.paths,
+                    DASHBOARD,
+                    Some("old"),
+                    fixture.args.dashboard_port,
+                )
+                .unwrap();
+            fs::remove_file(&fixture.unit).unwrap();
+
+            fixture.commit().unwrap();
+
+            fixture.assert_stable_link();
+            assert_eq!(
+                fs::read(fixture.backup_directory().join(DASHBOARD)).unwrap(),
+                fixture.legacy
+            );
+        }
     }
 
     #[test]
