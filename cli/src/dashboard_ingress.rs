@@ -252,6 +252,14 @@ impl DashboardIngressRegistry {
         self.fallback_backend.as_ref()
     }
 
+    pub(crate) fn backend_ports(&self) -> impl Iterator<Item = u16> + '_ {
+        std::iter::once(&self.selected_backend)
+            .chain(self.candidate_backend.iter())
+            .chain(self.fallback_backend.iter())
+            .chain(self.rollback_backend.iter())
+            .map(|backend| backend.port)
+    }
+
     pub(crate) fn last_presentation_receipt(
         &self,
     ) -> Option<&crate::runtime_adoption::PresentationReceipt> {

@@ -27,7 +27,6 @@ mod websocket;
 
 pub use cdp_loop::{ack_screencast_frame, start_screencast, stop_screencast};
 pub(crate) use dashboard::ensure_dashboard_service_backend;
-pub use dashboard::run_dashboard_server;
 #[cfg(test)]
 pub(crate) use dashboard::{
     dashboard_service_status_with_transports, service_status_dashboard_cli_fallback_fixture,
@@ -37,6 +36,7 @@ pub(crate) use dashboard::{
 pub(crate) use dashboard::{
     native_handoff_http_fixture_credentials, run_native_handoff_http_fixture,
 };
+pub(crate) use dashboard::{run_dashboard_server, DashboardStartupFailure};
 pub(crate) use http::{
     runtime_manifest_json, runtime_manifest_json_for_executable,
     service_profile_lookup_response_for_state,

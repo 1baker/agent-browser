@@ -53,6 +53,7 @@ mod retention_hold;
 const INSTALL_SCHEMA_VERSION: &str = "agent-browser.workstation-install.v1";
 const DEFAULT_DASHBOARD_PORT: u16 = 4848;
 const DEFAULT_GUACAMOLE_PORT: u16 = 8092;
+const DASHBOARD_SHADOW_PORTS: std::ops::RangeInclusive<u16> = 4850..=4865;
 const MIN_WORKSTATION_FREE_DISK_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 // The shadow dashboard synchronously bootstraps its candidate service lane before
 // binding. That bounded recovery may itself consume 20 seconds, so the installer
@@ -1603,6 +1604,11 @@ fn inspect_install_transaction(root: &Path, transaction_id: &str) -> Result<Valu
         "schemaVersion".to_string(),
         Value::String("agent-browser.install-transaction-inspect.v1".to_string()),
     );
+    for key in ["dashboardShadowPort", "dashboardShadowFailure"] {
+        if let Some(value) = transaction.successor_fields.get(key) {
+            object.insert(key.to_string(), value.clone());
+        }
+    }
     object.insert(
         "nextSafeAction".to_string(),
         Value::String(next_safe_action.to_string()),
@@ -11039,12 +11045,99 @@ fn prepare_dashboard_candidate_for_transaction(
     args: &WorkstationInstallArgs,
     prepared: &mut PreparedPayloadTransaction,
 ) -> Result<(), String> {
+    let ingress_path = env::var_os("AGENT_BROWSER_DASHBOARD_INGRESS_STATE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join(".agent-browser/dashboard-ingress.json"));
+    prepare_dashboard_candidate_on_ports(
+        root,
+        args,
+        prepared,
+        &ingress_path,
+        DASHBOARD_SHADOW_PORTS,
+    )
+}
+
+fn prepare_dashboard_candidate_on_ports(
+    root: &Path,
+    args: &WorkstationInstallArgs,
+    prepared: &mut PreparedPayloadTransaction,
+    ingress_path: &Path,
+    ports: std::ops::RangeInclusive<u16>,
+) -> Result<(), String> {
     let paths = install_paths(root);
-    with_candidate_install_custody(&paths, prepared, |_| Ok(()))?;
-    let shadow_port = args
-        .dashboard_port
-        .checked_add(2)
-        .ok_or_else(|| "dashboard candidate shadow port is unavailable".to_string())?;
+    let repository = crate::dashboard_ingress::DashboardIngressRepository::new(ingress_path);
+    let shadow_port = with_candidate_install_custody(&paths, prepared, |prepared| {
+        let mut reserved = vec![args.dashboard_port, args.guacamole_port];
+        reserved.extend(args.dashboard_port.checked_add(1));
+        if ingress_path
+            .try_exists()
+            .map_err(|error| error.to_string())?
+        {
+            reserved.extend(repository.load()?.backend_ports());
+        }
+        if let Ok(bytes) = fs::read(paths.support_dir.join("manifest.json")) {
+            if let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(port) = manifest["dashboardPort"]
+                    .as_u64()
+                    .and_then(|port| u16::try_from(port).ok())
+                {
+                    reserved.extend([port, port.saturating_add(1)]);
+                }
+                reserved.extend(
+                    manifest["guacamolePort"]
+                        .as_u64()
+                        .and_then(|port| u16::try_from(port).ok()),
+                );
+            }
+        }
+        let env_path = root.join(".agent-browser/.env");
+        for (file, key) in [
+            (env_path.as_path(), "AGENT_BROWSER_DASHBOARD_PORT"),
+            (env_path.as_path(), "AGENT_BROWSER_DASHBOARD_BACKEND_PORT"),
+        ] {
+            reserved.extend(env_file_value(file, key).and_then(|value| value.parse::<u16>().ok()));
+        }
+
+        let mut last_bind_error = None;
+        for port in ports.clone().filter(|port| !reserved.contains(port)) {
+            match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+                Ok(_probe) => {
+                    // Hold the probe through the record write. The child owns
+                    // the subsequent bind and reports a collision if it loses the race.
+                    prepared
+                        .transaction
+                        .successor_fields
+                        .remove("dashboardShadowFailure");
+                    prepared
+                        .transaction
+                        .successor_fields
+                        .insert("dashboardShadowPort".into(), port.into());
+                    write_private_json_atomic(&prepared.transaction_path, &prepared.transaction)?;
+                    return Ok(port);
+                }
+                Err(error) => last_bind_error = Some((port, error)),
+            }
+        }
+        prepared
+            .transaction
+            .successor_fields
+            .remove("dashboardShadowPort");
+        let detail = last_bind_error.map_or_else(
+            || "all ports are reserved by configuration".to_string(),
+            |(port, error)| format!("last bind on 127.0.0.1:{port}: {error}"),
+        );
+        let failure = format!(
+            "Unable to bind a dashboard shadow port in {}–{}: {detail}",
+            ports.start(),
+            ports.end()
+        );
+        prepared
+            .transaction
+            .successor_fields
+            .insert("dashboardShadowFailure".into(), failure.clone().into());
+        write_private_json_atomic(&prepared.transaction_path, &prepared.transaction)?;
+        Err(failure)
+    })?;
     let candidate_binary = prepared.staged.generation_path.join("bin/agent-browser");
     let candidate_generation_id = prepared.transaction.candidate_generation_id.clone();
     let candidate_binary_sha256 = prepared.transaction.candidate_binary_sha256.clone();
@@ -11055,7 +11148,7 @@ fn prepare_dashboard_candidate_for_transaction(
     );
     let runtime_socket_dir =
         candidate_runtime_host_socket_dir(&prepared.transaction.transaction_id)?;
-    let child = candidate_dashboard_command(
+    let mut child = candidate_dashboard_command(
         &candidate_binary,
         shadow_port,
         &prepared.transaction.candidate_generation_id,
@@ -11068,15 +11161,16 @@ fn prepare_dashboard_candidate_for_transaction(
                 prepared.transaction.candidate_generation_id
             )
         })?;
-    let ingress_path = env::var_os("AGENT_BROWSER_DASHBOARD_INGRESS_STATE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join(".agent-browser/dashboard-ingress.json"));
+    let stderr = child.stderr.take().expect("candidate stderr is piped");
     prepared.dashboard_candidate = Some(PreparedDashboardCandidate {
         child: Some(child),
         backend: pending_backend,
-        ingress_path: ingress_path.clone(),
+        ingress_path: ingress_path.to_path_buf(),
         staged_revision: 0,
     });
+    let stderr_tail = capture_dashboard_startup_stderr(stderr).map_err(|error| {
+        format!("Unable to capture dashboard shadow stderr on port {shadow_port}: {error}")
+    })?;
 
     let backend = wait_for_dashboard_candidate_identity(
         &candidate_binary,
@@ -11085,14 +11179,24 @@ fn prepare_dashboard_candidate_for_transaction(
         &candidate_generation_id,
         prepared,
         DASHBOARD_CANDIDATE_START_TIMEOUT,
-    )?;
+        &stderr_tail,
+    );
+    let backend = match backend {
+        Ok(backend) => backend,
+        Err(error) => {
+            prepared.transaction.successor_fields.insert(
+                "dashboardShadowFailure".into(),
+                serde_json::to_value(&error).expect("dashboard startup failure is serializable"),
+            );
+            return Err(error.to_string());
+        }
+    };
     prepared
         .dashboard_candidate
         .as_mut()
         .ok_or_else(|| "candidate dashboard process custody is missing".to_string())?
         .backend = backend.clone();
     with_candidate_install_custody(&paths, prepared, |prepared| {
-        let repository = crate::dashboard_ingress::DashboardIngressRepository::new(&ingress_path);
         let registry = if ingress_path.is_file() {
             repository.load()?
         } else {
@@ -11112,6 +11216,59 @@ fn prepare_dashboard_candidate_for_transaction(
     })
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DashboardShadowFailure {
+    port: u16,
+    pid: u32,
+    status: String,
+    stderr_tail: Vec<&'static str>,
+}
+
+impl std::fmt::Display for DashboardShadowFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "candidate dashboard on shadow port {} (PID {}) did not prove its sealed executable manifest: {}",
+            self.port, self.pid, self.status,
+        )?;
+        if !self.stderr_tail.is_empty() {
+            write!(formatter, ": {}", self.stderr_tail.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+fn capture_dashboard_startup_stderr(
+    mut stderr: std::process::ChildStderr,
+) -> io::Result<std::sync::mpsc::Receiver<Vec<&'static str>>> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        const TAIL_BYTES: usize = 1024;
+        let mut tail = std::collections::VecDeque::with_capacity(TAIL_BYTES);
+        let mut chunk = [0; TAIL_BYTES];
+        while let Ok(count) = stderr.read(&mut chunk) {
+            if count == 0 {
+                break;
+            }
+            let overflow = (tail.len() + count).saturating_sub(TAIL_BYTES);
+            tail.drain(..overflow);
+            tail.extend(&chunk[..count]);
+        }
+        // Persist only complete, recognized diagnostics. Arbitrary child output
+        // can include private paths, tokens, or user-controlled content.
+        let diagnostics = tail
+            .make_contiguous()
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| std::str::from_utf8(line).ok())
+            .map(|line| line.trim_end_matches('\r'))
+            .filter_map(crate::native::stream::DashboardStartupFailure::recognized_message)
+            .collect();
+        let _ = sender.send(diagnostics);
+    })?;
+    Ok(receiver)
+}
+
 fn wait_for_dashboard_candidate_identity(
     candidate_binary: &Path,
     candidate_binary_sha256: &str,
@@ -11119,34 +11276,54 @@ fn wait_for_dashboard_candidate_identity(
     generation_id: &str,
     prepared: &mut PreparedPayloadTransaction,
     timeout: std::time::Duration,
-) -> Result<crate::dashboard_ingress::DashboardBackend, String> {
+    stderr_tail: &std::sync::mpsc::Receiver<Vec<&'static str>>,
+) -> Result<crate::dashboard_ingress::DashboardBackend, DashboardShadowFailure> {
+    let child = prepared
+        .dashboard_candidate
+        .as_mut()
+        .and_then(|candidate| candidate.child.as_mut())
+        .expect("the candidate was just spawned");
     let started = std::time::Instant::now();
     loop {
-        let last_error = match crate::dashboard_ingress::observe_dashboard_backend(
+        let observed = crate::dashboard_ingress::observe_dashboard_backend(
             shadow_port,
             generation_id,
             candidate_binary,
             candidate_binary_sha256,
-        ) {
-            Ok(backend) => return Ok(backend),
-            Err(error) => error,
+        );
+        let (status, stderr_tail) = match child.try_wait() {
+            Ok(Some(status)) => (
+                status.to_string(),
+                stderr_tail
+                    .recv_timeout(DASHBOARD_CANDIDATE_POLL_INTERVAL)
+                    .unwrap_or_default(),
+            ),
+            Err(error) => (
+                format!("cannot check process status: {}", error.kind()),
+                Vec::new(),
+            ),
+            Ok(None) => match observed {
+                Ok(backend) => return Ok(backend),
+                Err(error) if started.elapsed() >= timeout => (
+                    if error == "dashboard candidate executable identity mismatch" {
+                        error
+                    } else {
+                        "timed out waiting for the sealed manifest".into()
+                    },
+                    stderr_tail.try_recv().unwrap_or_default(),
+                ),
+                Err(_) => {
+                    std::thread::sleep(DASHBOARD_CANDIDATE_POLL_INTERVAL);
+                    continue;
+                }
+            },
         };
-        if let Some(status) = prepared
-            .dashboard_candidate
-            .as_mut()
-            .and_then(|candidate| candidate.child.as_mut())
-            .and_then(|child| child.try_wait().ok().flatten())
-        {
-            return Err(format!(
-                "candidate dashboard generation {generation_id} exited before manifest identity was proven with {status}: {last_error}"
-            ));
-        }
-        if started.elapsed() >= timeout {
-            return Err(format!(
-                "candidate dashboard generation {generation_id} did not prove its sealed executable manifest on port {shadow_port}: {last_error}"
-            ));
-        }
-        std::thread::sleep(DASHBOARD_CANDIDATE_POLL_INTERVAL);
+        return Err(DashboardShadowFailure {
+            port: shadow_port,
+            pid: child.id(),
+            status,
+            stderr_tail,
+        });
     }
 }
 
@@ -11171,7 +11348,7 @@ fn candidate_dashboard_command(
         .env_remove("AGENT_BROWSER_DASHBOARD_INGRESS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     command
 }
 
@@ -12339,19 +12516,9 @@ fn parse_workstation_install_args(args: &[String]) -> Result<WorkstationInstallA
         "--dashboard-port must leave the next TCP port available for the dashboard backend"
             .to_string()
     })?;
-    let dashboard_shadow_port = dashboard_port.checked_add(2).ok_or_else(|| {
-        "--dashboard-port must leave the next two TCP ports available for dashboard backends"
-            .to_string()
-    })?;
     if dashboard_port == guacamole_port || dashboard_backend_port == guacamole_port {
         return Err(
             "dashboard ingress, dashboard backend, and Guacamole ports must be distinct"
-                .to_string(),
-        );
-    }
-    if dashboard_shadow_port == guacamole_port {
-        return Err(
-            "dashboard ingress, dashboard backends, and Guacamole ports must be distinct"
                 .to_string(),
         );
     }
@@ -15842,17 +16009,6 @@ mod tests {
             .unwrap_err()
             .contains("next TCP port"));
 
-        let shadow_exhausted = vec![
-            "install".to_string(),
-            "workstation".to_string(),
-            "--dry-run".to_string(),
-            "--dashboard-port".to_string(),
-            (u16::MAX - 1).to_string(),
-        ];
-        assert!(parse_workstation_install_args(&shadow_exhausted)
-            .unwrap_err()
-            .contains("next two TCP ports"));
-
         let collision = vec![
             "install".to_string(),
             "workstation".to_string(),
@@ -15864,16 +16020,11 @@ mod tests {
             .unwrap_err()
             .contains("must be distinct"));
 
-        let shadow_collision = vec![
-            "install".to_string(),
-            "workstation".to_string(),
-            "--dry-run".to_string(),
-            "--dashboard-port".to_string(),
-            (DEFAULT_GUACAMOLE_PORT - 2).to_string(),
-        ];
-        assert!(parse_workstation_install_args(&shadow_collision)
-            .unwrap_err()
-            .contains("must be distinct"));
+        let mut dynamic_shadow = collision;
+        dynamic_shadow[4] = (DEFAULT_GUACAMOLE_PORT - 2).to_string();
+        assert!(parse_workstation_install_args(&dynamic_shadow).is_ok());
+        dynamic_shadow[4] = (u16::MAX - 1).to_string();
+        assert!(parse_workstation_install_args(&dynamic_shadow).is_ok());
     }
 
     #[test]
@@ -19022,6 +19173,337 @@ mod tests {
 
         fs::remove_file(ingress_path.with_extension("json.lock")).unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn dashboard_shadow_fixture(
+        root: &Path,
+        preferred_port: u16,
+    ) -> (WorkstationInstallArgs, PreparedPayloadTransaction) {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let paths = install_paths(root);
+        let generation = paths.generations_dir.join("generation-candidate");
+        let binary = generation.join("bin/agent-browser");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(
+            &binary,
+            r#"#!/usr/bin/env python3
+import hashlib, http.server, json, os, sys
+
+class Manifest(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({
+            "schemaVersion": "agent-browser.runtime-manifest.v1",
+            "executable": {"path": sys.argv[0], "sha256": hashlib.sha256(open(sys.argv[0], "rb").read()).hexdigest()}
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_PORT"])), Manifest).serve_forever()
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink("generation-old", &paths.current_selector).unwrap();
+        let repository = crate::dashboard_ingress::DashboardIngressRepository::new(
+            &root.join(".agent-browser/dashboard-ingress.json"),
+        );
+        repository
+            .initialize(crate::dashboard_ingress::DashboardBackend::new(
+                "generation-old",
+                preferred_port - 1,
+                "old-manifest",
+            ))
+            .unwrap();
+        let transaction = new_upgrade_transaction(
+            &paths,
+            "generation-candidate".into(),
+            workstation_file_sha256(&binary).unwrap(),
+            "b".repeat(64),
+        );
+        let transaction_path = transaction_path(root, &transaction.transaction_id);
+        let prepared = PreparedPayloadTransaction {
+            staged: StagedWorkstationGeneration {
+                generation_id: transaction.candidate_generation_id.clone(),
+                generation_path: generation,
+                binary_sha256: transaction.candidate_binary_sha256.clone(),
+                support_manifest_sha256: transaction.candidate_support_manifest_sha256.clone(),
+                rendered_units: Vec::new(),
+            },
+            transaction_path,
+            transaction,
+            previous_selector: Some(PathBuf::from("generation-old")),
+            admission_drain_path: root.join("admission-drain.json"),
+            runtime_handoffs: Vec::new(),
+            dashboard_candidate: None,
+        };
+        let args = WorkstationInstallArgs {
+            mode: InstallMode::Apply,
+            json: true,
+            force_browserless_upgrade: false,
+            runtime_replacement_policy: RuntimeReplacementPolicy::Preserve,
+            expected_runtime_replacement_plan_digest: None,
+            dashboard_port: preferred_port - 2,
+            guacamole_port: 8092,
+        };
+        (args, prepared)
+    }
+
+    #[cfg(unix)]
+    fn serve_foreign_dashboard_manifest(
+        listeners: Vec<std::net::TcpListener>,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<usize>) {
+        for listener in &listeners {
+            listener.set_nonblocking(true).unwrap();
+        }
+        let (stop, running) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut probes = 0;
+            loop {
+                for listener in &listeners {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            probes += 1;
+                            stream
+                                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                                .unwrap();
+                            let _ = stream.read(&mut [0; 1024]);
+                            let body = r#"{"schemaVersion":"agent-browser.runtime-manifest.v1","executable":{"path":"/foreign","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#;
+                            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(error) => panic!("foreign listener: {error}"),
+                    }
+                }
+                match running.recv_timeout(std::time::Duration::from_millis(10)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => return probes,
+                }
+            }
+        });
+        (stop, server)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dashboard_shadow_skips_foreign_manifest_listener() {
+        let root = env::temp_dir().join(format!("shadow-collision-{}", uuid::Uuid::new_v4()));
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let preferred_port = listener.local_addr().unwrap().port();
+        let (mut args, mut prepared) = dashboard_shadow_fixture(&root, preferred_port);
+        args.guacamole_port = preferred_port + 1;
+        let (stop, server) = serve_foreign_dashboard_manifest(vec![listener]);
+        let result = prepare_dashboard_candidate_on_ports(
+            &root,
+            &args,
+            &mut prepared,
+            &root.join(".agent-browser/dashboard-ingress.json"),
+            preferred_port..=preferred_port.saturating_add(15),
+        );
+        drop(stop);
+        let probe_count = server.join().unwrap();
+        let candidate = prepared
+            .dashboard_candidate
+            .as_ref()
+            .unwrap()
+            .backend
+            .clone();
+        let recorded: Value =
+            serde_json::from_slice(&fs::read(&prepared.transaction_path).unwrap()).unwrap();
+        let registry = crate::dashboard_ingress::DashboardIngressRepository::new(
+            &root.join(".agent-browser/dashboard-ingress.json"),
+        )
+        .load()
+        .unwrap();
+        drop(prepared);
+        fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
+        assert!(candidate.port > preferred_port + 1);
+        assert_eq!(recorded["dashboardShadowPort"], candidate.port);
+        assert_eq!(registry.candidate_backend(), Some(&candidate));
+        assert_eq!(registry.selected_backend().generation_id, "generation-old");
+        assert_eq!(candidate.generation_id, "generation-candidate");
+        assert_eq!(probe_count, 0);
+    }
+
+    #[cfg(unix)]
+    fn run_dashboard_shadow_failure_fixture(
+        root: &Path,
+        first_port: u16,
+        last_port: u16,
+        failure: &str,
+    ) -> (Output, Value) {
+        let output = Command::new(env::current_exe().unwrap())
+            .env_clear()
+            .env("AGENT_BROWSER_WORKSTATION_ROOT", root)
+            .env(
+                "DASHBOARD_SHADOW_FIXTURE_FIRST_PORT",
+                first_port.to_string(),
+            )
+            .env("DASHBOARD_SHADOW_FIXTURE_LAST_PORT", last_port.to_string())
+            .env("DASHBOARD_SHADOW_FIXTURE_FAILURE", failure)
+            .args([
+                "--exact",
+                "workstation_install::tests::dashboard_shadow_failure_driver",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+
+        let transaction_dir = root.join(".agent-browser/runtime-adoption/transactions");
+        let record = fs::read_dir(transaction_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .unwrap();
+        let record: Value = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+        let inspected =
+            inspect_install_transaction(root, record["transactionId"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            inspected["dashboardShadowPort"],
+            record["dashboardShadowPort"]
+        );
+        assert_eq!(
+            inspected["dashboardShadowFailure"],
+            record["dashboardShadowFailure"]
+        );
+        let registry = crate::dashboard_ingress::DashboardIngressRepository::new(
+            &root.join(".agent-browser/dashboard-ingress.json"),
+        )
+        .load()
+        .unwrap();
+        assert!(registry.candidate_backend().is_none());
+        assert_eq!(registry.selected_backend().generation_id, "generation-old");
+        assert_eq!(
+            fs::read_link(install_paths(root).current_selector).unwrap(),
+            PathBuf::from("generation-old")
+        );
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        (output, record)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "invoked by the disposable dashboard shadow transaction fixtures"]
+    fn dashboard_shadow_failure_driver() {
+        let root = PathBuf::from(env::var_os("AGENT_BROWSER_WORKSTATION_ROOT").unwrap());
+        let first_port = env::var("DASHBOARD_SHADOW_FIXTURE_FIRST_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let last_port = env::var("DASHBOARD_SHADOW_FIXTURE_LAST_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let failure = env::var("DASHBOARD_SHADOW_FIXTURE_FAILURE").unwrap();
+        let (args, mut prepared) = dashboard_shadow_fixture(&root, first_port);
+        let script = match failure.as_str() {
+            "exhausted" => "#!/bin/sh\nexit 99\n",
+            "startup" => "#!/bin/sh\nprintf '%4096s\\n' private-fixture-stderr >&2\nprintf '\\377\\nDashboard startup failed: unable to bind (address already in use)\\n' >&2\nexit 1\n",
+            _ => panic!("unknown fixture failure"),
+        };
+        fs::write(
+            prepared.staged.generation_path.join("bin/agent-browser"),
+            script,
+        )
+        .unwrap();
+
+        let result = prepare_dashboard_candidate_on_ports(
+            &root,
+            &args,
+            &mut prepared,
+            &root.join(".agent-browser/dashboard-ingress.json"),
+            first_port..=last_port,
+        );
+        let error = result.unwrap_err();
+        assert_eq!(
+            prepared.dashboard_candidate.is_none(),
+            failure == "exhausted"
+        );
+        rollback_prepared_payload_transaction(
+            &install_paths(&root),
+            &mut prepared,
+            false,
+            "candidate_dashboard_shadow_failed",
+        )
+        .unwrap();
+        fail(&error, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dashboard_shadow_exhaustion_exits_nonzero_and_preserves_selection() {
+        use std::net::TcpListener;
+
+        // Use a disposable range with the production width. Retain every
+        // listener until after the child reports failure.
+        let width = DASHBOARD_SHADOW_PORTS.end() - DASHBOARD_SHADOW_PORTS.start();
+        let (first, last, listeners) = (0..64)
+            .find_map(|_| {
+                let first_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                let first = first_listener.local_addr().unwrap().port();
+                let last = first.checked_add(width)?;
+                let mut rest = (first + 1..=last)
+                    .map(|port| TcpListener::bind(("127.0.0.1", port)))
+                    .collect::<io::Result<Vec<_>>>()
+                    .ok()?;
+                rest.push(first_listener);
+                Some((first, last, rest))
+            })
+            .expect("reserve consecutive disposable loopback ports");
+        let (stop, server) = serve_foreign_dashboard_manifest(listeners);
+        let root = env::temp_dir().join(format!("shadow-exhausted-{}", uuid::Uuid::new_v4()));
+        let (output, record) =
+            run_dashboard_shadow_failure_fixture(&root, first, last, "exhausted");
+        drop(stop);
+        assert_eq!(server.join().unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(record["state"], "failed_preserved_old_generation");
+        assert!(record.get("dashboardShadowPort").is_none());
+        assert!(record["dashboardShadowFailure"]
+            .as_str()
+            .unwrap()
+            .contains("last bind on"));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("Unable to bind a dashboard shadow port"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dashboard_shadow_records_only_sanitized_startup_stderr() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let root = env::temp_dir().join(format!("shadow-startup-failure-{}", uuid::Uuid::new_v4()));
+        let (output, record) = run_dashboard_shadow_failure_fixture(&root, port, port, "startup");
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(record["dashboardShadowPort"], port);
+        let failure = &record["dashboardShadowFailure"];
+        assert_eq!(failure["port"], port);
+        assert!(failure["pid"].as_u64().unwrap() > 0);
+        assert!(failure["status"]
+            .as_str()
+            .unwrap()
+            .contains("exit status: 1"));
+        assert_eq!(
+            failure["stderrTail"],
+            serde_json::json!([
+                "Dashboard startup failed: unable to bind (address already in use)"
+            ])
+        );
+        assert!(!record.to_string().contains("private-fixture-stderr"));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("unable to bind (address already in use)"));
+        assert!(!stdout.contains("private-fixture-stderr"));
     }
 
     #[test]

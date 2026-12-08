@@ -2216,7 +2216,10 @@ fn main() {
             .and_then(|s| s.parse().ok())
             .unwrap_or(4848);
         let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
-        rt.block_on(native::stream::run_dashboard_server(port));
+        if let Err(error) = rt.block_on(native::stream::run_dashboard_server(port)) {
+            eprintln!("{}", error.message());
+            std::process::exit(1);
+        }
         return;
     }
 

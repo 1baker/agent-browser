@@ -217,11 +217,42 @@ fn readiness_state_for_gateway_code(code: &str) -> &'static str {
     }
 }
 
-pub async fn run_dashboard_server(port: u16) {
-    if let Err(err) = dashboard_auth::ensure_dashboard_auth_config() {
-        eprintln!("Failed to initialize dashboard auth: {}", err);
-        return;
+pub(crate) enum DashboardStartupFailure {
+    Auth,
+    AddressInUse,
+    Bind,
+    Signal,
+}
+
+impl DashboardStartupFailure {
+    pub(crate) fn message(&self) -> &'static str {
+        match self {
+            Self::Auth => "Dashboard startup failed: unable to initialize auth",
+            Self::AddressInUse => {
+                "Dashboard startup failed: unable to bind (address already in use)"
+            }
+            Self::Bind => "Dashboard startup failed: unable to bind",
+            Self::Signal => "Dashboard startup failed: unable to install SIGTERM handler",
+        }
     }
+
+    pub(crate) fn recognized_message(line: &str) -> Option<&'static str> {
+        [Self::Auth, Self::AddressInUse, Self::Bind, Self::Signal]
+            .iter()
+            .map(Self::message)
+            .find(|message| *message == line)
+    }
+}
+
+pub(crate) async fn run_dashboard_server(port: u16) -> Result<(), DashboardStartupFailure> {
+    let listener = TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AddrInUse => DashboardStartupFailure::AddressInUse,
+            _ => DashboardStartupFailure::Bind,
+        })?;
+
+    dashboard_auth::ensure_dashboard_auth_config().map_err(|_| DashboardStartupFailure::Auth)?;
     if std::env::var_os("AGENT_BROWSER_DASHBOARD_BACKEND_ONLY").is_none() {
         ensure_dashboard_service_backend().await;
     }
@@ -230,23 +261,12 @@ pub async fn run_dashboard_server(port: u16) {
     // executable and embedded-asset hashing latency.
     let _ = runtime_manifest_json();
 
-    let addr = format!("127.0.0.1:{}", port);
-    let listener = match TcpListener::bind(&addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("Failed to bind dashboard server on {}: {}", addr, e);
-            return;
-        }
-    };
-
     #[cfg(target_os = "linux")]
     {
         use tokio::signal::unix::{signal, SignalKind};
 
-        let Ok(mut terminate) = signal(SignalKind::terminate()) else {
-            eprintln!("Failed to install dashboard SIGTERM handler");
-            return;
-        };
+        let mut terminate =
+            signal(SignalKind::terminate()).map_err(|_| DashboardStartupFailure::Signal)?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let receiver = tokio::spawn(super::baker_ingress::run_receiver(stopped));
         super::baker_ingress::drain_receiver(
@@ -259,6 +279,7 @@ pub async fn run_dashboard_server(port: u16) {
     }
     #[cfg(not(target_os = "linux"))]
     accept_dashboard_connections(listener).await;
+    Ok(())
 }
 
 async fn accept_dashboard_connections(listener: TcpListener) {
