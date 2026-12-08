@@ -111,3 +111,132 @@ fn status_reports_a_ready_named_daemon_without_browser_or_install_effects() {
     assert_eq!(response["data"]["mainPid"], 4242);
     assert!(!temp.root.join(".agent-browser/runtime-profiles").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dashboard_service_backend_bootstraps_on_first_attempt() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::process::{Child, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    struct DashboardProcess(Child);
+
+    impl Drop for DashboardProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let temp = TempSupervisor::new();
+    let sockets = temp.root.join("sockets");
+    fs::create_dir(&sockets).unwrap();
+    let owner = UnixListener::bind(sockets.join("runtime-host.sock")).unwrap();
+    owner.set_nonblocking(true).unwrap();
+    fs::write(
+        sockets.join("runtime-host.version"),
+        env!("CARGO_PKG_VERSION"),
+    )
+    .unwrap();
+    // A dashboard update can leave an admitted runtime host running the prior
+    // executable at the same package version.
+    fs::write(sockets.join("runtime-host.sha256"), "b".repeat(64)).unwrap();
+    let token = "a".repeat(64);
+    let token_path = sockets.join("runtime-host.token");
+    fs::write(&token_path, &token).unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let stream = TcpListener::bind("127.0.0.1:0").unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let port = stream.local_addr().unwrap().port();
+    let stderr_path = temp.root.join("dashboard.stderr");
+    let stderr = fs::File::create(&stderr_path).unwrap();
+    let mut dashboard = DashboardProcess(
+        Command::new(env!("CARGO_BIN_EXE_agent-browser"))
+            .env_clear()
+            .env("HOME", &temp.root)
+            .env("XDG_RUNTIME_DIR", &temp.root)
+            .env("AGENT_BROWSER_SOCKET_DIR", &sockets)
+            .env("AGENT_BROWSER_RUNTIME_HOST", "1")
+            .env("AGENT_BROWSER_DASHBOARD_INGRESS", "1")
+            .env("AGENT_BROWSER_DASHBOARD_PORT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .unwrap(),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let diagnostics = fs::read_to_string(&stderr_path).unwrap();
+        assert!(
+            !diagnostics.contains("bootstrap attempt")
+                && !diagnostics.contains("Failed to initialize dashboard service backend"),
+            "{diagnostics}"
+        );
+        assert!(
+            dashboard.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "dashboard failed to request backend startup: {diagnostics}"
+        );
+        let mut connection = match owner.accept() {
+            Ok((connection, _)) => connection,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(error) => panic!("runtime-host fixture accept failed: {error}"),
+        };
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut line = String::new();
+        if BufReader::new(&connection).read_line(&mut line).unwrap() == 0 {
+            // The production readiness checks probe the socket without sending a command.
+            continue;
+        }
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["action"], "stream_enable");
+        assert_eq!(
+            request["_agentBrowserRuntimeLane"],
+            "dashboard-service-backend"
+        );
+        assert_eq!(request["_agentBrowserAuthToken"], token);
+        assert!(request["id"].is_string());
+        fs::write(
+            sockets.join("dashboard-service-backend.stream"),
+            port.to_string(),
+        )
+        .unwrap();
+        writeln!(
+            connection,
+            "{}",
+            serde_json::json!({
+                "id": request["id"],
+                "success": true,
+                "data": {"enabled": true, "port": port}
+            })
+        )
+        .unwrap();
+        break;
+    }
+
+    loop {
+        match stream.accept() {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "dashboard did not verify the published stream port"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("stream fixture accept failed: {error}"),
+        }
+    }
+    let diagnostics = fs::read_to_string(&stderr_path).unwrap();
+    assert!(!diagnostics.contains("bootstrap attempt"), "{diagnostics}");
+}

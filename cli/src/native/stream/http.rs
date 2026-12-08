@@ -2560,6 +2560,35 @@ pub(super) async fn ensure_service_daemon_session(
         return Ok(());
     }
 
+    // Dashboard generations can change independently of the admitted runtime
+    // host. Prepare only this browserless relay through the existing host's
+    // authenticated protocol, without asking the CLI to refresh its owner.
+    if session_name == super::dashboard::DASHBOARD_SERVICE_BACKEND_SESSION
+        && service_command.is_none()
+        && crate::runtime_host::admission_enabled()
+        && crate::connection::daemon_ready(session_name)
+    {
+        let id = format!("dashboard-bootstrap-{}", uuid::Uuid::new_v4());
+        let command = json!({"id": id, "action": "stream_enable"});
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            relay_service_command(session_name, command),
+        )
+        .await
+        .map_err(|_| "Timed out requesting the dashboard relay from the admitted runtime host")??;
+        let response: crate::connection::Response = serde_json::from_str(&response)
+            .map_err(|_| "Admitted runtime host returned an invalid dashboard relay response")?;
+        if !response.success || response.id.as_deref() != Some(id.as_str()) {
+            return Err("Admitted runtime host did not acknowledge the dashboard relay".into());
+        }
+        if wait_for_service_daemon_session(session_name).await {
+            return Ok(());
+        }
+        return Err(format!(
+            "Service daemon session '{session_name}' did not become ready after relay enable"
+        ));
+    }
+
     let exe = std::env::current_exe()
         .map_err(|err| format!("Cannot resolve executable for remote-view recovery: {err}"))?;
     let mut command = tokio::process::Command::new(exe);
