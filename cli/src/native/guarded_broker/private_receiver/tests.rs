@@ -292,14 +292,12 @@ async fn real_cdp_client_reconstructs_durable_hold_before_any_new_socket() {
         .await
         .is_err());
     assert!(client.public_projection_guard().is_err());
-    assert_eq!(
-        client
-            .reconnect_replacement("NOT-A-URL")
-            .await
-            .err()
-            .unwrap(),
-        "private_epoch_held"
-    );
+    assert!(client
+        .reconnect_replacement("NOT-A-URL")
+        .await
+        .err()
+        .unwrap()
+        .starts_with("private_epoch_held:"));
     drop(client);
     assert_eq!(
         tokio::time::timeout(std::time::Duration::from_secs(2), server)
@@ -308,12 +306,12 @@ async fn real_cdp_client_reconstructs_durable_hold_before_any_new_socket() {
             .unwrap(),
         1
     );
-    assert_eq!(
+    assert!(
         CdpClient::connect_with_restriction("NOT-A-URL", None, fence)
             .await
             .err()
-            .unwrap(),
-        "private_epoch_held"
+            .unwrap()
+            .starts_with("private_epoch_held:")
     );
 }
 
@@ -336,17 +334,16 @@ async fn native_default_constructor_consults_durable_store_before_url_or_socket(
     assert!(install_native_restriction_factory(factory).is_err());
     let journal = Journal::new(root, ResourceIdentity::public_fixture('a', 'b', 'c'));
     drop(journal.reserve(&"d".repeat(64)).unwrap());
-    assert_eq!(
-        CdpClient::connect("NOT-A-URL").await.err().unwrap(),
-        "private_epoch_held"
-    );
-    assert_eq!(
-        CdpClient::connect_with_headers("NOT-A-URL", None)
-            .await
-            .err()
-            .unwrap(),
-        "private_epoch_held"
-    );
+    assert!(CdpClient::connect("NOT-A-URL")
+        .await
+        .err()
+        .unwrap()
+        .starts_with("private_epoch_held:"));
+    assert!(CdpClient::connect_with_headers("NOT-A-URL", None)
+        .await
+        .err()
+        .unwrap()
+        .starts_with("private_epoch_held:"));
 }
 
 #[cfg(target_os = "linux")]
@@ -580,4 +577,179 @@ fn authelia_semantics_acknowledgment_requires_own_durable_phase_and_never_claims
         }
     }
     assert!(reply_body("CLOCK_READ", Phase::FactorAcknowledged).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_wrong_mode_namespace() {
+    let directory = Fixture::new();
+    fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o755)).unwrap();
+    let fence = super::NativeFence::new(directory.0.clone(), None);
+    assert_private_epoch_json(
+        super::DurableRestriction::command(&fence).err().unwrap(),
+        "private_epoch_held:namespace_owner_mode",
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_private_epoch_json(error: &str, expected: &str) {
+    assert!(super::is_private_epoch_hold_token(error));
+    let error = crate::native::browser::to_ai_friendly_error(error);
+    let mut response = crate::native::actions::error_response("fixture", &error);
+    crate::native::service_failure::attach_service_failure_recourse_for_action(
+        &mut response,
+        "launch",
+    );
+    let response: crate::connection::Response = serde_json::from_value(response).unwrap();
+    let cli_json = serde_json::to_value(response).unwrap();
+    assert_eq!(cli_json["success"], false);
+    assert_eq!(cli_json["error"], expected);
+    assert_eq!(cli_json["failure"]["code"], "service_operation_failed");
+    let error = cli_json["error"].as_str().unwrap();
+    assert!(!error.contains('/'));
+    assert!(!error.contains(&unsafe { libc::geteuid() }.to_string()));
+    assert!(!error.contains("fixture-secret-profile"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_dispatch_registry_open() {
+    use super::{DurableRestriction, NativeFence};
+
+    let directory = Fixture::new();
+    fs::create_dir(directory.0.join(".registry.lock")).unwrap();
+    let fence = NativeFence::new(directory.0.clone(), None);
+    assert_private_epoch_json(
+        fence.command().err().unwrap(),
+        "private_epoch_held:dispatch_registry_open",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_namespace_traverse() {
+    use super::{DurableRestriction, NativeFence};
+
+    let directory = Fixture::new();
+    let alias = directory.0.join("fixture-secret-profile");
+    std::os::unix::fs::symlink(&directory.0, &alias).unwrap();
+    let fence = NativeFence::new(alias, None);
+    assert_private_epoch_json(
+        fence.command().err().unwrap(),
+        "private_epoch_held:namespace_traverse",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_scope_lock() {
+    use super::{DurableRestriction, NativeFence};
+
+    let directory = Fixture::new();
+    let identity = ResourceIdentity::public_fixture('a', 'b', 'c');
+    let journal = Journal::new(directory.0.clone(), identity);
+    let epoch = journal.reserve(&"d".repeat(64)).unwrap();
+    let fence = NativeFence::new(directory.0.clone(), Some("a".repeat(64)));
+    assert_private_epoch_json(
+        fence.command().err().unwrap(),
+        "private_epoch_held:scope_lock",
+    );
+    drop(epoch);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_record_read() {
+    use super::{DurableRestriction, NativeFence};
+
+    let directory = Fixture::new();
+    let profile = "a".repeat(64);
+    let fence = NativeFence::new(directory.0.clone(), Some(profile.clone()));
+    drop(fence.command().unwrap());
+    let record = directory
+        .0
+        .join(profile)
+        .join(format!("{}.epoch", "b".repeat(64)));
+    fs::write(&record, "fixture-secret-profile").unwrap();
+    fs::set_permissions(record, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_private_epoch_json(
+        fence.command().err().unwrap(),
+        "private_epoch_held:record_read",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_record_active() {
+    use super::{DurableRestriction, NativeFence};
+
+    let directory = Fixture::new();
+    let identity = ResourceIdentity::public_fixture('a', 'b', 'c');
+    let journal = Journal::new(directory.0.clone(), identity);
+    drop(journal.reserve(&"d".repeat(64)).unwrap());
+    let fence = NativeFence::new(directory.0.clone(), Some("a".repeat(64)));
+    assert_private_epoch_json(
+        fence.command().err().unwrap(),
+        "private_epoch_held:record_active",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_profile_key() {
+    let path = std::path::Path::new("fixture-secret-profile");
+    let error = super::fence_for_profile(Some(path)).err().unwrap();
+    assert_private_epoch_json(&error, "private_epoch_held:profile_key");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_profile_binding_path() {
+    let directory = Fixture::new();
+    let path = directory.0.join("missing/fixture-secret-profile");
+    let error = super::LaunchProfileBinding::capture(path).err().unwrap();
+    assert_private_epoch_json(&error, "private_epoch_held:profile_binding_path");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_profile_binding_identity() {
+    let directory = Fixture::new();
+    let path = directory.0.join("fixture-secret-profile");
+    fs::create_dir(&path).unwrap();
+    let binding = super::LaunchProfileBinding::capture(path.clone()).unwrap();
+    fs::rename(&path, directory.0.join("original")).unwrap();
+    fs::create_dir(&path).unwrap();
+    let error = binding.verify().unwrap_err();
+    assert_private_epoch_json(&error, "private_epoch_held:profile_binding_identity");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_launch_fence() {
+    use super::{DurableRestriction, NativeFence};
+
+    let directory = Fixture::new();
+    let namespace = directory.0.join("namespace");
+    let fence = NativeFence::new(namespace.clone(), Some("a".repeat(64)));
+    drop(fence.command().unwrap());
+    fs::rename(&namespace, directory.0.join("original")).unwrap();
+    fs::create_dir(&namespace).unwrap();
+    fs::set_permissions(&namespace, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_private_epoch_json(
+        fence.command().err().unwrap(),
+        "private_epoch_held:launch_fence",
+    );
+}
+
+#[test]
+fn private_epoch_launch_passthrough_requires_a_complete_known_token() {
+    for error in [
+        "private_epoch_held",
+        "private_epoch_held:fixture_secret_profile",
+        "private_epoch_held:profile_key /fixture-secret-profile",
+        "context: private_epoch_held:profile_key",
+    ] {
+        assert!(!super::is_private_epoch_hold_token(error));
+    }
 }

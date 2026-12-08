@@ -983,6 +983,9 @@ async fn execute_command_after_navigation_admission(
                 return error_response(&id, &reason);
             }
             if let Err(e) = auto_launch(state, cmd).await {
+                if super::guarded_broker::private_receiver::is_private_epoch_hold_token(&e) {
+                    return error_response(&id, &e);
+                }
                 return error_response(&id, &format!("Auto-launch failed: {}", e));
             }
             cold_owned_launch = state

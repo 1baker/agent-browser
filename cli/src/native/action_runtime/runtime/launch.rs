@@ -534,6 +534,11 @@ pub(crate) async fn launch_browser_with_transient_retry(
             BrowserManager::launch(options, engine)
                 .await
                 .map_err(|second_error| {
+                    if crate::native::guarded_broker::private_receiver::is_private_epoch_hold_token(
+                        &second_error,
+                    ) {
+                        return second_error;
+                    }
                     format!(
                         "{second_error}\nRetried once after transient WSL pre-DevTools Chrome launch failure: {first_error}"
                     )

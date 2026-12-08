@@ -139,6 +139,58 @@ use std::{
 };
 const HELD: &str = "private_epoch_held";
 
+// Closed diagnostic vocabulary. Never include filesystem or profile metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrivateEpochHold {
+    DispatchRegistryOpen,
+    NamespaceTraverse,
+    NamespaceOwnerMode,
+    ScopeLock,
+    RecordRead,
+    RecordActive,
+    ProfileKey,
+    ProfileBindingPath,
+    ProfileBindingIdentity,
+    LaunchFence,
+}
+
+impl PrivateEpochHold {
+    fn token(self) -> &'static str {
+        match self {
+            Self::DispatchRegistryOpen => "private_epoch_held:dispatch_registry_open",
+            Self::NamespaceTraverse => "private_epoch_held:namespace_traverse",
+            Self::NamespaceOwnerMode => "private_epoch_held:namespace_owner_mode",
+            Self::ScopeLock => "private_epoch_held:scope_lock",
+            Self::RecordRead => "private_epoch_held:record_read",
+            Self::RecordActive => "private_epoch_held:record_active",
+            Self::ProfileKey => "private_epoch_held:profile_key",
+            Self::ProfileBindingPath => "private_epoch_held:profile_binding_path",
+            Self::ProfileBindingIdentity => "private_epoch_held:profile_binding_identity",
+            Self::LaunchFence => "private_epoch_held:launch_fence",
+        }
+    }
+}
+
+/// Recognize only complete diagnostics that can pass through launch wrappers.
+pub(in crate::native) fn is_private_epoch_hold_token(error: &str) -> bool {
+    use PrivateEpochHold::*;
+
+    [
+        DispatchRegistryOpen,
+        NamespaceTraverse,
+        NamespaceOwnerMode,
+        ScopeLock,
+        RecordRead,
+        RecordActive,
+        ProfileKey,
+        ProfileBindingPath,
+        ProfileBindingIdentity,
+        LaunchFence,
+    ]
+    .iter()
+    .any(|site| site.token() == error)
+}
+
 fn root() -> PathBuf {
     super::authority::task_authority_ledger_root().join("private-epochs")
 }
@@ -155,16 +207,19 @@ fn hash(parts: &[&str]) -> String {
 /// Explicit Native profile observation, not a pure factory or caller proof.
 /// Existing symlink aliases resolve to the same physical profile key. Missing
 /// leaf paths retain the same key instead of clearing a prior durable record.
-fn profile_key(path: &Path) -> Result<String, String> {
+fn profile_key(path: &Path) -> Result<String, PrivateEpochHold> {
     // The journal accepts an observed directory, never a selector.
     if path
         .components()
         .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
     {
-        return Err(HELD.into());
+        return Err(PrivateEpochHold::ProfileKey);
     }
-    let (canonical, _) = canonical_profile_path(path).map_err(|_| HELD)?;
-    let text = canonical.to_str().filter(|v| v.len() <= 4096).ok_or(HELD)?;
+    let (canonical, _) = canonical_profile_path(path).map_err(|_| PrivateEpochHold::ProfileKey)?;
+    let text = canonical
+        .to_str()
+        .filter(|v| v.len() <= 4096)
+        .ok_or(PrivateEpochHold::ProfileKey)?;
     Ok(hash(&["native-private-profile/v1", text]))
 }
 
@@ -310,7 +365,13 @@ impl LaunchProfileBinding {
         requested: PathBuf,
         managed_diagnostics: bool,
     ) -> Result<Self, String> {
-        let reason = |error| if managed_diagnostics { error } else { HELD };
+        let reason = |error| {
+            if managed_diagnostics {
+                error
+            } else {
+                PrivateEpochHold::ProfileBindingPath.token()
+            }
+        };
         let (canonical, anchor) = canonical_profile_path(&requested).map_err(reason)?;
         #[cfg(unix)]
         let directory = Self::open_directory(&anchor)
@@ -367,8 +428,10 @@ impl LaunchProfileBinding {
     fn path_reason(&self, error: &'static str) -> &'static str {
         if self.managed_diagnostics {
             error
+        } else if error == MANAGED_PARENT_IDENTITY {
+            PrivateEpochHold::ProfileBindingIdentity.token()
         } else {
-            HELD
+            PrivateEpochHold::ProfileBindingPath.token()
         }
     }
 
@@ -471,15 +534,15 @@ impl NativeFence {
 
     // Keep the original directory alive across client and relay operations.
     #[cfg(target_os = "linux")]
-    fn namespace(&self) -> Result<(u64, u64), String> {
+    fn namespace(&self) -> Result<(u64, u64), PrivateEpochHold> {
         if self.namespace.get().is_none() {
             let directory = journal::open_namespace(&self.root)?;
             let _ = self.namespace.set(directory);
         }
-        namespace_identity(self.namespace.get().ok_or(HELD)?)
+        namespace_identity(self.namespace.get().ok_or(PrivateEpochHold::LaunchFence)?)
     }
 
-    fn profile_journal(&self, profile: &str) -> Result<Journal, String> {
+    fn profile_journal(&self, profile: &str) -> Result<Journal, PrivateEpochHold> {
         #[cfg(target_os = "linux")]
         {
             Journal::profile_in_namespace(self.root.clone(), profile.to_owned(), self.namespace()?)
@@ -492,10 +555,12 @@ impl NativeFence {
 }
 
 #[cfg(target_os = "linux")]
-fn namespace_identity(directory: &std::fs::File) -> Result<(u64, u64), String> {
+fn namespace_identity(directory: &std::fs::File) -> Result<(u64, u64), PrivateEpochHold> {
     use std::os::unix::fs::MetadataExt;
 
-    let info = directory.metadata().map_err(|_| HELD)?;
+    let info = directory
+        .metadata()
+        .map_err(|_| PrivateEpochHold::LaunchFence)?;
     Ok((info.dev(), info.ino()))
 }
 
@@ -511,10 +576,10 @@ impl DurableRestriction for NativeFence {
                 .profile_journal(profile)
                 .and_then(|j| j.ordinary())
                 .map(|lease| Box::new(lease) as Box<dyn Send>)
-                .map_err(|_| HELD),
+                .map_err(PrivateEpochHold::token),
             None => Journal::unscoped(self.root.clone(), false)
                 .map(|lease| Box::new(lease) as Box<dyn Send>)
-                .map_err(|_| HELD),
+                .map_err(PrivateEpochHold::token),
         }
     }
     fn projection(&self) -> Result<Box<dyn Send>, &'static str> {
@@ -540,7 +605,10 @@ pub(crate) fn fence_for_profile(
     {
         Ok(Arc::new(NativeFence::new(
             root(),
-            profile.map(profile_key).transpose()?,
+            profile
+                .map(profile_key)
+                .transpose()
+                .map_err(PrivateEpochHold::token)?,
         )))
     }
     #[cfg(not(target_os = "linux"))]
@@ -565,9 +633,10 @@ pub(in crate::native) fn relay_profile_projection(
     profile: &str,
     namespace: (u64, u64),
 ) -> Result<Box<dyn Send>, String> {
-    Journal::profile_in_namespace(root(), profile.to_owned(), namespace)?
-        .projection()
+    Journal::profile_in_namespace(root(), profile.to_owned(), namespace)
+        .and_then(|journal| journal.projection())
         .map(|lease| Box::new(lease) as Box<dyn Send>)
+        .map_err(|_| HELD.to_owned())
 }
 
 pub(crate) fn stream_projection_guard(
@@ -719,12 +788,18 @@ fn profile_binding_refuses_retargeted_alias_and_replaced_directory() {
     binding.verify().unwrap();
     fs::remove_file(&selector).unwrap();
     symlink(&second, &selector).unwrap();
-    assert_eq!(binding.verify().unwrap_err(), HELD);
+    assert!(binding
+        .verify()
+        .unwrap_err()
+        .starts_with("private_epoch_held:"));
 
     let binding = LaunchProfileBinding::capture(first.clone()).unwrap();
     fs::rename(&first, root.join("retired-first")).unwrap();
     fs::create_dir(&first).unwrap();
-    assert_eq!(binding.verify().unwrap_err(), HELD);
+    assert!(binding
+        .verify()
+        .unwrap_err()
+        .starts_with("private_epoch_held:"));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -788,7 +863,7 @@ pub(crate) fn identity_for_cached(
     client: &super::retained::CachedClient,
 ) -> Result<ResourceIdentity, String> {
     let (profile, process, boot) = client.private_epoch_observation();
-    let profile = profile_key(profile)?;
+    let profile = profile_key(profile).map_err(|_| HELD)?;
     let start = process
         .start_token
         .as_deref()
@@ -833,4 +908,5 @@ pub(crate) fn cached_command_guard(
     journal_for_cached(client)?
         .ordinary()
         .map(|guard| Box::new(guard) as Box<dyn Send>)
+        .map_err(|_| HELD.to_owned())
 }
