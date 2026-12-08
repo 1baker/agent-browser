@@ -7625,6 +7625,7 @@ fn prepare_payload_transaction_from_source_with_candidate_binding(
         candidate_generation_identity_from_source(paths, args, source)?;
     let mut transaction =
         new_upgrade_transaction(paths, generation_id, binary_sha256, support_manifest_sha256);
+    record_pre_transaction_stable_binary(paths, &mut transaction)?;
     if let Some(bindings) = candidate_bindings {
         transaction.successor_fields.insert(
             "candidateArtifact".to_string(),
@@ -7982,8 +7983,7 @@ fn complete_runtime_transfer_phase(
         let transfer_outcome = transfer_discovered_runtimes(
             paths,
             &prepared.staged,
-            &prepared.transaction.transaction_id,
-            prepared.transaction.revision,
+            &prepared.transaction,
             &mut runtime_migrations,
             &mut runtime_handoffs,
         )?;
@@ -8280,14 +8280,16 @@ fn start_candidate_runtime_host_after_source_prepares(
 fn transfer_discovered_runtimes(
     paths: &InstallPaths,
     staged: &StagedWorkstationGeneration,
-    transaction_id: &str,
-    transaction_revision: u64,
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
     migrations: &mut [crate::runtime_adoption::RuntimeMigrationRecord],
     handoffs: &mut Vec<PreparedRuntimeHandoff>,
 ) -> Result<RuntimeTransferOutcome, String> {
     use crate::native::service_store::{JsonServiceStateStore, ServiceStateStore};
     use crate::runtime_adoption::{BrowserAdoptionMode, RuntimeClassification, RuntimeDisposition};
 
+    let transaction_id = transaction.transaction_id.as_str();
+    let transaction_revision = transaction.revision;
+    let stable_binary = StableBinaryProvenance::from_transaction(paths, transaction);
     let service_state =
         JsonServiceStateStore::new(JsonServiceStateStore::default_path()?).load()?;
     let old_binary = paths.current_selector.join("bin/agent-browser");
@@ -8347,6 +8349,7 @@ fn transfer_discovered_runtimes(
             &source_session,
             &source.socket_dir,
             source.is_runtime_host,
+            stable_binary,
         ) {
             Ok((source_session, prepared, retired_aliases)) => {
                 let source_process_identity = if source.is_runtime_host {
@@ -8484,6 +8487,7 @@ fn transfer_discovered_runtimes(
                             == RuntimeTransactionCommandFailureKind::LegacyTransferredOwnerRejected;
                         let evidence = adopt_runtime_via_verified_orphan_fallback(
                             paths,
+                            stable_binary,
                             &candidate_binary,
                             transaction_id,
                             transaction_revision,
@@ -8512,6 +8516,7 @@ fn transfer_discovered_runtimes(
                 {
                     let evidence = adopt_runtime_via_verified_orphan_fallback(
                         paths,
+                        stable_binary,
                         &candidate_binary,
                         transaction_id,
                         transaction_revision,
@@ -8607,6 +8612,7 @@ fn transfer_discovered_runtimes(
                 if runtime_orphan_owner_requires_fencing(&service_state, migration) {
                     let evidence = adopt_runtime_via_verified_orphan_fallback(
                         paths,
+                        stable_binary,
                         &candidate_binary,
                         transaction_id,
                         transaction_revision,
@@ -8671,8 +8677,12 @@ fn transfer_discovered_runtimes(
                             migration.logical_browser_id
                         )
                     })?;
-                    let reason =
-                        retire_idle_runtime(&source_session, &paths.generations_dir)?.reason_code();
+                    let reason = retire_idle_runtime(
+                        &source_session,
+                        &paths.generations_dir,
+                        stable_binary,
+                    )?
+                    .reason_code();
                     migration.reason_codes.push(reason.to_string());
                 }
             }
@@ -8849,12 +8859,134 @@ impl IdleRuntimeRetirement {
     }
 }
 
+const PRE_TRANSACTION_STABLE_BINARY_SHA256: &str = "preTransactionStableBinarySha256";
+
+fn record_pre_transaction_stable_binary(
+    paths: &InstallPaths,
+    transaction: &mut crate::runtime_adoption::UpgradeTransaction,
+) -> Result<(), String> {
+    if let Some(digest) = regular_stable_binary_sha256(&paths.binary)? {
+        transaction.successor_fields.insert(
+            PRE_TRANSACTION_STABLE_BINARY_SHA256.to_string(),
+            Value::String(digest),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn regular_stable_binary_sha256(path: &Path) -> Result<Option<String>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // The stable entrypoint normally points into a sealed generation.
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(display_io("inspect stable binary", path)(error)),
+    }
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(display_io("open stable binary for hashing", path))?;
+    if !file
+        .metadata()
+        .map_err(display_io("inspect open stable binary", path))?
+        .is_file()
+    {
+        return Ok(None);
+    }
+    workstation_open_file_sha256(file, path).map(Some)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn regular_stable_binary_sha256(_path: &Path) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+#[derive(Clone, Copy)]
+struct StableBinaryProvenance<'a> {
+    path: &'a Path,
+    digest: &'a str,
+}
+
+impl<'a> StableBinaryProvenance<'a> {
+    fn from_transaction(
+        paths: &'a InstallPaths,
+        transaction: &'a crate::runtime_adoption::UpgradeTransaction,
+    ) -> Option<Self> {
+        Some(Self {
+            path: &paths.binary,
+            digest: transaction
+                .successor_fields
+                .get(PRE_TRANSACTION_STABLE_BINARY_SHA256)?
+                .as_str()?,
+        })
+    }
+
+    fn matches_original_path(self, path: &str) -> bool {
+        Path::new(path.strip_suffix(" (deleted)").unwrap_or(path)) == self.path
+    }
+
+    #[cfg(target_os = "linux")]
+    fn matches_stable_binary(self, proc_exe: &Path, path: &str) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        self.matches_original_path(path)
+            // An existing executable literally named "agent-browser (deleted)"
+            // must never acquire the stable entrypoint's authority.
+            && (!path.ends_with(" (deleted)")
+                || fs::metadata(proc_exe).is_ok_and(|metadata| metadata.nlink() == 0))
+            && regular_stable_binary_sha256(self.path).ok().flatten().as_deref() == Some(self.digest)
+            && fs::read_link(proc_exe).is_ok_and(|target| target.as_os_str() == std::ffi::OsStr::new(path))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verified_executable_path(
+        self,
+        pid: u32,
+        session: &str,
+        recorded_path: &str,
+    ) -> Option<String> {
+        if pid == std::process::id() || !self.matches_original_path(recorded_path) {
+            return None;
+        }
+        let proc_exe = PathBuf::from(format!("/proc/{pid}/exe"));
+        let executable = fs::read_link(&proc_exe).ok()?;
+        let executable = executable.to_str()?;
+        if fs::read_to_string(crate::connection::get_executable_sha_path(session))
+            .ok()?
+            .trim()
+            != self.digest
+            || workstation_file_sha256(&proc_exe).ok()?.as_str() != self.digest
+            || !self.matches_stable_binary(&proc_exe, executable)
+        {
+            return None;
+        }
+        Some(executable.to_string())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn verified_executable_path(
+        self,
+        _pid: u32,
+        _session: &str,
+        _recorded_path: &str,
+    ) -> Option<String> {
+        let _ = self.digest;
+        None
+    }
+}
+
 /// An idle lane on the selected shared host does not own the host process.
 /// Leave it in the old host until generation cutover retires that host once.
 /// Only a standalone daemon has process-level retirement authority here.
 fn retire_idle_runtime(
     session: &str,
     generations_dir: &Path,
+    stable_binary: Option<StableBinaryProvenance<'_>>,
 ) -> Result<IdleRuntimeRetirement, String> {
     progress::idle_retirement(session, "started");
     let retirement = if crate::runtime_host::endpoint_key(session)
@@ -8862,7 +8994,7 @@ fn retire_idle_runtime(
     {
         Ok(IdleRuntimeRetirement::SharedLaneDeferred)
     } else {
-        retire_standalone_idle_runtime(session, generations_dir)
+        retire_standalone_idle_runtime(session, generations_dir, stable_binary)
     };
     progress::idle_retirement(
         session,
@@ -8884,6 +9016,7 @@ fn retire_idle_runtime(
 fn retire_standalone_idle_runtime(
     session: &str,
     generations_dir: &Path,
+    stable_binary: Option<StableBinaryProvenance<'_>>,
 ) -> Result<IdleRuntimeRetirement, String> {
     use crate::connection::DaemonIdentityReadError;
 
@@ -8891,7 +9024,7 @@ fn retire_standalone_idle_runtime(
         Ok(identity) => (identity, true),
         Err(DaemonIdentityReadError::Unavailable(error)) => return Err(error),
         Err(DaemonIdentityReadError::Missing(original_error)) => {
-            match missing_idle_daemon_identity(session, generations_dir)
+            match missing_idle_daemon_identity(session, generations_dir, stable_binary)
                 .map_err(|error| format!("{original_error}; {error}"))?
             {
                 Some(identity) => (identity, false),
@@ -8929,6 +9062,7 @@ fn retire_standalone_idle_runtime(
 fn missing_idle_daemon_identity(
     session: &str,
     generations_dir: &Path,
+    stable_binary: Option<StableBinaryProvenance<'_>>,
 ) -> Result<Option<crate::process_identity::RecordedProcessIdentity>, String> {
     use crate::process_identity::{observe_process, ProcessObservation};
 
@@ -8950,6 +9084,7 @@ fn missing_idle_daemon_identity(
                         observed,
                         session,
                         generations_dir,
+                        stable_binary,
                     )
                     .map(Some);
                 }
@@ -8984,6 +9119,7 @@ fn prove_idle_legacy_daemon_identity(
     observed: crate::process_identity::ObservedProcessIdentity,
     session: &str,
     generations_dir: &Path,
+    stable_binary: Option<StableBinaryProvenance<'_>>,
 ) -> Result<crate::process_identity::RecordedProcessIdentity, String> {
     if pid == std::process::id() || observed.browser_family.is_some() {
         return Err("idle_legacy_daemon_pid_is_not_a_daemon".to_string());
@@ -9000,8 +9136,15 @@ fn prove_idle_legacy_daemon_identity(
         &digest_path,
     ))?;
     let authorized = authorized_runtime_generation_binary_hashes(generations_dir)?;
-    let live_digest = workstation_file_sha256(&PathBuf::from(format!("/proc/{pid}/exe")))?;
-    if live_digest != recorded_digest.trim() || !authorized.contains(&live_digest) {
+    let proc_exe = PathBuf::from(format!("/proc/{pid}/exe"));
+    let live_digest = workstation_file_sha256(&proc_exe)?;
+    if live_digest != recorded_digest.trim()
+        || !(authorized.contains(&live_digest)
+            || stable_binary.is_some_and(|proof| {
+                proof.digest == live_digest
+                    && proof.matches_stable_binary(&proc_exe, &executable_path)
+            }))
+    {
         return Err("idle_legacy_daemon_executable_provenance_mismatch".to_string());
     }
     Ok(crate::process_identity::RecordedProcessIdentity {
@@ -9018,6 +9161,7 @@ fn prove_idle_legacy_daemon_identity(
     _observed: crate::process_identity::ObservedProcessIdentity,
     _session: &str,
     _generations_dir: &Path,
+    _stable_binary: Option<StableBinaryProvenance<'_>>,
 ) -> Result<crate::process_identity::RecordedProcessIdentity, String> {
     Err("idle_legacy_daemon_executable_proof_unavailable".to_string())
 }
@@ -9337,6 +9481,7 @@ fn prepare_runtime_handoff_with_alias_fallback(
     primary_session: &str,
     source_socket_dir: &Path,
     source_is_runtime_host: bool,
+    stable_binary: Option<StableBinaryProvenance<'_>>,
 ) -> Result<(String, Value, Vec<String>), (String, RuntimeTransactionCommandFailure)> {
     let old_binary = paths.current_selector.join("bin/agent-browser");
     let mut candidates = vec![primary_session.to_string()];
@@ -9394,7 +9539,7 @@ fn prepare_runtime_handoff_with_alias_fallback(
                 source_is_runtime_host.then_some((source_socket_dir, true)),
             )
         },
-        |session| retire_idle_runtime(session, &paths.generations_dir).map(|_| ()),
+        |session| retire_idle_runtime(session, &paths.generations_dir, stable_binary).map(|_| ()),
     )
 }
 
@@ -9740,6 +9885,7 @@ fn runtime_handoff_source_disappeared(error: &RuntimeTransactionCommandFailure) 
 #[allow(clippy::too_many_arguments)]
 fn adopt_runtime_via_verified_orphan_fallback(
     paths: &InstallPaths,
+    stable_binary: Option<StableBinaryProvenance<'_>>,
     candidate_binary: &Path,
     transaction_id: &str,
     transaction_revision: u64,
@@ -9811,6 +9957,7 @@ fn adopt_runtime_via_verified_orphan_fallback(
     } else {
         revoke_legacy_daemon_effect_authority(
             paths,
+            stable_binary,
             source_session,
             expected_owner.as_ref(),
             &mut handoffs[handoff_index].irreversible_source_revocation,
@@ -9927,6 +10074,7 @@ fn runtime_source_session_is_bound(
 /// that orphan.
 fn revoke_legacy_daemon_effect_authority(
     paths: &InstallPaths,
+    stable_binary: Option<StableBinaryProvenance<'_>>,
     source_session: &str,
     expected_owner: Option<&crate::runtime_owner_transfer::ProfileOwner>,
     source_authority_unavailable: &mut bool,
@@ -9942,6 +10090,7 @@ fn revoke_legacy_daemon_effect_authority(
         revoke_verified_legacy_daemon_process(
             &identity,
             &authorized_binary_hashes,
+            stable_binary.map(|proof| (proof, source_session)),
             LEGACY_DAEMON_EXIT_TIMEOUT,
             source_authority_unavailable,
         )?;
@@ -9999,6 +10148,7 @@ fn legacy_daemon_identity_for_revocation(
 fn revoke_verified_legacy_daemon_process(
     identity: &crate::process_identity::RecordedProcessIdentity,
     authorized_binary_hashes: &std::collections::BTreeSet<String>,
+    stable_binary: Option<(StableBinaryProvenance<'_>, &str)>,
     exit_timeout: std::time::Duration,
     source_authority_unavailable: &mut bool,
 ) -> Result<(), String> {
@@ -10006,13 +10156,26 @@ fn revoke_verified_legacy_daemon_process(
         .executable_path
         .as_deref()
         .ok_or_else(|| "legacy_daemon_executable_identity_unavailable".to_string())?;
-    let recorded = Path::new(recorded_executable)
-        .canonicalize()
-        .map_err(|error| format!("legacy_daemon_recorded_binary_unavailable:{error}"))?;
-    let recorded_hash = workstation_file_sha256(&recorded)?;
-    if !authorized_binary_hashes.contains(&recorded_hash) {
-        return Err("legacy_daemon_executable_provenance_mismatch".to_string());
-    }
+    let mut reconciled;
+    let identity = if let Some((proof, session)) =
+        stable_binary.filter(|(proof, _)| proof.matches_original_path(recorded_executable))
+    {
+        let proved_path = proof
+            .verified_executable_path(identity.pid, session, recorded_executable)
+            .ok_or_else(|| "legacy_daemon_executable_provenance_mismatch".to_string())?;
+        reconciled = identity.clone();
+        reconciled.executable_path = Some(proved_path);
+        &reconciled
+    } else {
+        let recorded = Path::new(recorded_executable)
+            .canonicalize()
+            .map_err(|error| format!("legacy_daemon_recorded_binary_unavailable:{error}"))?;
+        let recorded_hash = workstation_file_sha256(&recorded)?;
+        if !authorized_binary_hashes.contains(&recorded_hash) {
+            return Err("legacy_daemon_executable_provenance_mismatch".to_string());
+        }
+        identity
+    };
 
     let Some(process) = crate::process_identity::VerifiedProcessTermination::open(identity)? else {
         *source_authority_unavailable = true;
@@ -14204,9 +14367,13 @@ fn workstation_bytes_sha256(bytes: &[u8]) -> String {
 }
 
 fn workstation_file_sha256(path: &Path) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(display_io("open file for hashing", path))?;
+    workstation_open_file_sha256(file, path)
+}
+
+fn workstation_open_file_sha256(mut file: fs::File, path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
 
-    let mut file = fs::File::open(path).map_err(display_io("open file for hashing", path))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -14719,7 +14886,8 @@ mod tests {
         let token = root.join("stale-idle.token");
         fs::write(&token, "fixture").unwrap();
 
-        let (retirement, progress) = progress::capture(|| retire_idle_runtime("stale-idle", &root));
+        let (retirement, progress) =
+            progress::capture(|| retire_idle_runtime("stale-idle", &root, None));
         assert_eq!(
             retirement.unwrap(),
             IdleRuntimeRetirement::StaleSessionFiles
@@ -14744,7 +14912,7 @@ mod tests {
 
         let identity_file = root.join("invalid-idle.identity.json");
         fs::write(&identity_file, "not json").unwrap();
-        assert!(retire_idle_runtime("invalid-idle", &root)
+        assert!(retire_idle_runtime("invalid-idle", &root, None)
             .unwrap_err()
             .contains(
                 "idle_runtime_retirement_failed:invalid-idle:daemon process identity is invalid"
@@ -14752,7 +14920,8 @@ mod tests {
 
         let listener =
             std::os::unix::net::UnixListener::bind(root.join("listener-idle.sock")).unwrap();
-        let (result, progress) = progress::capture(|| retire_idle_runtime("listener-idle", &root));
+        let (result, progress) =
+            progress::capture(|| retire_idle_runtime("listener-idle", &root, None));
         let error = result.unwrap_err();
         assert!(error.starts_with("idle_runtime_retirement_failed:listener-idle:"));
         assert!(error.contains("idle_legacy_daemon_listener_without_live_pid"));
@@ -14761,6 +14930,234 @@ mod tests {
 
         drop(listener);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_binary_provenance_retires_daemon_from_regular_stable_entrypoint() {
+        check_legacy_binary_provenance(StableBinaryFixture::Unchanged);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_binary_provenance_refuses_same_bytes_at_another_path() {
+        check_legacy_binary_provenance(StableBinaryFixture::OtherPath);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_binary_provenance_refuses_stable_binary_changed_after_recording() {
+        check_legacy_binary_provenance(StableBinaryFixture::ChangedBytes);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_binary_provenance_accepts_deleted_proc_inode_with_unchanged_bytes() {
+        check_legacy_binary_provenance(StableBinaryFixture::SameBytesNewInode);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_binary_provenance_refuses_a_real_file_with_literal_deleted_suffix() {
+        check_legacy_binary_provenance(StableBinaryFixture::LiteralDeletedSuffix);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_binary_provenance_refuses_a_mismatched_sidecar() {
+        check_legacy_binary_provenance(StableBinaryFixture::WrongSidecar);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_binary_provenance_does_not_authorize_an_old_transaction_without_a_digest() {
+        check_legacy_binary_provenance(StableBinaryFixture::NoRecordedDigest);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy)]
+    enum StableBinaryFixture {
+        Unchanged,
+        OtherPath,
+        ChangedBytes,
+        SameBytesNewInode,
+        LiteralDeletedSuffix,
+        WrongSidecar,
+        NoRecordedDigest,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn select_distinct_sealed_generation_for_legacy_provenance(paths: &InstallPaths) -> PathBuf {
+        let selected = paths.generations_dir.join("retained");
+        let selected_binary = selected.join("bin/agent-browser");
+        fs::create_dir_all(selected_binary.parent().unwrap()).unwrap();
+        fs::create_dir_all(selected.join("support")).unwrap();
+        fs::create_dir_all(selected.join("units")).unwrap();
+        fs::copy("/bin/true", &selected_binary).unwrap();
+        fs::write(selected.join("support/manifest.json"), b"{}").unwrap();
+        for unit in WORKSTATION_GENERATION_UNITS {
+            fs::write(selected.join("units").join(unit), b"fixture unit").unwrap();
+        }
+        fs::write(
+            selected.join("generation.json"),
+            serde_json::json!({
+                "schemaVersion": "agent-browser.runtime-generation.v1",
+                "generationId": "retained",
+                "binarySha256": workstation_file_sha256(&selected_binary).unwrap(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        seal_generation_tree(&selected).unwrap();
+        select_generation(paths, "retained").unwrap();
+        selected
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_legacy_binary_provenance(case: StableBinaryFixture) {
+        use std::os::unix::process::ExitStatusExt;
+
+        let root = env::temp_dir().join(format!("ab-stable-provenance-{}", uuid::Uuid::new_v4()));
+        let paths = install_paths(&root);
+        let socket_dir = root.join("sockets");
+        fs::create_dir_all(&socket_dir).unwrap();
+        fs::create_dir_all(paths.binary.parent().unwrap()).unwrap();
+        fs::copy("/bin/sleep", &paths.binary).unwrap();
+        let selected = select_distinct_sealed_generation_for_legacy_provenance(&paths);
+
+        let guard = EnvGuard::new(&[
+            crate::runtime_host::RUNTIME_HOST_ENV,
+            "AGENT_BROWSER_SOCKET_DIR",
+        ]);
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "0");
+        guard.set("AGENT_BROWSER_SOCKET_DIR", socket_dir.to_str().unwrap());
+        let mut transaction =
+            new_upgrade_transaction(&paths, "candidate".into(), "".into(), "".into());
+        assert!(StableBinaryProvenance::from_transaction(&paths, &transaction).is_none());
+        if !matches!(case, StableBinaryFixture::NoRecordedDigest) {
+            record_pre_transaction_stable_binary(&paths, &mut transaction).unwrap();
+        }
+        let transaction_path = transaction_path(&root, &transaction.transaction_id);
+        write_private_json_atomic(&transaction_path, &transaction).unwrap();
+        let transaction = serde_json::from_slice(&fs::read(transaction_path).unwrap()).unwrap();
+        let stable_binary = StableBinaryProvenance::from_transaction(&paths, &transaction);
+
+        let executable = match case {
+            StableBinaryFixture::OtherPath => root.join("other-agent-browser"),
+            StableBinaryFixture::LiteralDeletedSuffix => {
+                paths.binary.with_file_name("agent-browser (deleted)")
+            }
+            _ => paths.binary.clone(),
+        };
+        if executable != paths.binary {
+            fs::copy(&paths.binary, &executable).unwrap();
+        }
+        let digest = workstation_file_sha256(&executable).unwrap();
+        if let Some(proof) = stable_binary {
+            assert_eq!(proof.digest, digest);
+        }
+        let sealed_hashes =
+            authorized_runtime_generation_binary_hashes(&paths.generations_dir).unwrap();
+        assert!(!sealed_hashes.contains(&digest));
+
+        let mut outcomes = Vec::new();
+        for revoke in [false, true] {
+            // These are controlled children of this test, with no running browser or service.
+            let mut child = Command::new(&executable).arg("30").spawn().unwrap();
+            let proc_exe = PathBuf::from(format!("/proc/{}/exe", child.id()));
+            let identity = crate::process_identity::capture_process_identity(
+                child.id(),
+                Some(&executable),
+                None,
+            )
+            .unwrap();
+            let session = "legacy-idle";
+            fs::write(
+                crate::connection::get_pid_path(session),
+                child.id().to_string(),
+            )
+            .unwrap();
+            let sidecar_digest = if matches!(case, StableBinaryFixture::WrongSidecar) {
+                "0".repeat(64)
+            } else {
+                digest.clone()
+            };
+            fs::write(
+                crate::connection::get_executable_sha_path(session),
+                sidecar_digest,
+            )
+            .unwrap();
+            if matches!(
+                case,
+                StableBinaryFixture::ChangedBytes | StableBinaryFixture::SameBytesNewInode
+            ) {
+                let replacement = root.join("replacement");
+                let file = if matches!(case, StableBinaryFixture::ChangedBytes) {
+                    "/bin/true"
+                } else {
+                    "/bin/sleep"
+                };
+                fs::copy(file, &replacement).unwrap();
+                fs::rename(replacement, &paths.binary).unwrap();
+                assert!(fs::read_link(&proc_exe)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .ends_with(" (deleted)"));
+            }
+            let (result, authority_unavailable) = if revoke {
+                crate::connection::write_daemon_process_identity(session, &identity).unwrap();
+                let mut unavailable = false;
+                (
+                    revoke_legacy_daemon_effect_authority(
+                        &paths,
+                        stable_binary,
+                        session,
+                        None,
+                        &mut unavailable,
+                    ),
+                    unavailable,
+                )
+            } else {
+                (
+                    retire_idle_runtime(session, &paths.generations_dir, stable_binary).map(
+                        |retirement| {
+                            assert_eq!(retirement, IdleRuntimeRetirement::StandaloneDaemonRetired)
+                        },
+                    ),
+                    false,
+                )
+            };
+            let exit = child.try_wait().unwrap();
+            if exit.is_none() {
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+            if matches!(case, StableBinaryFixture::ChangedBytes) {
+                fs::copy("/bin/sleep", &paths.binary).unwrap();
+            }
+            outcomes.push((revoke, result, authority_unavailable, exit));
+        }
+        remove_generation_tree(&selected).unwrap();
+        fs::remove_dir_all(root).unwrap();
+
+        let expect_retirement = matches!(
+            case,
+            StableBinaryFixture::Unchanged | StableBinaryFixture::SameBytesNewInode
+        );
+        for (revoke, result, authority_unavailable, exit) in outcomes {
+            assert_eq!(authority_unavailable, revoke && expect_retirement);
+            if expect_retirement {
+                result.unwrap();
+                let signal = if revoke { libc::SIGKILL } else { libc::SIGTERM };
+                assert_eq!(exit.unwrap().signal(), Some(signal));
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .contains("legacy_daemon_executable_provenance_mismatch"));
+                assert!(exit.is_none());
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -14804,7 +15201,7 @@ mod tests {
         let digest = workstation_file_sha256(&fixture_binary).unwrap();
         let sidecar = socket_dir.join("legacy-idle.sha256");
         fs::write(&sidecar, &digest).unwrap();
-        let unauthorized = retire_idle_runtime("legacy-idle", &generations_dir);
+        let unauthorized = retire_idle_runtime("legacy-idle", &generations_dir, None);
         let alive_after_unauthorized = child.try_wait().unwrap().is_none();
 
         remove_generation_tree(&generation).unwrap();
@@ -14812,11 +15209,11 @@ mod tests {
         fs::copy(&fixture_binary, &retained_binary).unwrap();
         write_manifest();
         fs::write(&sidecar, "0".repeat(64)).unwrap();
-        let wrong_sidecar = retire_idle_runtime("legacy-idle", &generations_dir);
+        let wrong_sidecar = retire_idle_runtime("legacy-idle", &generations_dir, None);
         let alive_after_wrong_sidecar = child.try_wait().unwrap().is_none();
 
         fs::write(&sidecar, &digest).unwrap();
-        let matching = retire_idle_runtime("legacy-idle", &generations_dir);
+        let matching = retire_idle_runtime("legacy-idle", &generations_dir, None);
         let exit = child.try_wait().unwrap();
         if exit.is_none() {
             child.kill().unwrap();
@@ -14853,11 +15250,11 @@ mod tests {
         guard.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
 
         assert_eq!(
-            retire_idle_runtime("shared-idle-alpha", &root).unwrap(),
+            retire_idle_runtime("shared-idle-alpha", &root, None).unwrap(),
             IdleRuntimeRetirement::SharedLaneDeferred
         );
         assert_eq!(
-            retire_idle_runtime("shared-idle-beta", &root).unwrap(),
+            retire_idle_runtime("shared-idle-beta", &root, None).unwrap(),
             IdleRuntimeRetirement::SharedLaneDeferred
         );
 
@@ -22484,6 +22881,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         let mismatch = revoke_verified_legacy_daemon_process(
             &daemon_identity,
             &wrong_hashes,
+            None,
             std::time::Duration::from_secs(1),
             &mut source_authority_unavailable,
         )
@@ -22498,6 +22896,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         revoke_verified_legacy_daemon_process(
             &daemon_identity,
             &authorized_hashes,
+            None,
             std::time::Duration::from_secs(2),
             &mut source_authority_unavailable,
         )
@@ -22833,7 +23232,23 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
             guacamole_port: 8092,
         };
 
+        #[cfg(target_os = "linux")]
+        let stable_digest = {
+            select_distinct_sealed_generation_for_legacy_provenance(&paths);
+            fs::create_dir_all(paths.binary.parent().unwrap()).unwrap();
+            fs::write(&paths.binary, b"legacy regular entrypoint").unwrap();
+            workstation_file_sha256(&paths.binary).unwrap()
+        };
         let prepared = prepare_payload_transaction(&root, &paths, &args, true).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let persisted: crate::runtime_adoption::UpgradeTransaction =
+                serde_json::from_slice(&fs::read(&prepared.transaction_path).unwrap()).unwrap();
+            assert_eq!(
+                persisted.successor_fields[PRE_TRANSACTION_STABLE_BINARY_SHA256],
+                stable_digest
+            );
+        }
         assert_eq!(
             prepared.transaction.state,
             crate::runtime_adoption::UpgradeTransactionState::StateMigrationValidated
