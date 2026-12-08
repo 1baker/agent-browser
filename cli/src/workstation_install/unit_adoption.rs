@@ -94,6 +94,17 @@ impl UnitAdoptions {
         Ok(true)
     }
 
+    pub(super) fn remove_backup(&self) -> Result<(), String> {
+        if let Some(metadata) = entry_metadata(&self.directory)? {
+            verify_private_directory(&self.directory, &metadata)?;
+            fs::remove_dir_all(&self.directory).map_err(display_io(
+                "remove accepted unit adoption backup",
+                &self.directory,
+            ))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn restore(&self, paths: &InstallPaths) -> Result<(), String> {
         let errors: Vec<_> = WORKSTATION_GENERATION_UNITS
             .into_iter()

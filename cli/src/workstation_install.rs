@@ -1869,6 +1869,7 @@ fn recover_operator_required_upgrade_for_root(
             )?;
             return Err(error);
         }
+        cleanup_accepted_unit_backup(&paths, &transaction);
         return Ok(serde_json::json!({
             "schemaVersion": "agent-browser.workstation-upgrade-recovery.v1",
             "success": true,
@@ -11974,7 +11975,37 @@ fn accept_prepared_payload_transaction(
         )?;
         return Err(error);
     }
+    cleanup_accepted_unit_backup(paths, &prepared.transaction);
     Ok(())
+}
+
+/// Remove rollback evidence only after acceptance and drain completion, while
+/// the workstation lock still protects the verified generation selector.
+fn cleanup_accepted_unit_backup(
+    paths: &InstallPaths,
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
+) {
+    use crate::runtime_adoption::UpgradeTransactionState;
+
+    let generation = Path::new(&transaction.candidate_generation_id);
+    let mut components = generation.components();
+    if transaction.state != UpgradeTransactionState::Accepted
+        || transaction.terminal_result.as_deref() != Some("accepted")
+        || !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+        || !fs::read_link(&paths.current_selector)
+            .is_ok_and(|target| target == Path::new("generations").join(generation))
+        || !fs::symlink_metadata(paths.generations_dir.join(generation))
+            .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return;
+    }
+
+    if let Err(error) = unit_adoption::UnitAdoptions::new(paths, &transaction.transaction_id)
+        .and_then(|adoptions| adoptions.remove_backup())
+    {
+        eprintln!("Unable to clean up the accepted workstation unit backup: {error}");
+    }
 }
 
 fn finalize_runtime_handoffs(prepared: &mut PreparedPayloadTransaction) -> Result<(), String> {
@@ -17095,6 +17126,48 @@ mod tests {
         }
 
         #[test]
+        fn dashboard_unit_backup_is_retained_on_rollback_or_unknown_acceptance() {
+            use crate::runtime_adoption::UpgradeTransactionState;
+
+            let mut fixture = Fixture::new();
+            fixture.commit().unwrap();
+            for state in [
+                UpgradeTransactionState::RollbackAfterCommit,
+                UpgradeTransactionState::OperatorRecoveryRequired,
+                UpgradeTransactionState::FailedEffectUncertain,
+            ] {
+                fixture.transaction.state = state;
+                fixture.transaction.terminal_result = Some("accepted".into());
+                cleanup_accepted_unit_backup(&fixture.paths, &fixture.transaction);
+                assert_eq!(
+                    fs::read(fixture.backup_directory().join(DASHBOARD)).unwrap(),
+                    fixture.legacy,
+                    "{state:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn dashboard_unit_backup_is_retained_without_the_exact_generation_selector() {
+            use crate::runtime_adoption::UpgradeTransactionState;
+
+            let mut fixture = Fixture::new();
+            fixture.commit().unwrap();
+            fixture.transaction.state = UpgradeTransactionState::Accepted;
+            fixture.transaction.terminal_result = Some("accepted".into());
+
+            for target in [None, Some("generations/old"), Some("unrelated/candidate")] {
+                restore_generation_selector(&fixture.paths, target.map(Path::new)).unwrap();
+                cleanup_accepted_unit_backup(&fixture.paths, &fixture.transaction);
+                assert_eq!(
+                    fs::read(fixture.backup_directory().join(DASHBOARD)).unwrap(),
+                    fixture.legacy,
+                    "{target:?}"
+                );
+            }
+        }
+
+        #[test]
         fn dashboard_unit_adoption_retries_from_an_interrupted_link_creation() {
             let fixture = Fixture::new();
             let adoptions = unit_adoption::UnitAdoptions::new(
@@ -17801,6 +17874,19 @@ mod tests {
             dashboard_candidate: None,
         };
 
+        fs::create_dir_all(&prepared.staged.generation_path).unwrap();
+        select_generation(&paths, &prepared.transaction.candidate_generation_id).unwrap();
+        let backup = paths.unit_dir.join(format!(
+            ".agent-browser-units-{}",
+            prepared.transaction.transaction_id
+        ));
+        let sibling = paths.unit_dir.join(".agent-browser-units-other");
+        for directory in [&backup, &sibling] {
+            fs::create_dir_all(directory).unwrap();
+            set_private_directory(directory).unwrap();
+            fs::write(directory.join("original.service"), b"original unit").unwrap();
+        }
+
         accept_prepared_payload_transaction(
             &paths,
             &mut prepared,
@@ -17817,6 +17903,11 @@ mod tests {
             UpgradeTransactionState::Accepted
         );
         assert!(!admission_drain_path.exists());
+        assert!(!backup.exists());
+        assert_eq!(
+            fs::read(sibling.join("original.service")).unwrap(),
+            b"original unit"
+        );
         let ledger = coordination.read().unwrap();
         assert!(ledger.active().is_none());
         assert_eq!(
@@ -18474,6 +18565,14 @@ mod tests {
         let drain_path = root.join(".agent-browser/runtime-adoption/admission-drain.json");
         persist_admission_drain(&drain_path, &transaction).unwrap();
 
+        let backup = paths.unit_dir.join(format!(
+            ".agent-browser-units-{}",
+            transaction.transaction_id
+        ));
+        fs::create_dir(&backup).unwrap();
+        set_private_directory(&backup).unwrap();
+        fs::write(backup.join("original.service"), b"original unit").unwrap();
+
         let report = converge_prior_install_before_new_apply(&root, true)
             .unwrap()
             .expect("accepted transaction drain should be converged");
@@ -18481,6 +18580,7 @@ mod tests {
         assert_eq!(report["state"], "accepted");
         assert_eq!(report["selectedGenerationId"], selected_generation);
         assert!(!drain_path.exists());
+        assert!(!backup.exists());
         let recovered: crate::runtime_adoption::UpgradeTransaction =
             serde_json::from_slice(&fs::read(transaction_path).unwrap()).unwrap();
         assert_eq!(recovered.state, UpgradeTransactionState::Accepted);
