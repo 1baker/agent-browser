@@ -1029,9 +1029,40 @@ pub(crate) struct StableRuntimeCensus {
 /// later classification blocks activation rather than granting ownership.
 /// Presentation identifiers are browser-scoped because providers may reuse a
 /// route, display, or stream identifier after its earlier owner is released.
-pub(crate) fn adapt_runtime_census_readbacks(
+#[cfg(test)]
+fn adapt_runtime_census_readbacks(
     registry_revision: u64,
     readbacks: Vec<RuntimeCensusSourceReadback>,
+) -> Result<RuntimeCensusRound, String> {
+    adapt_runtime_census_readbacks_with_staleness(registry_revision, readbacks, |_, _| None)
+}
+
+struct ReadyStalenessProof {
+    pid: u32,
+    pid_reused: bool,
+    digest: String,
+}
+
+impl ReadyStalenessProof {
+    fn explains_live_process(&self, observation: &RuntimeCensusObservation) -> bool {
+        // The process adapter sees a reused PID as live. Only discount that
+        // exact conflicting process fragment, never independent live sources.
+        let pid_alias = format!("pid:{}", self.pid);
+        self.pid_reused
+            && observation.evidence.process_identity == EvidenceAgreement::Mismatch
+            && observation
+                .aliases
+                .iter()
+                .filter(|alias| alias.starts_with("pid:"))
+                .map(String::as_str)
+                .eq([pid_alias.as_str()])
+    }
+}
+
+fn adapt_runtime_census_readbacks_with_staleness(
+    registry_revision: u64,
+    readbacks: Vec<RuntimeCensusSourceReadback>,
+    mut prove_stale_ready: impl FnMut(&str, &str) -> Option<ReadyStalenessProof>,
 ) -> Result<RuntimeCensusRound, String> {
     let expected_sources = runtime_census_sources()
         .into_iter()
@@ -1157,6 +1188,39 @@ pub(crate) fn adapt_runtime_census_readbacks(
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("could not serialize runtime census observation: {error}"))?;
+        if let (Some(browser_id), [session]) = (hints.iter().next(), session_aliases.as_slice()) {
+            if hints.len() == 1
+                && profile_digests.len() <= 1
+                && !evidence.daemon_live
+                && !evidence.externally_owned
+            {
+                let session_id = session.strip_prefix("session:").expect("session alias");
+                if let Some(proof) = prove_stale_ready(browser_id, session_id) {
+                    let independent_browser_live = indexes.iter().any(|index| {
+                        let (source, observation) = &flattened[*index];
+                        observation.evidence.cdp_endpoint == EvidenceAgreement::Match
+                            || observation.evidence.target_set == EvidenceAgreement::Match
+                            || observation.evidence.browser_live
+                                && match source {
+                                    RuntimeCensusSource::ServiceBrowserRecords => {
+                                        observation.logical_browser_id_hint.as_ref()
+                                            != Some(browser_id)
+                                    }
+                                    RuntimeCensusSource::OperatingSystemProcessIdentity => {
+                                        !proof.explains_live_process(observation)
+                                    }
+                                    _ => true,
+                                }
+                    });
+                    if !independent_browser_live {
+                        evidence.browser_live = false;
+                        // The stable census compares complete candidates. Bind
+                        // this decision to the observed proof in each round.
+                        observation_entries.push(proof.digest);
+                    }
+                }
+            }
+        }
         observation_entries.sort();
         let observation_digest = sha256_text(&observation_entries.join("\n"));
         if profile_digests.len() > 1 || hints.len() > 1 {
@@ -1302,7 +1366,241 @@ pub(crate) fn collect_host_runtime_census_round() -> Result<RuntimeCensusRound, 
         profile_lock_readback(&runtime_profiles)?,
         cdp_target_readback(&runtime_profiles)?,
     ]);
-    adapt_runtime_census_readbacks(registry_revision, readbacks)
+    adapt_runtime_census_readbacks_with_staleness(
+        registry_revision,
+        readbacks,
+        |browser_id, session_id| {
+            #[cfg(target_os = "linux")]
+            {
+                prove_stale_ready_browser(
+                    &service_state,
+                    browser_id,
+                    session_id,
+                    Path::new("/proc"),
+                    resolve_staleness_socket_path,
+                )
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (browser_id, session_id);
+                None
+            }
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_staleness_socket_path(session_id: &str) -> Option<PathBuf> {
+    use crate::runtime_host::RUNTIME_HOST_ENV;
+    use crate::runtime_host_ingress::RuntimeHostIngressRepository;
+
+    // The CLI resolver falls back on an unreadable ingress registry. An
+    // absent socket at that fallback path would be ambiguous for the census.
+    let ingress_may_be_used = match std::env::var(RUNTIME_HOST_ENV) {
+        Ok(value) => {
+            matches!(value.trim(), "1" | "true" | "yes")
+                && !std::env::var("AGENT_BROWSER_SOCKET_DIR").is_ok_and(|dir| !dir.is_empty())
+        }
+        Err(std::env::VarError::NotPresent) => true,
+        Err(std::env::VarError::NotUnicode(_)) => return None,
+    };
+    if ingress_may_be_used {
+        let path = RuntimeHostIngressRepository::default_path();
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
+            Ok(metadata) if metadata.is_file() => {
+                RuntimeHostIngressRepository::new(path).load().ok()?;
+            }
+            _ => return None,
+        }
+    }
+    Some(crate::connection::get_socket_path(session_id))
+}
+
+#[cfg(target_os = "linux")]
+fn prove_stale_ready_browser(
+    state: &crate::native::service_model::ServiceState,
+    browser_id: &str,
+    session_id: &str,
+    proc_root: &Path,
+    socket_path: impl FnOnce(&str) -> Option<PathBuf>,
+) -> Option<ReadyStalenessProof> {
+    use crate::native::service_model::BrowserHealth;
+
+    let browser = state.browsers.get(browser_id)?;
+    let session = state.sessions.get(session_id)?;
+    if browser.health != BrowserHealth::Ready
+        || session.id != session_id
+        || !crate::validation::is_valid_session_name(session_id)
+        || !(session.browser_ids.iter().any(|id| id == browser_id)
+            || browser.active_session_ids.iter().any(|id| id == session_id))
+    {
+        return None;
+    }
+    let pid = browser.pid.filter(|pid| *pid != 0)?;
+    let expected = state.browser_process_identities.get(browser_id);
+    if expected.is_some_and(|identity| identity.process_identity.pid != pid) {
+        return None;
+    }
+    let process = observe_stale_ready_pid(
+        proc_root,
+        pid,
+        expected.map(|identity| &identity.process_identity),
+    )?;
+    let cdp = url::Url::parse(browser.cdp_endpoint.as_deref()?).ok()?;
+    let local_endpoint = match cdp.host()? {
+        url::Host::Ipv4(address) => address.is_loopback(),
+        url::Host::Ipv6(address) => address.is_loopback(),
+        url::Host::Domain(host) => host == "localhost",
+    };
+    if !local_endpoint || !matches!(cdp.scheme(), "http" | "https" | "ws" | "wss") {
+        return None;
+    }
+    let port = cdp.port_or_known_default().filter(|port| *port != 0)?;
+    if !["tcp", "tcp6"].iter().all(|table| {
+        fs::read_to_string(proc_root.join("net").join(table))
+            .ok()
+            .and_then(|body| proc_table_has_listener(&body, port))
+            == Some(false)
+    }) {
+        return None;
+    }
+    let socket_path = socket_path(session_id)?;
+    let socket_status = observe_unserved_daemon_socket(&socket_path)?;
+    let pid_reused = matches!(process, StaleReadyPid::Reused { .. });
+    Some(ReadyStalenessProof {
+        pid,
+        pid_reused,
+        digest: source_revision(&(pid, process, port, socket_path, socket_status)).ok()?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Serialize)]
+enum StaleReadyPid {
+    Absent,
+    Reused {
+        start_token: String,
+        executable: PathBuf,
+    },
+}
+
+#[cfg(target_os = "linux")]
+fn observe_stale_ready_pid(
+    proc_root: &Path,
+    pid: u32,
+    expected: Option<&crate::process_identity::RecordedProcessIdentity>,
+) -> Option<StaleReadyPid> {
+    let process_dir = proc_root.join(pid.to_string());
+    match fs::metadata(&process_dir) {
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
+            return Some(StaleReadyPid::Absent);
+        }
+        Ok(metadata) if metadata.is_dir() => {}
+        _ => return None,
+    }
+    let expected = expected.filter(|expected| expected.pid == pid)?;
+    // The generic process observer treats zombies as missing and can invoke
+    // a namespace observer after EACCES. Neither is absence proof here.
+    let stat = fs::read_to_string(process_dir.join("stat")).ok()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let state = fields.next()?;
+    if !matches!(state, "R" | "S" | "D" | "T" | "t" | "I" | "W" | "P") {
+        return None;
+    }
+    let start_ticks = fields.nth(18)?.parse::<u64>().ok()?;
+    let boot_id = fs::read_to_string(proc_root.join("sys/kernel/random/boot_id")).ok()?;
+    let boot_id = boot_id.trim();
+    if boot_id.is_empty() {
+        return None;
+    }
+    let start_token = format!("linux:{boot_id}:{start_ticks}");
+    let executable = fs::read_link(process_dir.join("exe")).ok()?;
+    let recorded_start = expected
+        .start_token
+        .strip_prefix("linux:")
+        .and_then(|token| token.split_once(':'))
+        .filter(|(boot, ticks)| !boot.is_empty() && ticks.parse::<u64>().is_ok());
+    let start_differs = recorded_start.is_some_and(|(recorded_boot, recorded_ticks)| {
+        recorded_boot != boot_id || recorded_ticks.parse::<u64>().ok() != Some(start_ticks)
+    });
+    let exe_differs = expected
+        .executable_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .is_some_and(|path| {
+            path != executable
+                && match (fs::canonicalize(path), fs::canonicalize(&executable)) {
+                    (Ok(expected), Ok(observed)) => expected != observed,
+                    _ => false,
+                }
+        });
+    (start_differs || exe_differs).then_some(StaleReadyPid::Reused {
+        start_token,
+        executable,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn proc_table_has_listener(body: &str, port: u16) -> Option<bool> {
+    let mut lines = body.lines();
+    let mut header = lines.next()?.split_whitespace();
+    if header.next()? != "sl"
+        || header.next()? != "local_address"
+        || !matches!(header.next()?, "rem_address" | "remote_address")
+        || header.next()? != "st"
+    {
+        return None;
+    }
+    for line in lines.filter(|line| !line.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        let (address, local_port) = fields.nth(1)?.rsplit_once(':')?;
+        if !matches!(address.len(), 8 | 32)
+            || !address.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || local_port.len() != 4
+        {
+            return None;
+        }
+        let state = u8::from_str_radix(fields.nth(1)?, 16).ok()?;
+        if u16::from_str_radix(local_port, 16).ok()? == port && state == 0x0A {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Serialize)]
+enum UnservedDaemonSocket {
+    Absent,
+    Refused,
+}
+
+#[cfg(target_os = "linux")]
+fn observe_unserved_daemon_socket(path: &Path) -> Option<UnservedDaemonSocket> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    use std::os::unix::fs::FileTypeExt;
+
+    if !path.is_absolute() {
+        return None;
+    }
+    let address = SockAddr::unix(path).ok()?;
+    match fs::symlink_metadata(path) {
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
+            return Some(UnservedDaemonSocket::Absent);
+        }
+        Ok(metadata) if metadata.file_type().is_socket() => {}
+        _ => return None,
+    }
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None).ok()?;
+    socket.set_nonblocking(true).ok()?;
+    match socket.connect(&address) {
+        Err(error) if error.raw_os_error() == Some(libc::ECONNREFUSED) => {
+            Some(UnservedDaemonSocket::Refused)
+        }
+        _ => None,
+    }
 }
 
 fn service_census_readbacks(
@@ -2831,6 +3129,297 @@ mod tests {
         include_str!("../../docs/dev/fixtures/runtime-adoption/unsafe-seams.v1.json");
     const SCHEMA_SAMPLES: &str =
         include_str!("../../docs/dev/fixtures/runtime-adoption/schema-samples.v1.json");
+
+    #[cfg(target_os = "linux")]
+    mod ready_staleness {
+        use super::*;
+        use crate::native::service_model::{
+            BrowserHealth, BrowserProcess, BrowserSession, ServiceBrowserProcessIdentity,
+            ServiceState,
+        };
+        use crate::process_identity::RecordedProcessIdentity;
+        use std::os::unix::net::UnixListener;
+
+        const TABLE_HEADER: &str = "  sl  local_address rem_address   st\n";
+        const BROWSER: &str = "browser-0";
+        const PID: u32 = u32::MAX - 8;
+
+        struct Fixture {
+            root: PathBuf,
+            state: ServiceState,
+            observed_process: EvidenceAgreement,
+        }
+
+        impl Fixture {
+            fn new(count: u32) -> Self {
+                let root = std::env::temp_dir().join(format!("ab-s1-{}", uuid::Uuid::new_v4()));
+                fs::create_dir_all(root.join("net")).unwrap();
+                fs::create_dir_all(root.join("sys/kernel/random")).unwrap();
+                fs::write(root.join("sys/kernel/random/boot_id"), "fixture-boot\n").unwrap();
+                for table in ["tcp", "tcp6"] {
+                    fs::write(root.join("net").join(table), TABLE_HEADER).unwrap();
+                }
+                let mut state = ServiceState::default();
+                for index in 0..count {
+                    let id = format!("browser-{index}");
+                    let session = format!("lane-{index}");
+                    state.browsers.insert(
+                        id.clone(),
+                        BrowserProcess {
+                            id: id.clone(),
+                            health: BrowserHealth::Ready,
+                            pid: Some(PID + index),
+                            cdp_endpoint: Some(format!("http://127.0.0.1:{}", 46000 + index)),
+                            active_session_ids: vec![session.clone()],
+                            ..BrowserProcess::default()
+                        },
+                    );
+                    state.sessions.insert(
+                        session.clone(),
+                        BrowserSession {
+                            id: session,
+                            browser_ids: vec![id],
+                            ..BrowserSession::default()
+                        },
+                    );
+                }
+                Self {
+                    root,
+                    state,
+                    observed_process: EvidenceAgreement::Missing,
+                }
+            }
+
+            fn socket_path(&self, session: &str) -> PathBuf {
+                self.root.join(format!("{session}.sock"))
+            }
+
+            fn present_pid(&mut self, state: &str, start: u64, observed: EvidenceAgreement) {
+                let process_dir = self.root.join(PID.to_string());
+                fs::create_dir(&process_dir).unwrap();
+                fs::write(
+                    process_dir.join("stat"),
+                    format!("{PID} (fake process) {state} {} {start}\n", "0 ".repeat(18)),
+                )
+                .unwrap();
+                std::os::unix::fs::symlink("/fixture/browser", process_dir.join("exe")).unwrap();
+                self.state.browser_process_identities.insert(
+                    BROWSER.to_string(),
+                    ServiceBrowserProcessIdentity {
+                        process_identity: RecordedProcessIdentity {
+                            pid: PID,
+                            start_token: "linux:fixture-boot:123".to_string(),
+                            executable_path: Some("/fixture/browser".to_string()),
+                            browser_family: None,
+                        },
+                        user_data_dir: None,
+                        runtime_profile: None,
+                    },
+                );
+                self.observed_process = observed;
+            }
+
+            fn round(&self) -> RuntimeCensusRound {
+                let (revision, service_readbacks) = service_census_readbacks(&self.state).unwrap();
+                let mut readbacks = empty_source_readbacks();
+                for readback in service_readbacks {
+                    let slot = readbacks
+                        .iter_mut()
+                        .find(|slot| slot.source == readback.source);
+                    *slot.unwrap() = readback;
+                }
+                let process = readbacks
+                    .iter_mut()
+                    .find(|readback| {
+                        readback.source == RuntimeCensusSource::OperatingSystemProcessIdentity
+                    })
+                    .unwrap();
+                process.observations = self
+                    .state
+                    .browsers
+                    .values()
+                    .map(|browser| {
+                        let evidence = RuntimeEvidenceSummary {
+                            browser_live: matches!(
+                                self.observed_process,
+                                EvidenceAgreement::Match | EvidenceAgreement::Mismatch
+                            ),
+                            process_identity: self.observed_process,
+                            browser_family: EvidenceAgreement::Missing,
+                            metadata_present: true,
+                            ..base_fragment()
+                        };
+                        RuntimeCensusObservation {
+                            logical_browser_id_hint: Some(browser.id.clone()),
+                            aliases: vec![format!("pid:{}", browser.pid.unwrap())],
+                            profile_identity_digest: None,
+                            evidence,
+                        }
+                    })
+                    .collect();
+                adapt_runtime_census_readbacks_with_staleness(
+                    revision,
+                    readbacks,
+                    |browser_id, session_id| {
+                        prove_stale_ready_browser(
+                            &self.state,
+                            browser_id,
+                            session_id,
+                            &self.root,
+                            |session| Some(self.socket_path(session)),
+                        )
+                    },
+                )
+                .unwrap()
+            }
+
+            fn census(&self) -> StableRuntimeCensus {
+                build_stable_runtime_census(&self.round(), &self.round()).unwrap()
+            }
+
+            fn assert_blocks(&self) {
+                let census = self.census();
+                assert!(!census.activation_allowed);
+                assert_eq!(
+                    census.records[0].classification,
+                    RuntimeClassification::InsufficientEvidence
+                );
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        #[test]
+        fn four_ready_rows_with_dead_pids_and_refused_sockets_are_retired() {
+            let fixture = Fixture::new(4);
+            for index in 0..4 {
+                let socket = fixture.socket_path(&format!("lane-{index}"));
+                drop(UnixListener::bind(socket).unwrap());
+            }
+            let census = fixture.census();
+            assert!(census.activation_allowed);
+            assert_eq!(census.records.len(), 4);
+            for record in &census.records {
+                assert_eq!(record.classification, RuntimeClassification::StaleMetadata);
+                assert_eq!(record.disposition, RuntimeDisposition::RetiredIdle);
+            }
+            assert!(fixture
+                .state
+                .browsers
+                .values()
+                .all(|browser| browser.health == BrowserHealth::Ready));
+        }
+
+        #[test]
+        fn matching_live_pid_with_listener_remains_blocking() {
+            let mut fixture = Fixture::new(1);
+            fixture.present_pid("S", 123, EvidenceAgreement::Match);
+            fs::write(
+                fixture.root.join("net/tcp"),
+                format!("{TABLE_HEADER}  0: 0100007F:B3B0 00000000:0000 0A\n"),
+            )
+            .unwrap();
+            fixture.assert_blocks();
+        }
+
+        #[test]
+        fn reused_pid_is_retired_when_neither_endpoint_is_served() {
+            let mut fixture = Fixture::new(1);
+            fixture.present_pid("S", 124, EvidenceAgreement::Mismatch);
+            let census = fixture.census();
+            assert!(census.activation_allowed);
+            assert_eq!(
+                census.records[0].classification,
+                RuntimeClassification::StaleMetadata
+            );
+        }
+
+        #[test]
+        fn different_executable_requires_a_recorded_identity() {
+            let mut fixture = Fixture::new(1);
+            fixture.present_pid("S", 123, EvidenceAgreement::Mismatch);
+            let old = fixture.root.join("recorded-exe");
+            let new = fixture.root.join("observed-exe");
+            fs::write(&old, "").unwrap();
+            fs::write(&new, "").unwrap();
+            let exe_link = fixture.root.join(PID.to_string()).join("exe");
+            fs::remove_file(&exe_link).unwrap();
+            std::os::unix::fs::symlink(new, exe_link).unwrap();
+            fixture
+                .state
+                .browser_process_identities
+                .get_mut(BROWSER)
+                .unwrap()
+                .process_identity
+                .executable_path = Some(old.to_str().unwrap().to_string());
+            assert_eq!(
+                fixture.census().records[0].classification,
+                RuntimeClassification::StaleMetadata
+            );
+            fixture.state.browser_process_identities.clear();
+            fixture.observed_process = EvidenceAgreement::Missing;
+            fixture.assert_blocks();
+        }
+
+        #[test]
+        fn zombie_and_unreadable_process_metadata_remain_blocking() {
+            let mut fixture = Fixture::new(1);
+            fixture.present_pid("Z", 124, EvidenceAgreement::Missing);
+            fixture.assert_blocks();
+            let stat = fixture.root.join(PID.to_string()).join("stat");
+            fs::remove_file(&stat).unwrap();
+            // A directory at the stat path reliably fails read_to_string,
+            // including when the tests run as root.
+            fs::create_dir(stat).unwrap();
+            fixture.assert_blocks();
+        }
+
+        #[test]
+        fn accepting_socket_and_listener_in_second_round_remain_blocking() {
+            let fixture = Fixture::new(1);
+            let first = fixture.round();
+            let socket = fixture.socket_path("lane-0");
+            let listener = UnixListener::bind(&socket).unwrap();
+            fixture.assert_blocks();
+            let changed = build_stable_runtime_census(&first, &fixture.round()).unwrap();
+            assert!(!changed.activation_allowed);
+            assert_eq!(
+                changed.records[0].classification,
+                RuntimeClassification::InsufficientEvidence
+            );
+            drop(listener);
+            fs::remove_file(socket).unwrap();
+            fs::write(
+                fixture.root.join("net/tcp6"),
+                format!("{TABLE_HEADER}  0: 00000000000000000000000001000000:B3B0 00000000000000000000000000000000:0000 0A\n"),
+            ).unwrap();
+            fixture.assert_blocks();
+        }
+
+        #[test]
+        fn missing_or_ambiguous_session_and_unreadable_listener_table_remain_blocking() {
+            let mut fixture = Fixture::new(1);
+            let session = fixture.state.sessions.remove("lane-0").unwrap();
+            fixture.assert_blocks();
+            fixture.state.sessions.insert(session.id.clone(), session);
+            fixture.state.sessions.insert(
+                "second-lane".to_string(),
+                BrowserSession {
+                    id: "second-lane".to_string(),
+                    browser_ids: vec![BROWSER.to_string()],
+                    ..BrowserSession::default()
+                },
+            );
+            fixture.assert_blocks();
+            fixture.state.sessions.remove("second-lane");
+            fs::remove_file(fixture.root.join("net/tcp6")).unwrap();
+            fixture.assert_blocks();
+        }
+    }
 
     #[test]
     fn census_source_ledger_is_closed_world_and_observation_only() {
