@@ -82,6 +82,27 @@ Do not call these commands as a substitute for ordinary task continuation.
 A new ordinary task command refreshes stale clean session state before acting;
 unpublished effects remain held for reconciliation without command replay.
 
+### Read-only reconcile preflight
+
+On Linux, use the captured transaction revision, route profile, and session to
+inspect the cold local launch scenario for an install transaction that requires
+operator recovery.
+
+```bash
+agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json
+```
+
+In plain English: the command reports the private epoch checks in the order
+they would run for a cold local launch. It acquires no locks, connects to no
+sockets, creates no files, and performs no recovery actions.
+
+The checks are a sequence of observations. A refusal after a simulated
+creation or lock acquisition is conditional. The report cannot establish
+lock contention at the time of the historical failure. Host environment and
+child-process evidence can support the selected scenario. A warm daemon can
+take a scoped dispatch or CDP reuse branch outside this diagnostic's scope.
+Candidate-source linkage relies on the retry-6 build record.
+
 If stale transport recommends `handoff prepare` but returns `prepared=false`
 and `browserPresent=false`, there is no candidate to attach. On Linux, inspect
 `agent-browser install workstation --dry-run --runtime-replacement-policy preserve --json`

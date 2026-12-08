@@ -1264,6 +1264,30 @@ fn extract_config_path(args: &[String]) -> Option<Option<String>> {
 }
 
 pub fn load_config(args: &[String]) -> Result<Config, String> {
+    load_config_with(args, Path::new(""), read_config_file)
+}
+
+/// Read the route's launch profile configuration without printing config errors.
+#[cfg(target_os = "linux")]
+pub(crate) fn load_preflight_route_config(
+    profile: &str,
+    support_root: &Path,
+) -> Result<Config, String> {
+    load_config_with(
+        &["--runtime-profile".to_owned(), profile.to_owned()],
+        support_root,
+        |path| {
+            let content = fs::read_to_string(path).ok()?;
+            serde_json::from_str(&content).ok()
+        },
+    )
+}
+
+fn load_config_with(
+    args: &[String],
+    project_root: &Path,
+    read: impl Fn(&Path) -> Option<Config>,
+) -> Result<Config, String> {
     let explicit = extract_config_path(args)
         .map(|p| ("--config", p))
         .or_else(|| {
@@ -1278,16 +1302,15 @@ pub fn load_config(args: &[String]) -> Result<Config, String> {
         if !path.exists() {
             return Err(format!("config file not found: {}", path_str));
         }
-        return read_config_file(&path)
-            .ok_or_else(|| format!("failed to load config from {}", path_str));
+        return read(&path).ok_or_else(|| format!("failed to load config from {}", path_str));
     }
 
     let user_config = dirs::home_dir()
         .map(|d| d.join(CONFIG_DIR).join(CONFIG_FILENAME))
-        .and_then(|p| read_config_file(&p))
+        .and_then(|p| read(&p))
         .unwrap_or_default();
 
-    let project_config = read_config_file(&PathBuf::from(PROJECT_CONFIG_FILENAME));
+    let project_config = read(&project_root.join(PROJECT_CONFIG_FILENAME));
 
     let mut merged = match project_config {
         Some(project) => user_config.merge(project),

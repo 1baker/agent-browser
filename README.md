@@ -104,6 +104,27 @@ when needed, and use the supported CLI/API for service diagnostics or maintenanc
 
 ## Installation
 
+### Read-only reconcile preflight
+
+On Linux, use the captured transaction revision, route profile, and session to
+inspect the cold local launch scenario for an install transaction that requires
+operator recovery.
+
+```bash
+agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json
+```
+
+In plain English: the command reports the private epoch checks in the order
+they would run for a cold local launch. It acquires no locks, connects to no
+sockets, creates no files, and performs no recovery actions.
+
+The checks are a sequence of observations. A refusal after a simulated
+creation or lock acquisition is conditional. The report cannot establish
+lock contention at the time of the historical failure. Host environment and
+child-process evidence can support the selected scenario. A warm daemon can
+take a scoped dispatch or CDP reuse branch outside this diagnostic's scope.
+Candidate-source linkage relies on the retry-6 build record.
+
 ### GitHub Release Binary (recommended)
 
 Download the native Rust binary from this fork's GitHub releases. Pick the asset
