@@ -5,6 +5,31 @@
     allow(dead_code, reason = "private carrier remains unbound")
 )]
 mod channel;
+#[cfg(test)]
+thread_local! {
+    static REJECT_GUARD_EFFECTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The syscall adapter for the guard's effectful operations. Fixture inspection
+/// tests can replace the permission to issue an effect with a panic.
+pub(in crate::native) fn guard_effect<T>(effect: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    REJECT_GUARD_EFFECTS.with(|reject| assert!(!reject.get(), "guard effect during inspection"));
+    effect()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn without_guard_effects<T>(inspect: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REJECT_GUARD_EFFECTS.with(|reject| reject.set(self.0));
+        }
+    }
+    let _reset = Reset(REJECT_GUARD_EFFECTS.with(|reject| reject.replace(true)));
+    inspect()
+}
+
 pub(super) mod journal;
 #[cfg(test)]
 mod massive_carrier;
@@ -12,6 +37,7 @@ mod massive_carrier;
 pub(crate) mod massive_handoff;
 #[cfg(test)]
 mod massive_signup;
+pub(crate) mod preflight;
 #[cfg(test)]
 mod tests;
 
@@ -216,6 +242,10 @@ fn profile_key(path: &Path) -> Result<String, PrivateEpochHold> {
         return Err(PrivateEpochHold::ProfileKey);
     }
     let (canonical, _) = canonical_profile_path(path).map_err(|_| PrivateEpochHold::ProfileKey)?;
+    profile_key_for_canonical_path(&canonical)
+}
+
+fn profile_key_for_canonical_path(canonical: &Path) -> Result<String, PrivateEpochHold> {
     let text = canonical
         .to_str()
         .filter(|v| v.len() <= 4096)
@@ -352,6 +382,11 @@ pub(crate) struct LaunchProfileBinding {
     prepared_parent: Option<PreparedLaunchParent>,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static BEFORE_BINDING_VERIFY: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
 impl LaunchProfileBinding {
     pub(crate) fn capture(requested: PathBuf) -> Result<Self, String> {
         Self::capture_with_diagnostics(requested, false)
@@ -387,6 +422,12 @@ impl LaunchProfileBinding {
             #[cfg(unix)]
             prepared_parent: None,
         };
+        #[cfg(all(test, target_os = "linux"))]
+        BEFORE_BINDING_VERIFY.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook(&binding.requested);
+            }
+        });
         binding.verify()?;
         Ok(binding)
     }

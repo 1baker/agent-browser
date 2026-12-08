@@ -49,6 +49,8 @@ use crate::runtime_replacement::{
 mod current_selection;
 mod progress;
 mod retention_hold;
+mod transaction_preflight;
+pub(crate) use transaction_preflight::run as run_transaction_preflight;
 pub(crate) mod stable_path_preflight;
 mod unit_adoption;
 
@@ -4249,21 +4251,7 @@ fn reconcile_workstation_locked_for_upgrade(
         require_effective_groups()?;
     }
     let support_root = &paths.support_dir;
-    let candidate_runtime_socket_dir = expected_upgrade
-        .map(|upgrade| candidate_runtime_host_socket_dir(&upgrade.transaction_id))
-        .transpose()?;
-    let mut command_env =
-        workstation_reconcile_command_env(paths, candidate_runtime_socket_dir.as_deref());
-    if let Some(expected_upgrade) = expected_upgrade {
-        command_env.push((
-            crate::runtime_adoption::RUNTIME_ADMISSION_TRANSACTION_ID_ENV.to_string(),
-            expected_upgrade.transaction_id.clone(),
-        ));
-        command_env.push((
-            crate::runtime_adoption::RUNTIME_ADMISSION_TRANSACTION_REVISION_ENV.to_string(),
-            expected_upgrade.revision.to_string(),
-        ));
-    }
+    let (_, command_env) = resolve_workstation_reconcile_inputs(paths, expected_upgrade)?;
     let quiesced_user_units = quiesce_existing_user_units(paths)?;
     let reconcile_result = reconcile_workstation_after_quiesce(
         root,
@@ -4953,6 +4941,30 @@ fn workstation_command_env(paths: &InstallPaths) -> Vec<(String, String)> {
             String::new(),
         ),
     ]
+}
+
+type ReconcileInputs = (Option<PathBuf>, Vec<(String, String)>);
+
+fn resolve_workstation_reconcile_inputs(
+    paths: &InstallPaths,
+    expected_upgrade: Option<&crate::runtime_adoption::UpgradeTransaction>,
+) -> Result<ReconcileInputs, String> {
+    let candidate_runtime_socket_dir = expected_upgrade
+        .map(|upgrade| candidate_runtime_host_socket_dir(&upgrade.transaction_id))
+        .transpose()?;
+    let mut command_env =
+        workstation_reconcile_command_env(paths, candidate_runtime_socket_dir.as_deref());
+    if let Some(expected_upgrade) = expected_upgrade {
+        command_env.push((
+            crate::runtime_adoption::RUNTIME_ADMISSION_TRANSACTION_ID_ENV.to_string(),
+            expected_upgrade.transaction_id.clone(),
+        ));
+        command_env.push((
+            crate::runtime_adoption::RUNTIME_ADMISSION_TRANSACTION_REVISION_ENV.to_string(),
+            expected_upgrade.revision.to_string(),
+        ));
+    }
+    Ok((candidate_runtime_socket_dir, command_env))
 }
 
 fn workstation_reconcile_command_env(
@@ -12911,7 +12923,7 @@ fn parse_port(value: Option<&String>, flag: &str) -> Result<u16, String> {
 }
 
 fn workstation_usage() -> &'static str {
-    "Usage: agent-browser install workstation <--dry-run|--apply> [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]\n       agent-browser install workstation status [--json]\n       agent-browser install workstation recover --transaction-id <id> [--json]\n       agent-browser install workstation finalize [--json]\n       agent-browser install workstation gc <--dry-run|--apply> [--json]\n       agent-browser install transactions list [--json]\n       agent-browser install transactions inspect --transaction-id <id> [--json]\n       agent-browser install transactions <resume|rollback|close> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]"
+    "Usage: agent-browser install workstation <--dry-run|--apply> [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]\n       agent-browser install workstation status [--json]\n       agent-browser install workstation recover --transaction-id <id> [--json]\n       agent-browser install workstation finalize [--json]\n       agent-browser install workstation gc <--dry-run|--apply> [--json]\n       agent-browser install transactions list [--json]\n       agent-browser install transactions inspect --transaction-id <id> [--json]\n       agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json\n       agent-browser install transactions <resume|rollback|close> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]"
 }
 
 #[derive(Debug)]

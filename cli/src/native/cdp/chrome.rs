@@ -1086,7 +1086,16 @@ fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
 pub(in crate::native) fn resolve_launch_profile(
     options: &LaunchOptions,
 ) -> Result<(ResolvedProfile, LaunchProfileBinding), String> {
-    let mut profile = resolve_profile(
+    let (mut profile, requested) = resolve_launch_profile_path(options)?;
+    let binding = bind_launch_profile(options, &profile, requested)?;
+    profile.user_data_dir = binding.path().to_owned();
+    Ok((profile, binding))
+}
+
+fn resolve_launch_profile_path(
+    options: &LaunchOptions,
+) -> Result<(ResolvedProfile, PathBuf), String> {
+    let profile = resolve_profile(
         options.profile.as_deref(),
         options.runtime_profile.as_deref(),
     )?;
@@ -1095,9 +1104,7 @@ pub(in crate::native) fn resolve_launch_profile(
     }
     let requested = std::path::absolute(&profile.user_data_dir)
         .map_err(|error| format!("Cannot resolve Chrome profile directory: {error}"))?;
-    let binding = bind_launch_profile(options, &profile, requested)?;
-    profile.user_data_dir = binding.path().to_owned();
-    Ok((profile, binding))
+    Ok((profile, requested))
 }
 
 fn bind_launch_profile(
@@ -1105,21 +1112,88 @@ fn bind_launch_profile(
     profile: &ResolvedProfile,
     requested: PathBuf,
 ) -> Result<LaunchProfileBinding, String> {
-    // External paths and the existing legacy-profile branch retain their
-    // original binding. Only a derived managed selector can prepare a parent.
+    if uses_managed_binding(options, profile, &requested)? {
+        bind_managed_profile(options, requested)
+    } else {
+        LaunchProfileBinding::capture(requested)
+    }
+}
+
+fn uses_managed_binding(
+    options: &LaunchOptions,
+    profile: &ResolvedProfile,
+    requested: &Path,
+) -> Result<bool, String> {
+    // External paths and the legacy-profile branch keep the original binding.
     if options
         .profile
         .as_deref()
-        .is_none_or(|selector| !crate::runtime_profile::looks_like_path(selector))
+        .is_some_and(crate::runtime_profile::looks_like_path)
     {
-        if let Some(name) = profile.runtime_profile.as_deref() {
-            let expected = crate::runtime_profile::runtime_profile_user_data_dir(name)?;
-            if expected == requested {
-                return bind_managed_profile(options, requested);
+        return Ok(false);
+    }
+    let Some(name) = profile.runtime_profile.as_deref() else {
+        return Ok(false);
+    };
+    Ok(crate::runtime_profile::runtime_profile_user_data_dir(name)? == requested)
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::native) enum InspectedLaunchBinding {
+    Existing(LaunchProfileBinding),
+    WouldPrepare(PathBuf),
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::native) fn inspect_cold_launch_binding(
+    runtime_profile: &str,
+    support_root: &Path,
+) -> Result<InspectedLaunchBinding, String> {
+    let config = crate::flags::load_preflight_route_config(runtime_profile, support_root)?;
+    let profile = std::env::var("AGENT_BROWSER_PROFILE")
+        .ok()
+        .or(config.profile);
+    let profile = profile.map(|value| {
+        let path = Path::new(&value);
+        if crate::runtime_profile::looks_like_path(&value)
+            && path.is_relative()
+            && !value.starts_with('~')
+        {
+            support_root.join(path).to_string_lossy().into_owned()
+        } else {
+            value
+        }
+    });
+    let options = LaunchOptions {
+        profile,
+        runtime_profile: Some(runtime_profile.to_owned()),
+        args: vec!["--no-sandbox".to_owned()],
+        ..LaunchOptions::default()
+    };
+    let (profile, requested) = resolve_launch_profile_path(&options)?;
+    if !uses_managed_binding(&options, &profile, &requested)? {
+        return LaunchProfileBinding::capture(requested).map(InspectedLaunchBinding::Existing);
+    }
+    let parent = requested.parent().ok_or(MANAGED_PARENT_IDENTITY)?;
+    match fs::metadata(parent) {
+        Ok(metadata) if metadata.is_dir() => {
+            LaunchProfileBinding::capture_managed(requested).map(InspectedLaunchBinding::Existing)
+        }
+        Ok(_) => Err(MANAGED_PARENT_IDENTITY.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            validate_managed_profile_args(&options)?;
+            match walk_managed_profile_parent(parent, |_, _| Ok(false))? {
+                LaunchParent::Prepared(parent) => {
+                    LaunchProfileBinding::capture_prepared(requested, parent)
+                        .map(InspectedLaunchBinding::Existing)
+                }
+                LaunchParent::WouldPrepare(parent) => Ok(InspectedLaunchBinding::WouldPrepare(
+                    parent.join(requested.file_name().ok_or(MANAGED_PARENT_IDENTITY)?),
+                )),
             }
         }
+        Err(error) => Err(managed_path_error(error).into()),
     }
-    LaunchProfileBinding::capture(requested)
 }
 
 #[cfg(unix)]
@@ -1155,7 +1229,38 @@ fn bind_managed_profile(
 }
 
 #[cfg(unix)]
+enum LaunchParent {
+    Prepared(PreparedLaunchParent),
+    WouldPrepare(PathBuf),
+}
+
+#[cfg(unix)]
 fn prepare_managed_profile_parent(parent: &Path) -> Result<PreparedLaunchParent, String> {
+    match walk_managed_profile_parent(parent, |fd, name| {
+        if crate::native::guarded_broker::private_receiver::guard_effect(|| unsafe {
+            libc::mkdirat(fd, name.as_ptr(), 0o700)
+        }) != 0
+        {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(managed_path_error(error).into());
+            }
+        }
+        Ok(true)
+    })? {
+        LaunchParent::Prepared(parent) => Ok(parent),
+        LaunchParent::WouldPrepare(path) => {
+            let _ = path;
+            Err(MANAGED_PARENT_IO.into())
+        }
+    }
+}
+
+#[cfg(unix)]
+fn walk_managed_profile_parent(
+    parent: &Path,
+    mut prepare_missing: impl FnMut(std::os::fd::RawFd, &std::ffi::CStr) -> Result<bool, String>,
+) -> Result<LaunchParent, String> {
     use std::ffi::CString;
     use std::io::{Error, ErrorKind};
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -1180,7 +1285,8 @@ fn prepare_managed_profile_parent(parent: &Path) -> Result<PreparedLaunchParent,
         .map_err(managed_path_error)?;
     PreparedLaunchParent::verify_owner(&handle)?;
 
-    for component in relative.components() {
+    let mut components = relative.components();
+    while let Some(component) = components.next() {
         let std::path::Component::Normal(name) = component else {
             return Err(MANAGED_PARENT_IDENTITY.into());
         };
@@ -1191,11 +1297,14 @@ fn prepare_managed_profile_parent(parent: &Path) -> Result<PreparedLaunchParent,
         let fd = handle.as_raw_fd();
         let mut child = unsafe { libc::openat(fd, name.as_ptr(), flags) };
         if child < 0 && Error::last_os_error().kind() == ErrorKind::NotFound {
-            if unsafe { libc::mkdirat(fd, name.as_ptr(), 0o700) } != 0 {
-                let error = Error::last_os_error();
-                if error.kind() != ErrorKind::AlreadyExists {
-                    return Err(managed_path_error(error).into());
+            if !prepare_missing(fd, &name)? {
+                for component in components {
+                    let std::path::Component::Normal(name) = component else {
+                        return Err(MANAGED_PARENT_IDENTITY.into());
+                    };
+                    verified.push(name);
                 }
+                return Ok(LaunchParent::WouldPrepare(verified));
             }
             child = unsafe { libc::openat(fd, name.as_ptr(), flags) };
         }
@@ -1233,7 +1342,7 @@ fn prepare_managed_profile_parent(parent: &Path) -> Result<PreparedLaunchParent,
     if parent.canonicalize().map_err(managed_path_error)? != verified {
         return Err(MANAGED_PARENT_IDENTITY.into());
     }
-    PreparedLaunchParent::new(verified, handle)
+    PreparedLaunchParent::new(verified, handle).map(LaunchParent::Prepared)
 }
 
 fn validate_managed_profile_args(options: &LaunchOptions) -> Result<(), String> {
@@ -2841,8 +2950,12 @@ fn configure_sandbox(args: &mut Vec<String>, required: bool) -> Result<(), Strin
             || args.iter().any(|arg| {
                 matches!(
                     arg.split('=').next().unwrap_or(arg),
-                    "--no-sandbox" | "--disable-setuid-sandbox" | "--disable-namespace-sandbox"
-                        | "--disable-seccomp-filter-sandbox" | "--disable-gpu-sandbox" | "--single-process"
+                    "--no-sandbox"
+                        | "--disable-setuid-sandbox"
+                        | "--disable-namespace-sandbox"
+                        | "--disable-seccomp-filter-sandbox"
+                        | "--disable-gpu-sandbox"
+                        | "--single-process"
                 )
             })
             || should_disable_sandbox(args)
@@ -3916,7 +4029,9 @@ mod tests {
                 ..LaunchOptions::default()
             };
             let result = launch_chrome_for_profile(&options, &profile, &mut binding, true);
-            assert!(matches!(result, Err(error) if error == "browser_sandbox_required_executable_missing"));
+            assert!(
+                matches!(result, Err(error) if error == "browser_sandbox_required_executable_missing")
+            );
         }
     }
 
@@ -3932,7 +4047,10 @@ mod tests {
             "--single-process",
         ] {
             let mut args = vec![flag.to_string()];
-            assert_eq!(configure_sandbox(&mut args, true), Err("browser_sandbox_required".into()));
+            assert_eq!(
+                configure_sandbox(&mut args, true),
+                Err("browser_sandbox_required".into())
+            );
             assert_eq!(args, [flag]);
         }
     }
@@ -4252,7 +4370,8 @@ int main(void) {
             assert!(fs::read_dir(&managed).unwrap().next().is_none());
             assert_eq!(resolved.user_data_dir, managed.join("user-data"));
 
-            let process = launch_chrome_for_profile(&options, &resolved, &mut binding, false).unwrap();
+            let process =
+                launch_chrome_for_profile(&options, &resolved, &mut binding, false).unwrap();
             assert_eq!(process.user_data_dir, resolved.user_data_dir);
             assert_eq!(process.ws_url, "ws://127.0.0.1:1/devtools/browser/fixture");
             assert!(process.user_data_dir.is_dir());

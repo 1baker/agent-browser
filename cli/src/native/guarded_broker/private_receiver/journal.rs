@@ -1,4 +1,5 @@
 //! Private nonsecret epoch bookkeeping. A record is a restriction, never a grant.
+use super::guard_effect;
 use super::PrivateEpochHold;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -135,12 +136,7 @@ impl Journal {
 
     pub(super) fn ordinary(&self) -> Result<ScopeLease, PrivateEpochHold> {
         let lease = self.lock(false)?;
-        if read_records(&lease)?.iter().any(|r| {
-            !matches!(
-                r.phase,
-                Phase::KnownSafeTerminal | Phase::RefusedBeforeInput
-            )
-        }) {
+        if has_active_epoch(&read_records(&lease.directory)?) {
             return Err(PrivateEpochHold::RecordActive);
         }
         Ok(lease)
@@ -148,7 +144,7 @@ impl Journal {
 
     pub(super) fn projection(&self) -> Result<ScopeLease, PrivateEpochHold> {
         let lease = self.lock(false)?;
-        if !read_records(&lease)?.is_empty() {
+        if !read_records(&lease.directory)?.is_empty() {
             return Err(PrivateEpochHold::RecordActive);
         }
         Ok(lease)
@@ -167,7 +163,7 @@ impl Journal {
         let identity = self.identity.as_ref().ok_or(HELD)?;
         let _registry = registry_lock(&self.root, true).map_err(|_| HELD)?;
         let lease = self.lock(true).map_err(|_| HELD)?;
-        let records = read_records(&lease).map_err(|_| HELD)?;
+        let records = read_records(&lease.directory).map_err(|_| HELD)?;
         if records.len() >= MAX_EPOCHS
             || records.iter().any(|r| {
                 r.original == original
@@ -191,9 +187,9 @@ impl Journal {
         let bytes = serde_json::to_vec(&record).map_err(|_| HELD)?;
         let mut file = open_record(&lease.directory, &format!("{original}.epoch"), true)?;
         // Failure leaves the consumed entry in place; no deletion or replay.
-        file.write_all(&bytes).map_err(|_| HELD)?;
-        file.sync_all().map_err(|_| HELD)?;
-        lease.directory.sync_all().map_err(|_| HELD)?;
+        guard_effect(|| file.write_all(&bytes)).map_err(|_| HELD)?;
+        guard_effect(|| file.sync_all()).map_err(|_| HELD)?;
+        guard_effect(|| lease.directory.sync_all()).map_err(|_| HELD)?;
         Ok(Epoch {
             lease,
             record,
@@ -203,40 +199,27 @@ impl Journal {
 
     #[cfg(target_os = "linux")]
     fn lock(&self, exclusive: bool) -> Result<ScopeLease, PrivateEpochHold> {
-        use std::os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::fs::MetadataExt,
-        };
+        use std::os::fd::AsRawFd;
         if !self.root.is_absolute() || !digest(&self.profile) {
             return Err(PrivateEpochHold::ScopeLock);
         }
         let root = open_root(&self.root, self.namespace.is_none())?;
         if let Some(expected) = self.namespace {
-            let info = root.metadata().map_err(|_| PrivateEpochHold::LaunchFence)?;
-            if (info.dev(), info.ino()) != expected {
+            if super::namespace_identity(&root)? != expected {
                 return Err(PrivateEpochHold::LaunchFence);
             }
         }
         let name = std::ffi::CString::new(self.profile.as_str())
             .map_err(|_| PrivateEpochHold::ScopeLock)?;
-        let created = unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) };
+        let created =
+            guard_effect(|| unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) });
         if created != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
             return Err(PrivateEpochHold::ScopeLock);
         }
-        let fd = unsafe {
-            libc::openat(
-                root.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(PrivateEpochHold::ScopeLock);
-        }
-        let directory = unsafe { File::from_raw_fd(fd) };
+        let directory = open_directory_at(&root, &name).map_err(|_| PrivateEpochHold::ScopeLock)?;
         check_directory(&directory)?;
         if created == 0 {
-            root.sync_all().map_err(|_| PrivateEpochHold::ScopeLock)?;
+            guard_effect(|| root.sync_all()).map_err(|_| PrivateEpochHold::ScopeLock)?;
         }
         let lock = open_lock(&directory).map_err(|_| PrivateEpochHold::ScopeLock)?;
         let mode = if exclusive {
@@ -244,19 +227,14 @@ impl Journal {
         } else {
             libc::LOCK_SH
         };
-        if unsafe { libc::flock(lock.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
+        if guard_effect(|| unsafe { libc::flock(lock.as_raw_fd(), mode | libc::LOCK_NB) }) != 0 {
             return Err(PrivateEpochHold::ScopeLock);
         }
         let lease = ScopeLease {
             directory,
             _lock: lock,
         };
-        if read_records(&lease)?
-            .iter()
-            .any(|r| r.profile != self.profile)
-        {
-            return Err(PrivateEpochHold::RecordRead);
-        }
+        validate_scope_records(&lease.directory, &self.profile)?;
         Ok(lease)
     }
     #[cfg(not(target_os = "linux"))]
@@ -306,7 +284,7 @@ impl Epoch {
         // A partial/orphan transition anywhere in this scope is HOLD, not a
         // reason to keep writing around it. Failed store observations/writes
         // poison this live writer even if an artifact later disappears.
-        let result = read_records(&self.lease)
+        let result = read_records(&self.lease.directory)
             .map_err(|_| HELD.to_owned())
             .and_then(|records| {
                 if !records.iter().any(|record| record == &self.record) {
@@ -344,9 +322,8 @@ fn valid_record(record: &Record) -> bool {
         && record.terminal_evidence.as_deref().is_none_or(digest)
 }
 
-fn read_named(lease: &ScopeLease, name: &str) -> Result<Record, PrivateEpochHold> {
-    let file =
-        open_record(&lease.directory, name, false).map_err(|_| PrivateEpochHold::RecordRead)?;
+fn read_named(directory: &File, name: &str) -> Result<Record, PrivateEpochHold> {
+    let file = open_record(directory, name, false).map_err(|_| PrivateEpochHold::RecordRead)?;
     if file
         .metadata()
         .map_err(|_| PrivateEpochHold::RecordRead)?
@@ -371,7 +348,7 @@ fn read_named(lease: &ScopeLease, name: &str) -> Result<Record, PrivateEpochHold
 }
 
 #[cfg(target_os = "linux")]
-fn directory_names(anchor: &File) -> Result<Vec<String>, String> {
+pub(super) fn directory_names(anchor: &File) -> Result<Vec<String>, String> {
     use std::os::fd::AsRawFd;
     struct Directory(*mut libc::DIR);
     impl Drop for Directory {
@@ -429,49 +406,96 @@ fn directory_names(anchor: &File) -> Result<Vec<String>, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_records(lease: &ScopeLease) -> Result<Vec<Record>, PrivateEpochHold> {
+fn read_records(directory: &File) -> Result<Vec<Record>, PrivateEpochHold> {
     let mut records = Vec::new();
-    for name in directory_names(&lease.directory).map_err(|_| PrivateEpochHold::RecordRead)? {
+    for name in directory_names(directory).map_err(|_| PrivateEpochHold::RecordRead)? {
         if matches!(name.as_str(), "." | ".." | ".scope.lock") {
             continue;
         }
         if records.len() >= MAX_EPOCHS || name.strip_suffix(".epoch").is_none_or(|v| !digest(v)) {
             return Err(PrivateEpochHold::RecordRead);
         }
-        records.push(read_named(lease, &name)?);
+        records.push(read_named(directory, &name)?);
     }
     Ok(records)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_records(_lease: &ScopeLease) -> Result<Vec<Record>, PrivateEpochHold> {
+fn read_records(_directory: &File) -> Result<Vec<Record>, PrivateEpochHold> {
     Err(PrivateEpochHold::RecordRead)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ACTIVE_RECORD_PREDICATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn has_active_epoch(records: &[Record]) -> bool {
+    #[cfg(test)]
+    ACTIVE_RECORD_PREDICATE_CALLS.with(|calls| calls.set(calls.get() + 1));
+    records.iter().any(|record| {
+        !matches!(
+            record.phase,
+            Phase::KnownSafeTerminal | Phase::RefusedBeforeInput
+        )
+    })
+}
+
+fn validate_scope_records(directory: &File, profile: &str) -> Result<(), PrivateEpochHold> {
+    if read_records(directory)?
+        .iter()
+        .any(|record| record.profile != profile)
+    {
+        return Err(PrivateEpochHold::RecordRead);
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
-fn check_directory(file: &File) -> Result<(), PrivateEpochHold> {
-    use std::os::unix::fs::MetadataExt;
+pub(super) fn inspect_scope_records(
+    directory: &File,
+    profile: &str,
+) -> Result<bool, PrivateEpochHold> {
+    validate_scope_records(directory, profile)?;
+    Ok(has_active_epoch(&read_records(directory)?))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn check_directory(file: &File) -> Result<(), PrivateEpochHold> {
     let m = file
         .metadata()
         .map_err(|_| PrivateEpochHold::NamespaceOwnerMode)?;
-    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o7777 != 0o700 {
+    if !directory_metadata_valid(&m) {
         return Err(PrivateEpochHold::NamespaceOwnerMode);
     }
     Ok(())
 }
 #[cfg(target_os = "linux")]
+fn directory_metadata_valid(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.is_dir()
+        && metadata.uid() == unsafe { libc::geteuid() }
+        && metadata.mode() & 0o7777 == 0o700
+}
+
+#[cfg(target_os = "linux")]
 fn check_file(file: &File) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    let m = file.metadata().map_err(|_| HELD)?;
-    if !m.is_file()
-        || m.nlink() != 1
-        || m.uid() != unsafe { libc::geteuid() }
-        || m.mode() & 0o7777 != 0o600
-    {
+    let metadata = file.metadata().map_err(|_| HELD)?;
+    if !file_metadata_valid(metadata.mode(), metadata.uid(), metadata.nlink() == 1) {
         return Err(HELD.into());
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+pub(super) fn file_metadata_valid(mode: libc::mode_t, uid: libc::uid_t, single_link: bool) -> bool {
+    mode & libc::S_IFMT == libc::S_IFREG
+        && single_link
+        && uid == unsafe { libc::geteuid() }
+        && mode & 0o7777 == 0o600
+}
+
 #[cfg(target_os = "linux")]
 fn open_lock(directory: &File) -> Result<File, String> {
     open_at(directory, ".scope.lock", libc::O_RDWR | libc::O_CREAT)
@@ -480,13 +504,18 @@ fn open_lock(directory: &File) -> Result<File, String> {
 fn open_at(directory: &File, name: &str, flags: i32) -> Result<File, String> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let name = std::ffi::CString::new(name).map_err(|_| HELD)?;
-    let fd = unsafe {
+    let open = || unsafe {
         libc::openat(
             directory.as_raw_fd(),
             name.as_ptr(),
             flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             0o600,
         )
+    };
+    let fd = if flags & libc::O_CREAT != 0 {
+        guard_effect(open)
+    } else {
+        open()
     };
     if fd < 0 {
         return Err(HELD.into());
@@ -518,22 +547,22 @@ fn replace_record(lease: &ScopeLease, record: &Record) -> Result<(), String> {
     let name = format!(".stage-{}", uuid::Uuid::new_v4());
     let mut temp = open_record(&lease.directory, &name, true)?;
     let bytes = serde_json::to_vec(record).map_err(|_| HELD)?;
-    temp.write_all(&bytes).map_err(|_| HELD)?;
-    temp.sync_all().map_err(|_| HELD)?;
+    guard_effect(|| temp.write_all(&bytes)).map_err(|_| HELD)?;
+    guard_effect(|| temp.sync_all()).map_err(|_| HELD)?;
     let from = std::ffi::CString::new(name).map_err(|_| HELD)?;
     let to = std::ffi::CString::new(format!("{}.epoch", record.original)).map_err(|_| HELD)?;
-    if unsafe {
+    if guard_effect(|| unsafe {
         libc::renameat(
             lease.directory.as_raw_fd(),
             from.as_ptr(),
             lease.directory.as_raw_fd(),
             to.as_ptr(),
         )
-    } != 0
+    }) != 0
     {
         return Err(HELD.into());
     }
-    lease.directory.sync_all().map_err(|_| HELD)?;
+    guard_effect(|| lease.directory.sync_all()).map_err(|_| HELD)?;
     Ok(())
 }
 #[cfg(not(target_os = "linux"))]
@@ -555,19 +584,41 @@ pub(super) fn open_namespace(path: &std::path::Path) -> Result<File, PrivateEpoc
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn valid_namespace_path(path: &std::path::Path) -> bool {
+    use std::path::Component;
+    path.is_absolute()
+        && path != std::path::Path::new("/")
+        && path
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn open_directory_at(directory: &File, name: &std::ffi::CStr) -> std::io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
 fn open_root(path: &std::path::Path, create: bool) -> Result<File, PrivateEpochHold> {
     use std::{
         os::{
-            fd::{AsRawFd, FromRawFd},
+            fd::AsRawFd,
             unix::{ffi::OsStrExt, fs::OpenOptionsExt},
         },
         path::Component,
     };
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
-    {
+    if !valid_namespace_path(path) {
         return Err(PrivateEpochHold::NamespaceTraverse);
     }
     let mut directory = std::fs::OpenOptions::new()
@@ -588,31 +639,31 @@ fn open_root(path: &std::path::Path, create: bool) -> Result<File, PrivateEpochH
     while let Some(component) = components.next() {
         let name = std::ffi::CString::new(component.as_bytes())
             .map_err(|_| PrivateEpochHold::NamespaceTraverse)?;
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        let mut fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+        let mut next = open_directory_at(&directory, &name);
         let mut created = false;
-        if create && fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+        if create
+            && next
+                .as_ref()
+                .is_err_and(|error| error.raw_os_error() == Some(libc::ENOENT))
         {
-            if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+            if guard_effect(|| unsafe {
+                libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700)
+            }) != 0
+            {
                 return Err(PrivateEpochHold::NamespaceTraverse);
             }
             created = true;
-            fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+            next = open_directory_at(&directory, &name);
         }
-        if fd < 0 {
-            return Err(PrivateEpochHold::NamespaceTraverse);
-        }
-        let next = unsafe { File::from_raw_fd(fd) };
+        let next = next.map_err(|_| PrivateEpochHold::NamespaceTraverse)?;
         if created || components.peek().is_none() {
             check_directory(&next)?;
         }
         if created {
             // A durable file inside a newly created directory is insufficient:
             // sync its entry in the already-anchored parent before any effect.
-            next.sync_all()
-                .map_err(|_| PrivateEpochHold::NamespaceTraverse)?;
-            directory
-                .sync_all()
+            guard_effect(|| next.sync_all()).map_err(|_| PrivateEpochHold::NamespaceTraverse)?;
+            guard_effect(|| directory.sync_all())
                 .map_err(|_| PrivateEpochHold::NamespaceTraverse)?;
         }
         directory = next;
@@ -634,7 +685,7 @@ fn registry_lock(
     } else {
         libc::LOCK_SH
     };
-    if unsafe { libc::flock(lock.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
+    if guard_effect(|| unsafe { libc::flock(lock.as_raw_fd(), mode | libc::LOCK_NB) }) != 0 {
         return Err(PrivateEpochHold::DispatchRegistryOpen);
     }
     Ok(RegistryLease {
@@ -651,6 +702,11 @@ fn registry_lock(
     Err(PrivateEpochHold::DispatchRegistryOpen)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn registry_entry_valid(name: &str, count: usize) -> bool {
+    digest(name) && count < MAX_EPOCHS
+}
+
 impl Journal {
     #[cfg(target_os = "linux")]
     pub(super) fn unscoped(
@@ -664,7 +720,7 @@ impl Journal {
             if matches!(name.as_str(), "." | ".." | ".registry.lock") {
                 continue;
             }
-            if !digest(&name) || registry._profiles.len() >= MAX_EPOCHS {
+            if !registry_entry_valid(&name, registry._profiles.len()) {
                 return Err(PrivateEpochHold::DispatchRegistryOpen);
             }
             let journal = Journal::profile_only(root.clone(), name)?;

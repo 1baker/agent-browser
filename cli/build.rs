@@ -16,6 +16,76 @@ fn ensure_dashboard_dir() {
     }
 }
 
+// #1846: candidate-to-main changed only the #70 diagnostics on the inspected
+// guard paths. Retain the stamp only for the reviewed predicate sources.
+// Build provenance records the actual head separately.
+const PREFLIGHT_PARITY_INPUTS: &[(&str, &str)] = &[
+    (
+        "cli/src/main.rs",
+        "1c662ab12ebffd56e1196d8a0e2d50481fc96d90",
+    ),
+    (
+        "cli/src/flags.rs",
+        "d6cb16c4ffebde7184116c460c79837d88e07623",
+    ),
+    (
+        "cli/src/workstation_install.rs",
+        "93068832b67016420d8e35792fbb0ee8ed05c0a5",
+    ),
+    (
+        "cli/src/workstation_install/transaction_preflight.rs",
+        "ba43cfa1063280a373ce77f3b8b88371c8793169",
+    ),
+    (
+        "cli/src/runtime_adoption.rs",
+        "c236d924fc0d7d9506468a0bebb26f946bf11a1e",
+    ),
+    (
+        "cli/src/runtime_profile.rs",
+        "3646103252d777eb9bcc2248d6475ca37a8bba46",
+    ),
+    (
+        "cli/src/native/runtime_lifecycle.rs",
+        "ea85efaf6b15131f957d571c2c868e2a04df4353",
+    ),
+    (
+        "cli/src/native/browser.rs",
+        "375e23103d791d1bd21cd2ea6646927afd8d0bcf",
+    ),
+    (
+        "cli/src/native/actions.rs",
+        "fcf062e1c9605157ff937f261a6701e9a505ce0f",
+    ),
+    (
+        "cli/src/native/action_runtime/runtime/launch.rs",
+        "02b3efa7a0ebe6cc1fa8cd2b22d11080a3f5fded",
+    ),
+    (
+        "cli/src/native/action_runtime/runtime/daemon.rs",
+        "1ecdc9c28f6573d45cdaa50d1042f9e1bb884174",
+    ),
+    (
+        "cli/src/native/cdp/chrome.rs",
+        "35f528b4ee390a7313269bd76b438c96243cc6c5",
+    ),
+    (
+        "cli/src/native/guarded_broker/authority.rs",
+        "7dd6cc29c5c29e344ab2d1388c97d94ddc43e6ad",
+    ),
+    (
+        "cli/src/native/guarded_broker/private_receiver.rs",
+        "38d5d47b6b5cb8355609921a17d3d22957c4d2e1",
+    ),
+    (
+        "cli/src/native/guarded_broker/private_receiver/journal.rs",
+        "81f127e79f9bfa2cf57419b6aec67140d1687831",
+    ),
+    (
+        "cli/src/native/guarded_broker/private_receiver/preflight.rs",
+        "f7a18be8cfd2937551eb46fc2a2b9204a86d081e",
+    ),
+];
+
 fn main() {
     ensure_dashboard_dir();
     println!("cargo:rerun-if-changed=src");
@@ -44,6 +114,14 @@ fn main() {
         .map(|status| if status.is_empty() { "clean" } else { "dirty" })
         .unwrap_or("unknown");
     println!("cargo:rustc-env=AGENT_BROWSER_BUILD_SOURCE_TREE_STATE={tree}");
+    if tree == "clean"
+        && PREFLIGHT_PARITY_INPUTS
+            .iter()
+            .all(|(path, expected)| git(&["hash-object", "--", path]).as_deref() == Some(*expected))
+    {
+        println!("cargo:rustc-env=AGENT_BROWSER_PREFLIGHT_PARITY_BASIS=diff_is_pr70_only");
+    }
+
     let mut paths = vec![
         "HEAD".to_string(),
         "packed-refs".to_string(),

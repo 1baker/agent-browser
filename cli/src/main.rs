@@ -2114,6 +2114,14 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
+    if env::args_os()
+        .skip(1)
+        .take(3)
+        .eq(["install", "transactions", "preflight"])
+    {
+        workstation_install::run_transaction_preflight();
+    }
+
     let mut entry_args = env::args_os().skip(1);
     if entry_args.next().is_some_and(|arg| arg == "install")
         && entry_args.next().is_some_and(|arg| arg == "doctor")
