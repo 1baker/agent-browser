@@ -171,6 +171,14 @@ remains available. Read the advanced reference for host resource settings.
 Use `browser_discover` for advanced MCP metadata.
 
 
+### Baker chromiumQ dashboard view
+
+On the protected Agent Browser dashboard, **Start Baker session** uses the
+dedicated viewer proxy to authorize the start request.
+After a successful start, the dashboard polls the returned chromiumQ
+generation for a read-only view. A refused start shows an authorization
+message and makes no view requests.
+
 ### Dashboard summary diagnostics
 
 For subsystem health, workspace inventory or embedded-viewer failures, read [Dashboard summary diagnostics](references/cli-and-service.md#dashboard-summary-diagnostics). A prepared handoff or reachable service alone does not prove a connected Native display. For a failed embedded page, read [failure guidance](references/cli-and-service.md#embedded-native-desktop-failure-guidance) before retrying.

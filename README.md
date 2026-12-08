@@ -2859,6 +2859,12 @@ Ordinary task updates do not consult malformed launch history or unchanged peer 
 
 ## Observability Dashboard
 
+On the protected Agent Browser dashboard, **Start Baker session** uses the
+dedicated viewer proxy to authorize the start request.
+After a successful start, the dashboard polls the returned chromiumQ
+generation for a read-only view. A refused start shows an authorization
+message and makes no view requests.
+
 Dashboard summary status omits detailed runtime resource inventories and reconciliation receipts while retaining health flags and resource totals. Its projection metadata reports omitted counts and points to complete `/api/service/status` diagnostics. Summary delivery failure is not evidence that browsers or tabs have ended.
 
 

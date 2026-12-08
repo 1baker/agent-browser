@@ -97,6 +97,14 @@ Then open `http://localhost:4848` in your browser to see the live dashboard.
 
 Current browsers and tabs appear automatically. Select a task to view its owned desktop.
 
+## Baker chromiumQ session
+
+On the protected Agent Browser dashboard, **Start Baker session** uses the
+dedicated viewer proxy to authorize the start request.
+After a successful start, the dashboard polls the returned chromiumQ
+generation for a read-only view. A refused start shows an authorization
+message and makes no view requests.
+
 ## Development dashboard
 
 Experimental workstation builds have a separate runtime at

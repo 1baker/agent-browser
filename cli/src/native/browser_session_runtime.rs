@@ -491,7 +491,127 @@ fn create_private_directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) enum BakerCapture {
+    Missing,
+    Starting,
+    Closed,
+    Ready {
+        width: u32,
+        height: u32,
+        jpeg: String,
+        captured_at_ms: u64,
+    },
+}
+
+#[cfg(target_os = "linux")]
+const BAKER_MAX_FRAME_DATA: usize = 1024 * 1024 - 1024;
+
+#[cfg(target_os = "linux")]
+async fn capture_baker_frame(manager: &BrowserManager) -> Option<BakerCapture> {
+    use agent_browser_cdp::types::{CaptureScreenshotParams, CaptureScreenshotResult};
+
+    let session = manager.active_session_id().ok()?;
+    let result = manager
+        .client
+        .send_command_typed::<_, CaptureScreenshotResult>(
+            "Page.captureScreenshot",
+            &CaptureScreenshotParams {
+                format: Some("jpeg".into()),
+                quality: Some(70),
+                clip: None,
+                from_surface: Some(true),
+                capture_beyond_viewport: Some(false),
+            },
+            Some(session),
+        )
+        .await
+        .ok()?;
+    let captured_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as u64;
+    let (width, height, jpeg) = bound_baker_jpeg(result.data)?;
+    Some(BakerCapture::Ready {
+        width,
+        height,
+        jpeg,
+        captured_at_ms,
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn baker_ingress_downscales_one_oversize_jpeg() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let mut noise = 123456_u32;
+    let image = image::RgbImage::from_fn(2048, 2048, |_, _| {
+        noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+        let [_, red, green, blue] = noise.to_le_bytes();
+        image::Rgb([red, green, blue])
+    });
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 70)
+        .encode_image(&image)
+        .unwrap();
+    let input = STANDARD.encode(bytes);
+    assert!(input.len() > BAKER_MAX_FRAME_DATA);
+    let (width, height, bounded) = bound_baker_jpeg(input).unwrap();
+    assert_eq!((width, height), (2048, 2048));
+    assert!(bounded.len() <= BAKER_MAX_FRAME_DATA);
+    let decoded = image::load_from_memory(&STANDARD.decode(bounded).unwrap()).unwrap();
+    assert!(decoded.width() < width);
+    assert!(decoded.height() < height);
+}
+
+#[cfg(target_os = "linux")]
+fn bound_baker_jpeg(mut jpeg: String) -> Option<(u32, u32, String)> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
+    use std::io::Cursor;
+
+    // Bound decoded allocation even though the data comes from the owned CDP peer.
+    if jpeg.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = STANDARD.decode(&jpeg).ok()?;
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Jpeg);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if jpeg.len() > BAKER_MAX_FRAME_DATA {
+        let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+        loop {
+            let w = (image.width() / 2).max(1);
+            let h = (image.height() / 2).max(1);
+            image = image.resize_exact(w, h, image::imageops::FilterType::Triangle);
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 70)
+                .encode_image(&image)
+                .ok()?;
+            jpeg = STANDARD.encode(bytes);
+            if jpeg.len() <= BAKER_MAX_FRAME_DATA {
+                break;
+            }
+            if w == 1 && h == 1 {
+                return None;
+            }
+        }
+    }
+    Some((width, height, jpeg))
+}
+
 enum BrowserRuntimeCommand {
+    #[cfg(target_os = "linux")]
+    CaptureBakerView {
+        browser: ManagedBrowserInstance,
+        reply: mpsc::Sender<BakerCapture>,
+    },
     InspectEffectPolicy {
         browser: ManagedBrowserInstance,
         tab: ManagedBrowserTab,
@@ -890,6 +1010,30 @@ impl BrowserManagerRuntime {
                 let _ = worker.join();
                 Err(format!("browser_session_runtime_startup_failed:{error}"))
             }
+        }
+    }
+
+    /// The receiver can read only the original worker's owned browser.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn baker_view_reader(
+        &self,
+        browser: ManagedBrowserInstance,
+    ) -> impl Fn() -> BakerCapture + Send + Sync + 'static {
+        let commands = self.commands.clone();
+        move || {
+            let (reply, receiver) = mpsc::channel();
+            if commands
+                .send(BrowserRuntimeCommand::CaptureBakerView {
+                    browser: browser.clone(),
+                    reply,
+                })
+                .is_err()
+            {
+                return BakerCapture::Missing;
+            }
+            receiver
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap_or(BakerCapture::Starting)
         }
     }
 
@@ -1358,6 +1502,36 @@ fn run_browser_worker(
     let mut fixture_profile_processes = HashMap::new();
     while let Ok(command) = receiver.recv() {
         match command {
+            #[cfg(target_os = "linux")]
+            BrowserRuntimeCommand::CaptureBakerView { browser, reply } => {
+                let mut read = || {
+                    let state = browsers.get_mut(&browser.id)?;
+                    let manager = state.browser.as_mut()?;
+                    if !sandbox_required
+                        || !state.browser_session_manager_owned
+                        || manager.browser_pid() != Some(browser.pid)
+                        || manager.get_cdp_url() != browser.cdp_endpoint
+                    {
+                        return None;
+                    }
+                    if manager.poll_process_exit().is_some() {
+                        return Some(BakerCapture::Closed);
+                    }
+                    let capture = runtime.block_on(async {
+                        tokio::time::timeout(Duration::from_secs(2), capture_baker_frame(manager))
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or(BakerCapture::Starting)
+                    });
+                    Some(if manager.poll_process_exit().is_some() {
+                        BakerCapture::Closed
+                    } else {
+                        capture
+                    })
+                };
+                let _ = reply.send(read().unwrap_or(BakerCapture::Missing));
+            }
             BrowserRuntimeCommand::InspectEffectPolicy {
                 browser,
                 tab,

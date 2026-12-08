@@ -121,6 +121,7 @@
     "test:dashboard-workspace-inspector-tab": "node --no-warnings --experimental-strip-types scripts/test-dashboard-workspace-inspector-tab.js",
     "test:dashboard-browser-row-actions-render": "node --no-warnings --experimental-strip-types scripts/test-dashboard-browser-row-actions-render.js",
     "test:dashboard-workspace-nodes": "node --no-warnings --experimental-strip-types scripts/test-dashboard-workspace-nodes.js",
+    "test:dashboard-baker-session": "node --no-warnings --experimental-strip-types scripts/test-dashboard-baker-session.ts",
     "test:dashboard-workspace-navigator": "node scripts/test-dashboard-workspace-navigator.js",
     "test:dashboard-read-coordinator": "node --no-warnings --experimental-strip-types scripts/test-dashboard-read-coordinator.ts",
     "test:runtime-executable-handoff-live": "node scripts/smoke-runtime-executable-handoff.js",

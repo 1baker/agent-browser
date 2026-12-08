@@ -9,6 +9,7 @@ import type { WorkspaceNode, WorkspaceServiceTab } from "@/lib/service-workspace
 import { writeDashboardWorkspaceUrlSelection } from "@/lib/workspace-url-selection";
 import type { ServiceManagedHandoff } from "@agent-browser/client/service-observability";
 import { requestServiceRemoteViewHandoff } from "@agent-browser/client/service-request";
+import { BakerSession } from "@/components/baker-session";
 import { SubsystemHealthIndicator } from "@/components/subsystem-health";
 import { NativeHandoffDrawer } from "@/components/native-handoff-drawer";
 import { NativeTabActions } from "@/components/native-tab-actions";
@@ -173,7 +174,7 @@ export function CompactNativeWorkspace({ runtimeEnvironment, nodes, tabs, handof
         <header className="native-workspace-toolbar"><span>Agent Browser</span>{runtimeEnvironment === "development" && <span data-runtime-environment={runtimeEnvironment}>Development</span>}<span className="native-workspace-user">{userLabel}</span><SubsystemHealthIndicator inventoryIssue={error} nativeIssue={nativeIssue} loading={loading} /><a className="native-workspace-diagnostics" href={diagnosticsHref} aria-label="Diagnostics" title="Diagnostics"><Wrench size={14} /></a><button type="button" aria-label="Refresh browsers" title="Refresh browsers" onClick={() => void onRefresh()}><RefreshCw size={14} /></button><button type="button" aria-label="Sign out" title="Sign out" onClick={onLogout}><LogOut size={14} /></button></header>
         {closeRefreshError && <div role="alert" className="native-workspace-error">{closeRefreshError}</div>}
         {error && <div role="alert" className="native-workspace-error">{error} <button type="button" onClick={() => void onRefresh()}>Retry</button></div>}
-        <div className="native-workspace-desktop">{selection.tabId && closedTabs.has(selection.tabId) ? <p role="status" className="native-task-message">The selected tab was closed. Select another tab to continue.</p> : children}</div>
+        <div className="native-workspace-desktop"><BakerSession>{selection.tabId && closedTabs.has(selection.tabId) ? <p role="status" className="native-task-message">The selected tab was closed. Select another tab to continue.</p> : children}</BakerSession></div>
       </section>
       <NativeHandoffDrawer open={handoffsOpen} onOpenChange={setHandoffsOpen} busy={shareBusy} error={shareError} sharedLink={sharedLink}
         railWidth={collapsed ? 40 : width} records={handoffs} inventoryLoading={loading} inventoryError={error ? "Could not refresh handoffs. Showing the last reported records." : null} onRefresh={onRefresh}

@@ -845,3 +845,17 @@ lanes:
     validation_status: Source and isolated installed archive/pressure/peer-continuation checks pass; Rust and client gates pass; p240 soft budget observed; own units stopped and disabled; wider 105 remains open
     limitations: ["CI-profile candidate is not production-promotable", "Local web ingress unpublished and standalone doctor checked after intentional unit stop", "Longer workload soak, revision-churn convergence and other record categories unqualified"]
     updated_at: 2026-10-13
+  - id: P265
+    product_lane: PL-PLATFORM
+    objective: Deliver a read-only Baker chromiumQ viewport through the dedicated generation
+    plan: docs/dev/plans/0265-2026-12-08-baker-chromiumq-view.md
+    branch: platform/1846-s2-1-browser
+    target: main
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#1846]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: []
+    overlaps: []
+    validation_status: Source checkpoints and paired Previews PR tracked on work-tracker issue 1846
+    updated_at: 2026-12-08

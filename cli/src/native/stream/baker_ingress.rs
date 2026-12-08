@@ -250,13 +250,22 @@ enum LaunchError {
 }
 
 #[cfg(target_os = "linux")]
+use crate::native::browser_session_runtime::BakerCapture;
+
+#[cfg(target_os = "linux")]
 type OwnedClose = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 #[cfg(target_os = "linux")]
 struct LaunchedGeneration {
     artifact_path: std::path::PathBuf,
     release_sha256: String,
+    browser: OwnedBrowser,
+}
+
+#[cfg(target_os = "linux")]
+struct OwnedBrowser {
     close: OwnedClose,
+    view: std::sync::Arc<dyn Fn() -> BakerCapture + Send + Sync>,
 }
 
 #[cfg(target_os = "linux")]
@@ -282,7 +291,13 @@ impl<'a> CreateReceiver<'a> {
     ) {
         use tokio::io::AsyncWriteExt;
 
-        if !is_empty_create(head) {
+        if let Some(Operation::View(id)) = request_operation(head) {
+            if has_empty_body(head) {
+                self.view(stream, id).await;
+                return;
+            }
+        }
+        if request_operation(head) != Some(Operation::Create) || !has_empty_body(head) {
             let _ = stream.write_all(HTTP_REFUSED).await;
             return;
         }
@@ -334,10 +349,63 @@ impl<'a> CreateReceiver<'a> {
         .await;
     }
 
+    async fn view(&mut self, stream: &mut (impl tokio::io::AsyncWrite + Unpin), id: &str) {
+        use tokio::io::AsyncWriteExt;
+
+        let mut capture = BakerCapture::Missing;
+        if let Some((current, owned)) = &self.generation {
+            if current == id {
+                let view = owned.browser.view.clone();
+                capture = tokio::task::spawn_blocking(move || view())
+                    .await
+                    .unwrap_or(BakerCapture::Starting);
+            }
+        }
+        let snapshot = match capture {
+            BakerCapture::Ready {
+                width,
+                height,
+                jpeg,
+                captured_at_ms,
+            } => Some((
+                "ready",
+                width,
+                height,
+                serde_json::json!({"mime": "image/jpeg", "data": jpeg, "captured_at_ms": captured_at_ms}),
+            )),
+            BakerCapture::Closed => Some(("closed", 0, 0, serde_json::Value::Null)),
+            BakerCapture::Starting => Some(("starting", 0, 0, serde_json::Value::Null)),
+            BakerCapture::Missing => None,
+        };
+        let response = if let Some((state, width, height, frame)) = snapshot {
+            let body = serde_json::json!({
+                "generation": id,
+                "state": state,
+                "viewport": {"width": width, "height": height},
+                "frame": frame,
+            })
+            .to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            "HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+        };
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stream.write_all(response.as_bytes()),
+        )
+        .await;
+    }
+
     async fn shutdown(&mut self) {
         if let Some((_, owned)) = self.generation.take() {
             // Runtime close success includes exact owned-process exit proof.
-            if matches!(tokio::task::spawn_blocking(owned.close).await, Ok(Ok(()))) {
+            if matches!(
+                tokio::task::spawn_blocking(owned.browser.close).await,
+                Ok(Ok(()))
+            ) {
                 self.fence.clear().await;
             } else {
                 eprintln!("Baker chromiumQ shutdown could not prove browser exit");
@@ -346,13 +414,9 @@ impl<'a> CreateReceiver<'a> {
     }
 }
 
-/// S1 creates a fresh server-selected generation. There are no request
-/// parameters, and body or transfer framing cannot carry a foreign selector.
+/// Create and view accept no request body or transfer framing.
 #[cfg(target_os = "linux")]
-fn is_empty_create(head: &[u8]) -> bool {
-    if request_operation(head) != Some(Operation::Create) {
-        return false;
-    }
+fn has_empty_body(head: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(head) else {
         return false;
     };
@@ -443,7 +507,7 @@ fn launch_verified_generation(
         crate::native::browser_session_runtime::BrowserManagerRuntimeConfig,
         bool,
         agent_browser_service_model::BrowserProfileCatalogEntry,
-    ) -> Result<OwnedClose, LaunchError>,
+    ) -> Result<OwnedBrowser, LaunchError>,
 ) -> Result<LaunchedGeneration, LaunchError> {
     use crate::native::browser_session_runtime::BrowserManagerRuntimeConfig;
 
@@ -460,7 +524,7 @@ fn launch_verified_generation(
         eprintln!("Baker chromiumQ profile preparation failed: {error}");
         LaunchError::BeforeLaunch
     })?;
-    let close = start(
+    let browser = start(
         BrowserManagerRuntimeConfig {
             executable_path: Some(
                 artifact_path
@@ -476,7 +540,7 @@ fn launch_verified_generation(
     Ok(LaunchedGeneration {
         artifact_path,
         release_sha256: pin.manifest_sha256.into(),
-        close,
+        browser,
     })
 }
 
@@ -485,7 +549,7 @@ fn start_owned_browser(
     config: crate::native::browser_session_runtime::BrowserManagerRuntimeConfig,
     sandbox_required: bool,
     profile: agent_browser_service_model::BrowserProfileCatalogEntry,
-) -> Result<OwnedClose, LaunchError> {
+) -> Result<OwnedBrowser, LaunchError> {
     use crate::native::browser_session_runtime::{BrowserManagerRuntime, BrowserRuntimeDriver};
     use agent_browser_service_model::ManagedBrowserInstance;
 
@@ -502,7 +566,11 @@ fn start_owned_browser(
         desktop: launch.desktop,
         active_session_ids: Vec::new(),
     };
-    Ok(Box::new(move || runtime.close_browser(&browser)))
+    let view = std::sync::Arc::new(runtime.baker_view_reader(browser.clone()));
+    Ok(OwnedBrowser {
+        close: Box::new(move || runtime.close_browser(&browser)),
+        view,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -698,12 +766,18 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     async fn verify_create_and_drain(signal: bool) {
+        use std::os::unix::fs::DirBuilderExt;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let fixture = FixtureDir::new();
         let fence = std::sync::Arc::new(super::DispatchFence::default());
         let receiver_fence = fence.clone();
-        let runtime_dir = fixture.0.clone();
+        let runtime_dir = fixture.0.join("proxy-runtime");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runtime_dir)
+            .unwrap();
+        let published_dir = runtime_dir.clone();
         let socket_path = runtime_dir.join(super::SOCKET_LEAF);
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let (closed, did_close) = std::sync::mpsc::channel();
@@ -746,10 +820,28 @@ mod tests {
                                     .join(".agent-browser/baker-dedicated")
                                     .join(&profile.id)
                             );
-                            Ok(Box::new(move || {
-                                closed.send(profile.id).unwrap();
-                                Ok(())
-                            }))
+                            let captures = std::sync::atomic::AtomicUsize::new(0);
+                            Ok(super::OwnedBrowser {
+                                close: Box::new(move || {
+                                    closed.send(profile.id).unwrap();
+                                    Ok(())
+                                }),
+                                view: std::sync::Arc::new(move || {
+                                    match captures
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    {
+                                        0 => super::BakerCapture::Starting,
+                                        1 => super::BakerCapture::Ready {
+                                            width: 960,
+                                            height: 600,
+                                            jpeg: "/9j/2Q==".into(),
+                                            captured_at_ms: 42,
+                                        },
+                                        2 => super::BakerCapture::Closed,
+                                        _ => panic!("Unrecognized generation reached capture"),
+                                    }
+                                }),
+                            })
                         },
                     )
                 },
@@ -757,16 +849,19 @@ mod tests {
             .await;
         });
 
-        let mut proxy = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            loop {
-                if let Ok(socket) = tokio::net::UnixStream::connect(&socket_path).await {
-                    break socket;
+        let connect = || async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    if let Ok(socket) = tokio::net::UnixStream::connect(&socket_path).await {
+                        break socket;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap()
+        };
+        let mut proxy = connect().await;
         proxy
             .write_all(b"POST /api/baker/chromiumq/sessions HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
             .await
@@ -787,6 +882,54 @@ mod tests {
         let id = body["generation_id"].as_str().unwrap();
         assert_eq!(id.len(), 32);
         assert!(fence.ordinary_cdp().await.is_none());
+
+        for (generation, expected_state) in [
+            ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", None),
+            (id, Some("starting")),
+            ("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", None),
+            (id, Some("ready")),
+            (id, Some("closed")),
+        ] {
+            if !signal && expected_state == Some("ready") {
+                // Simulate a full proxy stop removing its runtime directory.
+                // Fresh connections before this point used the original publication.
+                std::fs::rename(&published_dir, fixture.0.join("retired-runtime")).unwrap();
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&published_dir)
+                    .unwrap();
+            }
+            let mut socket = connect().await;
+            let request =
+                format!("GET /api/baker/chromiumq/sessions/{generation}/view HTTP/1.1\r\n\r\n");
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).await.unwrap();
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(headers.contains("Cache-Control: no-store"));
+            if let Some(expected_state) = expected_state {
+                assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
+                let (width, height, frame) = if expected_state == "ready" {
+                    (
+                        960,
+                        600,
+                        serde_json::json!({"mime": "image/jpeg", "data": "/9j/2Q==", "captured_at_ms": 42}),
+                    )
+                } else {
+                    (0, 0, serde_json::Value::Null)
+                };
+                let view: serde_json::Value = serde_json::from_str(body).unwrap();
+                assert_eq!(
+                    view,
+                    serde_json::json!({
+                        "generation": id, "state": expected_state,
+                        "viewport": {"width": width, "height": height}, "frame": frame
+                    })
+                );
+            } else {
+                assert_eq!(response.as_bytes(), b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }
 
         let stop_event = |ready: bool| async move {
             if !ready {

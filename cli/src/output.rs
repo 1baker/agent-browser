@@ -6161,6 +6161,9 @@ independent policies on demand.
 Tab descriptions use live page titles, then supplied task labels. Opaque data
 URLs use readable document labels; Properties and Copy URL keep the original URL.
 Inventory reads do not select tabs.
+On the protected Agent Browser dashboard, Start Baker session uses the
+dedicated viewer proxy. The proxy authorizes the operator and the dashboard
+shows a read-only view of the returned chromiumQ generation.
 Diagnostics at /service retains Service inspection, Selection, Activity, Chat,
 Console, Network, Storage, Extensions and runtime health. /activity opens its
 Activity tool. Viewing controls return to the same browser workspace.
