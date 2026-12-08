@@ -710,23 +710,29 @@ mod tests {
     }
 
     #[test]
-    fn skips_agent_browser_owned_profiles() {
-        let profile = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap()
-            .join(".agent-browser/runtime-profiles/default/user-data");
-        let args = vec![
-            "/opt/google/chrome/chrome".to_string(),
-            format!("--user-data-dir={}", profile.display()),
-            "--remote-debugging-port=45011".to_string(),
-        ];
-        let mut session_names = HashSet::new();
-        let mut ports = HashSet::new();
+    fn baker_ingress_discovery_skips_dedicated_and_ordinary_owned_profiles() {
+        let user_home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+        for path in [
+            ".agent-browser/runtime-profiles/default/user-data",
+            ".agent-browser/baker-dedicated/0123456789abcdef0123456789abcdef",
+        ] {
+            let profile = user_home.join(path);
+            let args = vec![
+                "/opt/google/chrome/chrome".to_string(),
+                format!("--user-data-dir={}", profile.display()),
+                "--remote-debugging-port=45011".to_string(),
+            ];
+            let mut session_names = HashSet::new();
+            let mut ports = HashSet::new();
 
-        assert!(
-            external_chrome_session_from_cmdline(6161, &args, &mut session_names, &mut ports)
-                .is_none()
-        );
+            assert!(external_chrome_session_from_cmdline(
+                6161,
+                &args,
+                &mut session_names,
+                &mut ports
+            )
+            .is_none());
+        }
     }
 
     fn temp_profile_dir(label: &str) -> PathBuf {

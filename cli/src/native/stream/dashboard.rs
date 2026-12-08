@@ -239,13 +239,31 @@ pub async fn run_dashboard_server(port: u16) {
         }
     };
 
-    loop {
-        let Ok((stream, _addr)) = listener.accept().await else {
-            break;
+    #[cfg(target_os = "linux")]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+            eprintln!("Failed to install dashboard SIGTERM handler");
+            return;
         };
-        tokio::spawn(async move {
-            handle_dashboard_connection(stream).await;
-        });
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let receiver = tokio::spawn(super::baker_ingress::run_receiver(stopped));
+        super::baker_ingress::drain_receiver(
+            accept_dashboard_connections(listener),
+            terminate.recv(),
+            stop,
+            receiver,
+        )
+        .await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    accept_dashboard_connections(listener).await;
+}
+
+async fn accept_dashboard_connections(listener: TcpListener) {
+    while let Ok((stream, _)) = listener.accept().await {
+        tokio::spawn(handle_dashboard_connection(stream));
     }
 }
 
@@ -542,6 +560,18 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
         return;
     }
 
+    // Hold admission until dispatch completes, including a fallback from
+    // ordinary session resolution to foreign CDP.
+    let _ordinary_cdp = if ordinary_cdp_route(path) {
+        let Some(permit) = super::baker_ingress::DISPATCH_FENCE.ordinary_cdp().await else {
+            write_json_error(&mut stream, "403 Forbidden", "baker_cdp_selection_refused").await;
+            return;
+        };
+        Some(permit)
+    } else {
+        None
+    };
+
     if path.starts_with("/api/stream/") {
         let body_str = if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
             read_post_body(&mut stream, &buf, n).await
@@ -792,6 +822,15 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     );
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.write_all(&body).await;
+}
+
+fn ordinary_cdp_route(path: &str) -> bool {
+    path.starts_with("/api/stream/")
+        || path.starts_with("/api/foreign-cdp/")
+        || matches!(
+            path,
+            "/api/session-tabs" | "/api/session-screenshot" | "/api/session-console"
+        )
 }
 
 fn stream_api_port(path: &str) -> Option<u16> {
@@ -3968,6 +4007,8 @@ async fn exec_cli(body: &str) -> Result<String, String> {
         return Err("Empty args array".to_string());
     }
 
+    let _ordinary_cdp = admit_cli_subprocess(&super::baker_ingress::DISPATCH_FENCE, &args).await?;
+
     let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve executable: {}", e))?;
 
     let mut cmd = tokio::process::Command::new(&exe);
@@ -3992,6 +4033,30 @@ async fn exec_cli(body: &str) -> Result<String, String> {
         "stderr": stderr,
     })
     .to_string())
+}
+
+async fn admit_cli_subprocess<'a>(
+    fence: &'a super::baker_ingress::DispatchFence,
+    args: &[String],
+) -> Result<Option<tokio::sync::RwLockReadGuard<'a, bool>>, String> {
+    let permit = fence.ordinary_cdp().await;
+    if permit.is_none() && cli_can_select_cdp(args) {
+        return Err("baker_cdp_selection_refused".into());
+    }
+    Ok(permit)
+}
+
+fn cli_can_select_cdp(args: &[String]) -> bool {
+    let command = crate::flags::clean_args(args);
+    args.iter()
+        .any(|arg| matches!(arg.split('=').next(), Some("--cdp" | "--auto-connect")))
+        || command
+            .first()
+            .is_some_and(|arg| matches!(arg.as_str(), "connect" | "batch"))
+        || crate::flags::env_var_is_truthy("AGENT_BROWSER_AUTO_CONNECT")
+        || crate::flags::load_config(args).map_or(true, |config| {
+            config.cdp.is_some() || config.auto_connect.unwrap_or(false)
+        })
 }
 
 async fn kill_session(body: &str) -> Result<String, String> {
@@ -4046,13 +4111,18 @@ pub(super) async fn spawn_session(body: &str) -> Result<String, String> {
         return Err("Session name must be 1-64 characters".to_string());
     }
 
+    let args = vec![
+        "open".into(),
+        "about:blank".into(),
+        "--session".into(),
+        session.into(),
+    ];
+    let _ordinary_cdp = admit_cli_subprocess(&super::baker_ingress::DISPATCH_FENCE, &args).await?;
+
     let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve executable: {}", e))?;
 
     let mut cmd = tokio::process::Command::new(&exe);
-    cmd.arg("open")
-        .arg("about:blank")
-        .arg("--session")
-        .arg(session);
+    cmd.args(&args);
 
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());
@@ -4079,6 +4149,46 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn baker_ingress_dashboard_refuses_cdp_dispatch_while_launch_is_pending() {
+        let fence = super::super::baker_ingress::DispatchFence::default();
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(|arg| (*arg).into())
+                .collect::<Vec<String>>()
+        };
+        let explicit = args(&["--cdp", "9222", "open", "about:blank"]);
+        let ordinary = admit_cli_subprocess(&fence, &explicit)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!fence.begin_create(), "create raced an ordinary subprocess");
+        drop(ordinary);
+        assert!(fence.begin_create());
+
+        for cmd in [
+            explicit,
+            args(&["--auto-connect", "open", "about:blank"]),
+            args(&["--session", "selected", "connect", "9222"]),
+        ] {
+            assert_eq!(
+                admit_cli_subprocess(&fence, &cmd).await.unwrap_err(),
+                "baker_cdp_selection_refused"
+            );
+        }
+        for route in [
+            "/api/session-tabs",
+            "/api/session-screenshot",
+            "/api/foreign-cdp/input",
+            "/api/stream/9222/frame",
+        ] {
+            assert!(ordinary_cdp_route(route));
+            assert!(fence.ordinary_cdp().await.is_none());
+        }
+    }
 
     #[tokio::test]
     async fn dedicated_baker_namespace_refuses_ordinary_dashboard_http() {
