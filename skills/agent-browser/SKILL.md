@@ -8,6 +8,12 @@ allowed-tools: Bash(agent-browser:*)
 
 Token-protected native control uses `AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE`, an absolute private owner-only regular file. Read [Remote View setup](references/cli-and-service.md) before configuring native control.
 
+For post-cutover inspection of a generation-managed workstation, run
+`agent-browser install doctor --json` and read `data.workstationCutover.ready`.
+It checks the selected generation, stable unit links, loopback dashboard HTTP
+200 and the selected ingress backend manifest. The exit code reports overall
+install-doctor health.
+
 ## Handoff creator context
 
 For tasks you create, supply `serviceName`, `agentName` and a concrete `taskName` on `browser_open`. For example, a Codex task can use serviceName `codex`, agentName `Codex`, and taskName `Launch QBO browser`. The CLI equivalents are `--service-name`, `--agent-name` and `--task-name`; for `remote-view open` creation, also supply `--origin-kind agent`. Missing or blank labels are rejected before task creation. MCP records origin `agent` without a caller field. For service requests, pass originKind in params; an authenticated or local principal is not a substitute for the creator labels. Do not fill `humanName` from the person requesting automation. Descriptive labels are not authenticated identities.

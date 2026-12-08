@@ -13749,6 +13749,15 @@ fn prepare_stable_generation_links(
     Ok(())
 }
 
+/// Checks the same stable unit target accepted by installation, without repairing it.
+pub(crate) fn workstation_unit_link_matches(link: &Path, name: &str) -> bool {
+    let expected = unit_adoption::stable_unit_target(name);
+    fs::read_link(link).is_ok_and(|target| {
+        (target == expected || stable_symlink_targets_equivalent(link, &target, &expected))
+            && link.is_file()
+    })
+}
+
 fn ensure_stable_symlink(link: &Path, target: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(link) {
         Ok(metadata) if metadata.file_type().is_symlink() => {

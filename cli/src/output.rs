@@ -5798,6 +5798,10 @@ binding is missing or changed. A native Remote View binding uses read-only
 provider inventory readiness; visible pixels and input require workflow checks.
 Headless development doctor does not require legacy RDP helpers. Required legacy
 presentation remains an explicit development publication choice.
+For a generation-managed workstation, inspect data.workstationCutover.ready in
+install doctor --json. It checks the selected generation, stable unit links,
+HTTP 200 at the installed dashboard ingress, and the selected backend manifest.
+The command exit code continues to report overall install-doctor health.
 Workstation status reports recorded phase start, elapsed milliseconds, last
 checkpoint time, and the runtime-host convergence deadline. Status observation
 is separate from progress; an older unproven phase start remains null.

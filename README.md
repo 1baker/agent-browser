@@ -760,6 +760,13 @@ without changing or terminating them. During a bounded upgrade, each accepted
 runtime host must match its recorded PID, process start token, binary hash,
 generation, and socket identity.
 
+For a generation-managed workstation, read `data.workstationCutover.ready` in
+the JSON report. The check verifies the selected generation, stable systemd
+unit links, HTTP 200 at the installed loopback dashboard ingress, and the
+responder's manifest against the selected backend identity. It uses the
+installed manifest's dashboard port by default. The command exit code continues
+to report overall install-doctor health.
+
 ```bash
 agent-browser install doctor
 agent-browser install doctor --json

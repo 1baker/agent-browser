@@ -533,7 +533,12 @@ changed or malformed retention evidence. Released receipts remain available.
 
 <code>agent-browser install doctor --json</code> verifies the installed
 binary, controller assets, Guacamole manifest, and Guacamole files against the
-SHA-256 provenance recorded during workstation installation.
+SHA-256 provenance recorded during workstation installation. For a generation-managed
+workstation, use <code>data.workstationCutover.ready</code> to check the installed
+generation, stable service and timer links, and HTTP 200 from the configured
+loopback dashboard ingress with the selected backend's runtime manifest identity.
+This observation has its own readiness field. The command exit code continues to
+report overall install-doctor health.
 
 This release-candidate branch remains a release no-go until its disposable
 Ubuntu install, reboot, restore, full CI, and release-artifact gates pass.

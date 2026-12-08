@@ -1029,6 +1029,9 @@ pub fn run_install_doctor(flags: &Flags) {
         "live dashboard executable",
         report.pointer("/data/liveDashboardRuntime/executable/sha256"),
     );
+    if let Some(ready) = report.pointer("/data/workstationCutover/ready") {
+        print_doctor_field("workstation cutover ready", Some(ready));
+    }
     print_doctor_field(
         "runtime convergence",
         report.pointer("/data/runtimeConvergence/status"),
@@ -1216,13 +1219,23 @@ fn install_doctor_report(flags: &Flags) -> serde_json::Value {
     };
     install_doctor_trace("dashboard_runtime");
     let dashboard_runtime = runtime_manifest_json();
+    install_doctor_trace("workstation_payload");
+    let workstation_payload = workstation_payload_status();
+    let workstation_port = workstation_payload
+        .get("selectorValid")
+        .and_then(Value::as_bool)
+        .filter(|valid| *valid && !development)
+        .and_then(|_| workstation_dashboard_port(&workstation_payload));
     install_doctor_trace("live_dashboard_runtime");
     let expected_hash = current_executable.get("sha256").and_then(Value::as_str);
     let mut live_dashboard_runtime = if development {
         bound_target.map(|target| live_dashboard_runtime_probe_at(expected_hash, Ok(target.dashboard_target())))
             .unwrap_or_else(|| json!({"available":false,"ready":false,"state":"development_install_binding_unavailable"}))
     } else {
-        live_dashboard_runtime_probe(expected_hash)
+        live_dashboard_runtime_probe_at(
+            expected_hash,
+            local_dashboard_probe_target(workstation_port),
+        )
     };
     live_dashboard_runtime["dashboardIngress"] =
         crate::dashboard_ingress::dashboard_ingress_status_json();
@@ -1263,8 +1276,11 @@ fn install_doctor_report(flags: &Flags) -> serde_json::Value {
         runtime_convergence_summary(&live_dashboard_runtime, &runtime_inventory);
     install_doctor_trace("session_supervisors");
     let session_supervisors = crate::session_supervisor::session_supervisor_health_json();
-    install_doctor_trace("workstation_payload");
-    let workstation_payload = workstation_payload_status();
+    // The installer also consumes the general doctor exit status during
+    // transitions. This steady-state observation has its own readiness result.
+    let workstation_cutover = (!development)
+        .then(|| workstation_cutover_status(&workstation_payload, &live_dashboard_runtime))
+        .flatten();
     install_doctor_trace("runtime_monitor");
     let runtime_monitor = crate::workstation_install::runtime_monitor_status_json();
     install_doctor_trace("runtime_multiplicity");
@@ -1385,6 +1401,7 @@ fn install_doctor_report(flags: &Flags) -> serde_json::Value {
             "runtimeConvergence": runtime_convergence,
             "sessionSupervisors": session_supervisors,
             "workstationPayload": workstation_payload,
+            "workstationCutover": workstation_cutover,
             "issues": issues,
         }
     })
@@ -1404,15 +1421,29 @@ fn workstation_payload_status_for_root(root: &Path) -> serde_json::Value {
     let version = env!("CARGO_PKG_VERSION");
     let runtime_store = root.join(".local/lib/agent-browser");
     let current_selector = runtime_store.join("current");
-    let selected_generation_id = fs::read_link(&current_selector).ok().and_then(|target| {
-        target
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
+    let selector_target = fs::read_link(&current_selector).ok();
+    let selected_generation_id = selector_target
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    let legacy_support_dir = runtime_store.join(version);
+    let selector_present = match fs::symlink_metadata(&current_selector) {
+        Ok(_) => true,
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    };
+    let managed_by_selector = selector_present
+        || (!legacy_support_dir.join("manifest.json").is_file()
+            && runtime_store.join("generations").is_dir());
+    let selector_valid = selected_generation_id.is_some_and(|id| {
+        let target = Path::new("generations").join(id);
+        selector_target.as_deref() == Some(target.as_path())
+            && fs::symlink_metadata(runtime_store.join(target))
+                .is_ok_and(|metadata| metadata.is_dir())
     });
     let support_dir = if selected_generation_id.is_some() {
         current_selector.join("support")
     } else {
-        runtime_store.join(version)
+        legacy_support_dir
     };
     let manifest_path = support_dir.join("manifest.json");
     let installed_binary_path = root.join(".local/bin/agent-browser");
@@ -1425,6 +1456,11 @@ fn workstation_payload_status_for_root(root: &Path) -> serde_json::Value {
         .ok()
         .and_then(|contents| serde_json::from_str::<serde_json::Value>(&contents).ok());
     let manifest_parsed = manifest_result.is_some();
+    let dashboard_port = manifest_result
+        .as_ref()
+        .and_then(|manifest| manifest["dashboardPort"].as_u64())
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0);
     let manifest_version = manifest_result
         .as_ref()
         .and_then(|manifest| manifest.get("version"))
@@ -1441,6 +1477,12 @@ fn workstation_payload_status_for_root(root: &Path) -> serde_json::Value {
         .and_then(Value::as_str);
 
     let installed_binary = binary_fingerprint(Some(installed_binary_path.clone()));
+    let selected_binary_matches = selector_valid
+        && fs::canonicalize(&current_selector).is_ok_and(|generation| {
+            let expected = generation.join("bin/agent-browser");
+            fs::symlink_metadata(&expected).is_ok_and(|metadata| metadata.is_file())
+                && installed_binary["canonicalPath"].as_str() == expected.to_str()
+        });
     let installed_binary_exists = installed_binary
         .get("exists")
         .and_then(Value::as_bool)
@@ -1496,6 +1538,9 @@ fn workstation_payload_status_for_root(root: &Path) -> serde_json::Value {
                 "expectedSha256": expected_sha256,
                 "sha256": sha256,
                 "provenanceMatches": provenance_matches,
+                "stableLinkMatches": managed_by_selector.then(|| {
+                    crate::workstation_install::workstation_unit_link_matches(&path, name)
+                }),
             })
         })
         .collect::<Vec<_>>();
@@ -1557,6 +1602,8 @@ fn workstation_payload_status_for_root(root: &Path) -> serde_json::Value {
         "expectedVersion": version,
         "selectedGenerationId": selected_generation_id,
         "currentSelector": current_selector.display().to_string(),
+        "selectorValid": managed_by_selector.then_some(selector_valid),
+        "selectedBinaryMatches": managed_by_selector.then_some(selected_binary_matches),
         "supportPath": support_dir.display().to_string(),
         "manifest": {
             "path": manifest_path.display().to_string(),
@@ -1567,6 +1614,7 @@ fn workstation_payload_status_for_root(root: &Path) -> serde_json::Value {
             "sourceCheckoutRequired": source_checkout_required,
             "sourceFree": manifest_source_free,
             "binarySha256": expected_binary_sha256,
+            "dashboardPort": dashboard_port,
         },
         "installedBinary": installed_binary,
         "installedBinaryProvenanceMatches": installed_binary_provenance_matches,
@@ -1661,6 +1709,78 @@ fn private_file_mode(path: &Path) -> Option<u32> {
 #[cfg(not(unix))]
 fn private_file_mode(_path: &Path) -> Option<u32> {
     None
+}
+
+fn workstation_dashboard_port(payload: &Value) -> Option<u16> {
+    payload
+        .pointer("/manifest/dashboardPort")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+}
+
+/// Binds the installed generation and stable links to one loopback ingress
+/// observation. A matching executable alone cannot identify the backend.
+fn workstation_cutover_status(payload: &Value, probe: &Value) -> Option<Value> {
+    let selector_valid = payload.get("selectorValid").and_then(Value::as_bool)?;
+    let generation = payload.get("selectedGenerationId").and_then(Value::as_str);
+    let upgrade = &probe["workstationUpgrade"];
+    let selected_generation_ready = selector_valid
+        && generation.is_some()
+        && generation == upgrade.get("selectedGenerationId").and_then(Value::as_str)
+        && upgrade.pointer("/readiness/payloadReady") == Some(&Value::Bool(true))
+        && payload["selectedBinaryMatches"] == true
+        && payload["installedBinaryProvenanceMatches"] == true;
+    let stable_unit_links_ready = payload["units"].as_array().is_some_and(|units| {
+        units.len() == WORKSTATION_UNIT_NAMES.len()
+            && units
+                .iter()
+                .all(|unit| unit["stableLinkMatches"] == true && unit["provenanceMatches"] == true)
+    });
+    let ingress_port = workstation_dashboard_port(payload);
+    let expected_port = ingress_port.map(u64::from);
+    let http_status = probe["httpStatus"].as_u64();
+    let dashboard_http_ready = ingress_port.is_some()
+        && expected_port == probe["probePort"].as_u64()
+        && http_status == Some(200);
+    let backend = &probe["dashboardIngress"]["selectedBackend"];
+    let manifest_sha = probe["manifestSha256"].as_str();
+    let observed_binary_path = probe.pointer("/executable/path").and_then(Value::as_str);
+    let observed_binary_sha = probe.pointer("/executable/sha256").and_then(Value::as_str);
+    // The dashboard deployment can use a package label. Its executable must
+    // still be the actual selected binary, even when another copy hashes alike.
+    let ingress_backend_matches = dashboard_http_ready
+        && selected_generation_ready
+        && backend["generationId"].as_str().is_some()
+        && backend == &upgrade["dashboardIngress"]["selectedBackend"]
+        && backend["port"]
+            .as_u64()
+            .is_some_and(|port| Some(port) != expected_port)
+        && manifest_sha.is_some()
+        && manifest_sha == backend["runtimeManifestSha256"].as_str()
+        && observed_binary_path.is_some()
+        && observed_binary_path
+            == payload
+                .pointer("/installedBinary/canonicalPath")
+                .and_then(Value::as_str)
+        && observed_binary_sha.is_some()
+        && observed_binary_sha
+            == payload
+                .pointer("/manifest/binarySha256")
+                .and_then(Value::as_str);
+    Some(json!({
+        "ready": selected_generation_ready
+            && stable_unit_links_ready
+            && dashboard_http_ready
+            && ingress_backend_matches,
+        "selectedGenerationId": generation,
+        "selectedGenerationReady": selected_generation_ready,
+        "stableUnitLinksReady": stable_unit_links_ready,
+        "dashboardIngressPort": ingress_port,
+        "dashboardHttpStatus": http_status,
+        "dashboardHttpReady": dashboard_http_ready,
+        "ingressBackendMatches": ingress_backend_matches,
+    }))
 }
 
 fn workstation_payload_issues(status: &serde_json::Value) -> Vec<serde_json::Value> {
@@ -3034,10 +3154,6 @@ fn local_port_reachable(port: u16) -> bool {
         .is_some()
 }
 
-fn live_dashboard_runtime_probe(expected_executable_sha256: Option<&str>) -> serde_json::Value {
-    live_dashboard_runtime_probe_at(expected_executable_sha256, local_dashboard_probe_target())
-}
-
 fn live_dashboard_runtime_probe_at(
     expected_executable_sha256: Option<&str>,
     target: Result<(String, String, u16), String>,
@@ -3103,7 +3219,16 @@ fn live_dashboard_runtime_probe_at(
         }
     };
     let response = String::from_utf8_lossy(&response_bytes);
-    let status_ok = response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200");
+    let http_status = response.lines().next().and_then(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        match (fields.next(), fields.next()) {
+            (Some("HTTP/1.0" | "HTTP/1.1"), Some(code)) if code.len() == 3 => {
+                code.parse::<u16>().ok()
+            }
+            _ => None,
+        }
+    });
+    let status_ok = http_status == Some(200);
     let body = response
         .split_once("\r\n\r\n")
         .map(|(_, body)| body)
@@ -3118,6 +3243,10 @@ fn live_dashboard_runtime_probe_at(
         (None, Some(_)) => true,
         (_, None) => false,
     };
+    let manifest_sha256 = manifest
+        .as_ref()
+        .filter(|value| status_ok && value["schemaVersion"] == "agent-browser.runtime-manifest.v1")
+        .map(|value| sha256_bytes(value.to_string().as_bytes()));
     let ready = status_ok && manifest.is_some() && executable_matches;
     let state = if ready {
         "ready"
@@ -3134,7 +3263,11 @@ fn live_dashboard_runtime_probe_at(
         "state": state,
         "url": url,
         "expectedExecutableSha256": expected_executable_sha256,
+        "probePort": port,
+        "httpStatus": http_status,
+        "manifestSha256": manifest_sha256,
         "executable": {
+            "path": manifest.as_ref().and_then(|value| value.pointer("/executable/path")).and_then(Value::as_str),
             "sha256": executable_sha256,
             "matchesExpected": executable_matches,
         },
@@ -3198,7 +3331,9 @@ fn http_response_body_complete(response: &[u8]) -> bool {
     content_length.is_some_and(|length| response.len().saturating_sub(body_start) >= length)
 }
 
-fn local_dashboard_probe_target() -> Result<(String, String, u16), String> {
+fn local_dashboard_probe_target(
+    default_port: Option<u16>,
+) -> Result<(String, String, u16), String> {
     if let Ok(url) = std::env::var("AGENT_BROWSER_DASHBOARD_URL") {
         let trimmed = url.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
@@ -3221,6 +3356,7 @@ fn local_dashboard_probe_target() -> Result<(String, String, u16), String> {
     let port = std::env::var("AGENT_BROWSER_DASHBOARD_PORT")
         .ok()
         .and_then(|value| value.parse::<u16>().ok())
+        .or(default_port)
         .unwrap_or(4848);
     Ok((
         format!("http://127.0.0.1:{port}/api/runtime/manifest"),
@@ -5848,6 +5984,145 @@ mod tests {
     }
 
     #[test]
+    fn workstation_doctor_reads_http_status_and_manifest_identity() {
+        let manifest = json!({
+            "schemaVersion": "agent-browser.runtime-manifest.v1",
+            "executable": {"sha256": "test-binary-sha256"},
+            "dashboard": {"sha256": "test-assets-sha256"},
+        });
+        let (probe, port) = workstation_doctor_dashboard_fixture("200 OK", &manifest);
+        assert_eq!(probe["httpStatus"], 200);
+        assert_eq!(probe["probePort"], port);
+        assert_eq!(
+            probe["manifestSha256"],
+            sha256_bytes(manifest.to_string().as_bytes())
+        );
+
+        let (probe, _) = workstation_doctor_dashboard_fixture("503 Unavailable", &manifest);
+        assert_eq!(probe["httpStatus"], 503);
+        assert_eq!(probe["ready"], false);
+        assert!(probe["manifestSha256"].is_null());
+
+        let (probe, _) = workstation_doctor_dashboard_fixture("2000 Invalid", &manifest);
+        assert_eq!(probe["ready"], false);
+        assert!(probe["manifestSha256"].is_null());
+    }
+
+    #[test]
+    fn workstation_doctor_requires_ingress_to_serve_the_selected_backend() {
+        let manifest = json!({
+            "schemaVersion": "agent-browser.runtime-manifest.v1",
+            "executable": {
+                "path": "/fixtures/generations/selected-generation/bin/agent-browser",
+                "sha256": "test-binary-sha256",
+            },
+            "dashboard": {"sha256": "expected-assets"},
+        });
+        let mut foreign_manifest = manifest.clone();
+        foreign_manifest["dashboard"]["sha256"] = json!("foreign-assets");
+        let manifest_sha = sha256_bytes(manifest.to_string().as_bytes());
+
+        for (status, response, expected_http, expected_ready) in [
+            ("200 OK", &manifest, true, true),
+            ("200 OK", &foreign_manifest, true, false),
+            ("503 Unavailable", &manifest, false, false),
+        ] {
+            let (mut probe, port) = workstation_doctor_dashboard_fixture(status, response);
+            let backend_port = if port == 4849 { 4850 } else { 4849 };
+            let backend = json!({
+                "generationId": "dashboard-package-label",
+                "port": backend_port,
+                "runtimeManifestSha256": manifest_sha,
+            });
+            probe["dashboardIngress"]["selectedBackend"] = backend.clone();
+            probe["workstationUpgrade"] = json!({
+                "selectedGenerationId": "selected-generation",
+                "readiness": {"payloadReady": true},
+                "dashboardIngress": {"selectedBackend": backend},
+            });
+            let mut payload = json!({
+                "selectorValid": true,
+                "selectedGenerationId": "selected-generation",
+                "selectedBinaryMatches": true,
+                "installedBinaryProvenanceMatches": true,
+                "installedBinary": {"canonicalPath": manifest["executable"]["path"]},
+                "manifest": {"dashboardPort": port, "binarySha256": "test-binary-sha256"},
+                "units": vec![
+                    json!({"stableLinkMatches": true, "provenanceMatches": true});
+                    WORKSTATION_UNIT_NAMES.len()
+                ],
+            });
+            let report = workstation_cutover_status(&payload, &probe).unwrap();
+            assert_eq!(report["dashboardHttpReady"], expected_http);
+            assert_eq!(report["ingressBackendMatches"], expected_ready);
+            assert_eq!(report["ready"], expected_ready);
+
+            if expected_ready {
+                let mut changed_selection = probe.clone();
+                changed_selection["workstationUpgrade"]["selectedGenerationId"] =
+                    json!("different");
+                assert_eq!(
+                    workstation_cutover_status(&payload, &changed_selection).unwrap()["ready"],
+                    false
+                );
+                let mut changed_ingress = probe.clone();
+                changed_ingress["dashboardIngress"]["selectedBackend"]["port"] = json!(port);
+                changed_ingress["workstationUpgrade"]["dashboardIngress"] =
+                    changed_ingress["dashboardIngress"].clone();
+                assert_eq!(
+                    workstation_cutover_status(&payload, &changed_ingress).unwrap()["ready"],
+                    false
+                );
+                let mut different_binary = probe.clone();
+                different_binary["executable"]["path"] = json!("/fixtures/other/agent-browser");
+                assert_eq!(
+                    workstation_cutover_status(&payload, &different_binary).unwrap()["ready"],
+                    false
+                );
+                payload["units"][0]["stableLinkMatches"] = json!(false);
+                assert_eq!(
+                    workstation_cutover_status(&payload, &probe).unwrap()["ready"],
+                    false
+                );
+            }
+        }
+        assert!(
+            workstation_cutover_status(&json!({"selectorValid": null}), &Value::Null).is_none()
+        );
+    }
+
+    fn workstation_doctor_dashboard_fixture(status: &str, manifest: &Value) -> (Value, u16) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = manifest.to_string();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"GET /api/runtime/manifest HTTP/1.1\r\n"));
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let host = format!("127.0.0.1:{port}");
+        let report = live_dashboard_runtime_probe_at(
+            Some("test-binary-sha256"),
+            Ok((format!("http://{host}/api/runtime/manifest"), host, port)),
+        );
+        server.join().unwrap();
+        (report, port)
+    }
+
+    #[test]
     fn workstation_payload_status_reports_absent_without_issue() {
         let dir = std::env::temp_dir().join(format!(
             "agent-browser-workstation-doctor-absent-{}",
@@ -5872,7 +6147,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn workstation_payload_status_follows_the_atomic_generation_selector() {
+    fn workstation_doctor_checks_selected_generation_and_stable_unit_links() {
         use std::os::unix::fs::symlink;
 
         let dir = std::env::temp_dir().join(format!(
@@ -5887,11 +6162,27 @@ mod tests {
         let generation_root = runtime_store.join("generations").join(generation_id);
         let support_dir = generation_root.join("support");
         fs::create_dir_all(&support_dir).unwrap();
+        let unit_name = WORKSTATION_UNIT_NAMES[0];
+        let unit_dir = dir.join(".config/systemd/user");
+        let unit = unit_dir.join(unit_name);
+        let generation_units = generation_root.join("units");
+        let selected_binary = generation_root.join("bin/agent-browser");
+        fs::create_dir_all(selected_binary.parent().unwrap()).unwrap();
+        fs::write(&selected_binary, "fixture binary").unwrap();
+        let installed_binary = dir.join(".local/bin/agent-browser");
+        fs::create_dir_all(installed_binary.parent().unwrap()).unwrap();
+        fs::write(&installed_binary, "fixture binary").unwrap();
+        fs::create_dir_all(&unit_dir).unwrap();
+        fs::create_dir_all(&generation_units).unwrap();
+        let unit_bytes = "[Service]\nExecStart=/tmp/test-agent-browser\n";
+        fs::write(&unit, unit_bytes).unwrap();
+        fs::write(generation_units.join(unit_name), unit_bytes).unwrap();
         fs::write(
             support_dir.join("manifest.json"),
             serde_json::to_vec(&json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "sourceCheckoutRequired": false,
+                "units": [{"name": unit_name, "sha256": file_sha256(&unit).unwrap()}],
             }))
             .unwrap(),
         )
@@ -5911,6 +6202,47 @@ mod tests {
         );
         assert_eq!(status["manifest"]["exists"], true);
         assert_eq!(status["manifest"]["parsed"], true);
+        assert_eq!(status["units"][0]["provenanceMatches"], true);
+        assert_eq!(status["units"][0]["stableLinkMatches"], false);
+        assert_eq!(status["selectorValid"], true);
+        assert_eq!(status["selectedBinaryMatches"], false);
+        fs::remove_file(&installed_binary).unwrap();
+        symlink(
+            "../lib/agent-browser/current/bin/agent-browser",
+            &installed_binary,
+        )
+        .unwrap();
+        assert_eq!(
+            workstation_payload_status_for_root(&dir)["selectedBinaryMatches"],
+            true
+        );
+
+        fs::remove_file(&unit).unwrap();
+        symlink(generation_units.join(unit_name), &unit).unwrap();
+        let status = workstation_payload_status_for_root(&dir);
+        assert_eq!(status["units"][0]["provenanceMatches"], true);
+        assert_eq!(status["units"][0]["stableLinkMatches"], false);
+
+        fs::remove_file(&unit).unwrap();
+        symlink(
+            Path::new("../../../.local/lib/agent-browser/current/units").join(unit_name),
+            &unit,
+        )
+        .unwrap();
+        assert_eq!(
+            workstation_payload_status_for_root(&dir)["units"][0]["stableLinkMatches"],
+            true
+        );
+
+        fs::remove_file(runtime_store.join("current")).unwrap();
+        assert_eq!(
+            workstation_payload_status_for_root(&dir)["selectorValid"],
+            false
+        );
+        symlink("generations/missing", runtime_store.join("current")).unwrap();
+        let status = workstation_payload_status_for_root(&dir);
+        assert_eq!(status["selectorValid"], false);
+        assert_eq!(status["units"][0]["stableLinkMatches"], false);
         let _ = fs::remove_dir_all(&dir);
     }
 
