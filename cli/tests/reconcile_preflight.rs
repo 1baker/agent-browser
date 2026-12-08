@@ -482,3 +482,17 @@ fn preflight_reports_unreadable_proc_evidence_without_claiming_a_host() {
     fs::create_dir_all(fixture.proc_root.join("200/environ")).unwrap();
     assert_eq!(fixture.report()["runtimeHost"]["correlation"], "unknown");
 }
+
+#[test]
+fn preflight_preserves_the_live_managed_binding_code() {
+    let fixture = Fixture::new();
+    let profiles = fixture.root.join(".agent-browser/runtime-profiles");
+    fs::create_dir_all(&profiles).unwrap();
+    fs::write(profiles.join(PROFILE), "not a directory").unwrap();
+    refusal(
+        &fixture.report(),
+        "managed_profile_parent_identity",
+        "scoped_launch",
+        true,
+    );
+}

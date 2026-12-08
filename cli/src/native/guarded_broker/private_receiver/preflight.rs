@@ -571,20 +571,25 @@ mod linux {
                     trace.refuse(BIND_ID, "binding_identity_mismatch");
                     trace.rest(&SCOPED[2..]);
                 } else {
-                    let site =
-                        if error == super::super::PrivateEpochHold::ProfileBindingPath.token() {
-                            BIND_PATH
-                        } else {
-                            step("", BIND_PATH.step, BIND_PATH.role)
-                        };
-                    trace.refuse(
-                        site,
-                        if site.site.is_empty() {
-                            "managed_untyped"
-                        } else {
-                            "binding_path_invalid"
-                        },
-                    );
+                    let (site, reason) = match error.split_once(':').map(|(token, _)| token) {
+                        Some("managed_profile_parent_identity") => {
+                            ("managed_profile_parent_identity", "binding_path_invalid")
+                        }
+                        Some("managed_profile_parent_ownership") => (
+                            "managed_profile_parent_ownership",
+                            "invalid_directory_metadata",
+                        ),
+                        Some("managed_profile_parent_io") => {
+                            ("managed_profile_parent_io", "metadata_unreadable")
+                        }
+                        _ if error
+                            == super::super::PrivateEpochHold::ProfileBindingPath.token() =>
+                        {
+                            (BIND_PATH.site, "binding_path_invalid")
+                        }
+                        _ => ("", "managed_untyped"),
+                    };
+                    trace.refuse(step(site, BIND_PATH.step, BIND_PATH.role), reason);
                     trace.rest(&SCOPED[1..]);
                 }
                 return;
