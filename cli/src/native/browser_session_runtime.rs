@@ -3111,7 +3111,9 @@ mod tests {
                 },
                 true,
             );
-            assert!(matches!(result, Err(error) if error == "browser_sandbox_required_executable_missing"));
+            assert!(
+                matches!(result, Err(error) if error == "browser_sandbox_required_executable_missing")
+            );
         }
 
         let mut runtime = BrowserManagerRuntime::start_with_sandbox_policy(
@@ -3127,7 +3129,6 @@ mod tests {
             Err("browser_sandbox_required_executable_locked".into())
         );
     }
-
 
     #[derive(Default)]
     struct FakeRuntime;

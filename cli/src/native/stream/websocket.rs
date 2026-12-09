@@ -222,7 +222,8 @@ async fn accept_origin_checked_ws<S: tokio::io::AsyncRead + tokio::io::AsyncWrit
          resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
             if super::baker_ingress::is_reserved(req.uri().path())
                 || ordinary.is_some_and(|(admit, lane)| {
-                    !admit(lane) || req.uri().path_and_query().map(|path| path.as_str()) != Some("/")
+                    !admit(lane)
+                        || req.uri().path_and_query().map(|path| path.as_str()) != Some("/")
                 })
             {
                 let mut refused =

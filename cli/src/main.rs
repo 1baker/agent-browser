@@ -2183,7 +2183,10 @@ fn main() {
         && viewer_args.next().as_deref() == Some("open-viewers")
     {
         let args: Vec<_> = viewer_args.collect();
-        if args.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h")) {
+        if args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+        {
             print_command_help("remote-view open-viewers");
             return;
         }
