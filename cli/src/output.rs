@@ -6414,6 +6414,9 @@ Complete Authelia sign-in yourself when needs_human_signin is authelia.
         "remote-view" => {
             r##"
 agent-browser remote-view - Route-bound remote-headed browser handoff
+To open an existing HTTPS Remote View link on another device, set
+CHROMIUMQ_VIEW_URL for the standalone launcher in scripts/remote-chromiumq/.
+
 Retained view requests keep their key after interrupted replies. A provider-proven
 terminal grant or a qualified published expiry renews once under the same handoff.
 Revocation, identity mismatch and invalid issuance fail closed; ambiguous replies

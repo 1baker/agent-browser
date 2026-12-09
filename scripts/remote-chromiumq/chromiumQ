@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+
+# Open an existing Remote View link in the local viewer browser.
+config="${XDG_CONFIG_HOME:-$HOME/.config}/chromiumQ/view-url"
+url=${CHROMIUMQ_VIEW_URL:-}
+if [[ -z $url && -f $config ]]; then
+  IFS= read -r url < "$config"
+fi
+if [[ -z $url ]]; then
+  printf 'chromiumQ: Set CHROMIUMQ_VIEW_URL or put the HTTPS Remote View URL in %s.\n' "$config" >&2
+  exit 1
+fi
+
+https_url='^https://[^/?#@]+([/?#].*)?$'
+if [[ ! $url =~ $https_url || $url =~ [[:space:][:cntrl:]] || $url == *\\* || $url == *\"* ]]; then
+  printf 'chromiumQ: Use an HTTPS Remote View URL without embedded credentials.\n' >&2
+  exit 1
+fi
+
+for browser in chromium google-chrome; do
+  if command -v "$browser" >/dev/null && "$browser" "--app=$url"; then
+    exit 0
+  fi
+done
+
+if [[ $OSTYPE == darwin* ]] && command -v open >/dev/null; then
+  for app in Chromium 'Google Chrome'; do
+    if open -na "$app" --args "--app=$url"; then
+      exit 0
+    fi
+  done
+  if open "$url"; then
+    exit 0
+  fi
+fi
+
+if command -v xdg-open >/dev/null && xdg-open "$url"; then
+  exit 0
+fi
+printf 'chromiumQ: No browser could open Remote View.\n' >&2
+exit 1
