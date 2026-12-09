@@ -31,7 +31,10 @@ test('open uses exact private epoch hold errors and collapses other refusal text
       status: 1,
       stdout: JSON.stringify(payload),
     }, true);
-    assert.equal(reason(response), 'private_epoch_hold');
+    const expected = error.startsWith('private_epoch_held:profile_binding_path:')
+      ? error.replace('private_epoch_held:', 'private_epoch_hold:')
+      : 'private_epoch_hold';
+    assert.equal(reason(response), expected);
     assert.equal(reason({ ...response, error: error + ':private_cookie_value' }), 'session_open_refused');
     assert.equal(reason({ ...response, error: ' ' + error }), 'session_open_refused');
     assert.equal(reason({ ...response, success: true }), 'session_open_refused');
@@ -40,6 +43,17 @@ test('open uses exact private epoch hold errors and collapses other refusal text
   assert.equal(agentBrowserFailureReason({ status: 1, stdout: '{}' }, false), 'unknown');
   assert.equal(agentBrowserFailureReason({ error: { code: 'ENOENT' } }, true), 'viewer_launch_failed');
   assert.equal(agentBrowserFailureReason({ error: { code: 'ETIMEDOUT' } }, true), 'timeout');
+});
+
+test('profile binding sub-reasons survive opener projection', () => {
+  const token = 'private_epoch_held:profile_binding_path:parent_missing';
+  const expected = 'private_epoch_hold:profile_binding_path:parent_missing';
+  const result = { status: 1, stdout: JSON.stringify({ success: false, error: token }) };
+  assert.equal(agentBrowserFailureReason(result, true), expected);
+  assert.equal(reasonLine(false, false, new RouteOpenerError(expected, 'fixture')),
+    `AB_HELPER_REASON=${expected}\n`);
+  result.stdout = JSON.stringify({ success: false, error: token + ':fixture_secret' });
+  assert.equal(agentBrowserFailureReason(result, true), 'session_open_refused');
 });
 
 test('the failure line excludes raw diagnostics and preserves success and report-only exits', () => {
@@ -69,5 +83,18 @@ test('epoch hold JSON errors match the private receiver source vocabulary', () =
       assert.ok(sourceTokens.has(variant), variant);
       return sourceTokens.get(variant);
     });
-  assert.deepEqual(PRIVATE_EPOCH_HOLD_TOKENS, tokens);
+  const pathTokens = Array.from(
+    rust.matchAll(/Self::(\w+) =>\s*(?:\{\s*)?"(private_epoch_held:profile_binding_path:[a-z_]+)"/g),
+    ([, variant, token]) => [variant, token],
+  );
+  const pathVariants = rust.match(/const ALL: &\[Self\] = &\[([^\]]+)\]/)[1];
+  assert.deepEqual(
+    pathVariants.split(',').map((entry) => entry.trim()).filter(Boolean),
+    pathTokens.map(([variant]) => `Self::${variant}`),
+  );
+  assert.deepEqual(PRIVATE_EPOCH_HOLD_TOKENS, [...tokens, ...pathTokens.map(([, token]) => token)]);
+  assert.deepEqual(
+    ROUTE_OPENER_REASONS.filter((reason) => reason.startsWith('private_epoch_hold:profile_binding_path:')),
+    pathTokens.map(([, token]) => token.replace('private_epoch_held:', 'private_epoch_hold:')),
+  );
 });

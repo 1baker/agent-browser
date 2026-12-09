@@ -197,6 +197,89 @@ impl PrivateEpochHold {
     }
 }
 
+// Reasons describe failed checks only. They never carry a selector or OS error.
+#[derive(Clone, Copy)]
+enum ProfileBindingPathFailure {
+    RelativePath,
+    LeafInvalid,
+    LeafUnresolved,
+    LeafSymlink,
+    LeafNotDir,
+    ParentMissing,
+    ParentNotDir,
+    PathNotDir,
+    PathResolution,
+    AnchorOpen,
+    AnchorResolve,
+    AnchorHandleMetadata,
+    AnchorPathMetadata,
+    LeafOpen,
+    IoError,
+}
+
+impl ProfileBindingPathFailure {
+    const ALL: &[Self] = &[
+        Self::RelativePath,
+        Self::LeafInvalid,
+        Self::LeafUnresolved,
+        Self::LeafSymlink,
+        Self::LeafNotDir,
+        Self::ParentMissing,
+        Self::ParentNotDir,
+        Self::PathNotDir,
+        Self::PathResolution,
+        Self::AnchorOpen,
+        Self::AnchorResolve,
+        Self::AnchorHandleMetadata,
+        Self::AnchorPathMetadata,
+        Self::LeafOpen,
+        Self::IoError,
+    ];
+
+    fn token(self) -> &'static str {
+        match self {
+            Self::RelativePath => "private_epoch_held:profile_binding_path:relative_path",
+            Self::LeafInvalid => "private_epoch_held:profile_binding_path:leaf_invalid",
+            Self::LeafUnresolved => "private_epoch_held:profile_binding_path:leaf_unresolved",
+            Self::LeafSymlink => "private_epoch_held:profile_binding_path:leaf_symlink",
+            Self::LeafNotDir => "private_epoch_held:profile_binding_path:leaf_not_dir",
+            Self::ParentMissing => "private_epoch_held:profile_binding_path:parent_missing",
+            Self::ParentNotDir => "private_epoch_held:profile_binding_path:parent_not_dir",
+            Self::PathNotDir => "private_epoch_held:profile_binding_path:path_not_dir",
+            Self::PathResolution => "private_epoch_held:profile_binding_path:path_resolution",
+            Self::AnchorOpen => "private_epoch_held:profile_binding_path:anchor_open",
+            Self::AnchorResolve => "private_epoch_held:profile_binding_path:anchor_resolve",
+            Self::AnchorHandleMetadata => {
+                "private_epoch_held:profile_binding_path:anchor_handle_metadata"
+            }
+            Self::AnchorPathMetadata => {
+                "private_epoch_held:profile_binding_path:anchor_path_metadata"
+            }
+            Self::LeafOpen => "private_epoch_held:profile_binding_path:leaf_open",
+            Self::IoError => "private_epoch_held:profile_binding_path:io_error",
+        }
+    }
+
+    fn from_path_error(error: std::io::Error) -> Self {
+        use std::io::ErrorKind;
+
+        if error.kind() == ErrorKind::NotADirectory {
+            Self::PathNotDir
+        } else if managed_path_error(error) == MANAGED_PARENT_IDENTITY {
+            Self::PathResolution
+        } else {
+            Self::IoError
+        }
+    }
+
+    fn managed_error(self) -> &'static str {
+        match self {
+            Self::IoError => MANAGED_PARENT_IO,
+            _ => MANAGED_PARENT_IDENTITY,
+        }
+    }
+}
+
 /// Recognize only complete diagnostics that can pass through launch wrappers.
 pub(in crate::native) fn is_private_epoch_hold_token(error: &str) -> bool {
     use PrivateEpochHold::*;
@@ -215,6 +298,9 @@ pub(in crate::native) fn is_private_epoch_hold_token(error: &str) -> bool {
     ]
     .iter()
     .any(|site| site.token() == error)
+        || ProfileBindingPathFailure::ALL
+            .iter()
+            .any(|reason| reason.token() == error)
 }
 
 fn root() -> PathBuf {
@@ -253,49 +339,61 @@ fn profile_key_for_canonical_path(canonical: &Path) -> Result<String, PrivateEpo
     Ok(hash(&["native-private-profile/v1", text]))
 }
 
-fn canonical_profile_path(path: &Path) -> Result<(PathBuf, PathBuf), &'static str> {
+fn canonical_profile_path(path: &Path) -> Result<(PathBuf, PathBuf), ProfileBindingPathFailure> {
     use std::io::ErrorKind;
+    use ProfileBindingPathFailure::*;
 
     if !path.is_absolute() {
-        return Err(MANAGED_PARENT_IDENTITY);
+        return Err(RelativePath);
     }
     match path.canonicalize() {
         Ok(path) => {
-            require_profile_directory(&path)?;
+            require_profile_directory(&path, LeafNotDir)?;
             Ok((path.clone(), path))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             // An existing dangling symlink is not an absent leaf.
             match path.symlink_metadata() {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(managed_path_error(error)),
-                Ok(_) => return Err(MANAGED_PARENT_IDENTITY),
+                Err(error) => return Err(ProfileBindingPathFailure::from_path_error(error)),
+                Ok(metadata) if metadata.is_symlink() => return Err(LeafSymlink),
+                Ok(_) => return Err(LeafUnresolved),
             }
-            let leaf = path.file_name().ok_or(MANAGED_PARENT_IDENTITY)?;
+            let leaf = path.file_name().ok_or(LeafInvalid)?;
             if !matches!(
                 Path::new(leaf).components().next(),
                 Some(Component::Normal(_))
             ) {
-                return Err(MANAGED_PARENT_IDENTITY);
+                return Err(LeafInvalid);
             }
             // Only the final leaf may be absent.
             let parent = path
                 .parent()
-                .ok_or(MANAGED_PARENT_IDENTITY)?
+                .ok_or(LeafInvalid)?
                 .canonicalize()
-                .map_err(managed_path_error)?;
-            require_profile_directory(&parent)?;
+                .map_err(|error| match error.kind() {
+                    ErrorKind::NotFound => ParentMissing,
+                    ErrorKind::NotADirectory => ParentNotDir,
+                    _ => ProfileBindingPathFailure::from_path_error(error),
+                })?;
+            require_profile_directory(&parent, ParentNotDir)?;
             Ok((parent.join(leaf), parent))
         }
-        Err(error) => Err(managed_path_error(error)),
+        Err(error) => Err(ProfileBindingPathFailure::from_path_error(error)),
     }
 }
 
-fn require_profile_directory(path: &Path) -> Result<(), &'static str> {
-    if path.metadata().map_err(managed_path_error)?.is_dir() {
+fn require_profile_directory(
+    path: &Path,
+    not_directory: ProfileBindingPathFailure,
+) -> Result<(), ProfileBindingPathFailure> {
+    let metadata = path
+        .metadata()
+        .map_err(ProfileBindingPathFailure::from_path_error)?;
+    if metadata.is_dir() {
         Ok(())
     } else {
-        Err(MANAGED_PARENT_IDENTITY)
+        Err(not_directory)
     }
 }
 
@@ -400,18 +498,22 @@ impl LaunchProfileBinding {
         requested: PathBuf,
         managed_diagnostics: bool,
     ) -> Result<Self, String> {
-        let reason = |error| {
+        let reason = |managed_error, failure: ProfileBindingPathFailure| {
             if managed_diagnostics {
-                error
+                managed_error
             } else {
-                PrivateEpochHold::ProfileBindingPath.token()
+                failure.token()
             }
         };
-        let (canonical, anchor) = canonical_profile_path(&requested).map_err(reason)?;
+        let (canonical, anchor) = canonical_profile_path(&requested)
+            .map_err(|failure| reason(failure.managed_error(), failure))?;
         #[cfg(unix)]
-        let directory = Self::open_directory(&anchor)
-            .map_err(managed_path_error)
-            .map_err(reason)?;
+        let directory = Self::open_directory(&anchor).map_err(|error| {
+            reason(
+                managed_path_error(error),
+                ProfileBindingPathFailure::AnchorOpen,
+            )
+        })?;
         let binding = Self {
             requested,
             canonical,
@@ -466,13 +568,21 @@ impl LaunchProfileBinding {
         &self.canonical
     }
 
-    fn path_reason(&self, error: &'static str) -> &'static str {
+    fn binding_identity_reason(&self) -> &'static str {
         if self.managed_diagnostics {
-            error
-        } else if error == MANAGED_PARENT_IDENTITY {
-            PrivateEpochHold::ProfileBindingIdentity.token()
+            MANAGED_PARENT_IDENTITY
         } else {
-            PrivateEpochHold::ProfileBindingPath.token()
+            PrivateEpochHold::ProfileBindingIdentity.token()
+        }
+    }
+
+    fn path_reason(&self, error: &'static str, failure: ProfileBindingPathFailure) -> &'static str {
+        if error == MANAGED_PARENT_IDENTITY {
+            self.binding_identity_reason()
+        } else if self.managed_diagnostics {
+            error
+        } else {
+            failure.token()
         }
     }
 
@@ -481,34 +591,37 @@ impl LaunchProfileBinding {
         if let Some(parent) = &self.prepared_parent {
             parent.verify()?;
         }
-        let reason = |error| self.path_reason(error);
+        let reason =
+            |failure: ProfileBindingPathFailure| self.path_reason(failure.managed_error(), failure);
         if canonical_profile_path(&self.requested).map_err(reason)?.0 != self.canonical
             || canonical_profile_path(&self.canonical).map_err(reason)?.0 != self.canonical
-            || self
-                .anchor
-                .canonicalize()
-                .map_err(managed_path_error)
-                .map_err(reason)?
-                != self.anchor
+            || self.anchor.canonicalize().map_err(|error| {
+                self.path_reason(
+                    managed_path_error(error),
+                    ProfileBindingPathFailure::AnchorResolve,
+                )
+            })? != self.anchor
         {
-            return Err(reason(MANAGED_PARENT_IDENTITY).into());
+            return Err(self.binding_identity_reason().into());
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
 
-            let pinned = self
-                .directory
-                .metadata()
-                .map_err(managed_path_error)
-                .map_err(reason)?;
-            let current = self
-                .anchor
-                .metadata()
-                .map_err(managed_path_error)
-                .map_err(reason)?;
+            let pinned = self.directory.metadata().map_err(|error| {
+                self.path_reason(
+                    managed_path_error(error),
+                    ProfileBindingPathFailure::AnchorHandleMetadata,
+                )
+            })?;
+            let current = self.anchor.metadata().map_err(|error| {
+                self.path_reason(
+                    managed_path_error(error),
+                    ProfileBindingPathFailure::AnchorPathMetadata,
+                )
+            })?;
             if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
-                return Err(reason(MANAGED_PARENT_IDENTITY).into());
+                return Err(self.binding_identity_reason().into());
             }
         }
         Ok(())
@@ -524,7 +637,7 @@ impl LaunchProfileBinding {
         {
             self.directory = Self::open_directory(&self.canonical)
                 .map_err(managed_path_error)
-                .map_err(|error| self.path_reason(error))?;
+                .map_err(|error| self.path_reason(error, ProfileBindingPathFailure::LeafOpen))?;
         }
         self.anchor = self.canonical.clone();
         self.verify()

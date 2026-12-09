@@ -1086,15 +1086,20 @@ fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
 pub(in crate::native) fn resolve_launch_profile(
     options: &LaunchOptions,
 ) -> Result<(ResolvedProfile, LaunchProfileBinding), String> {
-    let (mut profile, requested) = resolve_launch_profile_path(options)?;
-    let binding = bind_launch_profile(options, &profile, requested)?;
+    let (mut profile, requested, managed) = resolve_launch_binding_path(options)?;
+    let binding = if managed {
+        bind_managed_profile(options, requested)?
+    } else {
+        LaunchProfileBinding::capture(requested)?
+    };
     profile.user_data_dir = binding.path().to_owned();
     Ok((profile, binding))
 }
 
-fn resolve_launch_profile_path(
+// Live launch and the effect-disabled inspection share selector classification.
+fn resolve_launch_binding_path(
     options: &LaunchOptions,
-) -> Result<(ResolvedProfile, PathBuf), String> {
+) -> Result<(ResolvedProfile, PathBuf, bool), String> {
     let profile = resolve_profile(
         options.profile.as_deref(),
         options.runtime_profile.as_deref(),
@@ -1104,19 +1109,8 @@ fn resolve_launch_profile_path(
     }
     let requested = std::path::absolute(&profile.user_data_dir)
         .map_err(|error| format!("Cannot resolve Chrome profile directory: {error}"))?;
-    Ok((profile, requested))
-}
-
-fn bind_launch_profile(
-    options: &LaunchOptions,
-    profile: &ResolvedProfile,
-    requested: PathBuf,
-) -> Result<LaunchProfileBinding, String> {
-    if uses_managed_binding(options, profile, &requested)? {
-        bind_managed_profile(options, requested)
-    } else {
-        LaunchProfileBinding::capture(requested)
-    }
+    let managed = uses_managed_binding(options, &profile, &requested)?;
+    Ok((profile, requested, managed))
 }
 
 fn uses_managed_binding(
@@ -1170,8 +1164,8 @@ pub(in crate::native) fn inspect_cold_launch_binding(
         args: vec!["--no-sandbox".to_owned()],
         ..LaunchOptions::default()
     };
-    let (profile, requested) = resolve_launch_profile_path(&options)?;
-    if !uses_managed_binding(&options, &profile, &requested)? {
+    let (_, requested, managed) = resolve_launch_binding_path(&options)?;
+    if !managed {
         return LaunchProfileBinding::capture(requested).map(InspectedLaunchBinding::Existing);
     }
     let parent = requested.parent().ok_or(MANAGED_PARENT_IDENTITY)?;

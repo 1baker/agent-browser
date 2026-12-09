@@ -706,9 +706,36 @@ fn private_epoch_profile_key() {
 #[test]
 fn private_epoch_profile_binding_path() {
     let directory = Fixture::new();
-    let path = directory.0.join("missing/fixture-secret-profile");
-    let error = super::LaunchProfileBinding::capture(path).err().unwrap();
-    assert_private_epoch_json(&error, "private_epoch_held:profile_binding_path");
+    let file = directory.0.join("fixture-file");
+    let symlink = directory.0.join("fixture-alias");
+    fs::write(&file, b"fixture").unwrap();
+    std::os::unix::fs::symlink(directory.0.join("absent"), &symlink).unwrap();
+    for (path, expected) in [
+        (
+            directory.0.join("missing/fixture-secret-profile"),
+            "private_epoch_held:profile_binding_path:parent_missing",
+        ),
+        (
+            file.join("fixture-secret-profile"),
+            "private_epoch_held:profile_binding_path:path_not_dir",
+        ),
+        (file, "private_epoch_held:profile_binding_path:leaf_not_dir"),
+        (
+            symlink,
+            "private_epoch_held:profile_binding_path:leaf_symlink",
+        ),
+    ] {
+        let error = super::LaunchProfileBinding::capture(path.clone())
+            .err()
+            .unwrap();
+        assert_private_epoch_json(&error, expected);
+        assert_eq!(
+            super::LaunchProfileBinding::capture_managed(path)
+                .err()
+                .unwrap(),
+            super::MANAGED_PARENT_IDENTITY
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -744,8 +771,13 @@ fn private_epoch_launch_fence() {
 
 #[test]
 fn private_epoch_launch_passthrough_requires_a_complete_known_token() {
+    for reason in super::ProfileBindingPathFailure::ALL {
+        assert!(super::is_private_epoch_hold_token(reason.token()));
+    }
     for error in [
         "private_epoch_held",
+        "private_epoch_held:profile_binding_path:fixture_secret",
+        "private_epoch_held:profile_binding_path:parent_missing:fixture_secret",
         "private_epoch_held:fixture_secret_profile",
         "private_epoch_held:profile_key /fixture-secret-profile",
         "context: private_epoch_held:profile_key",
