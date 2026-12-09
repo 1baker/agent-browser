@@ -110,8 +110,11 @@ const RDP_GATEWAY_READINESS_SCRIPT: &str =
     include_str!("../../scripts/smoke-rdp-gateway-readiness.js");
 const INSPECT_ROUTE_DISPLAYS_SCRIPT: &str =
     include_str!("../../scripts/inspect-rdp-route-displays.js");
+const ROUTE_OPENER_PATH: &str = "scripts/open-rdp-guac-route-displays.js";
 const OPEN_ROUTE_DISPLAYS_SCRIPT: &str =
     include_str!("../../scripts/open-rdp-guac-route-displays.js");
+const ROUTE_OPENER_REASONS_SCRIPT: &str =
+    include_str!("../../scripts/lib/rdp-route-opener-reasons.js");
 const ROUTE_DISPLAY_SELECTION_SCRIPT: &str =
     include_str!("../../scripts/lib/rdp-route-display-selection.js");
 const ROUTE_INVENTORY_SCRIPT: &str = include_str!("../../scripts/lib/rdp-route-inventory.js");
@@ -125,7 +128,7 @@ const SYNC_ROUTE_POOL_SCRIPT: &str =
 const GRANT_ROUTE_DISPLAY_ACCESS_SCRIPT: &str =
     include_str!("../../scripts/grant-rdp-route-display-access.sh");
 const CONTROLLER_PACKAGE_JSON: &str = "{\n  \"private\": true,\n  \"type\": \"module\"\n}\n";
-const CONTROLLER_ASSETS: [(&str, &str, bool); 13] = [
+const CONTROLLER_ASSETS: [(&str, &str, bool); 14] = [
     (
         "scripts/smoke-rdp-guac-route-pool-readiness.js",
         ROUTE_POOL_READINESS_SCRIPT,
@@ -141,10 +144,11 @@ const CONTROLLER_ASSETS: [(&str, &str, bool); 13] = [
         INSPECT_ROUTE_DISPLAYS_SCRIPT,
         true,
     ),
+    (ROUTE_OPENER_PATH, OPEN_ROUTE_DISPLAYS_SCRIPT, true),
     (
-        "scripts/open-rdp-guac-route-displays.js",
-        OPEN_ROUTE_DISPLAYS_SCRIPT,
-        true,
+        "scripts/lib/rdp-route-opener-reasons.js",
+        ROUTE_OPENER_REASONS_SCRIPT,
+        false,
     ),
     (
         "scripts/ensure-rdp-guac-postgres.sh",
@@ -4456,8 +4460,8 @@ fn reconcile_workstation_after_quiesce(
 
     run_required(
         "node",
-        &[scripts_dir
-            .join("open-rdp-guac-route-displays.js")
+        &[support_root
+            .join(ROUTE_OPENER_PATH)
             .to_str()
             .ok_or_else(|| "invalid installed route opener path".to_string())?],
         support_root,
@@ -4987,6 +4991,55 @@ fn apply_command_environment(command: &mut Command, command_env: &[(String, Stri
     }
 }
 
+// Keep in sync with the opener's exported list. The Node fixture checks parity.
+const ROUTE_OPENER_REASONS: &[&str] = &[
+    "guac_unreachable",
+    "guac_auth_rejected",
+    "route_pool_missing",
+    "route_url_missing",
+    "session_open_refused",
+    "private_epoch_hold",
+    "viewer_launch_failed",
+    "timeout",
+    "unknown",
+];
+
+fn route_opener_reason(stderr: &[u8]) -> &'static str {
+    let mut markers = stderr
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let line = line
+                .strip_suffix(b"\r\n")
+                .or_else(|| line.strip_suffix(b"\n"))
+                .unwrap_or(line);
+            line.strip_prefix(b"AB_HELPER_REASON=")
+        });
+    let Some(code) = markers.next() else {
+        return "unknown";
+    };
+    if markers.next().is_some()
+        || code.is_empty()
+        || code.len() > 64
+        || !code.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b':')
+        })
+    {
+        return "unknown";
+    }
+    if let Some(suffix) = code.strip_prefix(b"session_open_refused:") {
+        return if suffix.is_empty() {
+            "unknown"
+        } else {
+            "session_open_refused"
+        };
+    }
+    ROUTE_OPENER_REASONS
+        .iter()
+        .copied()
+        .find(|reason| reason.as_bytes() == code)
+        .unwrap_or("unknown")
+}
+
 fn run_status(
     command: &str,
     args: &[&str],
@@ -4999,10 +5052,18 @@ fn run_status(
         return Ok(output);
     }
     if sensitive {
-        return Err(format!(
+        let mut error = format!(
             "Sensitive workstation helper {command} failed with status {}; output was redacted",
             output.status
-        ));
+        );
+        if command == "node"
+            && matches!(args, [script] if Path::new(script) == Path::new(ROUTE_OPENER_PATH)
+                || Path::new(script) == current_dir.join(ROUTE_OPENER_PATH))
+        {
+            error.push_str("; reason=");
+            error.push_str(route_opener_reason(&output.stderr));
+        }
+        return Err(error);
     }
     Err(format!(
         "Workstation command {command} failed with status {}: {}{}",
@@ -14670,6 +14731,99 @@ fn fail(message: &str, json: bool) -> ! {
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
+
+    #[cfg(unix)]
+    #[test]
+    fn route_opener_reason_reaches_transaction_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = env::temp_dir().join(format!("route-opener-reason-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&fixture).unwrap();
+        let fake_node = fixture.join("node");
+        fs::write(
+            &fake_node,
+            "#!/bin/sh\nprintf '%s' \"$FIXTURE_STDOUT\"\nprintf '%s' \"$FIXTURE_STDERR\" >&2\nexit \"$FIXTURE_STATUS\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let invoke = |script, status: &str, stdout: &str, stderr: &str| {
+            run_required(
+                "node",
+                &[script],
+                &fixture,
+                &[
+                    ("PATH".into(), fixture.display().to_string()),
+                    ("FIXTURE_STDOUT".into(), stdout.into()),
+                    ("FIXTURE_STDERR".into(), stderr.into()),
+                    ("FIXTURE_STATUS".into(), status.into()),
+                ],
+                true,
+                "open canonical Guacamole route displays",
+            )
+        };
+        let base_error = "open canonical Guacamole route displays: Sensitive workstation helper node failed with status exit status: 1; output was redacted";
+        let noise = "https://example.invalid/?token=fixture\nCookie: fixture\n/private/fixture\n";
+        let staged_assets = fixture.join("controller-assets");
+        materialize_controller_assets(&staged_assets).unwrap();
+        assert_eq!(
+            fs::read_to_string(staged_assets.join("scripts/lib/rdp-route-opener-reasons.js"))
+                .unwrap(),
+            ROUTE_OPENER_REASONS_SCRIPT
+        );
+        // The fixture command gets the expected path shape, with no script to execute.
+        let script = fixture.join(ROUTE_OPENER_PATH);
+        let script = script.to_str().unwrap();
+
+        for code in ROUTE_OPENER_REASONS {
+            let stderr = format!("{noise}AB_HELPER_REASON={code}\n");
+            assert_eq!(
+                invoke(script, "1", noise, &stderr).unwrap_err(),
+                format!("{base_error}; reason={code}")
+            );
+        }
+        for stderr in [
+            noise,
+            "AB_HELPER_REASON=private_cookie_value\n",
+            "AB_HELPER_REASON=guac_unreachable \n",
+            "AB_HELPER_REASON=guac_unreachable\r",
+            "AB_HELPER_REASON=https://example.invalid/?token=fixture\n",
+            " AB_HELPER_REASON=timeout\n",
+            "AB_HELPER_REASON=session_open_refused:\n",
+            "AB_HELPER_REASON=timeout\nAB_HELPER_REASON=timeout\n",
+            "AB_HELPER_REASON=timeout\nAB_HELPER_REASON=guac_unreachable\n",
+            "AB_HELPER_REASON=timeout\nAB_HELPER_REASON=fixture value\n",
+            "AB_HELPER_REASON=session_open_refused:12345678901234567890123456789012345678901234567890\n",
+        ] {
+            assert_eq!(
+                invoke(script, "1", "AB_HELPER_REASON=timeout\n", stderr).unwrap_err(),
+                format!("{base_error}; reason=unknown"),
+                "fixture stderr: {stderr:?}"
+            );
+        }
+        assert_eq!(
+            invoke(
+                script,
+                "1",
+                "",
+                "AB_HELPER_REASON=session_open_refused:private_cookie_value\n"
+            )
+            .unwrap_err(),
+            format!("{base_error}; reason=session_open_refused")
+        );
+        assert_eq!(
+            invoke(
+                "scripts/unrelated.js",
+                "1",
+                noise,
+                "AB_HELPER_REASON=timeout\n"
+            )
+            .unwrap_err(),
+            base_error
+        );
+        assert!(invoke(script, "0", noise, "AB_HELPER_REASON=timeout\n").is_ok());
+        fs::remove_dir_all(&fixture).unwrap();
+    }
 
     #[test]
     fn candidate_handoff_commands_wait_through_maintenance_state_contention() {
