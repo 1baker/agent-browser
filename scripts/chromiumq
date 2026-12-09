@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Launch the configured chromiumQ instance and optionally open Remote View tabs.
+set -euo pipefail
+
+if (( $# > 1 )) || [[ $# == 1 && $1 != --remote-view ]]; then
+    echo 'Usage: chromiumq [--remote-view]' >&2
+    exit 2
+fi
+
+browser=${CHROMIUMQ_BIN:-}
+if [[ $browser != /* || ! -f $browser || ! -x $browser ]]; then
+    echo 'CHROMIUMQ_BIN must name an absolute executable path.' >&2
+    exit 2
+fi
+
+profile=${CHROMIUMQ_PROFILE:-"$HOME/.local/share/chromiumQ/profiles/baker"}
+port=${CHROMIUMQ_CDP_PORT:-9333}
+if [[ ! $port =~ ^[0-9]{1,5}$ ]] || (( 10#$port == 0 || 10#$port > 65535 )); then
+    echo 'CHROMIUMQ_CDP_PORT must be between 1 and 65535.' >&2
+    exit 2
+fi
+port=$((10#$port))
+cdp="http://127.0.0.1:$port"
+
+cdp_ready() {
+    local version
+    version=$(curl -q --noproxy '*' --fail --silent --max-time 1 "$cdp/json/version") &&
+        [[ $version == *'"webSocketDebuggerUrl"'* ]]
+}
+
+if ! cdp_ready; then
+    WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir \
+        nohup "$browser" --ozone-platform=wayland --user-data-dir="$profile" \
+        --password-store=basic --remote-debugging-address=127.0.0.1 \
+        --remote-debugging-port="$port" </dev/null >/dev/null 2>&1 &
+
+    deadline=$((SECONDS + 30))
+    until cdp_ready; do
+        if (( SECONDS >= deadline )); then
+            echo 'chromiumQ CDP did not become ready.' >&2
+            exit 1
+        fi
+        sleep 0.2
+    done
+fi
+
+if [[ ${1:-} == --remote-view ]]; then
+    exec agent-browser remote-view open-viewers --cdp "$cdp"
+fi

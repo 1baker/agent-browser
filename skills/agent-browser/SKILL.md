@@ -22,6 +22,12 @@ previews a JSON diff. With explicit repair authorization, add `--apply` to
 update only the port parameter for managed root-level connections to
 `host.docker.internal`. An empty diff means the ports are already aligned.
 
+For an existing operator chromiumQ instance with approved loopback CDP access,
+`agent-browser remote-view open-viewers --cdp http://127.0.0.1:9333` opens or
+refocuses the public Guacamole viewers for ready routes. Report
+`needs_human_signin: authelia` to the operator and leave the sign-in form
+untouched. Use the returned tab IDs to identify the viewers.
+
 ## Handoff creator context
 
 For tasks you create, supply `serviceName`, `agentName` and a concrete `taskName` on `browser_open`. For example, a Codex task can use serviceName `codex`, agentName `Codex`, and taskName `Launch QBO browser`. The CLI equivalents are `--service-name`, `--agent-name` and `--task-name`; for `remote-view open` creation, also supply `--origin-kind agent`. Missing or blank labels are rejected before task creation. MCP records origin `agent` without a caller field. For service requests, pass originKind in params; an authenticated or local principal is not a substitute for the creator labels. Do not fill `humanName` from the person requesting automation. Descriptive labels are not authenticated identities.

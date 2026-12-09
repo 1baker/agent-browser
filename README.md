@@ -938,6 +938,18 @@ the dashboard preserves that tab's identity and waits for it to reappear before
 enabling its view or controls. It does not rewrite the selection to another tab
 based only on an incomplete inventory.
 
+To open ready Guacamole route viewers in an existing chromiumQ instance, use
+`agent-browser remote-view open-viewers --cdp http://127.0.0.1:9333`. The command
+uses the public operator URL for each ready route and refocuses matching tabs
+on rerun. A verdict with `needs_human_signin: authelia` means the operator must
+sign in in chromiumQ.
+
+The checkout's `scripts/chromiumq --remote-view` can start chromiumQ if its
+loopback CDP endpoint is unavailable, then open the viewers. Set `CHROMIUMQ_BIN`
+to the absolute executable path. `CHROMIUMQ_PROFILE` defaults to
+`$HOME/.local/share/chromiumQ/profiles/baker` and `CHROMIUMQ_CDP_PORT` defaults to
+`9333`. See the Remote View guide for route inventory inputs.
+
 Use `remote-view open` when an operator must see or control a browser through
 RDP or Guacamole:
 
