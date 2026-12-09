@@ -52,6 +52,10 @@ For human assistance, call `browser_handoff({ "taskId": "<returned-task-id>" })`
 
 The handoff URL resolves the current owned desktop and redirects to native Remote View authentication without a Dashboard login. The public locator remains read-only. A valid link whose target expired continues through native authentication to browser-owner recovery when the private gateway callback is configured. Keep the same opaque URL; missing callback configuration reports unavailability. Human use requires native display confirmation. Reuse the opaque URL.
 
+An operator can open an existing HTTPS Remote View link on another device with
+the standalone `chromiumQ` client launcher and `CHROMIUMQ_VIEW_URL`. The
+operator completes Authelia sign-in in that window.
+
 When the person finishes, call `browser_continue({ "taskId": "<same-task-id>" })` to read the current task identity and URL, then continue page actions. This preserves the current page and edits; it is separate from CLI executable-transfer handoff.
 
 On Linux, the MCP stdio server routes an implicitly default `service_browser_capability_preflight` call to the existing `dashboard-service-backend` worker when using per-session sockets, the default socket is absent and the worker can be uniquely qualified. Explicit sessions and selected shared runtime hosts keep their existing routes. A busy or unqualified fallback refuses before dispatch. Preflight starts neither a daemon nor a browser, and the result names the session that answered.

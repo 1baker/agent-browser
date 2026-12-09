@@ -30,6 +30,9 @@ simpler or specialized task. See the [governing product contract](docs/dev/polic
 
 Implementation and acceptance status live in [RUNBOOK](RUNBOOK.md).
 
+To open an existing HTTPS Remote View link on another device, use the standalone
+`chromiumQ` client launcher with `CHROMIUMQ_VIEW_URL`. See [client launcher setup](docs/src/app/remote-view/page.mdx#open-an-existing-link-on-another-device).
+
 ## Sharing a profile between tasks
 
 Use one named session and tab per task. When tasks deliberately need the same login and stored browser data, select the same durable profile so they reuse one browser. Give each task its own session name; address commands through that session rather than a global active tab.
