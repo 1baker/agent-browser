@@ -1,3 +1,21 @@
+const PROFILE_BINDING_PATH_FAILURES = Object.freeze([
+  'relative_path',
+  'leaf_invalid',
+  'leaf_unresolved',
+  'leaf_symlink',
+  'leaf_not_dir',
+  'parent_missing',
+  'parent_not_dir',
+  'path_not_dir',
+  'path_resolution',
+  'anchor_open',
+  'anchor_resolve',
+  'anchor_handle_metadata',
+  'anchor_path_metadata',
+  'leaf_open',
+  'io_error',
+]);
+
 // The workstation launcher independently allowlists this protocol.
 export const ROUTE_OPENER_REASONS = Object.freeze([
   'guac_unreachable',
@@ -6,6 +24,7 @@ export const ROUTE_OPENER_REASONS = Object.freeze([
   'route_url_missing',
   'session_open_refused',
   'private_epoch_hold',
+  ...PROFILE_BINDING_PATH_FAILURES.map((sub) => `private_epoch_hold:profile_binding_path:${sub}`),
   'viewer_launch_failed',
   'timeout',
   'unknown',
@@ -24,6 +43,7 @@ export const PRIVATE_EPOCH_HOLD_TOKENS = Object.freeze([
   'private_epoch_held:profile_binding_path',
   'private_epoch_held:profile_binding_identity',
   'private_epoch_held:launch_fence',
+  ...PROFILE_BINDING_PATH_FAILURES.map((sub) => `private_epoch_held:profile_binding_path:${sub}`),
 ]);
 
 export class RouteOpenerError extends Error {
@@ -41,7 +61,10 @@ export function agentBrowserFailureReason(result, openingViewer) {
   try {
     const response = JSON.parse(result.stdout);
     if (response?.success === false && PRIVATE_EPOCH_HOLD_TOKENS.includes(response.error)) {
-      return 'private_epoch_hold';
+      const prefix = 'private_epoch_held:profile_binding_path:';
+      return response.error.startsWith(prefix)
+        ? `private_epoch_hold:profile_binding_path:${response.error.slice(prefix.length)}`
+        : 'private_epoch_hold';
     }
   } catch {
     // A malformed child reply can still be a refusal.

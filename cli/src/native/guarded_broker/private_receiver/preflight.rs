@@ -24,7 +24,7 @@ pub(crate) fn observe(
 mod linux {
     use super::*;
     use crate::native::guarded_broker::private_receiver::{
-        journal, profile_key, profile_key_for_canonical_path,
+        journal, profile_key, profile_key_for_canonical_path, ProfileBindingPathFailure,
     };
     use std::{
         fs::{self, File, OpenOptions},
@@ -572,6 +572,16 @@ mod linux {
                     trace.pass(BIND_PATH);
                     trace.refuse(BIND_ID, "binding_identity_mismatch");
                     trace.rest(&SCOPED[2..]);
+                } else if let Some(failure) = ProfileBindingPathFailure::ALL
+                    .iter()
+                    .find(|failure| failure.token() == error)
+                {
+                    let (_, reason) = failure
+                        .token()
+                        .rsplit_once(':')
+                        .expect("binding path reason");
+                    trace.refuse(BIND_PATH, reason);
+                    trace.rest(&SCOPED[1..]);
                 } else {
                     let (site, reason) = match error.split_once(':').map(|(token, _)| token) {
                         Some("managed_profile_parent_identity") => {
@@ -651,6 +661,57 @@ mod linux {
                     panic!("effectful primitive called");
                 });
             });
+        }
+
+        #[test]
+        fn preflight_reports_external_missing_parent_and_simulates_managed_creation() {
+            use crate::native::cdp::chrome::{resolve_launch_profile, LaunchOptions};
+
+            let root = std::env::temp_dir().join(format!("ab-preflight-{}", uuid::Uuid::new_v4()));
+            let proc_root = root.join("proc");
+            fs::create_dir_all(proc_root.join("self")).unwrap();
+            fs::write(proc_root.join("self/status"), "Umask:\t0077\n").unwrap();
+            fs::write(proc_root.join("locks"), "").unwrap();
+            let namespace = root.join("namespace");
+            let managed = format!("preflight-{}", uuid::Uuid::new_v4());
+            let external = root.join("missing/user-data");
+            let config = root.join("agent-browser.json");
+            fs::write(&config, json!({"profile": external}).to_string()).unwrap();
+
+            let options = LaunchOptions {
+                profile: Some(external.to_string_lossy().into_owned()),
+                runtime_profile: Some(managed.clone()),
+                ..LaunchOptions::default()
+            };
+            let error = resolve_launch_profile(&options).err().unwrap();
+            let (checks, refusal, _) =
+                without_guard_effects(|| observe(&managed, &proc_root, &namespace, &root));
+            let refusal = refusal.unwrap();
+            assert_eq!(refusal["site"], "profile_binding_path");
+            assert!(checks
+                .iter()
+                .any(|check| check["site"] == "profile_binding_path"
+                    && check["verdict"] == "would_refuse"
+                    && check["reason"] == "parent_missing"));
+            assert_eq!(
+                error,
+                "private_epoch_held:profile_binding_path:parent_missing"
+            );
+
+            fs::remove_file(config).unwrap();
+            let (checks, refusal, _) =
+                without_guard_effects(|| observe(&managed, &proc_root, &namespace, &root));
+            assert!(refusal.is_none(), "{refusal:?}");
+            assert!(checks
+                .iter()
+                .any(|check| check["site"] == "profile_binding_path"
+                    && check["verdict"] == "would_create"
+                    && check["simulated"] == true));
+            assert!(!crate::runtime_profile::runtime_profile_root(&managed)
+                .unwrap()
+                .exists());
+            assert!(!external.parent().unwrap().exists());
+            fs::remove_dir_all(root).unwrap();
         }
 
         fn replace_directory(path: &Path) {
