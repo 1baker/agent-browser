@@ -98,62 +98,6 @@ pub(crate) mod action_commands {
         .map(|_| ())
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn tab_persistence_preserves_runtime_owner_browser_id_from_result() {
-            assert_eq!(
-                service_tab_browser_id_from_command_result(
-                    None,
-                    &json!({}),
-                    &json!({"browserId": "session:durable-browser"}),
-                    "daemon-route",
-                ),
-                "session:durable-browser"
-            );
-        }
-
-        #[test]
-        fn tab_persistence_uses_admitted_command_browser_id_when_result_omits_it() {
-            assert_eq!(
-                service_tab_browser_id_from_command_result(
-                    None,
-                    &json!({"browserId": "session:durable-browser"}),
-                    &json!({}),
-                    "daemon-route",
-                ),
-                "session:durable-browser"
-            );
-        }
-
-        #[test]
-        fn tab_persistence_prefers_runtime_owner_browser_id() {
-            assert_eq!(
-                service_tab_browser_id_from_command_result(
-                    Some("session:runtime-owner"),
-                    &json!({"browserId": "session:command"}),
-                    &json!({"browserId": "session:result"}),
-                    "daemon-route",
-                ),
-                "session:runtime-owner"
-            );
-        }
-
-        #[test]
-        fn tab_persistence_falls_back_to_daemon_route_without_result_browser_id() {
-            assert_eq!(
-                service_tab_browser_id_from_command_result(
-                    None,
-                    &json!({}),
-                    &json!({}),
-                    "daemon-route",
-                ),
-                "session:daemon-route"
-            );
-        }
-    }
     pub(crate) fn add_manual_login_hint_warning(cmd: &Value, data: &mut Value) {
         let Some(service) = cmd
             .get("manualLoginPreferredService")
@@ -247,6 +191,63 @@ pub(crate) mod action_commands {
         let url = mgr.get_url().await.unwrap_or_default();
         state.ref_map.clear();
         Ok(json!({ "url" : url }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn tab_persistence_preserves_runtime_owner_browser_id_from_result() {
+            assert_eq!(
+                service_tab_browser_id_from_command_result(
+                    None,
+                    &json!({}),
+                    &json!({"browserId": "session:durable-browser"}),
+                    "daemon-route",
+                ),
+                "session:durable-browser"
+            );
+        }
+
+        #[test]
+        fn tab_persistence_uses_admitted_command_browser_id_when_result_omits_it() {
+            assert_eq!(
+                service_tab_browser_id_from_command_result(
+                    None,
+                    &json!({"browserId": "session:durable-browser"}),
+                    &json!({}),
+                    "daemon-route",
+                ),
+                "session:durable-browser"
+            );
+        }
+
+        #[test]
+        fn tab_persistence_prefers_runtime_owner_browser_id() {
+            assert_eq!(
+                service_tab_browser_id_from_command_result(
+                    Some("session:runtime-owner"),
+                    &json!({"browserId": "session:command"}),
+                    &json!({"browserId": "session:result"}),
+                    "daemon-route",
+                ),
+                "session:runtime-owner"
+            );
+        }
+
+        #[test]
+        fn tab_persistence_falls_back_to_daemon_route_without_result_browser_id() {
+            assert_eq!(
+                service_tab_browser_id_from_command_result(
+                    None,
+                    &json!({}),
+                    &json!({}),
+                    "daemon-route",
+                ),
+                "session:daemon-route"
+            );
+        }
     }
 }
 pub(crate) use action_commands::*;

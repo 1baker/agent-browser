@@ -2052,7 +2052,8 @@ mod tests {
             }
         }
 
-        let visible_matches = turnstile_candidates(&visible, &[token.clone()], 24, 1000).unwrap();
+        let visible_matches =
+            turnstile_candidates(&visible, std::slice::from_ref(&token), 24, 1000).unwrap();
         let hidden = RgbaImage::from_pixel(900, 700, Rgba([245, 245, 245, 255]));
         let hidden_matches = turnstile_candidates(&hidden, &[token], 24, 1000).unwrap();
 
@@ -2170,7 +2171,8 @@ mod tests {
         }
 
         let matched = hcaptcha_candidates(&visible, &[prompt.clone(), brand], 28, 1000).unwrap();
-        let missing_brand = hcaptcha_candidates(&visible, &[prompt.clone()], 28, 1000).unwrap();
+        let missing_brand =
+            hcaptcha_candidates(&visible, std::slice::from_ref(&prompt), 28, 1000).unwrap();
         let hidden = RgbaImage::from_pixel(900, 700, Rgba([245, 245, 245, 255]));
         let hidden_control = hcaptcha_candidates(
             &hidden,

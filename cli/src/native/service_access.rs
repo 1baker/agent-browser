@@ -7203,14 +7203,11 @@ mod tests {
             plan["decision"]["launchPosture"]["attachableAfterSeeding"],
             false
         );
-        assert_eq!(
-            plan["decision"]["launchPosture"]["rationale"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|reason| reason == "site_policy_requires_cdp_free"),
-            true
-        );
+        assert!(plan["decision"]["launchPosture"]["rationale"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "site_policy_requires_cdp_free"));
     }
 
     #[test]

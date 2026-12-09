@@ -3323,7 +3323,7 @@ mod tests {
             .all(|spec| spec.command));
         assert!(SERVICE_REQUEST_FIELDS
             .iter()
-            .all(|spec| !(spec.trace && !spec.command) && !(spec.routing && !spec.command)));
+            .all(|spec| spec.command || (!spec.trace && !spec.routing)));
         let routing = ledger_role_names("routing");
         for field in crate::native::service_access::SERVICE_REQUEST_ACCESS_PLAN_ROUTING_FIELDS {
             assert!(

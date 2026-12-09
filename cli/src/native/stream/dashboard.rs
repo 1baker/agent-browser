@@ -4406,17 +4406,18 @@ mod tests {
         let pending = exchange(format!("GET {path} HTTP/1.1\r\nHost: synthetic.example\r\nCookie: {cookie}\r\nSec-Fetch-User: ?1\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nConnection: close\r\n\r\n")).await;
         assert_eq!(http_response_status(&pending), Some(503));
         assert!(!String::from_utf8_lossy(&pending).contains("Location:"));
-        let recorded = commands.lock().unwrap();
-        assert_eq!(
-            recorded.len(),
-            1,
-            "pending recovery must not acknowledge first use"
-        );
-        assert_eq!(recorded[0]["action"], "service_remote_view_handoff_resolve");
-        assert_eq!(recorded[0]["handoffId"], id);
-        assert_eq!(recorded[0]["nativeDesktop"], true);
-        assert!(recorded[0]["handoffOperation"].is_null());
-        drop(recorded);
+        {
+            let recorded = commands.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                1,
+                "pending recovery must not acknowledge first use"
+            );
+            assert_eq!(recorded[0]["action"], "service_remote_view_handoff_resolve");
+            assert_eq!(recorded[0]["handoffId"], id);
+            assert_eq!(recorded[0]["nativeDesktop"], true);
+            assert!(recorded[0]["handoffOperation"].is_null());
+        }
         assert!(store.load_session_state().unwrap().remote_view_tab_handoffs[&id].target_expired);
         // Publish synthetic owner recovery and qualify its exact desktop through
         // the real local HTTP inventory transport. No installed provider is used.
@@ -4648,27 +4649,28 @@ mod tests {
             stale,
             "public locator changed retained browser state"
         );
-        let records = commands.lock().unwrap();
-        let acknowledgements = records
-            .iter()
-            .filter(|c| c["handoffOperation"] == "confirm_human_use")
-            .collect::<Vec<_>>();
-        assert!(
-            acknowledgements.is_empty(),
-            "handoff navigation acknowledged human use before any authenticated native viewer connection: {} acknowledgements",
-            acknowledgements.len()
-        );
-        for acknowledgement in acknowledgements {
-            assert_eq!(acknowledgement["handoffId"], id);
-            assert_eq!(acknowledgement["humanUseEvidence"]["operator"], "admin");
-            assert_eq!(acknowledgement["humanUseEvidence"]["tabId"], "expired-tab");
-            assert_eq!(
-                acknowledgement["humanUseEvidence"]["targetId"],
-                "recovered-target"
+        let relay_count = {
+            let records = commands.lock().unwrap();
+            let acknowledgements = records
+                .iter()
+                .filter(|c| c["handoffOperation"] == "confirm_human_use")
+                .collect::<Vec<_>>();
+            assert!(
+                acknowledgements.is_empty(),
+                "handoff navigation acknowledged human use before any authenticated native viewer connection: {} acknowledgements",
+                acknowledgements.len()
             );
-        }
-        let relay_count = records.len();
-        drop(records);
+            for acknowledgement in acknowledgements {
+                assert_eq!(acknowledgement["handoffId"], id);
+                assert_eq!(acknowledgement["humanUseEvidence"]["operator"], "admin");
+                assert_eq!(acknowledgement["humanUseEvidence"]["tabId"], "expired-tab");
+                assert_eq!(
+                    acknowledgement["humanUseEvidence"]["targetId"],
+                    "recovered-target"
+                );
+            }
+            records.len()
+        };
         let current = store.load_session_state().unwrap();
         let mut expired = current.clone();
         expired
@@ -4986,7 +4988,7 @@ mod tests {
                 loop {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let mut request = vec![0; 4096];
-                    stream.read(&mut request).await.unwrap();
+                    assert!(stream.read(&mut request).await.unwrap() > 0);
                     reads.fetch_add(1, Ordering::SeqCst);
                     let body = format!(
                         "{{\"success\":true,\"data\":{{\"expiresAtMs\":{}}}}}",
@@ -5063,7 +5065,7 @@ mod tests {
                     let release = release.clone();
                     tokio::spawn(async move {
                         let mut request = vec![0; 4096];
-                        stream.read(&mut request).await.unwrap();
+                        assert!(stream.read(&mut request).await.unwrap() > 0);
                         if hold {
                             accepted.notify_one();
                             tokio::time::timeout(Duration::from_secs(5), release.notified())

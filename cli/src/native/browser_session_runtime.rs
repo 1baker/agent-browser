@@ -771,12 +771,15 @@ enum BrowserRuntimeCommand {
     Shutdown,
 }
 
+#[cfg(test)]
+type IdleRetirementAfterCheck = fn(&ManagedBrowserInstance) -> Result<(), String>;
+
 pub(crate) struct BrowserManagerRuntime {
     commands: mpsc::Sender<BrowserRuntimeCommand>,
     worker: Option<thread::JoinHandle<()>>,
     managed_runtime_profile: Option<String>,
     #[cfg(test)]
-    idle_retirement_after_check: Option<fn(&ManagedBrowserInstance) -> Result<(), String>>,
+    idle_retirement_after_check: Option<IdleRetirementAfterCheck>,
 }
 
 /// Substitute only worker replies while keeping the production runtime driver,
@@ -1707,12 +1710,15 @@ fn run_browser_worker(
                 process,
                 reply,
             } => {
-                let result = if browsers.contains_key(&browser_id) {
-                    Err("fixture_cache_already_present".into())
-                } else {
-                    fixture_profile_processes.insert(browser_id.clone(), process);
-                    browsers.insert(browser_id, *state);
-                    Ok(())
+                let result = match browsers.entry(browser_id) {
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        Err("fixture_cache_already_present".into())
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        fixture_profile_processes.insert(entry.key().clone(), process);
+                        entry.insert(*state);
+                        Ok(())
+                    }
                 };
                 let _ = reply.send(result);
             }

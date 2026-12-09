@@ -536,9 +536,7 @@ mod tests {
     fn production_inventory_accepts_active_capacity_after_owner_becomes_orphaned() {
         let (inventory, mut state, config) = fixture();
         let active_capacity = inventory
-            .qualify(&state, config.clone(), "production", "boot-test", |_, _| {
-                true
-            })
+            .qualify(&state, config, "production", "boot-test", |_, _| true)
             .unwrap();
         assert_eq!(
             active_capacity.slots()[0].state,
@@ -568,9 +566,7 @@ mod tests {
     fn production_inventory_treats_completed_release_as_warm_idle() {
         let (inventory, mut state, config) = fixture();
         let active_capacity = inventory
-            .qualify(&state, config.clone(), "production", "boot-test", |_, _| {
-                true
-            })
+            .qualify(&state, config, "production", "boot-test", |_, _| true)
             .unwrap();
         assert_eq!(
             active_capacity.slots()[0].state,

@@ -171,6 +171,8 @@ mod tests {
                     return;
                 }
                 let (tcp, _) = listener.accept().await.unwrap();
+                // Tungstenite fixes the handshake callback error type as an HTTP response.
+                #[allow(clippy::result_large_err)]
                 let mut socket = tokio_tungstenite::accept_hdr_async(
                     tcp,
                     |request: &Request, response: Response| {

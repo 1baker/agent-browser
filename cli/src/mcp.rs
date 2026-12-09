@@ -15233,7 +15233,7 @@ mod tests {
         let responses = lines.lines().collect::<Vec<_>>();
 
         assert_eq!(responses.len(), 2);
-        assert!(responses[0].contains(r#""method""#) == false);
+        assert!(!responses[0].contains(r#""method""#));
         assert!(responses[1].contains("agent-browser://incidents"));
         assert!(responses[1].contains("agent-browser://profiles"));
         assert!(responses[1].contains("agent-browser://sessions"));

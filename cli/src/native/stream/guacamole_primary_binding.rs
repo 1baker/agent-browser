@@ -533,7 +533,7 @@ mod tests {
         };
         let mut overlaid = pending.clone();
         inventory
-            .overlay_service_state(&mut overlaid, config.clone())
+            .overlay_service_state(&mut overlaid, config)
             .unwrap();
         let mut overlaid = Repository(overlaid);
         assert!(
@@ -586,7 +586,7 @@ mod tests {
                 .unwrap(),
             );
             inventory
-                .overlay_service_state(&mut changed, config.clone())
+                .overlay_service_state(&mut changed, config)
                 .unwrap();
             assert!(
                 changed.presentation_capacity.unwrap().slots().is_empty(),
@@ -614,7 +614,7 @@ mod tests {
                 _ => unreachable!(),
             }
             inventory
-                .overlay_service_state(&mut changed, config.clone())
+                .overlay_service_state(&mut changed, config)
                 .unwrap();
             assert!(
                 !binding.is_current(&Repository(changed)),

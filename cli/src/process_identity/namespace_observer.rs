@@ -196,47 +196,6 @@ fn validate_observation(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::process_identity::ObservedProcessIdentity;
-
-    #[test]
-    fn delegated_observation_requires_exact_before_after_process_instance() {
-        let observation = ProcessObservation::Observed(ObservedProcessIdentity {
-            pid: 42,
-            start_token: Some("linux:boot:123".into()),
-            executable_path: Some("/opt/chrome".into()),
-            browser_family: Some("chrome".into()),
-            command_line: None,
-        });
-        assert!(validate_observation(
-            42,
-            Some("linux:boot:123"),
-            Some("linux:boot:123"),
-            observation.clone()
-        )
-        .is_ok());
-        for (pid, before, after) in [
-            (43, Some("linux:boot:123"), Some("linux:boot:123")),
-            (42, None, None),
-            (42, Some("linux:boot:123"), Some("linux:boot:124")),
-            (42, Some("linux:other:123"), Some("linux:other:123")),
-        ] {
-            assert!(validate_observation(pid, before, after, observation.clone()).is_err());
-        }
-        assert_eq!(
-            validate_observation(
-                42,
-                Some("linux:boot:123"),
-                None,
-                ProcessObservation::Missing
-            ),
-            Ok(ProcessObservation::Missing)
-        );
-    }
-}
-
 const PROFILE_ENTRY: &str = "--internal-profile-observation";
 
 /// Same executable and user-manager context as process observation. The fixed
@@ -343,4 +302,45 @@ pub(super) fn observe_profile(input: &[u8]) -> Result<Vec<u8>, String> {
         let _ = child.wait();
     }
     result.map_err(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process_identity::ObservedProcessIdentity;
+
+    #[test]
+    fn delegated_observation_requires_exact_before_after_process_instance() {
+        let observation = ProcessObservation::Observed(ObservedProcessIdentity {
+            pid: 42,
+            start_token: Some("linux:boot:123".into()),
+            executable_path: Some("/opt/chrome".into()),
+            browser_family: Some("chrome".into()),
+            command_line: None,
+        });
+        assert!(validate_observation(
+            42,
+            Some("linux:boot:123"),
+            Some("linux:boot:123"),
+            observation.clone()
+        )
+        .is_ok());
+        for (pid, before, after) in [
+            (43, Some("linux:boot:123"), Some("linux:boot:123")),
+            (42, None, None),
+            (42, Some("linux:boot:123"), Some("linux:boot:124")),
+            (42, Some("linux:other:123"), Some("linux:other:123")),
+        ] {
+            assert!(validate_observation(pid, before, after, observation.clone()).is_err());
+        }
+        assert_eq!(
+            validate_observation(
+                42,
+                Some("linux:boot:123"),
+                None,
+                ProcessObservation::Missing
+            ),
+            Ok(ProcessObservation::Missing)
+        );
+    }
 }

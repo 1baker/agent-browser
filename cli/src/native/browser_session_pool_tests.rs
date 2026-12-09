@@ -2157,9 +2157,7 @@ async fn queued_action_executor_resolves_managed_handoff_through_the_registered_
             };
             socket
                 .send(tokio_tungstenite::tungstenite::Message::Text(
-                    serde_json::json!({"id":request["id"], "result":result})
-                        .to_string()
-                        .into(),
+                    serde_json::json!({"id":request["id"], "result":result}).to_string(),
                 ))
                 .await
                 .unwrap();
@@ -4838,13 +4836,7 @@ fn canceled_idle_release_permit_cannot_submit_after_work_resumes() {
         .unwrap();
     assert!(store.pool_assignment_available(assignment).unwrap());
     assert!(coordinator
-        .release_idle(
-            assignment,
-            &observation,
-            permit,
-            release_id.into(),
-            &mut store
-        )
+        .release_idle(assignment, &observation, permit, release_id, &mut store)
         .is_err());
     assert!(provider.borrow().idle_release_requests.is_empty());
     assert_eq!(

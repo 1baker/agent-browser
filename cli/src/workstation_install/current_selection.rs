@@ -257,7 +257,7 @@ mod tests {
                     .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                     .unwrap();
                 let mut request = [0; 1024];
-                stream.read(&mut request).unwrap();
+                assert!(stream.read(&mut request).unwrap() > 0);
                 let body = manifest.to_string();
                 write!(
                     stream,

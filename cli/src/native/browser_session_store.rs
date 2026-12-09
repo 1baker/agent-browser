@@ -2080,8 +2080,10 @@ mod tests {
     fn session_state_round_trips_in_its_independent_file() {
         let directory = TempDirectory::new("browser-session-store");
         let store = BrowserSessionJsonStore::new(&directory.0);
-        let mut state = BrowserSessionState::default();
-        state.next_session_sequence = 42;
+        let mut state = BrowserSessionState {
+            next_session_sequence: 42,
+            ..BrowserSessionState::default()
+        };
 
         store.save_session_state(&state).unwrap();
         state.next_session_sequence = 43;
@@ -2133,8 +2135,10 @@ mod tests {
         let directory = TempDirectory::new("legacy-sqlite-receipt");
         let legacy_path = directory.0.join("state.json");
         let json_store = BrowserSessionJsonStore::new(&directory.0);
-        let mut state = BrowserSessionState::default();
-        state.next_session_sequence = 42;
+        let state = BrowserSessionState {
+            next_session_sequence: 42,
+            ..BrowserSessionState::default()
+        };
         json_store.save_session_state(&state).unwrap();
         let (store, original) =
             BrowserSessionSqliteStore::open_or_migrate(&directory.0, &legacy_path).unwrap();
@@ -2169,8 +2173,10 @@ mod tests {
         let directory = TempDirectory::new("browser-session-sqlite-migration");
         let legacy_path = directory.0.join("state.json");
         let json_store = BrowserSessionJsonStore::new(&directory.0);
-        let mut state = BrowserSessionState::default();
-        state.next_session_sequence = 7;
+        let mut state = BrowserSessionState {
+            next_session_sequence: 7,
+            ..BrowserSessionState::default()
+        };
         json_store.save_session_state(&state).unwrap();
         fs::write(&legacy_path, "{}").unwrap();
 

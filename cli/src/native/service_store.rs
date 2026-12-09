@@ -2415,20 +2415,22 @@ mod tests {
         let mut slot = PresentationSlot::warm_idle("slot").with_binding("route", "display");
         slot.state = PresentationSlotState::Active;
         slot.browser_id = Some("incumbent".into());
-        let mut initial = ServiceState::default();
-        initial.presentation_capacity = Some(
-            PresentationCapacityAuthority::new(
-                PresentationCapacityConfig {
-                    warm_minimum: 0,
-                    hard_maximum: 1,
-                    human_priority_reserve: 0,
-                    recovery_reserve: 0,
-                    max_queue_depth: 64,
-                },
-                vec![slot.clone()],
-            )
-            .unwrap(),
-        );
+        let initial = ServiceState {
+            presentation_capacity: Some(
+                PresentationCapacityAuthority::new(
+                    PresentationCapacityConfig {
+                        warm_minimum: 0,
+                        hard_maximum: 1,
+                        human_priority_reserve: 0,
+                        recovery_reserve: 0,
+                        max_queue_depth: 64,
+                    },
+                    vec![slot.clone()],
+                )
+                .unwrap(),
+            ),
+            ..ServiceState::default()
+        };
         let bytes = serde_json::to_vec(&initial).unwrap();
         fs::write(&path, &bytes).unwrap();
         let store = JsonServiceStateStore::new(&path);
@@ -3049,7 +3051,7 @@ mod tests {
 
     #[test]
     fn process_lock_timeout_is_recorded_without_a_false_active_contender() {
-        let lock = Box::leak(Box::new(Mutex::new(())));
+        let lock: &Mutex<()> = Box::leak(Box::new(Mutex::new(())));
         let held = lock.lock().expect("fixture should hold the process mutex");
         let timeouts_before = service_state_lock_diagnostics().counters.process_timeouts;
 
@@ -3179,8 +3181,10 @@ mod tests {
     fn prepared_noop_mutation_does_not_advance_service_state_revision() {
         let path = unique_state_path("prepared-noop-revision");
         let store = JsonServiceStateStore::new(&path);
-        let mut fixture = ServiceState::default();
-        fixture.state_revision = 41;
+        let fixture = ServiceState {
+            state_revision: 41,
+            ..ServiceState::default()
+        };
         store.save(&fixture).expect("fixture should save");
         let repository = LockedServiceStateRepository::new(store);
         let before = repository
@@ -3249,8 +3253,10 @@ mod tests {
         }
 
         let path = unique_state_path("prepared-stale-noop-replay");
-        let mut initial = ServiceState::default();
-        initial.state_revision = 7;
+        let initial = ServiceState {
+            state_revision: 7,
+            ..ServiceState::default()
+        };
         let state = Arc::new(Mutex::new(initial));
         let load_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let repository = LockedServiceStateRepository::new(StaleNoopStore {
