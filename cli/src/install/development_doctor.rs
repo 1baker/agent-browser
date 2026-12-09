@@ -28,7 +28,7 @@ impl Binding {
         select_presentation_readiness(
             crate::native::browser_session_remote_view::remote_view_settings_present(),
             self.legacy_presentation_required,
-            native_provider_readiness,
+            || native_provider_readiness(None),
             super::remote_view_privilege_status,
         )
     }
@@ -279,20 +279,32 @@ mod tests {
 
 /// Probe the selected provider's public, no-effect inventory. This proves
 /// configuration admission, not visible pixels, controls or authentication.
-pub(super) fn native_provider_readiness() -> Value {
+pub(super) fn native_provider_readiness(
+    settings: Option<&crate::workstation_install::RemoteViewSettings>,
+) -> Value {
     let result = (|| {
+        use crate::native::remote_view_application_http::RemoteViewApplicationHttp;
         use agent_browser_service_model::RemoteViewApplicationAdapter;
-        let origin =
-            std::env::var("AGENT_BROWSER_REMOTE_VIEW_ORIGIN").map_err(|_| "origin_missing")?;
-        let pool = std::env::var("AGENT_BROWSER_REMOTE_VIEW_POOL").map_err(|_| "pool_missing")?;
-        let application = std::env::var("AGENT_BROWSER_REMOTE_VIEW_APPLICATION")
-            .unwrap_or_else(|_| "agent-browser".into());
-        let transport =
-            crate::native::remote_view_application_http::RemoteViewApplicationHttp::new(
+        let get = |key| match settings {
+            Some(settings) => settings.get(key).map(str::to_owned),
+            None => std::env::var(key).ok(),
+        };
+        let origin = get("AGENT_BROWSER_REMOTE_VIEW_ORIGIN").ok_or("origin_missing")?;
+        let pool = get("AGENT_BROWSER_REMOTE_VIEW_POOL").ok_or("pool_missing")?;
+        let application =
+            get("AGENT_BROWSER_REMOTE_VIEW_APPLICATION").unwrap_or_else(|| "agent-browser".into());
+        let timeout = Duration::from_secs(5);
+        let transport = match settings {
+            Some(settings) => RemoteViewApplicationHttp::with_token_file(
                 &origin,
-                Duration::from_secs(5),
-            )
-            .map_err(|_| "origin_invalid")?;
+                timeout,
+                settings
+                    .get("AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE")
+                    .map(std::ffi::OsStr::new),
+            ),
+            None => RemoteViewApplicationHttp::new(&origin, timeout),
+        }
+        .map_err(|_| "origin_invalid")?;
         let mut adapter = RemoteViewApplicationAdapter::new(application, transport)
             .map_err(|_| "application_invalid")?;
         let inventory = adapter
@@ -300,6 +312,9 @@ pub(super) fn native_provider_readiness() -> Value {
             .map_err(|_| "inventory_unavailable_or_invalid")?;
         if !inventory.policy.pools.contains_key(&pool) {
             return Err("pool_not_admitted");
+        }
+        if settings.is_some() && !inventory.pools.iter().any(|entry| entry.name == pool) {
+            return Err("pool_not_resolved");
         }
         Ok(pool)
     })();

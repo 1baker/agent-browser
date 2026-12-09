@@ -1212,10 +1212,18 @@ fn install_doctor_report(flags: &Flags) -> serde_json::Value {
         json!({"mode":"unbound_development","ready":false,"helperRequired":false})
     } else if let Some(target) = bound_target {
         target.presentation_readiness()
-    } else if crate::native::browser_session_remote_view::remote_view_settings_present() {
-        development_doctor::native_provider_readiness()
     } else {
-        remote_view_privilege_status()
+        let ambient_native =
+            crate::native::browser_session_remote_view::remote_view_settings_present();
+        match crate::workstation_install::selected_remote_view_settings() {
+            Ok(settings) if settings.is_some() || ambient_native => {
+                development_doctor::native_provider_readiness(settings.as_ref())
+            }
+            Ok(_) => remote_view_privilege_status(),
+            Err(reason) => {
+                json!({"mode":"native_remote_view","ready":false,"helperRequired":false,"reason":reason})
+            }
+        }
     };
     install_doctor_trace("dashboard_runtime");
     let dashboard_runtime = runtime_manifest_json();
@@ -1585,8 +1593,11 @@ fn workstation_payload_status_for_root(root: &Path) -> serde_json::Value {
         && guacamole_manifest_matches
         && guacamole_assets_ready
         && controller_assets_ready
-        && secrets_exists
-        && secrets_mode_private.unwrap_or(cfg!(not(unix)));
+        && (manifest_result.as_ref().is_some_and(|manifest| {
+            manifest.get("remoteViewSettingsSha256").is_some()
+                && crate::workstation_install::selected_remote_view_settings_at(root)
+                    .is_ok_and(|settings| settings.is_some())
+        }) || (secrets_exists && secrets_mode_private.unwrap_or(cfg!(not(unix)))));
     let state = if ready {
         "installed"
     } else if any_present {
@@ -4508,10 +4519,18 @@ fn install_linux_deps() {
     }
 }
 
+pub(crate) fn native_workstation_provider_readiness(
+    settings: &crate::workstation_install::RemoteViewSettings,
+) -> Value {
+    development_doctor::native_provider_readiness(Some(settings))
+}
+
 /// Check the existing protected authority without provisioning legacy RDP users,
 /// helper permissions, Docker, XRDP, or a second authority instance.
-pub(crate) fn verify_native_workstation_prerequisites() -> Result<(), String> {
-    let readiness = development_doctor::native_provider_readiness();
+pub(crate) fn verify_native_workstation_prerequisites(
+    settings: Option<&crate::workstation_install::RemoteViewSettings>,
+) -> Result<(), String> {
+    let readiness = development_doctor::native_provider_readiness(settings);
     if readiness.get("ready").and_then(Value::as_bool) != Some(true) {
         return Err(format!(
             "native_remote_view_prerequisite_not_ready:{}",

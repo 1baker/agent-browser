@@ -5772,7 +5772,7 @@ Examples:
 agent-browser install - Install browser binaries
 
 Usage: agent-browser install [--with-deps] [--with-remote-view-privileges]
-       agent-browser install workstation <--dry-run|--apply> [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]
+       agent-browser install workstation <--dry-run|--apply> [--remote-view-settings <file>] [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]
        agent-browser install workstation status [--json]
        agent-browser install workstation recover --transaction-id <id> [--json]
        agent-browser install workstation finalize [--json]
@@ -5784,8 +5784,8 @@ Usage: agent-browser install [--with-deps] [--with-remote-view-privileges]
        agent-browser install transactions inspect --transaction-id <id> [--json]
        agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json
        agent-browser install transactions <resume|rollback|close> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]
-       agent-browser install candidate stage --binary <absolute-running-binary> --manifest <path> --input-closure <path> --sealed-artifact <path> [--json]
-       agent-browser install transactions adopt-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --new-candidate-generation <generation> --census-digest <sha256|none> [--json]
+       agent-browser install candidate stage --binary <absolute-running-binary> --manifest <path> --input-closure <path> --sealed-artifact <path> [--remote-view-settings <file>] [--json]
+       agent-browser install transactions adopt-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --new-candidate-generation <generation> --census-digest <sha256|none> [--remote-view-settings <file>] [--json]
        agent-browser install stealthcdp-chromium [--force]
        agent-browser install doctor [--json]
        agent-browser install doctor --preflight --json [--expected-stable-binary-sha256 <hex>] [--dashboard-port <port>]

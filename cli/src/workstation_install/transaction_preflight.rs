@@ -141,7 +141,7 @@ fn evaluate_in(
     }
 
     let paths = install_paths(root);
-    let (_, command_env) = resolve_workstation_reconcile_inputs(&paths, Some(&transaction))
+    let (_, command_env, _) = resolve_workstation_reconcile_inputs(&paths, Some(&transaction))
         .map_err(|_| (2, "reconcile_inputs_unavailable"))?;
     let socket = command_env
         .iter()
@@ -441,7 +441,7 @@ mod tests {
             revision: 13,
             profile: "fixture".to_owned(),
         };
-        let (socket, reconcile_env) =
+        let (socket, reconcile_env, _) =
             resolve_workstation_reconcile_inputs(&install_paths(&root), Some(&transaction))
                 .unwrap();
         let socket = socket.unwrap();

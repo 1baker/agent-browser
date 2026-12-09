@@ -271,6 +271,39 @@ fn runtime_context(
     application: Option<String>,
     count: Option<String>,
 ) -> Result<Option<RemoteViewRuntimeContext>, String> {
+    runtime_context_with(
+        origin,
+        pool,
+        application,
+        count,
+        RemoteViewApplicationHttp::new,
+    )
+}
+
+/// Validate canonical settings without opening the token file or contacting the provider.
+pub(crate) fn validate_remote_view_runtime_settings(
+    origin: Option<String>,
+    pool: Option<String>,
+    application: Option<String>,
+    count: Option<String>,
+) -> Result<(), String> {
+    runtime_context_with(origin, pool, application, count, |origin, timeout| {
+        RemoteViewApplicationHttp::with_token_file(origin, timeout, None)
+    })
+    .map(|_| ())
+}
+
+fn runtime_context_with(
+    origin: Option<String>,
+    pool: Option<String>,
+    application: Option<String>,
+    count: Option<String>,
+    transport: impl FnOnce(
+        &str,
+        Duration,
+    )
+        -> Result<RemoteViewApplicationHttp, RemoteViewApplicationTransportError>,
+) -> Result<Option<RemoteViewRuntimeContext>, String> {
     let (origin, pool, application, count) = match (origin, pool, application, count) {
         (None, None, None, None) => return Ok(None),
         (Some(origin), Some(pool), application, count) if !pool.is_empty() => {
@@ -285,7 +318,7 @@ fn runtime_context(
         .ok()
         .filter(|count| *count > 0)
         .ok_or_else(|| "remote_view_runtime_desktop_count_invalid".to_string())?;
-    let transport = RemoteViewApplicationHttp::new(&origin, Duration::from_secs(15))
+    let transport = transport(&origin, Duration::from_secs(15))
         .map_err(|_| "remote_view_runtime_origin_invalid".to_string())?;
     let adapter = RemoteViewApplicationAdapter::new(
         application.unwrap_or_else(|| "agent-browser".into()),

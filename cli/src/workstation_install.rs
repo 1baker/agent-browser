@@ -46,6 +46,8 @@ use crate::runtime_replacement::{
     RuntimeReplacementDisposition, RuntimeReplacementPlan, RuntimeReplacementPolicy,
 };
 
+mod remote_view_settings;
+pub(crate) use remote_view_settings::RemoteViewSettings;
 mod current_selection;
 mod progress;
 mod retention_hold;
@@ -201,6 +203,7 @@ enum InstallMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkstationInstallArgs {
+    remote_view_settings: Option<RemoteViewSettings>,
     mode: InstallMode,
     json: bool,
     force_browserless_upgrade: bool,
@@ -274,6 +277,18 @@ pub fn run_workstation_command(args: &[String]) {
         .position(|arg| arg == "workstation")
         .and_then(|index| args.get(index + 1))
         .map(String::as_str);
+    if matches!(
+        operation,
+        Some(
+            "reconcile" | "backup" | "status" | "recover" | "finalize" | "gc" | "retain-generation"
+        )
+    ) && args.iter().any(|arg| arg == "--remote-view-settings")
+    {
+        fail(
+            "--remote-view-settings requires workstation staging or apply",
+            json,
+        );
+    }
     match operation {
         Some("reconcile") => run_workstation_reconcile(json),
         Some("backup") => run_workstation_backup(json),
@@ -303,9 +318,9 @@ pub fn run_install_transactions_command(args: &[String]) {
                 inspect_install_transaction(&root, &transaction_id)
             }
             "adopt-forward" => {
-                let (guard, replacement) = parse_forward_adoption_guard(args)?;
+                let (guard, replacement, settings) = parse_forward_adoption_guard(args)?;
                 let _lock = WorkstationLock::acquire(&root)?;
-                adopt_forward_install_transaction(&root, &guard, &replacement)
+                adopt_forward_install_transaction(&root, &guard, &replacement, settings.as_deref())
             }
             "resume" | "rollback" | "close" => {
                 let guard = parse_install_transaction_mutation_guard(args, operation)?;
@@ -481,7 +496,7 @@ fn parse_install_transaction_mutation_guard(
 
 fn parse_forward_adoption_guard(
     args: &[String],
-) -> Result<(InstallTransactionMutationGuard, String), String> {
+) -> Result<(InstallTransactionMutationGuard, String, Option<PathBuf>), String> {
     let mut ordinary = args.to_vec();
     let position = ordinary
         .iter()
@@ -495,8 +510,21 @@ fn parse_forward_adoption_guard(
         .cloned()
         .ok_or_else(|| "--new-candidate-generation requires a generation ID".to_string())?;
     ordinary.drain(position..position + 2);
+    let settings = ordinary
+        .iter()
+        .position(|arg| arg == "--remote-view-settings")
+        .map(|index| {
+            let path = ordinary
+                .get(index + 1)
+                .filter(|path| !path.is_empty() && !path.starts_with("--"))
+                .map(PathBuf::from)
+                .ok_or("--remote-view-settings requires a file path")?;
+            ordinary.drain(index..index + 2);
+            Ok::<_, String>(path)
+        })
+        .transpose()?;
     let guard = parse_install_transaction_mutation_guard(&ordinary, "adopt-forward")?;
-    Ok((guard, replacement))
+    Ok((guard, replacement, settings))
 }
 
 fn load_guarded_install_transaction(
@@ -887,6 +915,7 @@ fn forward_adoption_install_args(manifest: &Value) -> Result<WorkstationInstallA
             .ok_or_else(|| format!("install_transaction_candidate_manifest_missing:{key}"))
     };
     Ok(WorkstationInstallArgs {
+        remote_view_settings: None,
         mode: InstallMode::Apply,
         json: true,
         force_browserless_upgrade: false,
@@ -917,12 +946,14 @@ fn validate_forward_adoption_generation(
     let support_manifest_sha256 = workstation_file_sha256(&support_manifest)?;
     let manifest = read_generation_support_manifest(&support_manifest)?;
     let seal = read_generation_support_manifest(&generation.join("generation.json"))?;
-    let args = forward_adoption_install_args(&manifest)?;
-    let units = render_units(
+    let mut args = forward_adoption_install_args(&manifest)?;
+    args.remote_view_settings = remote_view_settings::read_generation(&support)?;
+    let units = render_generation_units(
         &paths.binary.display().to_string(),
         &paths.current_selector.join("support"),
         &paths.guacamole_secret_file,
         args.dashboard_port,
+        args.remote_view_settings.is_some(),
     );
     let expected_id = format!(
         "{}-{}-{}",
@@ -1015,6 +1046,7 @@ fn adopt_forward_install_transaction(
     root: &Path,
     guard: &InstallTransactionMutationGuard,
     replacement_id: &str,
+    settings_input: Option<&Path>,
 ) -> Result<Value, String> {
     use crate::runtime_adoption::UpgradeTransactionState;
 
@@ -1038,6 +1070,19 @@ fn adopt_forward_install_transaction(
     let drain_path = root.join(".agent-browser/runtime-adoption/admission-drain.json");
     forward_adoption_drain(&drain_path, &transaction, previous_id)?;
     let replacement = validate_forward_adoption_generation(&paths, replacement_id)?;
+    if let Some(input) = settings_input {
+        let supplied = fs::read(input).map_err(|_| "remote_view_settings_read_failed")?;
+        let configured = fs::read(
+            replacement
+                .generation_path
+                .join("support")
+                .join(remote_view_settings::FILE_NAME),
+        )
+        .map_err(|_| "remote_view_settings_conflict")?;
+        if supplied != configured {
+            return Err("remote_view_settings_conflict".into());
+        }
+    }
     let current_manifest =
         read_generation_support_manifest(&paths.support_dir.join("manifest.json"))?;
     let replacement_manifest = read_generation_support_manifest(
@@ -1383,6 +1428,9 @@ fn rehydrate_prepared_payload_transaction(
             .ok_or_else(|| format!("install_transaction_candidate_manifest_missing:{key}"))
     };
     let args = WorkstationInstallArgs {
+        remote_view_settings: remote_view_settings::read_generation(
+            &generation_path.join("support"),
+        )?,
         mode: InstallMode::Apply,
         json: true,
         force_browserless_upgrade: false,
@@ -1575,7 +1623,7 @@ fn resume_prepared_payload_transaction(
     if prepared.transaction.state == UpgradeTransactionState::StateMigrationValidated
         && !isolated_root
     {
-        if let Err(error) = prepare_workstation_host(true) {
+        if let Err(error) = prepare_workstation_host(true, args.remote_view_settings.as_ref()) {
             return Err(rollback_resumed_transaction(
                 &paths,
                 prepared,
@@ -1585,7 +1633,7 @@ fn resume_prepared_payload_transaction(
                 error,
             ));
         }
-        if workstation_group_refresh_required() {
+        if args.remote_view_settings.is_none() && workstation_group_refresh_required() {
             return Err(rollback_resumed_transaction(
                 &paths,
                 prepared,
@@ -1651,7 +1699,10 @@ fn resume_prepared_payload_transaction(
         }
     }
     if prepared.transaction.state == UpgradeTransactionState::CandidateReady && !isolated_root {
-        match quiesce_existing_user_units(&paths) {
+        match quiesce_existing_user_units(
+            &paths,
+            args.remote_view_settings.is_some() || native_workstation(),
+        ) {
             Ok(snapshot) => quiesced = Some(snapshot),
             Err(error) => {
                 return Err(rollback_resumed_transaction(
@@ -3527,6 +3578,7 @@ pub(crate) fn run_reviewed_candidate_install(
     sealed_artifact_bytes: &[u8],
     json: bool,
     progress_json: bool,
+    remote_view_settings: Option<&str>,
 ) -> ! {
     let observer = progress_json
         .then(|| progress::Observer::start().unwrap_or_else(|error| fail(&error, json)));
@@ -3549,6 +3601,9 @@ pub(crate) fn run_reviewed_candidate_install(
     ];
     if json {
         args.push("--json".to_string());
+    }
+    if let Some(file) = remote_view_settings {
+        args.extend(["--remote-view-settings".to_string(), file.to_string()]);
     }
     run_workstation_install_with_observer(&args, Some(candidate), observer);
     std::process::exit(0);
@@ -3589,7 +3644,8 @@ fn run_workstation_install_with_observer(
     let mut paths = install_paths(&root);
     let mut phases = vec!["plan-validated"];
     let isolated_root = env::var_os("AGENT_BROWSER_WORKSTATION_ROOT").is_some();
-    let host_plan = build_host_plan(isolated_root, &root);
+    let native = parsed.remote_view_settings.is_some() || native_workstation();
+    let host_plan = build_host_plan(isolated_root, &root, native);
     let runtime_replacement_plan = if parsed.runtime_replacement_policy
         == RuntimeReplacementPolicy::FullShutdown
     {
@@ -3675,7 +3731,7 @@ fn run_workstation_install_with_observer(
         fail(&error, parsed.json);
     }
     if !host_plan.supported {
-        let mut error = if native_workstation() {
+        let mut error = if native {
             "native workstation installation requires Ubuntu 24.04 x86_64 with bash and systemctl"
         } else {
             "workstation installation requires Ubuntu 24.04 x86_64 with apt-get, apt-cache, bash, sudo, and systemctl"
@@ -3773,7 +3829,9 @@ fn run_workstation_install_with_observer(
     };
 
     if parsed.mode == InstallMode::Apply && !isolated_root {
-        if let Err(error) = prepare_workstation_host(parsed.json) {
+        if let Err(error) =
+            prepare_workstation_host(parsed.json, parsed.remote_view_settings.as_ref())
+        {
             if let Some(prepared) = prepared_payload.as_mut() {
                 let _ = rollback_prepared_payload_transaction(
                     &paths,
@@ -3791,7 +3849,8 @@ fn run_workstation_install_with_observer(
         }
         phases.push("host-dependencies-prepared");
         host_prepared = true;
-        session_refresh_required = workstation_group_refresh_required();
+        session_refresh_required =
+            parsed.remote_view_settings.is_none() && workstation_group_refresh_required();
         if session_refresh_required {
             if let Some(prepared) = prepared_payload.as_mut() {
                 if let Err(error) = rollback_prepared_payload_transaction(
@@ -3886,7 +3945,7 @@ fn run_workstation_install_with_observer(
             "candidate-ready",
         ]);
         if !isolated_root {
-            match quiesce_existing_user_units(&paths) {
+            match quiesce_existing_user_units(&paths, native) {
                 Ok(quiesced) => apply_quiesced_user_units = Some(quiesced),
                 Err(error) => {
                     let _ = rollback_prepared_payload_transaction(
@@ -4339,8 +4398,11 @@ fn reconcile_runtime_maintenance() -> Result<Value, String> {
     let started_at = runtime_adoption_timestamp();
     let result: Result<Value, String> = (|| {
         let _lock = WorkstationLock::acquire(&root)?;
-        require_installed_payload(&paths)?;
-        ensure_route_users(&paths, &workstation_command_env(&paths))?;
+        let native = installed_remote_view_settings(&paths)?.is_some() || native_workstation();
+        require_installed_payload(&paths, native)?;
+        if !native {
+            ensure_route_users(&paths, &workstation_command_env(&paths))?;
+        }
         use crate::native::service_store::ServiceStateRepository;
         let repository =
             crate::native::service_store::LockedServiceStateRepository::default_json()?;
@@ -4647,18 +4709,20 @@ fn reconcile_workstation_locked_for_upgrade(
     expected_upgrade: Option<&crate::runtime_adoption::UpgradeTransaction>,
     transitional_source_sessions: &[String],
 ) -> Result<WorkstationReconcileReport, String> {
-    require_installed_payload(paths)?;
-    if !native_workstation() {
+    let (_, command_env, settings) = resolve_workstation_reconcile_inputs(paths, expected_upgrade)?;
+    let native = settings.is_some() || native_workstation();
+    require_installed_payload(paths, native)?;
+    if !native {
         require_effective_groups()?;
     }
     let support_root = &paths.support_dir;
-    let (_, command_env) = resolve_workstation_reconcile_inputs(paths, expected_upgrade)?;
-    let quiesced_user_units = quiesce_existing_user_units(paths)?;
+    let quiesced_user_units = quiesce_existing_user_units(paths, native)?;
     let reconcile_result = reconcile_workstation_after_quiesce(
         root,
         paths,
         support_root,
         command_env.clone(),
+        settings.as_ref(),
         expected_upgrade,
         transitional_source_sessions,
     );
@@ -4677,6 +4741,7 @@ fn reconcile_workstation_after_quiesce(
     paths: &InstallPaths,
     support_root: &Path,
     command_env: Vec<(String, String)>,
+    settings: Option<&RemoteViewSettings>,
     expected_upgrade: Option<&crate::runtime_adoption::UpgradeTransaction>,
     transitional_source_sessions: &[String],
 ) -> Result<WorkstationReconcileReport, String> {
@@ -4705,8 +4770,8 @@ fn reconcile_workstation_after_quiesce(
         success: true,
     });
 
-    if native_workstation() {
-        crate::install::verify_native_workstation_prerequisites()?;
+    if settings.is_some() || native_workstation() {
+        crate::install::verify_native_workstation_prerequisites(settings)?;
         steps.push(ReconcileStep {
             name: "native-provider-and-authority-ready",
             success: true,
@@ -5056,7 +5121,7 @@ fn run_workstation_backup(json: bool) {
     let result = (|| {
         let root = workstation_root()?;
         let paths = install_paths(&root);
-        require_installed_payload(&paths)?;
+        require_installed_payload(&paths, false)?;
         let support_root = &paths.support_dir;
         let script = support_root.join("scripts/guacamole-postgres-durability.sh");
         let command_env = workstation_command_env(&paths);
@@ -5096,20 +5161,30 @@ fn native_workstation() -> bool {
     crate::native::browser_session_remote_view::remote_view_settings_present()
 }
 
+fn native_workstation_command_env(command_env: &[(String, String)]) -> bool {
+    native_workstation()
+        || command_env
+            .iter()
+            .any(|(key, _)| key == remote_view_settings::ORIGIN)
+}
+
 fn workstation_group_refresh_required() -> bool {
     !native_workstation()
         && (!current_process_has_group("agent-browser") || !current_process_has_group("docker"))
 }
 
-fn prepare_workstation_host(quiet: bool) -> Result<(), String> {
-    if native_workstation() {
-        crate::install::verify_native_workstation_prerequisites()
+fn prepare_workstation_host(
+    quiet: bool,
+    settings: Option<&RemoteViewSettings>,
+) -> Result<(), String> {
+    if settings.is_some() || native_workstation() {
+        crate::install::verify_native_workstation_prerequisites(settings)
     } else {
         crate::install::install_remote_view_privileges(true, quiet)
     }
 }
 
-fn build_host_plan(fixture_root: bool, root: &Path) -> HostPlan {
+fn build_host_plan(fixture_root: bool, root: &Path, native: bool) -> HostPlan {
     let effective_groups = current_process_groups();
     if fixture_root {
         return HostPlan {
@@ -5122,7 +5197,7 @@ fn build_host_plan(fixture_root: bool, root: &Path) -> HostPlan {
             minimum_disk_bytes: MIN_WORKSTATION_FREE_DISK_BYTES,
             disk_space_ready: true,
             effective_groups,
-            actions: workstation_host_actions(),
+            actions: workstation_host_actions(native),
         };
     }
 
@@ -5136,7 +5211,7 @@ fn build_host_plan(fixture_root: bool, root: &Path) -> HostPlan {
                 .map(|value| value.trim_matches('"') == "24.04")
                 .unwrap_or(false)
         });
-    let required_commands: &[&str] = if native_workstation() {
+    let required_commands: &[&str] = if native {
         &["bash", "systemctl"]
     } else {
         &["apt-get", "apt-cache", "bash", "sudo", "systemctl"]
@@ -5165,12 +5240,12 @@ fn build_host_plan(fixture_root: bool, root: &Path) -> HostPlan {
         minimum_disk_bytes: MIN_WORKSTATION_FREE_DISK_BYTES,
         disk_space_ready,
         effective_groups,
-        actions: workstation_host_actions(),
+        actions: workstation_host_actions(native),
     }
 }
 
-fn workstation_host_actions() -> Vec<&'static str> {
-    if native_workstation() {
+fn workstation_host_actions(native: bool) -> Vec<&'static str> {
+    if native {
         return vec![
             "require at least 6 GiB of free disk capacity before mutation",
             "verify native Remote View application inventory and admitted pool",
@@ -5269,17 +5344,19 @@ fn require_effective_groups() -> Result<(), String> {
     ))
 }
 
-fn require_installed_payload(paths: &InstallPaths) -> Result<(), String> {
+fn require_installed_payload(paths: &InstallPaths, native: bool) -> Result<(), String> {
     validate_selected_generation_if_present(paths)?;
-    let required = [
+    let mut required = vec![
         paths.binary.clone(),
         paths.support_dir.join("manifest.json"),
         paths.support_dir.join("guacamole/compose.yml"),
         paths
             .support_dir
             .join("scripts/smoke-rdp-guac-route-pool-readiness.js"),
-        paths.guacamole_secret_file.clone(),
     ];
+    if !native {
+        required.push(paths.guacamole_secret_file.clone());
+    }
     let missing = required
         .iter()
         .filter(|path| !path.is_file())
@@ -5344,7 +5421,42 @@ fn workstation_command_env(paths: &InstallPaths) -> Vec<(String, String)> {
     ]
 }
 
-type ReconcileInputs = (Option<PathBuf>, Vec<(String, String)>);
+pub(crate) fn selected_remote_view_settings() -> Result<Option<RemoteViewSettings>, String> {
+    selected_remote_view_settings_at(&workstation_root()?)
+}
+
+pub(crate) fn selected_remote_view_settings_at(
+    root: &Path,
+) -> Result<Option<RemoteViewSettings>, String> {
+    installed_remote_view_settings(&install_paths(root))
+}
+
+fn installed_remote_view_settings(
+    paths: &InstallPaths,
+) -> Result<Option<RemoteViewSettings>, String> {
+    let target = match fs::read_link(&paths.current_selector) {
+        Ok(target) => target,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("remote_view_settings_selector_unreadable".into()),
+    };
+    validate_selected_generation_if_present(paths)?;
+    let settings = remote_view_settings::read_generation(
+        paths
+            .remote_view_settings
+            .parent()
+            .expect("settings are inside support"),
+    )?;
+    if fs::read_link(&paths.current_selector).ok().as_ref() != Some(&target) {
+        return Err("remote_view_settings_selector_changed".into());
+    }
+    Ok(settings)
+}
+
+type ReconcileInputs = (
+    Option<PathBuf>,
+    Vec<(String, String)>,
+    Option<RemoteViewSettings>,
+);
 
 fn resolve_workstation_reconcile_inputs(
     paths: &InstallPaths,
@@ -5355,6 +5467,14 @@ fn resolve_workstation_reconcile_inputs(
         .transpose()?;
     let mut command_env =
         workstation_reconcile_command_env(paths, candidate_runtime_socket_dir.as_deref());
+    let settings = installed_remote_view_settings(paths)?;
+    if let Some(settings) = &settings {
+        command_env.extend(
+            settings
+                .environment()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
     if let Some(expected_upgrade) = expected_upgrade {
         command_env.push((
             crate::runtime_adoption::RUNTIME_ADMISSION_TRANSACTION_ID_ENV.to_string(),
@@ -5365,7 +5485,7 @@ fn resolve_workstation_reconcile_inputs(
             expected_upgrade.revision.to_string(),
         ));
     }
-    Ok((candidate_runtime_socket_dir, command_env))
+    Ok((candidate_runtime_socket_dir, command_env, settings))
 }
 
 fn workstation_reconcile_command_env(
@@ -6055,7 +6175,7 @@ fn activate_user_units(
         "agent-browser-dashboard.service",
         "agent-browser-runtime-interlock.timer",
     ];
-    if !native_workstation() {
+    if !native_workstation_command_env(command_env) {
         units.push("agent-browser-guacamole-postgres-backup.timer");
     }
     let mut args = vec!["--user", "enable", "--now"];
@@ -6229,11 +6349,14 @@ impl QuiescedUserUnits {
     }
 }
 
-fn quiesce_existing_user_units(paths: &InstallPaths) -> Result<QuiescedUserUnits, String> {
+fn quiesce_existing_user_units(
+    paths: &InstallPaths,
+    native: bool,
+) -> Result<QuiescedUserUnits, String> {
     let existing_units = WORKSTATION_RECONCILE_QUIESCE_UNITS
         .into_iter()
         .filter(|unit| paths.unit_dir.join(unit).is_file())
-        .filter(|unit| !native_workstation() || !unit.contains("guacamole"))
+        .filter(|unit| !native || !unit.contains("guacamole"))
         .collect::<Vec<_>>();
     let mut prior_states = Vec::new();
     for unit in &existing_units {
@@ -6398,6 +6521,9 @@ fn verify_final_doctors(
     expected_upgrade: Option<&crate::runtime_adoption::UpgradeTransaction>,
     transitional_source_sessions: &[String],
 ) -> Result<(), String> {
+    let generation_native = command_env
+        .iter()
+        .any(|(key, _)| key == remote_view_settings::ORIGIN);
     for (label, args, readiness_pointer) in [
         (
             "install doctor",
@@ -6410,7 +6536,7 @@ fn verify_final_doctors(
             "/data/remoteControl/ready",
         ),
     ] {
-        if native_workstation() && label == "remote-view doctor" {
+        if !generation_native && native_workstation() && label == "remote-view doctor" {
             // The native provider and authority have their own read-only gates;
             // this historical doctor inspects the RDP route pool.
             continue;
@@ -6445,6 +6571,12 @@ fn verify_final_doctors(
                         )
                     },
                 )
+            } else if generation_native {
+                output.status.success()
+                    && payload
+                        .pointer("/data/nativeRemoteView/ready")
+                        .and_then(Value::as_bool)
+                        == Some(true)
             } else if let Some(transaction) = expected_upgrade {
                 output.status.success()
                     && remote_view_doctor_reports_expected_upgrade_ready(
@@ -7201,11 +7333,12 @@ fn require_stable_runtime_census_with(
     let current_exe = env::current_exe()
         .map_err(|error| format!("Unable to resolve candidate executable: {error}"))?;
     let binary_sha256 = workstation_file_sha256(&current_exe)?;
-    let rendered_units = render_units(
+    let rendered_units = render_generation_units(
         &paths.binary.display().to_string(),
         &paths.current_selector.join("support"),
         &paths.guacamole_secret_file,
         args.dashboard_port,
+        args.remote_view_settings.is_some(),
     );
     let support_manifest = render_manifest(args, &binary_sha256, &rendered_units);
     let support_manifest_sha256 = workstation_bytes_sha256(support_manifest.as_bytes());
@@ -7682,11 +7815,12 @@ fn candidate_generation_identity_from_source(
     source: &WorkstationPayloadSource,
 ) -> Result<(String, String, String), String> {
     let binary_sha256 = source.verify()?;
-    let rendered_units = render_units(
+    let rendered_units = render_generation_units(
         &paths.binary.display().to_string(),
         &paths.current_selector.join("support"),
         &paths.guacamole_secret_file,
         args.dashboard_port,
+        args.remote_view_settings.is_some(),
     );
     let support_manifest = render_manifest(args, &binary_sha256, &rendered_units);
     let support_manifest_sha256 = workstation_bytes_sha256(support_manifest.as_bytes());
@@ -11507,6 +11641,12 @@ fn run_candidate_agent_json_in_socket_dir(
         "create candidate runtime host socket directory",
         socket_dir,
     ))?;
+    let settings = binary
+        .parent()
+        .and_then(Path::parent)
+        .map(|generation| remote_view_settings::read_generation(&generation.join("support")))
+        .transpose()?
+        .flatten();
     let transaction_command_args = candidate_transaction_command_args(command_args);
     run_agent_json_detailed_in_socket_dir_with(
         binary,
@@ -11515,6 +11655,9 @@ fn run_candidate_agent_json_in_socket_dir(
         Some((socket_dir, true)),
         |command| {
             configure_candidate_runtime_admission(command, transaction_id, transaction_revision);
+            if let Some(settings) = &settings {
+                command.envs(settings.environment());
+            }
         },
     )
     .map_err(|error| error.message)
@@ -11982,14 +12125,16 @@ fn prepare_dashboard_candidate_on_ports(
     );
     let runtime_socket_dir =
         candidate_runtime_host_socket_dir(&prepared.transaction.transaction_id)?;
-    let mut child = candidate_dashboard_command(
+    let mut dashboard = candidate_dashboard_command(
         &candidate_binary,
         shadow_port,
         &prepared.transaction.candidate_generation_id,
         &runtime_socket_dir,
-    )
-        .spawn()
-        .map_err(|error| {
+    );
+    if let Some(settings) = &args.remote_view_settings {
+        dashboard.envs(settings.environment());
+    }
+    let mut child = dashboard.spawn().map_err(|error| {
             format!(
                 "Unable to start candidate dashboard generation {} on shadow port {shadow_port}: {error}",
                 prepared.transaction.candidate_generation_id
@@ -13268,6 +13413,7 @@ impl Drop for WorkstationLock {
 }
 
 fn parse_workstation_install_args(args: &[String]) -> Result<WorkstationInstallArgs, String> {
+    let mut remote_view_settings = None;
     let mut mode = None;
     let mut json = false;
     let mut force_browserless_upgrade = false;
@@ -13337,6 +13483,17 @@ fn parse_workstation_install_args(args: &[String]) -> Result<WorkstationInstallA
                 }
                 expected_runtime_replacement_plan_digest = Some(digest);
             }
+            "--remote-view-settings" => {
+                if remote_view_settings.is_some() {
+                    return Err("--remote-view-settings may be specified only once".into());
+                }
+                index += 1;
+                let path = args
+                    .get(index)
+                    .filter(|arg| !arg.is_empty() && !arg.starts_with("--"))
+                    .ok_or("--remote-view-settings requires a file path")?;
+                remote_view_settings = Some(RemoteViewSettings::read_input(Path::new(path))?);
+            }
             "--dashboard-port" => {
                 index += 1;
                 dashboard_port = parse_port(args.get(index), "--dashboard-port")?;
@@ -13395,6 +13552,7 @@ fn parse_workstation_install_args(args: &[String]) -> Result<WorkstationInstallA
         );
     }
     Ok(WorkstationInstallArgs {
+        remote_view_settings,
         mode,
         json,
         force_browserless_upgrade,
@@ -13426,7 +13584,7 @@ fn parse_port(value: Option<&String>, flag: &str) -> Result<u16, String> {
 }
 
 fn workstation_usage() -> &'static str {
-    "Usage: agent-browser install workstation <--dry-run|--apply> [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]\n       agent-browser install workstation status [--json]\n       agent-browser install workstation recover --transaction-id <id> [--json]\n       agent-browser install workstation finalize [--json]\n       agent-browser install workstation gc <--dry-run|--apply> [--json]\n       agent-browser install transactions list [--json]\n       agent-browser install transactions inspect --transaction-id <id> [--json]\n       agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json\n       agent-browser install transactions <resume|rollback|close> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]\n       agent-browser install transactions adopt-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --new-candidate-generation <generation> --census-digest <sha256|none> [--json]"
+    "Usage: agent-browser install workstation <--dry-run|--apply> [--remote-view-settings <file>] [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]\n       agent-browser install workstation status [--json]\n       agent-browser install workstation recover --transaction-id <id> [--json]\n       agent-browser install workstation finalize [--json]\n       agent-browser install workstation gc <--dry-run|--apply> [--json]\n       agent-browser install transactions list [--json]\n       agent-browser install transactions inspect --transaction-id <id> [--json]\n       agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json\n       agent-browser install transactions <resume|rollback|close> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]\n       agent-browser install transactions adopt-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --new-candidate-generation <generation> --census-digest <sha256|none> [--remote-view-settings <file>] [--json]"
 }
 
 #[derive(Debug)]
@@ -13437,6 +13595,7 @@ struct InstallPaths {
     current_selector: PathBuf,
     legacy_support_dir: PathBuf,
     support_dir: PathBuf,
+    remote_view_settings: PathBuf,
     unit_dir: PathBuf,
     guacamole_state_dir: PathBuf,
     guacamole_secret_file: PathBuf,
@@ -13691,6 +13850,9 @@ fn install_paths(root: &Path) -> InstallPaths {
         root: root.to_path_buf(),
         binary: root.join(".local/bin/agent-browser"),
         generations_dir,
+        remote_view_settings: current_selector
+            .join("support")
+            .join(remote_view_settings::FILE_NAME),
         current_selector,
         legacy_support_dir,
         support_dir,
@@ -13707,6 +13869,7 @@ pub(crate) fn stage_reviewed_candidate(
     manifest: &[u8],
     closure: &[u8],
     sealed: &[u8],
+    remote_view_settings: Option<&Path>,
 ) -> Result<Value, String> {
     let running = env::current_exe()
         .map_err(|error| format!("candidate stage executable unavailable:{error}"))?;
@@ -13720,7 +13883,10 @@ pub(crate) fn stage_reviewed_candidate(
         ReviewedCandidatePayload::from_documents(binary.to_path_buf(), manifest, closure, sealed)?;
     let paths = install_paths(&workstation_root()?);
     let manifest = read_generation_support_manifest(&paths.support_dir.join("manifest.json"))?;
-    let args = forward_adoption_install_args(&manifest)?;
+    let mut args = forward_adoption_install_args(&manifest)?;
+    args.remote_view_settings = remote_view_settings
+        .map(RemoteViewSettings::read_input)
+        .transpose()?;
     let staged = stage_payload_generation(&paths, &args, &reviewed.source, true)?;
     Ok(serde_json::json!({
         "success": true,
@@ -13783,11 +13949,12 @@ fn stage_payload_generation(
 
         let final_binary = paths.binary.display().to_string();
         let selected_support_dir = paths.current_selector.join("support");
-        let rendered_units = render_units(
+        let rendered_units = render_generation_units(
             &final_binary,
             &selected_support_dir,
             &paths.guacamole_secret_file,
             args.dashboard_port,
+            args.remote_view_settings.is_some(),
         );
         let binary_sha256 = workstation_file_sha256(&staged_binary)?;
         if binary_sha256 != source_binary_sha256 {
@@ -13801,6 +13968,20 @@ fn stage_payload_generation(
             "Versioned agent-browser workstation support assets.\n",
         )
         .map_err(display_io("stage support readme", &staged_support))?;
+        if let Some(settings) = &args.remote_view_settings {
+            let settings_path = staged_support.join(remote_view_settings::FILE_NAME);
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options
+                .open(&settings_path)
+                .and_then(|mut file| file.write_all(settings.canonical().as_bytes()))
+                .map_err(display_io("stage Remote View settings", &settings_path))?;
+        }
         materialize_guacamole_assets(&staged_support)?;
         materialize_controller_assets(&staged_support)?;
         inject_failure("support-staged")?;
@@ -13891,7 +14072,9 @@ fn commit_staged_payload_generation(
     transaction: &crate::runtime_adoption::UpgradeTransaction,
 ) -> Result<(), String> {
     validate_sealed_generation_tree(&staged.generation_path)?;
-    ensure_workstation_state(paths, args)?;
+    if args.remote_view_settings.is_none() {
+        ensure_workstation_state(paths, args)?;
+    }
     let adoptions = unit_adoption::StablePathAdoptions::new(paths, &transaction.transaction_id)?;
     let mut created_links = Vec::new();
     let result = prepare_stable_generation_links(
@@ -14968,7 +15151,7 @@ fn render_manifest(
             })
         })
         .collect::<Vec<_>>();
-    serde_json::to_string_pretty(&serde_json::json!({
+    let mut manifest = serde_json::json!({
         "schemaVersion": "agent-browser.workstation-payload.v1",
         "version": env!("CARGO_PKG_VERSION"),
         "dashboardPort": args.dashboard_port,
@@ -14986,8 +15169,11 @@ fn render_manifest(
             GUACAMOLE_BUNDLE_MANIFEST.as_bytes()
         ),
         "guacamoleBundle": guacamole_bundle,
-    }))
-    .expect("static workstation manifest must serialize")
+    });
+    if let Some(settings) = &args.remote_view_settings {
+        manifest[remote_view_settings::MANIFEST_KEY] = settings.digest().into();
+    }
+    serde_json::to_string_pretty(&manifest).expect("static workstation manifest must serialize")
 }
 
 fn workstation_bytes_sha256(bytes: &[u8]) -> String {
@@ -15016,6 +15202,31 @@ fn workstation_open_file_sha256(mut file: fs::File, path: &Path) -> Result<Strin
         hasher.update(&buffer[..count]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+fn render_generation_units(
+    binary: &str,
+    support_dir: &Path,
+    guacamole_secret_file: &Path,
+    dashboard_port: u16,
+    remote_view_configured: bool,
+) -> Vec<(&'static str, String)> {
+    let mut units = render_units(binary, support_dir, guacamole_secret_file, dashboard_port);
+    if remote_view_configured {
+        let settings = support_dir.join(remote_view_settings::FILE_NAME);
+        let path = settings.display().to_string().replace('%', "%%");
+        for (name, content) in &mut units {
+            if name.ends_with(".service") {
+                // EnvironmentFile takes precedence over the historical per-user .env.
+                *content = content.replacen(
+                    "EnvironmentFile=-%h/.agent-browser/.env\n",
+                    &format!("EnvironmentFile=-%h/.agent-browser/.env\nEnvironmentFile={path}\n"),
+                    1,
+                );
+            }
+        }
+    }
+    units
 }
 
 fn render_units(
@@ -18057,6 +18268,7 @@ mod tests {
     #[test]
     fn manifest_records_binary_owned_runtime() {
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -18095,6 +18307,7 @@ mod tests {
             WorkstationPayloadSource::reviewed(source_path.clone(), expected_sha256.clone())
                 .unwrap();
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -18227,6 +18440,7 @@ mod tests {
         )
         .unwrap();
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -19984,6 +20198,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let paths = install_paths(&root);
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -20190,6 +20405,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let paths = install_paths(&root);
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -20246,6 +20462,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let paths = install_paths(&root);
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -20845,6 +21062,7 @@ mod tests {
             }),
         };
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -20925,6 +21143,7 @@ mod tests {
             }),
         };
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -20995,6 +21214,7 @@ mod tests {
             dashboard_candidate: None,
         };
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -21138,6 +21358,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
             dashboard_candidate: None,
         };
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -21446,6 +21667,286 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         assert!(command_env.iter().any(|(key, value)| {
             key == "AGENT_BROWSER_RDP_ROUTE_POOL_JSON" && value.is_empty()
         }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_commit_reconcile_loads_selected_remote_view_settings() {
+        let root = env::temp_dir().join(format!("remote-view-settings-{}", uuid::Uuid::new_v4()));
+        let fixture = ForwardAdoptionFixture::new(root);
+        let input = fixture.root.join("operator.env");
+        fs::write(&input, "AGENT_BROWSER_REMOTE_VIEW_APPLICATION=agent-browser\nAGENT_BROWSER_REMOTE_VIEW_ORIGIN=http://127.0.0.1:19443\nAGENT_BROWSER_REMOTE_VIEW_POOL=fixture\n").unwrap();
+        let mut args = fixture.args.clone();
+        args.remote_view_settings = Some(RemoteViewSettings::read_input(&input).unwrap());
+        let staged =
+            stage_payload_generation(&fixture.paths, &args, &fixture.source, true).unwrap();
+        assert_ne!(staged.generation_id, fixture.replacement.generation_id);
+        assert!(
+            validate_forward_adoption_generation(&fixture.paths, &staged.generation_id).is_ok()
+        );
+        let mismatch = fixture.root.join("other.env");
+        fs::write(&mismatch, "AGENT_BROWSER_REMOTE_VIEW_POOL=other\n").unwrap();
+        let before = fixture.hashes();
+        assert_eq!(
+            adopt_forward_install_transaction(
+                &fixture.root,
+                &fixture.guard(),
+                &staged.generation_id,
+                Some(&mismatch),
+            )
+            .unwrap_err(),
+            "remote_view_settings_conflict"
+        );
+        assert_eq!(fixture.hashes(), before);
+        let (_, _, settings) = resolve_workstation_reconcile_inputs(&fixture.paths, None).unwrap();
+        assert!(
+            settings.is_none(),
+            "an unselected generation must not affect reconciliation"
+        );
+        select_generation(&fixture.paths, &staged.generation_id).unwrap();
+        let paths = install_paths(&fixture.root);
+        let (_, command_env, _) = resolve_workstation_reconcile_inputs(&paths, None).unwrap();
+        assert!(command_env
+            .iter()
+            .any(|(key, value)| { key == "AGENT_BROWSER_REMOTE_VIEW_POOL" && value == "fixture" }));
+        assert_eq!(
+            fs::read(&input).unwrap(),
+            fs::read(&paths.remote_view_settings).unwrap()
+        );
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&paths.remote_view_settings)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        for (name, unit) in staged.rendered_units {
+            if name.ends_with(".service") {
+                assert!(unit.contains(&format!(
+                    "EnvironmentFile={}\n",
+                    paths.remote_view_settings.display()
+                )));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_commit_reconcile_native_inventory_bypasses_legacy_opener_and_stale_projection() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let root = env::temp_dir().join(format!("remote-view-reconcile-{}", uuid::Uuid::new_v4()));
+        let fixture = ForwardAdoptionFixture::new(root);
+        let commands = fixture.root.join("commands");
+        fs::create_dir_all(&commands).unwrap();
+        let trace = fixture.root.join("trace");
+        let guard = EnvGuard::new(&["PATH", "WORKSTATION_FIXTURE_TRACE"]);
+        guard.set("PATH", commands.to_str().unwrap());
+        guard.set("WORKSTATION_FIXTURE_TRACE", trace.to_str().unwrap());
+
+        let input = fixture.root.join("operator.env");
+        fs::write(
+            &input,
+            format!(
+                "AGENT_BROWSER_REMOTE_VIEW_ORIGIN={origin}\nAGENT_BROWSER_REMOTE_VIEW_POOL=main\n"
+            ),
+        )
+        .unwrap();
+        let args = parse_workstation_install_args(
+            &[
+                "install",
+                "workstation",
+                "--apply",
+                "--remote-view-settings",
+                input.to_str().unwrap(),
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        let binary = fixture.root.join("candidate-cli");
+        fs::write(&binary, r#"#!/bin/sh
+printf 'cli %s\n' "$*" >> "$WORKSTATION_FIXTURE_TRACE"
+case "$*" in
+  install) [ "$AGENT_BROWSER_REMOTE_VIEW_POOL" = main ] || [ -z "$AGENT_BROWSER_REMOTE_VIEW_POOL" ];;
+  'install doctor --json') printf '%s\n' '{"success":true}';;
+  'doctor remote-view --json') printf '%s\n' '{"success":true,"data":{"nativeRemoteView":{"ready":true}}}';;
+  *'service reconcile'*)
+    printf '%s\n' "Cannot refresh stale daemon session 'workstation-reconcile-fixture' implicitly." >&2
+    exit 1;;
+  *) exit 88;;
+esac
+"#).unwrap();
+        for (name, body) in [
+            (
+                "bash",
+                r#"#!/bin/sh
+printf 'authority %s\n' "$4" >> "$WORKSTATION_FIXTURE_TRACE"
+[ "$3" = agent-browser-authority-check ] && [ "$4" = --check-lease-authority ]
+"#,
+            ),
+            (
+                "systemctl",
+                r#"#!/bin/sh
+printf 'systemctl %s\n' "$*" >> "$WORKSTATION_FIXTURE_TRACE"
+case "$*" in *is-failed*) printf '%s\n' inactive; exit 1;; esac
+"#,
+            ),
+            (
+                "node",
+                r#"#!/bin/sh
+printf 'node %s\n' "$*" >> "$WORKSTATION_FIXTURE_TRACE"
+printf '%s\n' 'AB_HELPER_REASON=route_pool_missing' >&2
+exit 1
+"#,
+            ),
+            (
+                "docker",
+                r#"#!/bin/sh
+printf 'docker %s\n' "$*" >> "$WORKSTATION_FIXTURE_TRACE"
+exit 83
+"#,
+            ),
+        ] {
+            let path = commands.join(name);
+            fs::write(&path, body).unwrap();
+            set_executable(&path).unwrap();
+        }
+
+        let staged = stage_payload_generation(
+            &fixture.paths,
+            &args,
+            &WorkstationPayloadSource {
+                binary_path: binary,
+                expected_binary_sha256: None,
+            },
+            true,
+        )
+        .unwrap();
+        select_generation(&fixture.paths, &staged.generation_id).unwrap();
+        let paths = install_paths(&fixture.root);
+        fs::create_dir_all(paths.binary.parent().unwrap()).unwrap();
+        create_generation_symlink(
+            &paths.current_selector.join("bin/agent-browser"),
+            &paths.binary,
+        )
+        .unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /v1/consumer "));
+            let mut length = None;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+            }
+            let mut bytes = vec![0; length.unwrap()];
+            reader.read_exact(&mut bytes).unwrap();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request["request"]["operation"], "inventory");
+            let fixture: Value = serde_json::from_str(include_str!(
+                "../../docs/dev/contracts/remote-view-application-r3.v1.fixture.json"
+            ))
+            .unwrap();
+            let body = fixture["inventory"].to_string();
+            write!(
+                stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+            ).unwrap();
+        });
+        let report =
+            reconcile_workstation_locked_for_upgrade(&fixture.root, &paths, None, &[]).unwrap();
+        server.join().unwrap();
+        assert!(report.success);
+        assert!(report.route_pool.is_empty());
+        let trace_text = fs::read_to_string(&trace).unwrap();
+        assert!(trace_text.contains("authority --check-lease-authority"));
+        assert!(trace_text
+            .contains("systemctl --user is-active --quiet agent-browser-dashboard.service"));
+        assert!(trace_text.contains("cli install doctor --json"));
+        assert!(trace_text.contains("cli doctor remote-view --json"));
+        for legacy in [
+            "docker ",
+            "node ",
+            "service reconcile",
+            "guacamole-postgres-backup",
+        ] {
+            assert!(!trace_text.contains(legacy), "{trace_text}");
+        }
+
+        select_generation(&paths, &fixture.replacement.generation_id).unwrap();
+        // Run past quiesce with the same command traps. The legacy lane must
+        // still reach its first Guacamole operation with no selected settings.
+        let legacy_paths = install_paths(&fixture.root);
+        fs::remove_file(&paths.binary).unwrap();
+        create_generation_symlink(
+            &staged.generation_path.join("bin/agent-browser"),
+            &paths.binary,
+        )
+        .unwrap();
+        let (_, command_env, settings) =
+            resolve_workstation_reconcile_inputs(&legacy_paths, None).unwrap();
+        let error = reconcile_workstation_after_quiesce(
+            &fixture.root,
+            &legacy_paths,
+            &legacy_paths.support_dir,
+            command_env,
+            settings.as_ref(),
+            None,
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.contains("create PostgreSQL named volume"), "{error}");
+        assert!(fs::read_to_string(&trace)
+            .unwrap()
+            .contains("docker volume inspect"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workstation_remote_view_settings_reject_partial_input_and_ambient_conflicts() {
+        let root = env::temp_dir().join(format!("remote-view-conflict-{}", uuid::Uuid::new_v4()));
+        let fixture = ForwardAdoptionFixture::new(root);
+        let input = fixture.root.join("operator.env");
+        let args = [
+            "install",
+            "workstation",
+            "--apply",
+            "--remote-view-settings",
+            input.to_str().unwrap(),
+        ]
+        .map(str::to_string);
+        fs::write(&input, "AGENT_BROWSER_REMOTE_VIEW_POOL=fixture\n").unwrap();
+        assert_eq!(
+            parse_workstation_install_args(&args).unwrap_err(),
+            "remote_view_settings_incomplete"
+        );
+        fs::write(&input, "AGENT_BROWSER_REMOTE_VIEW_ORIGIN=http://127.0.0.1:19443\nAGENT_BROWSER_REMOTE_VIEW_POOL=fixture\n").unwrap();
+        let args = parse_workstation_install_args(&args).unwrap();
+        let staged =
+            stage_payload_generation(&fixture.paths, &args, &fixture.source, true).unwrap();
+        select_generation(&fixture.paths, &staged.generation_id).unwrap();
+        let guard = EnvGuard::new(&["AGENT_BROWSER_REMOTE_VIEW_POOL"]);
+        guard.set("AGENT_BROWSER_REMOTE_VIEW_POOL", "foreign");
+        assert_eq!(
+            resolve_workstation_reconcile_inputs(&install_paths(&fixture.root), None).unwrap_err(),
+            "remote_view_settings_conflict"
+        );
     }
 
     #[test]
@@ -24229,6 +24730,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         ));
         let paths = install_paths(&root);
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -24720,6 +25222,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
                 "profileLeaseSchemaVersion": "agent-browser.profile-lease.v1",
             })).unwrap();
             let args = WorkstationInstallArgs {
+                remote_view_settings: None,
                 mode: InstallMode::Apply,
                 json: true,
                 force_browserless_upgrade: false,
@@ -24865,9 +25368,14 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
                 .unwrap(),
         ]
         .map(str::to_string);
-        let (guard, replacement) = parse_forward_adoption_guard(&args).unwrap();
-        let result =
-            adopt_forward_install_transaction(&fixture.root, &guard, &replacement).unwrap();
+        let (guard, replacement, settings) = parse_forward_adoption_guard(&args).unwrap();
+        let result = adopt_forward_install_transaction(
+            &fixture.root,
+            &guard,
+            &replacement,
+            settings.as_deref(),
+        )
+        .unwrap();
         assert_eq!(result["transaction"]["state"], "accepted");
         let transaction = fixture.read();
         assert_eq!(
@@ -24934,7 +25442,10 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
             },
         ] {
             let before = fixture.hashes();
-            assert!(adopt_forward_install_transaction(&fixture.root, &guard, replacement).is_err());
+            assert!(
+                adopt_forward_install_transaction(&fixture.root, &guard, replacement, None)
+                    .is_err()
+            );
             assert_eq!(fixture.hashes(), before);
         }
         let mut transaction = fixture.transaction.clone();
@@ -24959,7 +25470,8 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
             assert!(adopt_forward_install_transaction(
                 &fixture.root,
                 &fixture.guard(),
-                replacement
+                replacement,
+                None,
             )
             .is_err());
             assert_eq!(fixture.hashes(), before);
@@ -24972,10 +25484,13 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
             fixture.transaction.candidate_generation_id.as_str(),
         ] {
             let before = fixture.hashes();
-            assert!(
-                adopt_forward_install_transaction(&fixture.root, &fixture.guard(), candidate)
-                    .is_err()
-            );
+            assert!(adopt_forward_install_transaction(
+                &fixture.root,
+                &fixture.guard(),
+                candidate,
+                None
+            )
+            .is_err());
             assert_eq!(fixture.hashes(), before);
         }
         let selected = fs::read_link(&fixture.paths.current_selector).unwrap();
@@ -24983,30 +25498,39 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
             Path::new("foreign").join(&fixture.transaction.candidate_generation_id);
         restore_generation_selector(&fixture.paths, Some(&foreign_selector)).unwrap();
         let before = fixture.hashes();
-        assert!(
-            adopt_forward_install_transaction(&fixture.root, &fixture.guard(), replacement)
-                .is_err()
-        );
+        assert!(adopt_forward_install_transaction(
+            &fixture.root,
+            &fixture.guard(),
+            replacement,
+            None
+        )
+        .is_err());
         assert_eq!(fixture.hashes(), before);
         restore_generation_selector(&fixture.paths, Some(&selected)).unwrap();
 
         let drain = fs::read(&fixture.drain).unwrap();
         fs::remove_file(&fixture.drain).unwrap();
         let before = fixture.hashes();
-        assert!(
-            adopt_forward_install_transaction(&fixture.root, &fixture.guard(), replacement)
-                .is_err()
-        );
+        assert!(adopt_forward_install_transaction(
+            &fixture.root,
+            &fixture.guard(),
+            replacement,
+            None
+        )
+        .is_err());
         assert_eq!(fixture.hashes(), before);
         let mut foreign: crate::runtime_adoption::RuntimeAdmissionDrain =
             serde_json::from_slice(&drain).unwrap();
         foreign.transaction_id = format!("upgrade-{}", uuid::Uuid::new_v4());
         write_private_json_atomic(&fixture.drain, &foreign).unwrap();
         let before = fixture.hashes();
-        assert!(
-            adopt_forward_install_transaction(&fixture.root, &fixture.guard(), replacement)
-                .is_err()
-        );
+        assert!(adopt_forward_install_transaction(
+            &fixture.root,
+            &fixture.guard(),
+            replacement,
+            None
+        )
+        .is_err());
         assert_eq!(fixture.hashes(), before);
         fs::write(&fixture.drain, drain).unwrap();
 
@@ -25021,17 +25545,23 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         permissions.set_readonly(false);
         fs::set_permissions(&manifest, permissions).unwrap();
         let before = fixture.hashes();
-        assert!(
-            adopt_forward_install_transaction(&fixture.root, &fixture.guard(), replacement)
-                .is_err()
-        );
+        assert!(adopt_forward_install_transaction(
+            &fixture.root,
+            &fixture.guard(),
+            replacement,
+            None
+        )
+        .is_err());
         assert_eq!(fixture.hashes(), before);
         fs::write(&manifest, b"{}").unwrap();
         seal_generation_tree(&manifest).unwrap();
-        assert!(
-            adopt_forward_install_transaction(&fixture.root, &fixture.guard(), replacement)
-                .is_err()
-        );
+        assert!(adopt_forward_install_transaction(
+            &fixture.root,
+            &fixture.guard(),
+            replacement,
+            None
+        )
+        .is_err());
         assert_eq!(fixture.hashes(), before);
     }
 
@@ -25065,8 +25595,9 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         let before = fixture.hashes();
         env_guard.set("AGENT_BROWSER_WORKSTATION_FAIL_AFTER", "selector-staged");
         let replacement = &fixture.replacement.generation_id;
-        let error = adopt_forward_install_transaction(&fixture.root, &fixture.guard(), replacement)
-            .unwrap_err();
+        let error =
+            adopt_forward_install_transaction(&fixture.root, &fixture.guard(), replacement, None)
+                .unwrap_err();
         assert!(error.contains("selector-staged"));
         let interrupted = fixture.read();
         assert_eq!(interrupted.revision, 18);
@@ -25093,6 +25624,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         env_guard.set("AGENT_BROWSER_WORKSTATION_ROOT", root.to_str().unwrap());
         let paths = install_paths(&root);
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -25139,6 +25671,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         env_guard.set("AGENT_BROWSER_WORKSTATION_ROOT", root.to_str().unwrap());
         let paths = install_paths(&root);
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -25182,6 +25715,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         env_guard.set("AGENT_BROWSER_WORKSTATION_ROOT", root.to_str().unwrap());
         let paths = install_paths(&root);
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -25248,6 +25782,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         env_guard.set("AGENT_BROWSER_WORKSTATION_ROOT", root.to_str().unwrap());
         let paths = install_paths(&root);
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -25350,6 +25885,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         env_guard.set("AGENT_BROWSER_WORKSTATION_ROOT", root.to_str().unwrap());
         let paths = install_paths(&root);
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -25396,6 +25932,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         env_guard.set("AGENT_BROWSER_WORKSTATION_ROOT", root.to_str().unwrap());
         let paths = install_paths(&root);
         let args = WorkstationInstallArgs {
+            remote_view_settings: None,
             mode: InstallMode::Apply,
             json: true,
             force_browserless_upgrade: false,
@@ -25683,7 +26220,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         ]);
         guard.set("AGENT_BROWSER_REMOTE_VIEW_ORIGIN", "http://127.0.0.1:19096");
         guard.set("AGENT_BROWSER_REMOTE_VIEW_POOL", "main");
-        let plan = build_host_plan(true, Path::new("/tmp"));
+        let plan = build_host_plan(true, Path::new("/tmp"), native_workstation());
         for action in plan.actions {
             assert!(
                 ![
@@ -25709,7 +26246,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         guard.set("AGENT_BROWSER_REMOTE_VIEW_ORIGIN", "http://127.0.0.1:19096");
         guard.remove("AGENT_BROWSER_REMOTE_VIEW_POOL");
         assert_eq!(
-            prepare_workstation_host(true).unwrap_err(),
+            prepare_workstation_host(true, None).unwrap_err(),
             "native_remote_view_prerequisite_not_ready:pool_missing"
         );
         assert!(!workstation_group_refresh_required());

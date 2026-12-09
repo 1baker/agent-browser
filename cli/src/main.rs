@@ -2394,6 +2394,12 @@ fn main() {
             run_install_stealthcdp_chromium(force);
             return;
         }
+        if args.iter().any(|arg| arg == "--remote-view-settings") {
+            workstation_install::fail(
+                "--remote-view-settings requires install workstation or install candidate stage",
+                flags.json,
+            );
+        }
         let with_deps = args.iter().any(|a| a == "--with-deps" || a == "-d");
         let with_remote_view_privileges = args
             .iter()

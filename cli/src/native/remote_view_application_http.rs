@@ -20,6 +20,18 @@ pub(crate) struct RemoteViewApplicationHttp {
 }
 impl RemoteViewApplicationHttp {
     pub(crate) fn new(origin: &str, timeout: Duration) -> Result<Self, Error> {
+        Self::with_token_file(
+            origin,
+            timeout,
+            std::env::var_os("AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE").as_deref(),
+        )
+    }
+
+    pub(crate) fn with_token_file(
+        origin: &str,
+        timeout: Duration,
+        token_file: Option<&std::ffi::OsStr>,
+    ) -> Result<Self, Error> {
         let mut endpoint = reqwest::Url::parse(origin).map_err(|_| Error::Rejected)?;
         let loopback = endpoint.host_str().is_some_and(|host| {
             host.trim_start_matches('[')
@@ -43,7 +55,7 @@ impl RemoteViewApplicationHttp {
         Ok(Self {
             endpoint,
             timeout,
-            authorization: control_authorization()?,
+            authorization: control_authorization_from(token_file)?,
         })
     }
 }
@@ -161,8 +173,10 @@ impl RemoteViewApplicationTransport for RemoteViewApplicationHttp {
 
 /// Read once at transport construction; invalid explicit credentials reject
 /// before network effects. A token grants control API admission, not viewer use.
-fn control_authorization() -> Result<Option<reqwest::header::HeaderValue>, Error> {
-    let Some(path) = std::env::var_os("AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE") else {
+fn control_authorization_from(
+    path: Option<&std::ffi::OsStr>,
+) -> Result<Option<reqwest::header::HeaderValue>, Error> {
+    let Some(path) = path else {
         return Ok(None);
     };
     let path = std::path::PathBuf::from(path);

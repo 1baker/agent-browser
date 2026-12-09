@@ -53,6 +53,36 @@ pub fn run_remote_view_doctor(raw_args: &[String], json_mode: bool) -> i32 {
             return 2;
         }
     };
+    let native = match crate::workstation_install::selected_remote_view_settings() {
+        Ok(Some(settings)) => Some(crate::install::native_workstation_provider_readiness(
+            &settings,
+        )),
+        Ok(None) => None,
+        Err(reason) => Some(json!({"mode":"native_remote_view","ready":false,"reason":reason})),
+    };
+    if let Some(readiness) = native {
+        let ready = readiness["ready"] == true;
+        if json_mode {
+            println!(
+                "{}",
+                json!({
+                    "success": ready,
+                    "data": {
+                        "status": if ready { "ready" } else { "blocked" },
+                        "nativeRemoteView": readiness,
+                    }
+                })
+            );
+        } else if ready {
+            println!("Native Remote View provider is ready.");
+        } else {
+            println!(
+                "Native Remote View provider is blocked: {}",
+                display_value(&readiness["reason"])
+            );
+        }
+        return if ready { 0 } else { 1 };
+    }
     let report = remote_view_doctor_report(&args);
 
     if json_mode {

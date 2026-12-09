@@ -113,6 +113,14 @@ effects through reconciliation. Confirm acceptance and drain release using
 inspect. After an interruption use exact guarded resume from fresh inspect
 values. Source or fixture success grants no authority to run this procedure.
 
+For a native Remote View workstation pass `--remote-view-settings <file>` when
+staging the reviewed candidate or applying a workstation install. Use the native
+loopback control origin and pool with the optional application, desktop count,
+and absolute control token file path. Staging binds the settings to the
+generation. For forward recovery adopt the returned new generation, and resume
+using the sealed settings after an interruption. A conflicting ambient value
+blocks convergence with `remote_view_settings_conflict`.
+
 ### Read-only reconcile preflight
 
 On Linux, use the captured transaction revision, route profile, and session to

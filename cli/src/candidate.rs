@@ -30,6 +30,7 @@ struct InstallArguments {
     sealed_artifact: String,
     mode: CandidateInstallMode,
     progress_json: bool,
+    remote_view_settings: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +104,7 @@ pub(crate) fn run_candidate_command(args: &[String], json_output: bool) {
                         &manifest,
                         &closure,
                         &sealed_artifact,
+                        parsed.remote_view_settings.as_deref().map(Path::new),
                     )
                 }
                 CandidateInstallMode::DryRun => install_candidate_documents(
@@ -119,6 +121,7 @@ pub(crate) fn run_candidate_command(args: &[String], json_output: bool) {
                         &sealed_artifact,
                         json_output,
                         parsed.progress_json,
+                        parsed.remote_view_settings.as_deref(),
                     )
                 }
             }
@@ -379,6 +382,7 @@ fn parse_install_arguments(args: &[String]) -> Result<InstallArguments, String> 
     let mut manifest = None;
     let mut input_closure = None;
     let mut sealed_artifact = None;
+    let mut remote_view_settings = None;
     let stage = args.get(1).map(String::as_str) == Some("stage");
     let mut mode = stage.then_some(CandidateInstallMode::Stage);
     let mut progress_json = false;
@@ -392,6 +396,7 @@ fn parse_install_arguments(args: &[String]) -> Result<InstallArguments, String> 
             "--manifest" => Some((&mut manifest, "--manifest")),
             "--input-closure" => Some((&mut input_closure, "--input-closure")),
             "--sealed-artifact" => Some((&mut sealed_artifact, "--sealed-artifact")),
+            "--remote-view-settings" => Some((&mut remote_view_settings, "--remote-view-settings")),
             "--dry-run" => {
                 set_install_mode(&mut mode, CandidateInstallMode::DryRun)?;
                 None
@@ -426,6 +431,9 @@ fn parse_install_arguments(args: &[String]) -> Result<InstallArguments, String> 
     if progress_json && mode != CandidateInstallMode::Apply {
         return Err("--progress-json requires --apply and --json".to_string());
     }
+    if mode == CandidateInstallMode::DryRun && remote_view_settings.is_some() {
+        return Err("--remote-view-settings requires candidate stage or apply".into());
+    }
     Ok(InstallArguments {
         binary: binary.ok_or_else(|| "candidate install requires --binary <path>".to_string())?,
         manifest: manifest
@@ -436,6 +444,7 @@ fn parse_install_arguments(args: &[String]) -> Result<InstallArguments, String> 
             .ok_or_else(|| "candidate install requires --sealed-artifact <path>".to_string())?,
         mode,
         progress_json,
+        remote_view_settings,
     })
 }
 
