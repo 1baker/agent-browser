@@ -243,7 +243,8 @@ pub use remote_view_application_records::{
     RemoteViewApplicationEvent, RemoteViewApplicationEventBinding,
     RemoteViewApplicationEventObservation, RemoteViewApplicationEvents, RemoteViewApplicationGrant,
     RemoteViewApplicationGrantRequest, RemoteViewApplicationInventory, RemoteViewApplicationPolicy,
-    RemoteViewApplicationPool, RemoteViewApplicationPoolPolicy, RemoteViewApplicationViewIssuance,
+    RemoteViewApplicationPool, RemoteViewApplicationPoolLifecycleManager,
+    RemoteViewApplicationPoolPolicy, RemoteViewApplicationViewIssuance,
     RemoteViewApplicationViewObservation, RemoteViewApplicationViewReadiness,
     RemoteViewApplicationViewRevocation, RemoteViewApplicationWindow, RemoteViewApplicationWindows,
 };

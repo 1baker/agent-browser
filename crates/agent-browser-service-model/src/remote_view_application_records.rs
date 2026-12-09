@@ -19,6 +19,16 @@ pub struct RemoteViewApplicationPoolPolicy {
     pub maximum_reserved: u32,
     pub idle_retention_seconds: u32,
     pub allow_scale_in: bool,
+    /// The provider may leave lifecycle ownership unspecified for older pools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_manager: Option<RemoteViewApplicationPoolLifecycleManager>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteViewApplicationPoolLifecycleManager {
+    Application,
+    RemoteView,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

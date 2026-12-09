@@ -37,6 +37,25 @@ fn replays_public_inventory_window_event_view_and_release_response_shapes() {
 }
 
 #[test]
+fn inventory_accepts_explicit_pool_lifecycle_manager_with_unallocated_desktop() {
+    let mut wire = fixture()["inventory"].clone();
+    // Rev 25 returned an admitted pool, one assignment, and a desktop with
+    // null lifecycle. Keep fixture identities synthetic.
+    wire["desktops"][0]["lifecycle"] = Value::Null;
+    wire["desktops"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("viewing");
+    for manager in ["application", "remote_view"] {
+        wire["policy"]["pools"]["main"]["lifecycle_manager"] = json!(manager);
+        let inventory: RemoteViewApplicationInventory =
+            serde_json::from_value(wire.clone()).unwrap();
+        inventory.validate_external("agent-browser").unwrap();
+        assert_eq!(serde_json::to_value(inventory).unwrap(), wire);
+    }
+}
+
+#[test]
 fn inventory_rejects_wrong_application_membership_and_managed_lifecycle() {
     let fixture = fixture();
     let inventory: RemoteViewApplicationInventory =
