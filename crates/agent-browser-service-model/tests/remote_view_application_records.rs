@@ -37,7 +37,7 @@ fn replays_public_inventory_window_event_view_and_release_response_shapes() {
 }
 
 #[test]
-fn inventory_accepts_explicit_pool_lifecycle_manager_with_unallocated_desktop() {
+fn inventory_accepts_pool_lifecycle_manager_with_null_desktop_lifecycle() {
     let mut wire = fixture()["inventory"].clone();
     // Rev 25 returned an admitted pool, one assignment, and a desktop with
     // null lifecycle. Keep fixture identities synthetic.
@@ -46,13 +46,27 @@ fn inventory_accepts_explicit_pool_lifecycle_manager_with_unallocated_desktop() 
         .as_object_mut()
         .unwrap()
         .remove("viewing");
-    for manager in ["application", "remote_view"] {
+    for (manager, selective_input) in [("application", None), ("remote_view", Some(true))] {
+        if let Some(enabled) = selective_input {
+            wire["policy"]["selective_input"] = json!(enabled);
+        }
         wire["policy"]["pools"]["main"]["lifecycle_manager"] = json!(manager);
         let inventory: RemoteViewApplicationInventory =
             serde_json::from_value(wire.clone()).unwrap();
         inventory.validate_external("agent-browser").unwrap();
         assert_eq!(serde_json::to_value(inventory).unwrap(), wire);
     }
+    let mut invalid_manager = wire.clone();
+    invalid_manager["policy"]["pools"]["main"]["lifecycle_manager"] = json!("unrecognized");
+    let error = serde_json::from_value::<RemoteViewApplicationInventory>(invalid_manager)
+        .expect_err("unknown lifecycle manager must be rejected");
+    assert!(error.to_string().contains("unknown variant `unrecognized`"));
+
+    wire["policy"]["pools"]["main"]["unexpected_field"] = json!(true);
+    let error = serde_json::from_value::<RemoteViewApplicationInventory>(wire).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("unknown field `unexpected_field`"));
 }
 
 #[test]

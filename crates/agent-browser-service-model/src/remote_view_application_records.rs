@@ -36,6 +36,8 @@ pub enum RemoteViewApplicationPoolLifecycleManager {
 pub struct RemoteViewApplicationPolicy {
     pub display_name: String,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selective_input: Option<bool>,
     pub pools: BTreeMap<String, RemoteViewApplicationPoolPolicy>,
     pub root_visibility: String,
     pub capabilities: Vec<String>,
