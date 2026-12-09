@@ -121,6 +121,17 @@ generation. For forward recovery adopt the returned new generation, and resume
 using the sealed settings after an interruption. A conflicting ambient value
 blocks convergence with `remote_view_settings_conflict`.
 
+
+
+For an approved cold forward recovery, stage a reviewed build containing
+`recover-cold-host` and select it with guarded `adopt-forward`. If the transaction
+stops at `operator_recovery_required` with `forward_completion_required`, inspect
+for the current guards and invoke
+`install transactions recover-cold-host --transaction-id ID --expected-revision N --candidate-generation GENERATION --census-digest DIGEST --json`
+from the reviewed controller. The command acts on the sealed selected payload,
+requires a transaction with no recorded old host or transfer lanes, and checks
+the listener census and retained process identity before bootstrapping. A retry
+can reuse only the exact host already recorded by the command.
 ### Read-only reconcile preflight
 
 On Linux, use the captured transaction revision, route profile, and session to

@@ -109,6 +109,10 @@ impl RuntimeHostIngressRegistry {
         Ok(())
     }
 
+    pub(crate) fn selected_transaction_id(&self) -> Option<&str> {
+        self.selected_transaction_id.as_deref()
+    }
+
     pub(crate) fn selected_backend(&self) -> &RuntimeHostBackend {
         &self.selected_backend
     }
@@ -134,6 +138,15 @@ impl RuntimeHostIngressRegistry {
         candidate: RuntimeHostBackend,
     ) -> Result<(), String> {
         self.require_current_boot_epoch()?;
+        self.stage_candidate_with_dead_selection(transaction_id, candidate, false)
+    }
+
+    fn stage_candidate_with_dead_selection(
+        &mut self,
+        transaction_id: &str,
+        candidate: RuntimeHostBackend,
+        allow_same_generation: bool,
+    ) -> Result<(), String> {
         candidate.validate()?;
         if transaction_id.trim().is_empty() {
             return Err("runtime host ingress transaction ID is missing".to_string());
@@ -148,7 +161,8 @@ impl RuntimeHostIngressRegistry {
         if candidate.topology != RuntimeHostTopology::SingleHost {
             return Err("runtime host candidate must use the single-host topology".to_string());
         }
-        if candidate.generation_id == self.selected_backend.generation_id {
+        if !allow_same_generation && candidate.generation_id == self.selected_backend.generation_id
+        {
             return Err("runtime host candidate generation is already selected".to_string());
         }
         self.active_transaction_id = Some(transaction_id.to_string());
@@ -722,6 +736,32 @@ impl RuntimeHostIngressRepository {
     ) -> Result<RuntimeHostIngressRegistry, String> {
         self.mutate(expected_revision, |registry| {
             registry.commit_candidate(transaction_id, expected_generation)
+        })
+    }
+
+    /// Stage and commit in one CAS after the workstation controller proves the
+    /// exact selected host is dead. Publish only the final current-boot record.
+    pub(crate) fn commit_cold_replacement(
+        &self,
+        expected: &RuntimeHostIngressRegistry,
+        transaction_id: &str,
+        candidate: RuntimeHostBackend,
+    ) -> Result<RuntimeHostIngressRegistry, String> {
+        self.mutate(expected.revision, |registry| {
+            if registry != expected {
+                return Err("cold_forward_ingress_changed".into());
+            }
+            use crate::process_identity::BootEpochStatus;
+            if !matches!(
+                registry.boot_epoch_status(),
+                BootEpochStatus::Current | BootEpochStatus::Prior
+            ) {
+                return Err("cold_forward_ingress_boot_unproven".into());
+            }
+            let generation = candidate.generation_id.clone();
+            registry.boot_epoch = crate::process_identity::current_boot_epoch();
+            registry.stage_candidate_with_dead_selection(transaction_id, candidate, true)?;
+            registry.commit_candidate(transaction_id, &generation)
         })
     }
 

@@ -5783,7 +5783,7 @@ Usage: agent-browser install [--with-deps] [--with-remote-view-privileges]
        agent-browser install transactions list [--json]
        agent-browser install transactions inspect --transaction-id <id> [--json]
        agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json
-       agent-browser install transactions <resume|rollback|close> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]
+       agent-browser install transactions <resume|rollback|close|recover-cold-host> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]
        agent-browser install candidate stage --binary <absolute-running-binary> --manifest <path> --input-closure <path> --sealed-artifact <path> [--remote-view-settings <file>] [--json]
        agent-browser install transactions adopt-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --new-candidate-generation <generation> --census-digest <sha256|none> [--remote-view-settings <file>] [--json]
        agent-browser install stealthcdp-chromium [--force]
@@ -7936,7 +7936,7 @@ Setup:
   install                    Install browser binaries
   install workstation        Install and reconcile the source-free Linux workstation
   install candidate stage   Publish a reviewed sealed generation without selecting it
-  install transactions       Inspect, preflight, resume, adopt-forward, rollback, or close exact install transactions
+  install transactions       Inspect, preflight, recover a cold host, or manage exact install transactions
   install doctor             Check install drift, runtime multiplicity, and launch readiness
   doctor windows-browser     Diagnose WSL to Windows browser CDP routing
   doctor remote-view         Diagnose Guacamole and RDP remote-view setup

@@ -7137,6 +7137,17 @@ as `--new-candidate-generation` on `install transactions adopt-forward` with
 the current transaction guards. An optional settings file on adoption must
 match the sealed canonical bytes. Guarded resume reuses the selected file.
 
+For an approved cold forward recovery, stage a reviewed build containing
+`recover-cold-host` and select it with guarded `adopt-forward`. If the transaction
+stops at `operator_recovery_required` with `forward_completion_required`, inspect
+for the current guards and invoke
+`install transactions recover-cold-host --transaction-id ID --expected-revision N --candidate-generation GENERATION --census-digest DIGEST --json`
+from the reviewed controller. The command acts on the sealed selected payload,
+requires a transaction with no recorded old host or transfer lanes, and checks
+the listener census and retained process identity before bootstrapping. A retry
+can reuse only the exact host already recorded by the command.
+
+
 ## Explicit preparation before owner admission
 
 `agent-browser-dev --session existing-owner --json service owner-admission prepare /private/prepare-request.json`

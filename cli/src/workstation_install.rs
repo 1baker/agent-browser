@@ -48,6 +48,7 @@ use crate::runtime_replacement::{
 
 mod remote_view_settings;
 pub(crate) use remote_view_settings::RemoteViewSettings;
+mod cold_forward;
 mod current_selection;
 mod progress;
 mod retention_hold;
@@ -322,13 +323,14 @@ pub fn run_install_transactions_command(args: &[String]) {
                 let _lock = WorkstationLock::acquire(&root)?;
                 adopt_forward_install_transaction(&root, &guard, &replacement, settings.as_deref())
             }
-            "resume" | "rollback" | "close" => {
+            "resume" | "rollback" | "close" | "recover-cold-host" => {
                 let guard = parse_install_transaction_mutation_guard(args, operation)?;
                 let _lock = WorkstationLock::acquire(&root)?;
                 match operation {
                     "resume" => resume_install_transaction(&root, &guard),
                     "rollback" => rollback_install_transaction(&root, &guard),
                     "close" => close_install_transaction(&root, &guard),
+                    "recover-cold-host" => cold_forward::recover(&root, &guard),
                     _ => unreachable!(),
                 }
             }
@@ -437,7 +439,7 @@ fn parse_install_transaction_mutation_guard(
             "--candidate-generation" => Some(&mut candidate_generation_id),
             "--census-digest" => Some(&mut census),
             "install" | "transactions" | "resume" | "rollback" | "close" | "adopt-forward"
-            | "--json" => None,
+            | "recover-cold-host" | "--json" => None,
             unknown => {
                 return Err(format!(
                     "Unknown install transactions {operation} argument: {unknown}"
@@ -1210,6 +1212,9 @@ fn resume_install_transaction(
     use crate::runtime_adoption::UpgradeTransactionState;
 
     let (path, mut transaction) = load_guarded_install_transaction(root, guard)?;
+    if transaction.successor_fields.contains_key(COLD_FORWARD_HOST) {
+        cold_forward::require_committed_ingress(&transaction)?;
+    }
     if let Some(adoption) = forward_adoption_history(&transaction)?.last() {
         if matches!(
             transaction.state,
@@ -6793,6 +6798,10 @@ fn install_doctor_reports_expected_upgrade_ready(
     let supervisor_transition_ready = expected_upgrade_supervisor_transition_ready(data, expected);
     let runtime_host_transition_ready =
         expected_upgrade_runtime_host_transition_ready(data, expected);
+    let cold_forward = expected.successor_fields.contains_key(COLD_FORWARD_HOST);
+    if cold_forward && (!exact_upgrade_projection || !runtime_host_transition_ready) {
+        return false;
+    }
     let upgrade_projection_absent = upgrade
         .pointer("/latestTransaction/transactionId")
         .and_then(Value::as_str)
@@ -6857,8 +6866,11 @@ fn install_doctor_reports_expected_upgrade_ready(
             }
             if runtime_host_transition_ready
                 && (code == Some("daemon_socket_multiple_listeners")
-                    || code
-                        == Some("runtime_multiplicity_convergence_window_multiplicity_exceeded")
+                    || (!cold_forward
+                        && code
+                            == Some(
+                                "runtime_multiplicity_convergence_window_multiplicity_exceeded",
+                            ))
                     || (code == Some("active_runtime_stale_executable")
                         && issue.get("session").and_then(Value::as_str) == Some("runtime-host")))
             {
@@ -6877,6 +6889,69 @@ fn install_doctor_reports_expected_upgrade_ready(
         .cloned()
         .collect::<Vec<_>>();
     transaction_issue_count <= 1 && install_doctor_issues_are_advisory(data, &remaining_issues)
+}
+
+const COLD_FORWARD_HOST: &str = "coldForwardHost";
+
+fn cold_forward_host_proof(
+    data: &Value,
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
+) -> bool {
+    let Some(convergence) = &transaction.runtime_host_convergence else {
+        return false;
+    };
+    let Some(candidate) = &convergence.candidate_host else {
+        return false;
+    };
+    if convergence.old_host.is_some()
+        || !convergence.lanes.is_empty()
+        || !candidate.observation_only
+        || candidate.endpoint_key != crate::runtime_host::RUNTIME_HOST_ENDPOINT_KEY
+        || candidate.generation_id != transaction.candidate_generation_id
+        || candidate.binary_sha256 != transaction.candidate_binary_sha256
+        || transaction
+            .successor_fields
+            .get(COLD_FORWARD_HOST)
+            .and_then(|receipt| receipt.get("candidate"))
+            .cloned()
+            .and_then(|value| {
+                serde_json::from_value::<crate::runtime_adoption::RuntimeHostIdentityEvidence>(
+                    value,
+                )
+                .ok()
+            })
+            .as_ref()
+            != Some(candidate)
+    {
+        return false;
+    }
+    let multiplicity = &data["runtimeMultiplicity"];
+    let inventory = &data["daemonListenerInventory"];
+    if multiplicity["selectedGenerationId"].as_str() != Some(&transaction.candidate_generation_id)
+        || multiplicity["convergenceWindow"]["active"] != true
+        || multiplicity["convergenceWindow"]["transactionId"].as_str()
+            != Some(&transaction.transaction_id)
+        || multiplicity["legacyDaemons"]
+            .as_array()
+            .is_none_or(|rows| !rows.is_empty())
+        || inventory["available"] != true
+    {
+        return false;
+    }
+    let Ok(socket_dir) = candidate_runtime_host_socket_dir(&transaction.transaction_id) else {
+        return false;
+    };
+    let socket = socket_dir.join("runtime-host.sock");
+    let matches_identity = |row: &Value| {
+        row["pid"].as_u64() == Some(u64::from(candidate.pid))
+            && row["processStartToken"].as_str() == Some(&candidate.process_start_token)
+            && row["binarySha256"].as_str() == Some(&candidate.binary_sha256)
+            && row["socketIdentity"].as_str() == Some(&candidate.socket_identity)
+    };
+    matches!(multiplicity["runtimeHosts"].as_array().map(Vec::as_slice), Some([host])
+        if matches_identity(host) && host["generationId"].as_str() == Some(&candidate.generation_id))
+        && matches!(inventory["listeners"].as_array().map(Vec::as_slice), Some([listener])
+            if matches_identity(listener) && listener["socketPath"].as_str().map(Path::new) == Some(socket.as_path()))
 }
 
 fn expected_upgrade_runtime_host_transition_ready(
@@ -6901,6 +6976,9 @@ fn expected_upgrade_runtime_host_transition_ready_with(
     expected: &crate::runtime_adoption::UpgradeTransaction,
     recorded_candidate_absent: bool,
 ) -> bool {
+    if expected.successor_fields.contains_key(COLD_FORWARD_HOST) {
+        return cold_forward_host_proof(data, expected);
+    }
     let Some(convergence) = expected.runtime_host_convergence.as_ref() else {
         return false;
     };
@@ -13584,7 +13662,7 @@ fn parse_port(value: Option<&String>, flag: &str) -> Result<u16, String> {
 }
 
 fn workstation_usage() -> &'static str {
-    "Usage: agent-browser install workstation <--dry-run|--apply> [--remote-view-settings <file>] [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]\n       agent-browser install workstation status [--json]\n       agent-browser install workstation recover --transaction-id <id> [--json]\n       agent-browser install workstation finalize [--json]\n       agent-browser install workstation gc <--dry-run|--apply> [--json]\n       agent-browser install transactions list [--json]\n       agent-browser install transactions inspect --transaction-id <id> [--json]\n       agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json\n       agent-browser install transactions <resume|rollback|close> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]\n       agent-browser install transactions adopt-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --new-candidate-generation <generation> --census-digest <sha256|none> [--remote-view-settings <file>] [--json]"
+    "Usage: agent-browser install workstation <--dry-run|--apply> [--remote-view-settings <file>] [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]\n       agent-browser install workstation status [--json]\n       agent-browser install workstation recover --transaction-id <id> [--json]\n       agent-browser install workstation finalize [--json]\n       agent-browser install workstation gc <--dry-run|--apply> [--json]\n       agent-browser install transactions list [--json]\n       agent-browser install transactions inspect --transaction-id <id> [--json]\n       agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json\n       agent-browser install transactions <resume|rollback|close|recover-cold-host> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]\n       agent-browser install transactions adopt-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --new-candidate-generation <generation> --census-digest <sha256|none> [--remote-view-settings <file>] [--json]"
 }
 
 #[derive(Debug)]
@@ -25199,6 +25277,313 @@ exit 83
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cold_forward_doctor_requires_one_durably_recorded_candidate_listener() {
+        let fixture = ForwardAdoptionFixture::new(
+            env::temp_dir().join(format!("cold-forward-doctor-{}", uuid::Uuid::new_v4())),
+        );
+        let mut transaction = fixture.transaction.clone();
+        transaction.state = crate::runtime_adoption::UpgradeTransactionState::PostCommitValidating;
+        transaction.revision = 30;
+        transaction.runtime_handoffs.clear();
+        let identity = crate::runtime_adoption::RuntimeHostIdentityEvidence {
+            endpoint_key: "runtime-host".into(),
+            generation_id: transaction.candidate_generation_id.clone(),
+            binary_sha256: transaction.candidate_binary_sha256.clone(),
+            pid: 4242,
+            process_start_token: "linux:fixture:4242".into(),
+            socket_identity: "unix:1:4242".into(),
+            observation_only: true,
+        };
+        transaction
+            .runtime_host_convergence
+            .as_mut()
+            .unwrap()
+            .candidate_host = Some(identity.clone());
+        transaction.successor_fields.insert(
+            "coldForwardHost".into(),
+            serde_json::json!({"candidate": identity}),
+        );
+        let socket = candidate_runtime_host_socket_dir(&transaction.transaction_id)
+            .unwrap()
+            .join("runtime-host.sock");
+        let listener = serde_json::json!({
+            "pid": identity.pid, "generationId": identity.generation_id,
+            "processStartToken": identity.process_start_token, "binarySha256": identity.binary_sha256,
+            "socketIdentity": identity.socket_identity, "socketPath": socket,
+        });
+        let mut data = serde_json::json!({
+            "runtimeMultiplicity": {
+                "selectedGenerationId": transaction.candidate_generation_id,
+                "convergenceWindow": {"active": true, "transactionId": transaction.transaction_id},
+                "runtimeHosts": [], "legacyDaemons": [],
+            },
+            "daemonListenerInventory": {"available": true, "listeners": []},
+            "liveDashboardRuntime": {"workstationUpgrade": {
+                "selectedGenerationId": transaction.candidate_generation_id,
+                "admissionDraining": true,
+                "latestTransaction": {
+                    "transactionId": transaction.transaction_id,
+                    "state": "post_commit_validating",
+                },
+            }},
+            "issues": [{"code": "workstation_upgrade_transaction_not_terminal"}],
+        });
+        assert!(!expected_upgrade_runtime_host_transition_ready_with(
+            &data,
+            &transaction,
+            false
+        ));
+        data["runtimeMultiplicity"]["runtimeHosts"] = serde_json::json!([listener.clone()]);
+        data["daemonListenerInventory"]["listeners"] = serde_json::json!([listener.clone()]);
+        assert!(expected_upgrade_runtime_host_transition_ready_with(
+            &data,
+            &transaction,
+            false
+        ));
+        assert!(install_doctor_reports_expected_upgrade_ready(
+            &serde_json::json!({"data": data}),
+            &transaction,
+            &[]
+        ));
+        let mut excess = data.clone();
+        excess["issues"] = serde_json::json!([
+            {"code": "runtime_multiplicity_convergence_window_multiplicity_exceeded"}
+        ]);
+        assert!(!install_doctor_reports_expected_upgrade_ready(
+            &serde_json::json!({"data": excess}),
+            &transaction,
+            &[]
+        ));
+        data["runtimeMultiplicity"]["runtimeHosts"] =
+            serde_json::json!([listener.clone(), listener.clone()]);
+        assert!(!expected_upgrade_runtime_host_transition_ready_with(
+            &data,
+            &transaction,
+            false
+        ));
+        data["runtimeMultiplicity"]["runtimeHosts"] = serde_json::json!([listener]);
+        data["daemonListenerInventory"]["listeners"][0]["binarySha256"] = "f".repeat(64).into();
+        assert!(!expected_upgrade_runtime_host_transition_ready_with(
+            &data,
+            &transaction,
+            false
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_forward_recovery_guards_bootstrap_and_reuses_exact_recorded_host() {
+        use crate::runtime_adoption::{RuntimeHostIdentityEvidence, UpgradeTransaction};
+        use crate::runtime_host_ingress::{
+            RuntimeHostBackend, RuntimeHostIngressRepository, RuntimeHostTopology,
+        };
+        use std::cell::{Cell, RefCell};
+
+        #[derive(Default)]
+        struct FixtureEffects {
+            listeners: RefCell<Vec<PathBuf>>,
+            live_stale_pid: Cell<bool>,
+            extra_after_start: Cell<bool>,
+            start_count: Cell<u32>,
+        }
+
+        fn backend(
+            identity: &RuntimeHostIdentityEvidence,
+            socket_dir: &Path,
+        ) -> RuntimeHostBackend {
+            RuntimeHostBackend {
+                topology: RuntimeHostTopology::SingleHost,
+                generation_id: identity.generation_id.clone(),
+                socket_dir: socket_dir.to_path_buf(),
+                binary_sha256: identity.binary_sha256.clone(),
+                host_id: format!("fixture-{}", identity.pid),
+                pid: identity.pid,
+                socket_identity: identity.socket_identity.clone(),
+            }
+        }
+
+        impl cold_forward::ColdHostEffects for FixtureEffects {
+            fn listeners(&self, _: &Path) -> Result<Vec<PathBuf>, String> {
+                Ok(self.listeners.borrow().clone())
+            }
+
+            fn prove_absent(&self, identity: &RuntimeHostIdentityEvidence) -> Result<(), String> {
+                let observed = if self.live_stale_pid.get() {
+                    crate::process_identity::ProcessObservation::Observed(
+                        crate::process_identity::ObservedProcessIdentity {
+                            pid: identity.pid,
+                            start_token: Some(identity.process_start_token.clone()),
+                            executable_path: None,
+                            browser_family: None,
+                            command_line: None,
+                        },
+                    )
+                } else {
+                    crate::process_identity::ProcessObservation::Missing
+                };
+                cold_forward::prove_process_absent(identity, observed)
+            }
+
+            fn check_census(&self) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn bootstrap(
+                &self,
+                staged: &StagedWorkstationGeneration,
+                _: &UpgradeTransaction,
+                drain_revision: u64,
+                socket_dir: &Path,
+            ) -> Result<RuntimeHostIdentityEvidence, String> {
+                assert_eq!(drain_revision, 29);
+                self.start_count.set(self.start_count.get() + 1);
+                self.listeners
+                    .borrow_mut()
+                    .push(socket_dir.join("runtime-host.sock"));
+                if self.extra_after_start.get() {
+                    self.listeners
+                        .borrow_mut()
+                        .push(socket_dir.join("other.sock"));
+                }
+                Ok(RuntimeHostIdentityEvidence {
+                    endpoint_key: "runtime-host".into(),
+                    generation_id: staged.generation_id.clone(),
+                    binary_sha256: staged.binary_sha256.clone(),
+                    pid: 4242,
+                    process_start_token: "linux:fixture:4242".into(),
+                    socket_identity: "unix:1:4242".into(),
+                    observation_only: true,
+                })
+            }
+
+            fn observe(
+                &self,
+                socket_dir: &Path,
+                identity: &RuntimeHostIdentityEvidence,
+            ) -> Result<RuntimeHostBackend, String> {
+                assert_eq!(identity.pid, 4242);
+                Ok(backend(identity, socket_dir))
+            }
+        }
+
+        for extra_after_start in [false, true] {
+            let fixture = ForwardAdoptionFixture::new(
+                env::temp_dir().join(format!("cold-forward-{}", uuid::Uuid::new_v4())),
+            );
+            let environment = EnvGuard::new(&["AGENT_BROWSER_WORKSTATION_ROOT"]);
+            environment.set(
+                "AGENT_BROWSER_WORKSTATION_ROOT",
+                fixture.root.to_str().unwrap(),
+            );
+            let input = fixture.root.join("remote-view.env");
+            fs::write(&input, "AGENT_BROWSER_REMOTE_VIEW_ORIGIN=http://127.0.0.1:19999\nAGENT_BROWSER_REMOTE_VIEW_POOL=fixture\n").unwrap();
+            let mut args = fixture.args.clone();
+            args.remote_view_settings = Some(RemoteViewSettings::read_input(&input).unwrap());
+            let selected =
+                stage_payload_generation(&fixture.paths, &args, &fixture.source, true).unwrap();
+            assert_ne!(
+                selected.binary_sha256,
+                workstation_file_sha256(&env::current_exe().unwrap()).unwrap()
+            );
+            select_generation(&fixture.paths, &selected.generation_id).unwrap();
+            let mut transaction = fixture.transaction.clone();
+            transaction.revision = 29;
+            transaction.runtime_handoffs.clear();
+            let historical = RuntimeHostIdentityEvidence {
+                endpoint_key: "runtime-host".into(),
+                generation_id: transaction.candidate_generation_id.clone(),
+                binary_sha256: transaction.candidate_binary_sha256.clone(),
+                pid: 327959,
+                process_start_token: "linux:fixture:11250444".into(),
+                socket_identity: "unix:100:9721".into(),
+                observation_only: true,
+            };
+            transaction.candidate_generation_id = selected.generation_id.clone();
+            transaction.candidate_binary_sha256 = selected.binary_sha256.clone();
+            transaction.candidate_support_manifest_sha256 = selected.support_manifest_sha256;
+            transaction
+                .runtime_host_convergence
+                .as_mut()
+                .unwrap()
+                .candidate_host = Some(historical.clone());
+            write_private_json_atomic(&fixture.ledger, &transaction).unwrap();
+            persist_admission_drain(&fixture.drain, &transaction).unwrap();
+            let guard = InstallTransactionMutationGuard {
+                expected_revision: 29,
+                candidate_generation_id: selected.generation_id,
+                ..fixture.guard()
+            };
+            let socket_dir =
+                candidate_runtime_host_socket_dir(&transaction.transaction_id).unwrap();
+            let ingress = fixture.root.join("runtime-ingress.json");
+            let repository = RuntimeHostIngressRepository::new(ingress.clone());
+            let mut prior_ingress = repository
+                .initialize(backend(&historical, &socket_dir))
+                .unwrap();
+            prior_ingress.boot_epoch = Some("00000000-0000-0000-0000-000000000001".into());
+            write_private_json_atomic(&ingress, &prior_ingress).unwrap();
+            let effects = FixtureEffects::default();
+            effects.extra_after_start.set(extra_after_start);
+            let run = |guard| cold_forward::prepare(&fixture.root, guard, &repository, &effects);
+            let before = fixture.hashes();
+
+            effects
+                .listeners
+                .borrow_mut()
+                .push(socket_dir.join("runtime-host.sock"));
+            assert_eq!(
+                run(&guard).unwrap_err(),
+                "cold_forward_live_workstation_listener"
+            );
+            effects.listeners.borrow_mut().clear();
+            effects.live_stale_pid.set(true);
+            assert_eq!(
+                run(&guard).unwrap_err(),
+                "cold_forward_stale_candidate_live_or_unproven"
+            );
+            effects.live_stale_pid.set(false);
+            let mut bad_digest = transaction.clone();
+            bad_digest.candidate_binary_sha256 = "f".repeat(64);
+            write_private_json_atomic(&fixture.ledger, &bad_digest).unwrap();
+            assert_eq!(
+                run(&guard).unwrap_err(),
+                "cold_forward_candidate_digest_mismatch"
+            );
+            write_private_json_atomic(&fixture.ledger, &transaction).unwrap();
+            assert_eq!(fixture.hashes(), before);
+            assert_eq!(effects.start_count.get(), 0);
+
+            if extra_after_start {
+                assert_eq!(
+                    run(&guard).unwrap_err(),
+                    "cold_forward_candidate_listener_count_or_path_mismatch"
+                );
+                assert_eq!(fixture.hashes(), before);
+                assert_eq!(
+                    run(&guard).unwrap_err(),
+                    "cold_forward_live_workstation_listener"
+                );
+            } else {
+                let next = run(&guard).unwrap();
+                assert_eq!(next.expected_revision, 30);
+                assert_eq!(
+                    fixture
+                        .read()
+                        .runtime_host_convergence
+                        .unwrap()
+                        .candidate_host
+                        .unwrap()
+                        .pid,
+                    4242
+                );
+                assert_eq!(repository.load().unwrap().selected_backend().pid, 4242);
+                assert_eq!(run(&next).unwrap(), next);
+            }
+            assert_eq!(effects.start_count.get(), 1);
+        }
     }
 
     struct ForwardAdoptionFixture {
