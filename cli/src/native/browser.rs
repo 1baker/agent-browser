@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex};
 
 use super::cdp::chrome::{
-    auto_connect_cdp, launch_chrome_for_profile, require_sandbox_executable, resolve_launch_profile,
-    ChromeProcess, LaunchOptions, ProcessShutdownOutcome,
+    auto_connect_cdp, launch_chrome_for_profile, require_sandbox_executable,
+    resolve_launch_profile, ChromeProcess, LaunchOptions, ProcessShutdownOutcome,
 };
 use super::cdp::discovery::discover_cdp_url;
 use super::cdp::lightpanda::{launch_lightpanda, LightpandaLaunchOptions, LightpandaProcess};
@@ -594,13 +594,15 @@ impl BrowserManager {
         let profile_configured = options.profile.is_some();
         let headed = !options.headless;
         let private_launch = options.private_launch_environment.is_some();
-        let result = Self::launch_inner(options, engine, sandbox_required).await.map_err(|error| {
-            if private_launch {
-                "browser_private_launch_outcome_unknown".to_string()
-            } else {
-                error
-            }
-        });
+        let result = Self::launch_inner(options, engine, sandbox_required)
+            .await
+            .map_err(|error| {
+                if private_launch {
+                    "browser_private_launch_outcome_unknown".to_string()
+                } else {
+                    error
+                }
+            });
         if let Err(error) = result.as_ref() {
             let record = ServiceFailureRecord::new(
                 ServiceFailureCategory::BrowserLaunch,
@@ -620,7 +622,11 @@ impl BrowserManager {
         result
     }
 
-    async fn launch_inner(options: LaunchOptions, engine: Option<&str>, sandbox_required: bool) -> Result<Self, String> {
+    async fn launch_inner(
+        options: LaunchOptions,
+        engine: Option<&str>,
+        sandbox_required: bool,
+    ) -> Result<Self, String> {
         let engine = engine.unwrap_or("chrome");
         let bootstrap_mode = if engine == "chrome" {
             CdpBootstrapMode::for_local_launch()?
@@ -681,7 +687,12 @@ impl BrowserManager {
                 let (profile, mut binding) = profile.ok_or("Missing resolved Chrome profile")?;
                 let (chrome, activity, binding) = tokio::task::spawn_blocking(move || {
                     // The blocking launch can outlive cancellation of its caller.
-                    let chrome = launch_chrome_for_profile(&options, &profile, &mut binding, sandbox_required)?;
+                    let chrome = launch_chrome_for_profile(
+                        &options,
+                        &profile,
+                        &mut binding,
+                        sandbox_required,
+                    )?;
                     Ok::<_, String>((chrome, activity, binding))
                 })
                 .await
@@ -3254,8 +3265,11 @@ mod tests {
                 storage_state: Some("fixture-state".into()),
                 ..LaunchOptions::default()
             };
-            let result = BrowserManager::launch_with_sandbox_policy(options, Some("chrome"), true).await;
-            assert!(matches!(result, Err(error) if error == "browser_sandbox_required_executable_missing"));
+            let result =
+                BrowserManager::launch_with_sandbox_policy(options, Some("chrome"), true).await;
+            assert!(
+                matches!(result, Err(error) if error == "browser_sandbox_required_executable_missing")
+            );
         }
     }
 
