@@ -205,6 +205,13 @@ impl<D> BrowserSessionEffectAdapter<D> {
 pub(crate) use agent_browser_service_model::ManagedBrowserCommandEffects;
 
 impl BrowserSessionEffectAdapter<BrowserManagerRuntime> {
+    pub(super) fn replace_browser_executable(
+        &mut self,
+        path: Option<String>,
+    ) -> Result<Option<String>, String> {
+        self.runtime.replace_browser_executable(path)
+    }
+
     pub(super) fn replace_managed_runtime_profile(
         &mut self,
         name: Option<String>,
@@ -706,8 +713,8 @@ enum BrowserRuntimeCommand {
         reply: mpsc::Sender<Result<(), String>>,
     },
     SelectExecutable {
-        path: String,
-        reply: mpsc::Sender<Result<(), String>>,
+        path: Option<String>,
+        reply: mpsc::Sender<Result<Option<String>, String>>,
     },
     IsLive {
         browser: ManagedBrowserInstance,
@@ -1080,6 +1087,14 @@ impl BrowserManagerRuntime {
         }
     }
 
+    fn replace_browser_executable(&self, path: Option<String>) -> Result<Option<String>, String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            receiver,
+            BrowserRuntimeCommand::SelectExecutable { path, reply },
+        )
+    }
+
     fn request<T>(
         &self,
         receiver: mpsc::Receiver<Result<T, String>>,
@@ -1343,11 +1358,7 @@ impl BrowserRuntimeDriver for BrowserManagerRuntime {
         )
     }
     fn select_browser_executable(&mut self, path: String) -> Result<(), String> {
-        let (reply, receiver) = mpsc::channel();
-        self.request(
-            receiver,
-            BrowserRuntimeCommand::SelectExecutable { path, reply },
-        )
+        self.replace_browser_executable(Some(path)).map(|_| ())
     }
 
     fn browser_is_live(&mut self, browser: &ManagedBrowserInstance) -> Result<bool, String> {
@@ -1906,8 +1917,8 @@ fn run_browser_worker(
                 if sandbox_required {
                     let _ = reply.send(Err("browser_sandbox_required_executable_locked".into()));
                 } else {
-                    config.executable_path = Some(path);
-                    let _ = reply.send(Ok(()));
+                    let previous = std::mem::replace(&mut config.executable_path, path);
+                    let _ = reply.send(Ok(previous));
                 }
             }
             BrowserRuntimeCommand::IsLive { browser, reply } => {

@@ -6856,6 +6856,34 @@ join is proved. This does not establish a ready viewer or matched browser-build
 proof for clients that require them.
 
 
+### Launch chromiumQ on a native Remote View desktop
+
+With the owner configured for pool `ab01-dev`, pass
+`--browser-build stealthcdp_chromium` and a fresh `--session-name` without a
+profile or display selector. The owner verifies the configured Linux chromiumQ
+manifest and executable SHA-256, acquires a desktop for this request, and
+launches in a disposable task profile on that exact desktop.
+
+```bash
+agent-browser --json remote-view open https://example.test/ \
+  --browser-build stealthcdp_chromium --session-name research-task \
+  --service-name codex --agent-name Codex --task-name "Review research" \
+  --origin-kind agent --dry-run
+```
+
+In plain English: this prints the build proof, pool, session and pending
+provider assignment. It leaves an existing session with the same name
+untouched and makes zero provider requests.
+
+A successful launch reports `browserBuildProof.actualExecutablePath`, the
+browser, session, tab and target IDs, `presentationState: native_desktop`,
+`operatorVisible.state: ready`, `desktopAssignment` and `windowEvidence`.
+Share the authenticated handoff URL. A definitive full pool returns
+`no_desktop_available`. Conflicting placement evidence returns
+`native_desktop_assignment_ambiguous`. An uncertain Acquire needs acquisition
+readback. The artifact refusals are `native_browser_artifact_unknown` and
+`native_browser_artifact_hash_mismatch`.
+
 Managed Remote View focus first selects the addressed CDP target, then reads
 current provider windows against the retained launch assignment. It requires
 exactly one active window with positive dimensions for the owned browser PID.

@@ -30,6 +30,15 @@ untouched. Use the returned tab IDs to identify the viewers.
 
 ## Handoff creator context
 
+For native chromiumQ on pool `ab01-dev`, use `remote-view open` with
+`--browser-build stealthcdp_chromium` and a fresh `--session-name`. This form
+uses a disposable task profile and the desktop acquired for that request.
+Use `--dry-run` to read the verified build, pool and session plan. The desktop
+assignment stays pending and any existing session stays untouched. For launch
+success, check the actual executable, exact browser/session/tab/target,
+`presentationState: native_desktop`, ready `operatorVisible`, and the
+desktop and window evidence. Relay the opaque handoff URL.
+
 For tasks you create, supply `serviceName`, `agentName` and a concrete `taskName` on `browser_open`. For example, a Codex task can use serviceName `codex`, agentName `Codex`, and taskName `Launch QBO browser`. The CLI equivalents are `--service-name`, `--agent-name` and `--task-name`; for `remote-view open` creation, also supply `--origin-kind agent`. Missing or blank labels are rejected before task creation. MCP records origin `agent` without a caller field. For service requests, pass originKind in params; an authenticated or local principal is not a substitute for the creator labels. Do not fill `humanName` from the person requesting automation. Descriptive labels are not authenticated identities.
 
 Creation context is retained once. Later polling or Share does not replace it. Cards fall back to profile/session context and omit missing identity fields, rather than inventing an owner. A job ID alone does not provide useful creator attribution.

@@ -2590,6 +2590,23 @@ fn main() {
             exit(1);
         }
     };
+    if cmd["action"] == "remote_view_open"
+        && native::remote_view::open::remote_view_open_dry_run(&cmd)
+        && (native::browser_session_remote_view::remote_view_settings_present()
+            || native::browser_session_host::requests_native_chromiumq(&cmd))
+    {
+        let name = cmd["sessionName"].as_str().unwrap_or(&flags.session);
+        print_dashboard_ingress_result(
+            native::browser_session_host::native_remote_view_open_plan(
+                &cmd,
+                name,
+                &flags.browser_build_manifest_status,
+            ),
+            flags.json,
+        );
+        return;
+    }
+
     apply_runtime_admission_claim_from_sources(
         &mut cmd,
         env::var(crate::runtime_adoption::RUNTIME_ADMISSION_TRANSACTION_ID_ENV).ok(),

@@ -23,6 +23,7 @@ struct Provider {
     occupied_desktops: std::collections::BTreeSet<String>,
     fail_new_windows: bool,
     pool_maximum: Option<u32>,
+    pool_name: Option<&'static str>,
     window_pid: Option<u32>,
     inactive_window: bool,
     viewer_active_desktops: std::collections::BTreeSet<String>,
@@ -57,6 +58,7 @@ impl RemoteViewApplicationTransport for PoolTransport {
         let mut provider = self.provider.borrow_mut();
         assert_eq!(envelope.application, "agent-browser");
         let mut fixture = wire();
+        let pool = provider.pool_name.unwrap_or("main");
         if let Some(bridge) = &provider.native_bridge {
             if matches!(
                 envelope.request,
@@ -386,6 +388,12 @@ impl RemoteViewApplicationTransport for PoolTransport {
                 if let Some(maximum) = provider.pool_maximum {
                     inventory["policy"]["pools"]["main"]["maximum_reserved"] = maximum.into();
                 }
+                if pool != "main" {
+                    let policies = inventory["policy"]["pools"].as_object_mut().unwrap();
+                    let policy = policies.remove("main").unwrap();
+                    policies.insert(pool.to_owned(), policy);
+                    inventory["pools"][0]["name"] = pool.into();
+                }
                 inventory["assignments"] = serde_json::to_value(&provider.assignments).unwrap();
                 inventory["pools"][0]["desktopMembers"] = serde_json::json!(provider
                     .assignments
@@ -398,10 +406,10 @@ impl RemoteViewApplicationTransport for PoolTransport {
                 pool_name,
                 idempotency_key,
             } => {
-                assert_eq!(pool_name, "main");
+                assert_eq!(pool_name, pool);
                 let mut store = open_store(&self.root, false);
                 let pending = store
-                    .pending_pool_acquisitions("agent-browser", "main")
+                    .pending_pool_acquisitions("agent-browser", pool)
                     .unwrap();
                 assert_eq!(pending.len(), 1);
                 assert_eq!(pending[0].envelope, *envelope);
@@ -697,6 +705,7 @@ fn host_with_persistence<P: BrowserSessionPersistence>(
     P,
     RemoteViewSessionEffects<Process, PoolTransport, BrowserSessionSqliteStore>,
 > {
+    let pool = provider.borrow().pool_name.unwrap_or("main");
     let effects = RemoteViewSessionEffects::new(
         Process {
             mode,
@@ -710,7 +719,7 @@ fn host_with_persistence<P: BrowserSessionPersistence>(
     )
     .unwrap()
     .with_pool(RemoteViewSessionPool {
-        name: "main".into(),
+        name: pool.into(),
         desired_desktops: 1,
     })
     .unwrap()
@@ -7474,4 +7483,135 @@ fn ordinary_live_profile_ignores_mismatched_historical_launch_observation() {
         2,
         "recovery launches once after current absence"
     );
+}
+
+#[test]
+fn native_chromiumq_exact_placement_acquires_past_warm_capacity_and_proves_window() {
+    let fixture = Fixture::new();
+    let provider = Rc::new(RefCell::new(Provider {
+        pool_name: Some("ab01-dev"),
+        ..Provider::default()
+    }));
+    let calls = Rc::new(Cell::new(0));
+    let mut consumer = host(&fixture, provider.clone(), calls.clone());
+    let mut api = adapter(&fixture, provider.clone());
+    let warm = api
+        .acquire("ab01-dev".into(), "warm".into(), &mut fixture.store(false))
+        .unwrap();
+    consumer
+        .fixture_effects()
+        .require_exact_open_pool("ab01-dev")
+        .unwrap();
+    consumer
+        .fixture_effects()
+        .replace_exact_open_key(Some("native-fixture".into()));
+    let opened = consumer
+        .open(OpenBrowserSession::disposable(
+            "fixture-only",
+            "default",
+            100,
+        ))
+        .unwrap();
+    let browser = consumer.state().browsers[&opened.browser_id].clone();
+    let owned = provider.borrow().assignments[1].clone();
+    assert_eq!(&provider.borrow().acquisitions, &["warm", "native-fixture"]);
+    assert_eq!(calls.get(), 1);
+    assert!(consumer
+        .state()
+        .disposable_profiles
+        .contains_key(&opened.profile_id));
+    assert_ne!(owned.desktop_id, warm.desktop_id);
+    assert_eq!(
+        browser.desktop.as_ref().unwrap().desktop_id,
+        owned.desktop_id
+    );
+    assert_eq!(
+        fixture
+            .store(false)
+            .published_launch_assignment(&browser)
+            .unwrap(),
+        owned
+    );
+    assert_eq!(
+        consumer
+            .fixture_effects()
+            .exact_open_evidence(&browser)
+            .unwrap_err(),
+        "remote_view_focus_owned_window_unproven"
+    );
+    provider.borrow_mut().window_pid = Some(browser.pid);
+    let evidence = consumer
+        .fixture_effects()
+        .exact_open_evidence(&browser)
+        .unwrap();
+    assert_eq!(evidence["desktopAssignment"]["pool"], "ab01-dev");
+    assert_eq!(
+        evidence["desktopAssignment"]["record"]["desktopId"],
+        owned.desktop_id
+    );
+    assert_eq!(evidence["windowEvidence"]["desktopId"], owned.desktop_id);
+    assert_eq!(evidence["windowEvidence"]["pid"], browser.pid);
+    assert_eq!(evidence["windowEvidence"]["active"], true);
+}
+
+#[test]
+fn native_chromiumq_exact_placement_fails_closed_on_inventory_or_unknown_acquire() {
+    for (fixture_case, expected_error) in [
+        ("exhausted", "no_desktop_available"),
+        ("ambiguous", "native_desktop_assignment_ambiguous"),
+        ("unknown", "remote_view_pool_acquisition_readback_required"),
+    ] {
+        let fixture = Fixture::new();
+        let provider = Rc::new(RefCell::new(Provider {
+            pool_name: Some("ab01-dev"),
+            ..Provider::default()
+        }));
+        let mut api = adapter(&fixture, provider.clone());
+        if fixture_case == "unknown" {
+            provider.borrow_mut().lose_reply = true;
+        } else {
+            let warm = api
+                .acquire("ab01-dev".into(), "warm".into(), &mut fixture.store(false))
+                .unwrap();
+            if fixture_case == "ambiguous" {
+                provider
+                    .borrow_mut()
+                    .assignments
+                    .push(RemoteViewAssignmentRecord {
+                        assignment_id: "duplicate-assignment".into(),
+                        ..warm
+                    });
+            } else {
+                provider.borrow_mut().pool_maximum = Some(1);
+            }
+        }
+        let calls = Rc::new(Cell::new(0));
+        let mut consumer = host(&fixture, provider.clone(), calls.clone());
+        consumer
+            .fixture_effects()
+            .replace_exact_open_key(Some("native-fixture".into()));
+        assert_eq!(
+            consumer
+                .open(OpenBrowserSession::disposable(
+                    "fixture-only",
+                    "default",
+                    100
+                ))
+                .unwrap_err(),
+            expected_error,
+            "{fixture_case}"
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(provider.borrow().acquisitions.len(), 1);
+        if fixture_case == "unknown" {
+            assert_eq!(
+                fixture
+                    .store(false)
+                    .pending_pool_acquisitions("agent-browser", "ab01-dev")
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
 }

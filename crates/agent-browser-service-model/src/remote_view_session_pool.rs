@@ -225,3 +225,82 @@ pub fn prepare_remote_view_session_pool<
         assignments = refreshed;
     }
 }
+
+/// Request a fresh assignment for this open, even when an earlier reservation
+/// is free. Only the exact Acquire outcome can become a placement candidate.
+pub(crate) fn acquire_exact_session_desktop<
+    T: RemoteViewApplicationTransport,
+    S: RemoteViewPoolRequestStore,
+>(
+    adapter: &mut RemoteViewApplicationAdapter<T>,
+    store: &mut S,
+    pool: &str,
+    key: &str,
+) -> Result<RemoteViewAssignmentRecord, String> {
+    fn active<'a>(
+        inventory: &'a RemoteViewApplicationInventory,
+        pool_id: &str,
+    ) -> Result<Vec<&'a RemoteViewAssignmentRecord>, String> {
+        let mut desktops = std::collections::BTreeSet::new();
+        let assignments: Vec<_> = inventory
+            .assignments
+            .iter()
+            .filter(|assignment| {
+                assignment.pool_id == pool_id
+                    && assignment.state == RemoteViewAssignmentState::Active
+            })
+            .collect();
+        if assignments
+            .iter()
+            .any(|assignment| !desktops.insert(&assignment.desktop_id))
+        {
+            return Err("native_desktop_assignment_ambiguous".into());
+        }
+        Ok(assignments)
+    }
+
+    let readback = "remote_view_pool_acquisition_readback_required";
+    if !store
+        .pending_pool_acquisitions(&adapter.application, pool)
+        .map_err(|_| readback)?
+        .is_empty()
+    {
+        return Err(readback.into());
+    }
+    let inventory = adapter
+        .inventory()
+        .map_err(|_| "remote_view_runtime_inventory_unavailable")?;
+    let entry = inventory
+        .pools
+        .iter()
+        .find(|entry| entry.name == pool)
+        .ok_or("remote_view_runtime_pool_missing")?;
+    let policy = &inventory.policy.pools[pool];
+    let before = active(&inventory, &entry.pool_id)?;
+    if before.len() >= entry.capacity.min(policy.maximum_reserved) as usize {
+        return Err("no_desktop_available".into());
+    }
+
+    let assignment = adapter
+        .acquire(pool.to_owned(), key.to_owned(), store)
+        .map_err(|_| readback)?;
+    let current = adapter.inventory().map_err(|_| readback)?;
+    if current.validate_acquisition(pool, &assignment).is_err()
+        || !active(&current, &entry.pool_id)?.contains(&&assignment)
+    {
+        return Err(readback.into());
+    }
+    if before
+        .iter()
+        .any(|previous| previous.desktop_id == assignment.desktop_id)
+    {
+        return Err("native_desktop_assignment_ambiguous".into());
+    }
+    if !store
+        .pool_assignment_available(&assignment)
+        .map_err(|_| readback)?
+    {
+        return Err(readback.into());
+    }
+    Ok(assignment)
+}

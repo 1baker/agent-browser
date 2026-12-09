@@ -151,6 +151,7 @@ run_cli_integration() {
   run_cli_isolated \
     --test close_scope \
     --test remote_view_doctor_scope \
+    --test native_remote_view_dry_run \
     --test service_state_validation \
     --test session_supervisor \
     -- --test-threads=1

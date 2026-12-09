@@ -6706,7 +6706,9 @@ Options:
   --runtime-profile <id>       Use a managed runtime profile, for example last30days-facebook
   --browser-build <build>      Browser build: stock_chrome, stealthcdp_chromium, or cdp_free_headed
                               Linux managed opens verify the actual executable and reject incompatible reuse;
-                              stealthcdp_chromium requires a ready configured build manifest.
+                              For native chromiumQ on ab01-dev, use a fresh --session-name
+                              and a verified Linux manifest. The launch uses a disposable profile
+                              and acquires its own provider desktop.
   --view-stream-provider rdp_gateway
                                Use the Guacamole/RDP gateway view stream
   --provider rdp_gateway       Compatibility alias for --view-stream-provider rdp_gateway
@@ -6725,7 +6727,8 @@ Options:
   --service-state-lock-timeout-ms <ms>
                                Serialized Service State wait budget from 1 to 300000 ms
   --manual-login-launch        Use the minimal headed Chrome flag posture while keeping managed CDP
-  --dry-run                    Show planned route, launch, tab, and checkout commands
+  --dry-run                    Plan without launch or acquisition. Native plans show the build,
+                               pool, session, and pending provider assignment.
   --json                       Output JSON
 
 Environment:
@@ -6753,6 +6756,7 @@ Examples:
   agent-browser remote-view open https://www.facebook.com/ --runtime-profile last30days-facebook --browser-build stealthcdp_chromium --view-stream-provider rdp_gateway --job-timeout-ms 120000 --service-name codex --agent-name Codex --task-name "Open browser task" --origin-kind agent
   agent-browser remote-view open https://messages.google.com/web/conversations --runtime-profile google-messages --browser-build stock_chrome --view-stream-provider rdp_gateway --manual-login-launch --service-name codex --agent-name Codex --task-name "Open browser task" --origin-kind agent
   agent-browser --session facebook-route remote-view open https://www.facebook.com/ --runtime-profile last30days-facebook --session-name last30days-facebook --view-stream-provider rdp_gateway --service-name codex --agent-name Codex --task-name "Open browser task" --origin-kind agent
+  agent-browser --json remote-view open https://example.test/ --browser-build stealthcdp_chromium --session-name research-task --dry-run
   agent-browser remote-view open linkedin.com --route-pool-entry-id guacamole-rdp-a --display :11 --dry-run
 "##
         }

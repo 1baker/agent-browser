@@ -20,6 +20,7 @@ pub struct RemoteViewSessionEffects<E, T, S> {
     store: S,
     assignments: BTreeMap<String, RemoteViewAssignmentRecord>,
     pool: Option<RemoteViewSessionPool>,
+    exact_open_key: Option<String>,
     next_intent_id: fn() -> String,
     expected: Option<BrowserSessionState>,
     pending: Option<(BrowserLaunchIntent, bool)>,
@@ -66,6 +67,7 @@ impl<
             store,
             assignments: by_desktop,
             pool: None,
+            exact_open_key: None,
             next_intent_id,
             expected: None,
             pending: None,
@@ -88,6 +90,66 @@ impl<
         }
         self.pool = Some(pool);
         Ok(self)
+    }
+
+    /// Scope placement selection to the current owner operation.
+    pub fn replace_exact_open_key(&mut self, key: Option<String>) -> Option<String> {
+        std::mem::replace(&mut self.exact_open_key, key)
+    }
+
+    pub fn require_exact_open_pool(&self, name: &str) -> Result<(), String> {
+        if self.pool.as_ref().is_some_and(|pool| pool.name == name) {
+            Ok(())
+        } else {
+            Err("native_desktop_pool_mismatch".into())
+        }
+    }
+
+    /// Join independent provider assignment and foreground window evidence
+    /// with the published browser launch identity.
+    pub fn exact_open_evidence(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+    ) -> Result<serde_json::Value, String> {
+        let assignment = self
+            .store
+            .published_launch_assignment(browser)
+            .map_err(|_| "remote_view_focus_launch_custody_unavailable")?;
+        if !browser.desktop.as_ref().is_some_and(|desktop| {
+            assignment.desktop_id == desktop.desktop_id
+                && assignment.generation == desktop.generation
+        }) {
+            return Err("native_desktop_assignment_ambiguous".into());
+        }
+        let observation = self
+            .adapter
+            .observe_assignment(&assignment)
+            .map_err(|_| "remote_view_focus_assignment_readback_required")?;
+        let windows = self
+            .adapter
+            .windows(&assignment)
+            .map_err(|_| "remote_view_focus_window_readback_required")?;
+        windows
+            .validate_target(&observation.target)
+            .map_err(|_| "remote_view_focus_window_readback_required")?;
+        let mut matching = windows.windows.iter().filter(|window| {
+            browser.pid != 0
+                && window.pid == Some(browser.pid)
+                && window.active
+                && window.width > 0
+                && window.height > 0
+        });
+        let window = matching
+            .next()
+            .filter(|_| matching.next().is_none())
+            .ok_or("remote_view_focus_owned_window_unproven")?;
+        Ok(serde_json::json!({
+            "desktopAssignment": {"pool": self.pool.as_ref().map(|pool| &pool.name),
+                "record": assignment, "observation": observation},
+            "windowEvidence": {"windowId": window.id, "pid": browser.pid, "active": true,
+                "desktopId": windows.desktop_id, "generation": windows.generation,
+                "viewingGeneration": windows.viewing_generation},
+        }))
     }
 
     /// Supply a runtime clock sampled after provider transport returns. Tests
@@ -566,6 +628,9 @@ impl<
         else {
             return Ok(None);
         };
+        if self.exact_open_key.is_some() {
+            return Err("native_browser_session_not_fresh".into());
+        }
         // Physical reuse does not inherit an old presentation location. Join
         // only current native window evidence for this exact browser process.
         recovered.launch.desktop = None;
@@ -902,6 +967,25 @@ impl<
         let Some(pool) = &self.pool else {
             return Ok(None);
         };
+        if let Some(key) = &self.exact_open_key {
+            let assignment = crate::remote_view_session_pool::acquire_exact_session_desktop(
+                &mut self.adapter,
+                &mut self.store,
+                &pool.name,
+                key,
+            )?;
+            let desktop = RemoteViewFixedDesktop {
+                desktop_id: assignment.desktop_id.clone(),
+                generation: assignment.generation,
+                friendly_route_label: assignment.desktop_id.clone(),
+            };
+            self.assignments
+                .insert(assignment.desktop_id.clone(), assignment);
+            return Ok(Some(vec![RemoteViewDesktopCandidate {
+                ready: true,
+                desktop,
+            }]));
+        }
         let prepared = prepare_remote_view_session_pool(&mut self.adapter, &mut self.store, pool)?;
         self.assignments = prepared
             .assignments

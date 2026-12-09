@@ -887,6 +887,7 @@ fn resolve_browser_build_manifest(
             "artifactDir": artifact_dir.display().to_string(),
             "artifactName": value_string(&manifest, "/artifactName"),
             "schema": schema,
+            "platform": value_string(&manifest, "/platform"),
             "chromeVersion": value_string(&manifest, "/chromeVersion"),
             "chromiumSha": value_string(&manifest, "/chromium/sourceSha"),
             "patchsetSha": value_string(&manifest, "/patchset/repoSha"),
@@ -1564,6 +1565,32 @@ fn is_wsl_windows_mount_path(path: &Path) -> bool {
     }
 }
 
+/// Resolve configured build evidence without consulting the durable service store.
+pub(crate) fn load_browser_build_manifest_status() -> Result<BTreeMap<String, Value>, String> {
+    let config = load_config(&[])?;
+    Ok(resolve_browser_build_manifests(
+        &browser_build_manifest_configs_from_sources(&config),
+    ))
+}
+
+// Native plans never take the default Service State lock. The legacy route
+// planner still receives its ordinary Service State input.
+fn is_native_remote_view_open_dry_run(args: &[String]) -> bool {
+    let clean = clean_args(args);
+    if !clean.starts_with(&["remote-view".into(), "open".into()])
+        || !clean[2..].iter().any(|arg| arg == "--dry-run")
+    {
+        return false;
+    }
+    crate::native::browser_session_remote_view::remote_view_settings_present()
+        || (args
+            .windows(2)
+            .any(|pair| pair == ["--browser-build", "stealthcdp_chromium"])
+            && !args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--profile" | "-p" | "--runtime-profile")))
+}
+
 pub fn parse_flags(args: &[String]) -> Flags {
     let config = load_config(args).unwrap_or_else(|e| {
         eprintln!("{} {}", color::warning_indicator(), e);
@@ -1600,6 +1627,8 @@ pub fn parse_flags(args: &[String]) -> Flags {
     let configured_service_state = config.service_state_snapshot();
     let mut service_state = if is_explicit_service_state_validation(args) {
         ServiceState::default()
+    } else if is_native_remote_view_open_dry_run(args) {
+        configured_service_state.clone()
     } else {
         service_state_from_store(configured_service_state.clone())
     };
@@ -2735,6 +2764,42 @@ mod tests {
             Some(chrome.canonicalize().unwrap().as_path())
         );
 
+        let plan_request = json!({"action": "remote_view_open", "url": "https://example.test/",
+            "dryRun": true, "browserBuild": build, "sessionName": "fixture"});
+        let plan = crate::native::browser_session_host::native_remote_view_open_plan(
+            &plan_request,
+            "fixture",
+            &ready,
+        )
+        .unwrap();
+        assert_eq!(plan["status"], "planned");
+        assert_eq!(plan["pool"], "ab01-dev");
+        assert_eq!(
+            plan["desktopAssignment"]["state"],
+            "pending_provider_acquire"
+        );
+        assert_eq!(plan["sessionName"], "fixture");
+        assert_eq!(
+            plan["browserBuildProof"]["artifactName"],
+            manifest["artifactName"]
+        );
+        assert_eq!(
+            plan["browserBuildProof"]["executableSha256"],
+            manifest["executable"]["sha256"]
+        );
+        assert!(plan["browserBuildProof"]
+            .get("actualExecutablePath")
+            .is_none());
+        assert_eq!(
+            crate::native::browser_session_host::native_remote_view_open_plan(
+                &plan_request,
+                "fixture",
+                &BTreeMap::new(),
+            )
+            .unwrap_err(),
+            "native_browser_artifact_unknown"
+        );
+
         let external_executable = dir.join("external-chrome");
         let external_smoke = dir.join("external-smoke.json");
         fs::write(&external_executable, executable).unwrap();
@@ -2764,6 +2829,15 @@ mod tests {
         }
 
         fs::write(&chrome, b"changed executable").unwrap();
+        assert_eq!(
+            crate::native::browser_session_host::native_remote_view_open_plan(
+                &plan_request,
+                "fixture",
+                &inspect(&manifest),
+            )
+            .unwrap_err(),
+            "native_browser_artifact_hash_mismatch"
+        );
         check_refused(
             &inspect(&manifest),
             "browser_build_manifest_executable_sha256_mismatch",

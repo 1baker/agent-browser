@@ -408,6 +408,11 @@ pub(crate) fn managed_remote_view_open_result(response: Value) -> Result<Value, 
     if let Some(error) = response.get("presentationError") {
         result["operatorVisible"]["reason"] = error.clone();
     }
+    for field in ["desktopAssignment", "windowEvidence"] {
+        if let Some(evidence) = response.get(field) {
+            result[field] = evidence.clone();
+        }
+    }
     Ok(result)
 }
 
@@ -421,6 +426,15 @@ pub(crate) async fn handle_remote_view_open(
     if crate::native::browser_session_remote_view::remote_view_settings_present() {
         if !attribution.authorization.is_authorized() {
             return Err("remote_view_open_authorization_rejected".into());
+        }
+        if remote_view_open_dry_run(cmd) {
+            let name = optional_command_string(cmd, "sessionName")
+                .or_else(|| optional_command_string(cmd, "session"))
+                .ok_or("browser_session_field_missing:sessionName")?;
+            let manifests = crate::flags::load_browser_build_manifest_status()?;
+            return crate::native::browser_session_host::native_remote_view_open_plan(
+                cmd, &name, &manifests,
+            );
         }
         let host = state
             .managed_session_host
@@ -437,6 +451,9 @@ pub(crate) async fn handle_remote_view_open(
         .await?
         .ok_or("browser_session_managed_open_not_selected")?;
         return managed_remote_view_open_result(response);
+    }
+    if crate::native::browser_session_host::requests_native_chromiumq(cmd) {
+        return Err("native_desktop_pool_mismatch".into());
     }
     let invocation =
         RouteBoundOpenInvocation::direct(RouteBoundDirectOpenRequest::from_compatibility_command(

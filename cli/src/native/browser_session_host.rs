@@ -404,6 +404,117 @@ pub(crate) fn existing_native_task_handoff(command: &serde_json::Value) -> bool 
         })
 }
 
+const CHROMIUMQ_BUILD: &str = "stealthcdp_chromium";
+pub(crate) const CHROMIUMQ_NATIVE_POOL: &str = "ab01-dev";
+
+/// An explicit build with disposable custody selects a new native ChromiumQ
+/// launch. Existing named-profile and existing-target workflows are separate.
+pub(crate) fn requests_native_chromiumq(command: &serde_json::Value) -> bool {
+    command["browserBuild"] == CHROMIUMQ_BUILD
+        && command.get("url").is_some()
+        && ["profile", "profileId", "runtimeProfile"]
+            .into_iter()
+            .all(|key| {
+                command.get(key).is_none()
+                    && command
+                        .get("params")
+                        .and_then(|params| params.get(key))
+                        .is_none()
+            })
+}
+
+fn chromiumq_artifact_proof(
+    manifests: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let status = manifests
+        .get(CHROMIUMQ_BUILD)
+        .filter(|status| {
+            status["schema"] == "chromiumQ.artifact.v1"
+                && status["platform"] == "linux"
+                && status["executablePathExists"] == true
+        })
+        .ok_or("native_browser_artifact_unknown")?;
+    if status["warnings"].as_array().is_some_and(|warnings| {
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == "browser_build_manifest_executable_sha256_mismatch")
+    }) {
+        return Err("native_browser_artifact_hash_mismatch".into());
+    }
+    if status["ready"] != true {
+        return Err("native_browser_artifact_unknown".into());
+    }
+    Ok(serde_json::json!({
+        "state": "verified",
+        "requestedBrowserBuild": CHROMIUMQ_BUILD,
+        "selectedBrowserBuild": CHROMIUMQ_BUILD,
+        "artifactName": required_string(status, "artifactName")?,
+        "executablePath": required_string(status, "executablePath")?,
+        "executableSha256": required_string(status, "executableSha256")?,
+    }))
+}
+
+fn validate_exact_chromiumq_target(command: &serde_json::Value, name: &str) -> Result<(), String> {
+    if required_string(command, "sessionName")? != name {
+        return Err("native_browser_session_name_mismatch".into());
+    }
+    for selector in [
+        "browserId",
+        "targetId",
+        "remoteHeadedDisplay",
+        "displayAllocationId",
+        "routeId",
+        "routePoolEntryId",
+        "routePoolEntry",
+        "disposablePolicyId",
+    ] {
+        if command.get(selector).is_some()
+            || command
+                .get("params")
+                .and_then(|params| params.get(selector))
+                .is_some()
+        {
+            return Err("native_desktop_explicit_target_conflict".into());
+        }
+    }
+    Ok(())
+}
+
+/// Plan without a daemon, provider transport, session repository or lease.
+pub(crate) fn native_remote_view_open_plan(
+    command: &serde_json::Value,
+    name: &str,
+    manifests: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    if requests_native_chromiumq(command) {
+        validate_exact_chromiumq_target(command, name)?;
+    }
+    let build = match optional_string(command, "browserBuild") {
+        Some(CHROMIUMQ_BUILD) => chromiumq_artifact_proof(manifests)?,
+        Some("stock_chrome") => serde_json::json!({
+            "state": "resolved",
+            "requestedBrowserBuild": "stock_chrome",
+            "executablePath": browser_build_executable("stock_chrome")?,
+        }),
+        Some(_) => return Err("native_browser_artifact_unknown".into()),
+        None => serde_json::json!({"state": "owner_default"}),
+    };
+    let pool = if requests_native_chromiumq(command) {
+        CHROMIUMQ_NATIVE_POOL.to_owned()
+    } else {
+        std::env::var("AGENT_BROWSER_REMOTE_VIEW_POOL")
+            .unwrap_or_else(|_| CHROMIUMQ_NATIVE_POOL.to_owned())
+    };
+    Ok(serde_json::json!({
+        "status": "planned",
+        "dryRun": true,
+        "browserBuildProof": build,
+        "pool": pool,
+        "sessionName": name,
+        "desktopAssignment": {"state": "pending_provider_acquire"},
+    }))
+}
+
 /// Open a client-selected persistent profile through the application pool.
 /// Explicit paths are registered once; a changed ID/path binding fails closed.
 pub(crate) async fn execute_shared_remote_view_open(
@@ -411,6 +522,20 @@ pub(crate) async fn execute_shared_remote_view_open(
     name: String,
     mut command: serde_json::Value,
 ) -> Result<Option<serde_json::Value>, String> {
+    if super::remote_view::open::remote_view_open_dry_run(&command) {
+        let manifests = crate::flags::load_browser_build_manifest_status()?;
+        let plan = native_remote_view_open_plan(&command, &name, &manifests)?;
+        return Ok(Some(serde_json::json!({"success": true, "data": plan})));
+    }
+    let exact_build = requests_native_chromiumq(&command)
+        .then(|| {
+            if !cfg!(target_os = "linux") {
+                return Err("native_browser_artifact_unknown".into());
+            }
+            validate_exact_chromiumq_target(&command, &name)?;
+            chromiumq_artifact_proof(&crate::flags::load_browser_build_manifest_status()?)
+        })
+        .transpose()?;
     command["humanHandoff"] = serde_json::json!(true);
     pending_human_retention(&command)?;
     tokio::task::spawn_blocking(move || {
@@ -427,6 +552,9 @@ pub(crate) async fn execute_shared_remote_view_open(
         }
         require_managed_runtime_admission("launch", &command)?;
         validate_handoff_ttl(&command, current_unix_ms(), &agent_browser_service_model::BrowserRetentionPolicy::default())?;
+        if let Some(proof) = exact_build {
+            return host.open_exact_chromiumq(&name, &command, proof).map(Some);
+        }
         let managed_runtime_profile = host.managed_runtime_profile_for_command(&command)?;
         let selected_build = optional_string(&command, "browserBuild");
         let selected_executable = selected_build
@@ -535,6 +663,65 @@ pub(crate) async fn execute_shared_remote_view_open(
 }
 
 impl DefaultBrowserSessionHost {
+    fn open_exact_chromiumq(
+        &mut self,
+        name: &str,
+        command: &serde_json::Value,
+        mut proof: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let path = required_string(&proof, "executablePath")?.to_owned();
+        let sha256 = required_string(&proof, "executableSha256")?.to_owned();
+        // Stable identity for one fresh task name. Acquire's durable store
+        // fences retries whose earlier provider outcome is still unknown.
+        let key = format!(
+            "native-open-{}",
+            crate::install::sha256_bytes(name.as_bytes())
+        );
+        let previous = self.effects.begin_exact_chromiumq_open(path.clone(), key)?;
+        let response = self.execute_managed_command_inner(name, command, Some(&path));
+        self.effects.end_exact_chromiumq_open(previous)?;
+        let mut response = response?.ok_or("browser_session_managed_open_not_selected")?;
+        if response["success"] != true {
+            return Ok(response);
+        }
+
+        let identity = &response["browserSession"];
+        let browser_id = required_string(identity, "browserId")?;
+        let browser = self
+            .state
+            .browsers
+            .get(browser_id)
+            .ok_or("browser_build_process_identity_missing")?
+            .clone();
+        let actual = shared_browser_executable(browser.pid)?
+            .ok_or("browser_build_process_identity_unavailable")?;
+        if actual != Path::new(&path) {
+            return Err("browser_build_executable_mismatch".into());
+        }
+        if crate::install::file_sha256(&actual).as_deref() != Ok(sha256.as_str()) {
+            return Err("native_browser_artifact_hash_mismatch".into());
+        }
+        required_string(identity, "handoffId")?;
+        // Focus the just-launched target. The retained-handoff resolver can
+        // recover a missing browser, which would change this launch receipt.
+        self.focus_browser(
+            browser_id,
+            Some(required_string(identity, "targetId")?),
+            current_unix_ms(),
+        )?;
+        let evidence = self.effects.exact_open_evidence(&browser)?;
+        proof["state"] = serde_json::json!("matched");
+        proof["actualExecutablePath"] = serde_json::json!(actual);
+        response["browserBuildProof"] = proof;
+        response["presentationState"] = serde_json::json!("native_desktop");
+        response["operatorVisible"] = serde_json::json!({
+            "state": "ready", "proofScope": "owned_browser_window",
+        });
+        response["desktopAssignment"] = evidence["desktopAssignment"].clone();
+        response["windowEvidence"] = evidence["windowEvidence"].clone();
+        Ok(response)
+    }
+
     fn managed_runtime_profile_for_command(
         &self,
         command: &serde_json::Value,
@@ -1038,6 +1225,14 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         &mut self,
         request: OpenBrowserSession,
     ) -> Result<OpenBrowserSessionResult, String> {
+        self.open_with_build(request, None)
+    }
+
+    fn open_with_build(
+        &mut self,
+        request: OpenBrowserSession,
+        exact_executable: Option<&str>,
+    ) -> Result<OpenBrowserSessionResult, String> {
         let existing_task = self
             .state
             .sessions
@@ -1096,6 +1291,11 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
             }
             result => result?,
         };
+        if let Some(path) = exact_executable {
+            self.state
+                .profile_executables
+                .insert(result.profile_id.clone(), path.to_owned());
+        }
         self.commit_state()?;
         Ok(result)
     }
@@ -1681,6 +1881,11 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
             )
             .map_err(|_| "remote_view_tab_view_issuance_invalid")?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_effects(&mut self) -> &mut E {
+        &mut self.effects
     }
 
     pub(crate) fn state(&self) -> &BrowserSessionState {
@@ -2654,7 +2859,30 @@ where
         session_name: &str,
         command: &serde_json::Value,
     ) -> Result<Option<serde_json::Value>, String> {
+        self.execute_managed_command_inner(session_name, command, None)
+    }
+
+    fn execute_managed_command_inner(
+        &mut self,
+        session_name: &str,
+        command: &serde_json::Value,
+        exact_executable: Option<&str>,
+    ) -> Result<Option<serde_json::Value>, String> {
         self.refresh_before_ordinary_command()?;
+        if exact_executable.is_some()
+            && (self
+                .state
+                .sessions
+                .values()
+                .any(|session| session.name == session_name)
+                || self
+                    .state
+                    .disposable_profiles
+                    .values()
+                    .any(|profile| profile.session_name == session_name))
+        {
+            return Err("native_browser_session_not_fresh".into());
+        }
         let pending_human_ttl = pending_human_retention(command)?;
         if command
             .get("leaveOpen")
@@ -2745,7 +2973,7 @@ where
                         now_ms,
                     ),
                 };
-                self.open(request)?.session_id
+                self.open_with_build(request, exact_executable)?.session_id
             }
             [] => return Ok(None),
             [session_id] => session_id.clone(),
@@ -3400,6 +3628,46 @@ mod tests {
     };
     use std::fs;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn native_open_dry_run_leaves_existing_session_untouched() {
+        let mut state = BrowserSessionState::default();
+        state.sessions.insert(
+            "fixture-session".into(),
+            agent_browser_service_model::ManagedBrowserSession {
+                id: "fixture-session".into(),
+                name: "existing-fixture".into(),
+                profile_id: "fixture-profile".into(),
+                browser_id: "fixture-browser".into(),
+                created_at_ms: 1,
+                last_activity_at_ms: 2,
+                expires_at_ms: 3,
+                current_tab_id: None,
+            },
+        );
+        let host = effect_policy_fixture_host(state.clone(), BrowserProfileCatalog::default());
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(host)));
+        let result = execute_shared_remote_view_open(
+            shared.clone(),
+            "existing-fixture".into(),
+            serde_json::json!({
+                "action": "navigate",
+                "url": "https://example.test/",
+                "dryRun": true,
+                "sessionName": "existing-fixture"
+            }),
+        )
+        .await
+        .expect("native dry-run should plan without consulting the session owner")
+        .unwrap();
+        assert_eq!(result["data"]["sessionName"], "existing-fixture");
+        assert_eq!(
+            result["data"]["desktopAssignment"]["state"],
+            "pending_provider_acquire"
+        );
+        let host = shared.lock().unwrap();
+        assert_eq!(host.as_ref().unwrap().state, state);
+    }
 
     #[test]
     fn managed_binding_preserves_explicit_path_provenance() {

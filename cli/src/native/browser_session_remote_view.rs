@@ -29,6 +29,46 @@ pub(crate) enum RuntimeSessionEffects {
 }
 
 impl RuntimeSessionEffects {
+    pub(super) fn begin_exact_chromiumq_open(
+        &mut self,
+        path: String,
+        key: String,
+    ) -> Result<Option<String>, String> {
+        let Self::Remote(effects) = self else {
+            return Err("native_desktop_pool_mismatch".into());
+        };
+        effects.require_exact_open_pool(super::browser_session_host::CHROMIUMQ_NATIVE_POOL)?;
+        let previous = effects
+            .browser_effects_mut()
+            .replace_browser_executable(Some(path))?;
+        effects.replace_exact_open_key(Some(key));
+        Ok(previous)
+    }
+
+    pub(super) fn end_exact_chromiumq_open(
+        &mut self,
+        previous: Option<String>,
+    ) -> Result<(), String> {
+        let Self::Remote(effects) = self else {
+            return Err("native_desktop_pool_mismatch".into());
+        };
+        effects.replace_exact_open_key(None);
+        effects
+            .browser_effects_mut()
+            .replace_browser_executable(previous)?;
+        Ok(())
+    }
+
+    pub(super) fn exact_open_evidence(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+    ) -> Result<serde_json::Value, String> {
+        let Self::Remote(effects) = self else {
+            return Err("native_desktop_pool_mismatch".into());
+        };
+        effects.exact_open_evidence(browser)
+    }
+
     pub(super) fn replace_managed_runtime_profile(
         &mut self,
         name: Option<String>,
