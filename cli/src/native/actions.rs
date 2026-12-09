@@ -1271,32 +1271,18 @@ async fn execute_command_after_navigation_admission(
             "service_profile_lease_recover_apply" => {
                 handle_service_profile_lease_command(cmd).await
             }
-            "service_profile_diagnose" => {
-                handle_service_profile_recovery_command(cmd, state).await
-            }
-            "service_profile_acquire" => {
-                handle_service_profile_recovery_command(cmd, state).await
-            }
-            "service_profile_recovery_plan" => {
-                handle_service_profile_recovery_command(cmd, state).await
-            }
-            "service_profile_repair_plan" => {
-                handle_service_profile_recovery_command(cmd, state).await
-            }
-            "service_profile_recovery_apply" => {
-                handle_service_profile_recovery_command(cmd, state).await
-            }
-            "service_profile_repair_apply" => {
-                handle_service_profile_recovery_command(cmd, state).await
-            }
-            "service_profile_reset_plan" => {
-                handle_service_profile_recovery_command(cmd, state).await
-            }
-            "service_profile_reset_apply" => {
-                handle_service_profile_recovery_command(cmd, state).await
-            }
-            "service_profile_recovery_status" => {
-                handle_service_profile_recovery_command(cmd, state).await
+            "service_profile_diagnose"
+            | "service_profile_acquire"
+            | "service_profile_recovery_plan"
+            | "service_profile_repair_plan"
+            | "service_profile_recovery_apply"
+            | "service_profile_repair_apply"
+            | "service_profile_reset_plan"
+            | "service_profile_reset_apply"
+            | "service_profile_recovery_status" => {
+                // Share one heap-backed recovery future so its state does not
+                // inflate the shared dispatcher frame for every command.
+                Box::pin(handle_service_profile_recovery_command(cmd, state)).await
             }
             "service_profile_lookup" => handle_service_profile_lookup(cmd).await,
             "service_profile_seeding_handoff" => handle_service_profile_seeding_handoff(cmd).await,
