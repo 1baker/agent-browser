@@ -103,6 +103,7 @@ pub(crate) fn build_cdp_free_launch_plan(
             .or_else(|| env::var("AGENT_BROWSER_PROXY_PASSWORD").ok()),
         profile: launch_profile_from_sources(cmd, true),
         runtime_profile: runtime_profile_from_sources(cmd, true),
+        session_managed_runtime_profile: None,
         expected_browser_family: cmd
             .get("runtimeProfileBrowserFamily")
             .and_then(|value| value.as_str())
