@@ -33,7 +33,7 @@
 //! old selector, candidate process absence, dashboard route, and stable census
 //! prove that the failed transaction preserved its rollback generation.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
 use std::fs;
@@ -302,6 +302,11 @@ pub fn run_install_transactions_command(args: &[String]) {
                 let transaction_id = parse_install_transaction_id(args, "inspect")?;
                 inspect_install_transaction(&root, &transaction_id)
             }
+            "adopt-forward" => {
+                let (guard, replacement) = parse_forward_adoption_guard(args)?;
+                let _lock = WorkstationLock::acquire(&root)?;
+                adopt_forward_install_transaction(&root, &guard, &replacement)
+            }
             "resume" | "rollback" | "close" => {
                 let guard = parse_install_transaction_mutation_guard(args, operation)?;
                 let _lock = WorkstationLock::acquire(&root)?;
@@ -416,7 +421,8 @@ fn parse_install_transaction_mutation_guard(
             "--expected-revision" => Some(&mut expected_revision),
             "--candidate-generation" => Some(&mut candidate_generation_id),
             "--census-digest" => Some(&mut census),
-            "install" | "transactions" | "resume" | "rollback" | "close" | "--json" => None,
+            "install" | "transactions" | "resume" | "rollback" | "close" | "adopt-forward"
+            | "--json" => None,
             unknown => {
                 return Err(format!(
                     "Unknown install transactions {operation} argument: {unknown}"
@@ -471,6 +477,26 @@ fn parse_install_transaction_mutation_guard(
         candidate_generation_id,
         census_digest,
     })
+}
+
+fn parse_forward_adoption_guard(
+    args: &[String],
+) -> Result<(InstallTransactionMutationGuard, String), String> {
+    let mut ordinary = args.to_vec();
+    let position = ordinary
+        .iter()
+        .position(|arg| arg == "--new-candidate-generation")
+        .ok_or_else(|| {
+            "adopt-forward requires --new-candidate-generation <generation>".to_string()
+        })?;
+    let replacement = ordinary
+        .get(position + 1)
+        .filter(|value| !value.starts_with('-') && !value.is_empty())
+        .cloned()
+        .ok_or_else(|| "--new-candidate-generation requires a generation ID".to_string())?;
+    ordinary.drain(position..position + 2);
+    let guard = parse_install_transaction_mutation_guard(&ordinary, "adopt-forward")?;
+    Ok((guard, replacement))
 }
 
 fn load_guarded_install_transaction(
@@ -805,6 +831,333 @@ fn runtime_transfer_phase_is_effect_free(
             })
 }
 
+const FORWARD_ADOPTIONS: &str = "forwardAdoptions";
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForwardAdoption {
+    previous_generation_id: String,
+    previous_binary_sha256: String,
+    previous_support_manifest_sha256: String,
+    previous_stop_reason: Option<String>,
+    replacement_generation_id: String,
+    replacement_binary_sha256: String,
+    replacement_support_manifest_sha256: String,
+    revision: u64,
+}
+
+fn forward_adoption_eligible(transaction: &crate::runtime_adoption::UpgradeTransaction) -> bool {
+    transaction.state == crate::runtime_adoption::UpgradeTransactionState::OperatorRecoveryRequired
+        && transaction.terminal_result.as_deref() == Some("forward_completion_required")
+        && transaction
+            .service_state_migration
+            .as_ref()
+            .is_some_and(|migration| {
+                migration.committed && migration.status == "committed_no_change"
+            })
+}
+
+fn forward_adoption_history(
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
+) -> Result<Vec<ForwardAdoption>, String> {
+    transaction
+        .successor_fields
+        .get(FORWARD_ADOPTIONS)
+        .map_or_else(
+            || Ok(Vec::new()),
+            |history| {
+                serde_json::from_value(history.clone()).map_err(|error| {
+                    format!("install_transaction_forward_adoption_history_invalid:{error}")
+                })
+            },
+        )
+}
+
+fn read_generation_support_manifest(path: &Path) -> Result<Value, String> {
+    serde_json::from_slice(&fs::read(path).map_err(display_io("read support manifest", path))?)
+        .map_err(|error| format!("install_transaction_candidate_manifest_invalid:{error}"))
+}
+
+fn forward_adoption_install_args(manifest: &Value) -> Result<WorkstationInstallArgs, String> {
+    let port = |key: &str| {
+        manifest[key]
+            .as_u64()
+            .and_then(|value| u16::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or_else(|| format!("install_transaction_candidate_manifest_missing:{key}"))
+    };
+    Ok(WorkstationInstallArgs {
+        mode: InstallMode::Apply,
+        json: true,
+        force_browserless_upgrade: false,
+        runtime_replacement_policy: RuntimeReplacementPolicy::Preserve,
+        expected_runtime_replacement_plan_digest: None,
+        dashboard_port: port("dashboardPort")?,
+        guacamole_port: port("guacamolePort")?,
+    })
+}
+
+fn validate_forward_adoption_generation(
+    paths: &InstallPaths,
+    generation_id: &str,
+) -> Result<StagedWorkstationGeneration, String> {
+    if generation_id.starts_with('.')
+        || !generation_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
+        || generation_id.is_empty()
+    {
+        return Err("install_transaction_replacement_generation_invalid".to_string());
+    }
+    let generation = paths.generations_dir.join(generation_id);
+    validate_forward_adoption_tree(&generation)?;
+    let binary_sha256 = workstation_file_sha256(&generation.join("bin/agent-browser"))?;
+    let support = generation.join("support");
+    let support_manifest = support.join("manifest.json");
+    let support_manifest_sha256 = workstation_file_sha256(&support_manifest)?;
+    let manifest = read_generation_support_manifest(&support_manifest)?;
+    let seal = read_generation_support_manifest(&generation.join("generation.json"))?;
+    let args = forward_adoption_install_args(&manifest)?;
+    let units = render_units(
+        &paths.binary.display().to_string(),
+        &paths.current_selector.join("support"),
+        &paths.guacamole_secret_file,
+        args.dashboard_port,
+    );
+    let expected_id = format!(
+        "{}-{}-{}",
+        env!("CARGO_PKG_VERSION"),
+        &binary_sha256[..12],
+        &support_manifest_sha256[..12],
+    );
+    if generation_id != expected_id
+        || seal["schemaVersion"] != "agent-browser.runtime-generation.v1"
+        || seal["environment"] != "production"
+        || seal["generationId"] != generation_id
+        || seal["binarySha256"] != binary_sha256
+        || seal["supportManifestSha256"] != support_manifest_sha256
+        || seal["immutableInstallationPath"].as_str().map(Path::new) != Some(generation.as_path())
+        || workstation_bytes_sha256(render_manifest(&args, &binary_sha256, &units).as_bytes())
+            != support_manifest_sha256
+        || !crate::install::workstation_payload_file_integrity(
+            &support,
+            manifest.pointer("/controllerAssets/files"),
+        )
+        .1
+        || !crate::install::workstation_payload_file_integrity(
+            &support.join("guacamole"),
+            manifest.pointer("/guacamoleBundle/files"),
+        )
+        .1
+    {
+        return Err("install_transaction_replacement_generation_manifest_mismatch".to_string());
+    }
+    preflight_staged_generation(
+        &generation,
+        &binary_sha256,
+        &support_manifest_sha256,
+        &units,
+    )?;
+    Ok(StagedWorkstationGeneration {
+        generation_id: generation_id.to_string(),
+        generation_path: generation,
+        binary_sha256,
+        support_manifest_sha256,
+        rendered_units: units,
+    })
+}
+
+/// Forward adoption requires a self-contained generation, including assets
+/// whose content is not read until reconciliation.
+fn validate_forward_adoption_tree(path: &Path) -> Result<(), String> {
+    validate_sealed_generation_tree(path)?;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(entry) = pending.pop() {
+        let metadata = fs::symlink_metadata(&entry)
+            .map_err(display_io("inspect forward adoption candidate", &entry))?;
+        if metadata.is_dir() {
+            for child in fs::read_dir(&entry).map_err(display_io(
+                "read forward adoption candidate directory",
+                &entry,
+            ))? {
+                pending.push(child.map_err(|error| error.to_string())?.path());
+            }
+        } else if !metadata.is_file() {
+            return Err(
+                "install_transaction_replacement_generation_not_self_contained".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn forward_adoption_drain(
+    path: &Path,
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
+    preceding_generation: &str,
+) -> Result<(), String> {
+    let drain: crate::runtime_adoption::RuntimeAdmissionDrain = serde_json::from_slice(
+        &fs::read(path).map_err(display_io("read forward adoption admission drain", path))?,
+    )
+    .map_err(|error| format!("install_transaction_forward_adoption_drain_invalid:{error}"))?;
+    if drain.schema_version != crate::runtime_adoption::RUNTIME_ADOPTION_SCHEMA_VERSION
+        || drain.transaction_id != transaction.transaction_id
+        || drain.transaction_revision > transaction.revision
+        || (drain.candidate_generation_id != transaction.candidate_generation_id
+            && drain.candidate_generation_id != preceding_generation)
+    {
+        return Err("install_transaction_forward_adoption_drain_mismatch".to_string());
+    }
+    Ok(())
+}
+
+fn adopt_forward_install_transaction(
+    root: &Path,
+    guard: &InstallTransactionMutationGuard,
+    replacement_id: &str,
+) -> Result<Value, String> {
+    use crate::runtime_adoption::UpgradeTransactionState;
+
+    let (path, mut transaction) = load_guarded_install_transaction(root, guard)?;
+    let paths = install_paths(root);
+    if !forward_adoption_eligible(&transaction)
+        || !install_transaction_requires_forward_completion(&transaction)?
+        || !crate::runtime_adoption::upgrade_runtime_preservation_proven(&transaction)
+    {
+        return Err("install_transaction_forward_adoption_state_refused".to_string());
+    }
+    let previous_id = &transaction.candidate_generation_id;
+    let expected_selector = Path::new("generations").join(previous_id);
+    let selected = fs::read_link(&paths.current_selector).map_err(display_io(
+        "read forward adoption selector",
+        &paths.current_selector,
+    ))?;
+    if previous_id == replacement_id || selected != expected_selector {
+        return Err("install_transaction_forward_adoption_selector_mismatch".to_string());
+    }
+    let drain_path = root.join(".agent-browser/runtime-adoption/admission-drain.json");
+    forward_adoption_drain(&drain_path, &transaction, previous_id)?;
+    let replacement = validate_forward_adoption_generation(&paths, replacement_id)?;
+    let current_manifest =
+        read_generation_support_manifest(&paths.support_dir.join("manifest.json"))?;
+    let replacement_manifest = read_generation_support_manifest(
+        &replacement.generation_path.join("support/manifest.json"),
+    )?;
+    if current_manifest["dashboardPort"] != replacement_manifest["dashboardPort"]
+        || current_manifest["guacamolePort"] != replacement_manifest["guacamolePort"]
+    {
+        return Err("install_transaction_forward_adoption_port_mismatch".to_string());
+    }
+    let mut history = forward_adoption_history(&transaction)?;
+    history.push(ForwardAdoption {
+        previous_generation_id: transaction.candidate_generation_id.clone(),
+        previous_binary_sha256: transaction.candidate_binary_sha256.clone(),
+        previous_support_manifest_sha256: transaction.candidate_support_manifest_sha256.clone(),
+        previous_stop_reason: transaction.stop_reason.clone(),
+        replacement_generation_id: replacement.generation_id.clone(),
+        replacement_binary_sha256: replacement.binary_sha256.clone(),
+        replacement_support_manifest_sha256: replacement.support_manifest_sha256.clone(),
+        revision: transaction
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| "upgrade_transaction_revision_exhausted".to_string())?,
+    });
+    transaction.successor_fields.insert(
+        FORWARD_ADOPTIONS.to_string(),
+        serde_json::to_value(&history).map_err(|error| error.to_string())?,
+    );
+    transaction.dashboard_validation_summary = None;
+    transaction.presentation_validation_summary = None;
+    transaction.stop_reason = None;
+    transaction.terminal_result = None;
+    transaction.candidate_generation_id = replacement.generation_id;
+    transaction.candidate_binary_sha256 = replacement.binary_sha256;
+    transaction.candidate_support_manifest_sha256 = replacement.support_manifest_sha256;
+    with_transaction_candidate_install_custody(&paths, &mut transaction, |transaction| {
+        persist_upgrade_transition(
+            &path,
+            transaction,
+            UpgradeTransactionState::RuntimesTransferring,
+            "forward_adoption_recorded",
+        )
+    })?;
+    finish_forward_adoption(
+        root,
+        path,
+        transaction,
+        history.last().expect("adoption recorded"),
+        "adopt-forward",
+    )
+}
+
+/// The durable receipt precedes selector mutation. Exact resume accepts only
+/// the two selector and drain generations bound by that receipt.
+fn finish_forward_adoption(
+    root: &Path,
+    path: PathBuf,
+    mut transaction: crate::runtime_adoption::UpgradeTransaction,
+    adoption: &ForwardAdoption,
+    action: &str,
+) -> Result<Value, String> {
+    use crate::runtime_adoption::UpgradeTransactionState;
+
+    let paths = install_paths(root);
+    let drain_path = root.join(".agent-browser/runtime-adoption/admission-drain.json");
+    forward_adoption_drain(&drain_path, &transaction, &adoption.previous_generation_id)?;
+    let replacement =
+        validate_forward_adoption_generation(&paths, &adoption.replacement_generation_id)?;
+    if replacement.generation_id != transaction.candidate_generation_id
+        || replacement.binary_sha256 != adoption.replacement_binary_sha256
+        || replacement.binary_sha256 != transaction.candidate_binary_sha256
+        || replacement.support_manifest_sha256 != adoption.replacement_support_manifest_sha256
+        || replacement.support_manifest_sha256 != transaction.candidate_support_manifest_sha256
+    {
+        return Err("install_transaction_forward_adoption_candidate_changed".to_string());
+    }
+    let selected = fs::read_link(&paths.current_selector).map_err(display_io(
+        "read forward adoption selector",
+        &paths.current_selector,
+    ))?;
+    let replacement_target = Path::new("generations").join(&replacement.generation_id);
+    let previous_target = Path::new("generations").join(&adoption.previous_generation_id);
+    if selected != replacement_target && selected != previous_target {
+        return Err("install_transaction_forward_adoption_selector_mismatch".to_string());
+    }
+    with_transaction_candidate_install_custody(&paths, &mut transaction, |transaction| {
+        if selected == previous_target {
+            select_generation(&paths, &replacement.generation_id)?;
+        }
+        if transaction.state != UpgradeTransactionState::PostCommitValidating {
+            if transaction.state == UpgradeTransactionState::OperatorRecoveryRequired {
+                persist_upgrade_transition(
+                    &path,
+                    transaction,
+                    UpgradeTransactionState::RuntimesTransferring,
+                    "forward_adoption_reconciliation_retry",
+                )?;
+            }
+            persist_upgrade_transition(
+                &path,
+                transaction,
+                UpgradeTransactionState::PostCommitValidating,
+                "forward_adoption_post_commit_validating",
+            )?;
+        }
+        persist_admission_drain(&drain_path, transaction)
+    })?;
+
+    let (args, mut prepared) =
+        rehydrate_prepared_payload_transaction(root, path, transaction, true)?;
+    resume_prepared_payload_transaction(root, &args, &mut prepared)?;
+    Ok(serde_json::json!({
+        "schemaVersion": "agent-browser.install-transaction-action.v1",
+        "success": true,
+        "changed": true,
+        "action": action,
+        "transaction": install_transaction_summary(&prepared.transaction),
+    }))
+}
+
 fn resume_install_transaction(
     root: &Path,
     guard: &InstallTransactionMutationGuard,
@@ -812,6 +1165,17 @@ fn resume_install_transaction(
     use crate::runtime_adoption::UpgradeTransactionState;
 
     let (path, mut transaction) = load_guarded_install_transaction(root, guard)?;
+    if let Some(adoption) = forward_adoption_history(&transaction)?.last() {
+        if matches!(
+            transaction.state,
+            UpgradeTransactionState::RuntimesTransferring
+                | UpgradeTransactionState::PostCommitValidating
+        ) || forward_adoption_eligible(&transaction)
+        {
+            return finish_forward_adoption(root, path, transaction, adoption, "resume");
+        }
+    }
+
     if matches!(
         transaction.state,
         UpgradeTransactionState::OperatorRecoveryRequired
@@ -1162,10 +1526,28 @@ fn resume_prepared_payload_transaction(
     use crate::runtime_adoption::UpgradeTransactionState;
 
     let isolated_root = env::var_os("AGENT_BROWSER_WORKSTATION_ROOT").is_some();
-    let presentation_bypass =
-        crate::runtime_replacement::plan_from_upgrade_transaction(&prepared.transaction)?.is_some();
+    let forward_adoption = prepared
+        .transaction
+        .successor_fields
+        .contains_key(FORWARD_ADOPTIONS);
+    let presentation_bypass = !forward_adoption
+        && crate::runtime_replacement::plan_from_upgrade_transaction(&prepared.transaction)?
+            .is_some();
     let mut paths = install_paths(root);
     let mut quiesced = None;
+
+    if forward_adoption && !isolated_root && prepared.dashboard_candidate.is_none() {
+        if let Err(error) = prepare_dashboard_candidate_for_transaction(root, args, prepared) {
+            return Err(rollback_resumed_transaction(
+                &paths,
+                prepared,
+                true,
+                None,
+                "forward_adoption_dashboard_shadow_failed",
+                error,
+            ));
+        }
+    }
 
     if !isolated_root
         && !presentation_bypass
@@ -1469,6 +1851,9 @@ fn install_transaction_safe_actions(
     use crate::runtime_adoption::UpgradeTransactionState::*;
     if install_transaction_requires_forward_completion(transaction).unwrap_or(true) {
         return match transaction.state {
+            OperatorRecoveryRequired if forward_adoption_eligible(transaction) => {
+                vec!["inspect", "resume", "adopt-forward"]
+            }
             OperatorRecoveryRequired => vec!["inspect", "resume"],
             Accepted => vec!["inspect", "finalize"],
             OldGenerationRetirable => vec!["inspect", "review_gc"],
@@ -1612,11 +1997,23 @@ fn inspect_install_transaction(root: &Path, transaction_id: &str) -> Result<Valu
         "schemaVersion".to_string(),
         Value::String("agent-browser.install-transaction-inspect.v1".to_string()),
     );
-    for key in ["dashboardShadowPort", "dashboardShadowFailure"] {
+    for key in [
+        "dashboardShadowPort",
+        "dashboardShadowFailure",
+        FORWARD_ADOPTIONS,
+    ] {
         if let Some(value) = transaction.successor_fields.get(key) {
             object.insert(key.to_string(), value.clone());
         }
     }
+    let drain_path = root.join(".agent-browser/runtime-adoption/admission-drain.json");
+    let admission_draining = drain_path
+        .try_exists()
+        .map_err(display_io("inspect admission drain", &drain_path))?;
+    object.insert(
+        "admissionDraining".to_string(),
+        Value::Bool(admission_draining),
+    );
     object.insert(
         "nextSafeAction".to_string(),
         Value::String(next_safe_action.to_string()),
@@ -6381,7 +6778,17 @@ fn expected_upgrade_runtime_host_transition_ready_with(
     ) else {
         return false;
     };
-    if candidate.generation_id != expected.candidate_generation_id
+    // A forward adoption updates the selected payload without rewriting the
+    // identity of the already-committed runtime owner.
+    let retained_candidate = forward_adoption_history(expected).is_ok_and(|history| {
+        history.last().is_some_and(|entry| {
+            entry.replacement_generation_id == expected.candidate_generation_id
+        }) && history.iter().any(|entry| {
+            entry.previous_generation_id == candidate.generation_id
+                && entry.previous_binary_sha256 == candidate.binary_sha256
+        })
+    });
+    if (!retained_candidate && candidate.generation_id != expected.candidate_generation_id)
         || expected.old_generation_id.as_deref() != Some(old.generation_id.as_str())
     {
         return false;
@@ -6501,7 +6908,27 @@ fn expected_upgrade_runtime_host_transition_ready_with(
             additional_source_hosts.push(identity);
         }
     }
-    let expected_host_count = 2 + additional_source_hosts.len();
+    let source_present = hosts.iter().any(|host| exact_host(host, old));
+    let exact_source_finalized = retained_candidate
+        && matches!(
+            crate::process_identity::observe_process(old.pid),
+            crate::process_identity::ProcessObservation::Missing
+        )
+        && !hosts
+            .iter()
+            .any(|host| host["pid"].as_u64() == Some(u64::from(old.pid)))
+        && expected
+            .runtime_handoffs
+            .iter()
+            .all(|handoff| !handoff.committed || handoff.source_finalized)
+        && convergence
+            .lanes
+            .iter()
+            .all(|lane| lane.state == crate::runtime_adoption::RuntimeLaneTransferState::Finalized);
+    if !source_present && !exact_source_finalized {
+        return false;
+    }
+    let expected_host_count = 1 + usize::from(source_present) + additional_source_hosts.len();
     let exact_additional_host =
         |host: &Value, identity: &crate::process_identity::RecordedProcessIdentity| {
             host.get("pid").and_then(Value::as_u64) == Some(u64::from(identity.pid))
@@ -6509,7 +6936,6 @@ fn expected_upgrade_runtime_host_transition_ready_with(
                     == Some(identity.start_token.as_str())
         };
     if hosts.len() != expected_host_count
-        || !hosts.iter().any(|host| exact_host(host, old))
         || additional_source_hosts.iter().any(|identity| {
             !hosts
                 .iter()
@@ -6528,9 +6954,10 @@ fn expected_upgrade_runtime_host_transition_ready_with(
         listener.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
     };
     listeners.len() == expected_host_count
-        && listeners
-            .iter()
-            .any(|listener| listener_pid(listener, old.pid))
+        && (!source_present
+            || listeners
+                .iter()
+                .any(|listener| listener_pid(listener, old.pid)))
         && listeners
             .iter()
             .any(|listener| listener_pid(listener, effective_candidate_pid))
@@ -12999,7 +13426,7 @@ fn parse_port(value: Option<&String>, flag: &str) -> Result<u16, String> {
 }
 
 fn workstation_usage() -> &'static str {
-    "Usage: agent-browser install workstation <--dry-run|--apply> [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]\n       agent-browser install workstation status [--json]\n       agent-browser install workstation recover --transaction-id <id> [--json]\n       agent-browser install workstation finalize [--json]\n       agent-browser install workstation gc <--dry-run|--apply> [--json]\n       agent-browser install transactions list [--json]\n       agent-browser install transactions inspect --transaction-id <id> [--json]\n       agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json\n       agent-browser install transactions <resume|rollback|close> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]"
+    "Usage: agent-browser install workstation <--dry-run|--apply> [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]\n       agent-browser install workstation status [--json]\n       agent-browser install workstation recover --transaction-id <id> [--json]\n       agent-browser install workstation finalize [--json]\n       agent-browser install workstation gc <--dry-run|--apply> [--json]\n       agent-browser install transactions list [--json]\n       agent-browser install transactions inspect --transaction-id <id> [--json]\n       agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json\n       agent-browser install transactions <resume|rollback|close> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]\n       agent-browser install transactions adopt-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --new-candidate-generation <generation> --census-digest <sha256|none> [--json]"
 }
 
 #[derive(Debug)]
@@ -13273,24 +13700,69 @@ fn install_paths(root: &Path) -> InstallPaths {
     }
 }
 
+/// Stage the reviewed executable and its embedded workstation payload without
+/// acquiring an install transaction or changing the selected generation.
+pub(crate) fn stage_reviewed_candidate(
+    binary: &Path,
+    manifest: &[u8],
+    closure: &[u8],
+    sealed: &[u8],
+) -> Result<Value, String> {
+    let running = env::current_exe()
+        .map_err(|error| format!("candidate stage executable unavailable:{error}"))?;
+    if !binary.is_absolute() || fs::canonicalize(binary).ok().as_deref() != Some(running.as_path())
+    {
+        return Err(
+            "candidate stage must run from the exact reviewed absolute executable".to_string(),
+        );
+    }
+    let reviewed =
+        ReviewedCandidatePayload::from_documents(binary.to_path_buf(), manifest, closure, sealed)?;
+    let paths = install_paths(&workstation_root()?);
+    let manifest = read_generation_support_manifest(&paths.support_dir.join("manifest.json"))?;
+    let args = forward_adoption_install_args(&manifest)?;
+    let staged = stage_payload_generation(&paths, &args, &reviewed.source, true)?;
+    Ok(serde_json::json!({
+        "success": true,
+        "generationId": staged.generation_id,
+        "generationManifestSha256": workstation_file_sha256(&staged.generation_path.join("generation.json"))?,
+        "supportManifestSha256": staged.support_manifest_sha256,
+        "binarySha256": staged.binary_sha256,
+        "sealSha256": reviewed.binding.artifact_seal_sha256,
+        "candidateManifestSha256": reviewed.binding.candidate_manifest_sha256,
+    }))
+}
+
 fn stage_payload_generation_from_source(
     paths: &InstallPaths,
     args: &WorkstationInstallArgs,
     source: &WorkstationPayloadSource,
 ) -> Result<StagedWorkstationGeneration, String> {
+    stage_payload_generation(paths, args, source, false)
+}
+
+fn stage_payload_generation(
+    paths: &InstallPaths,
+    args: &WorkstationInstallArgs,
+    source: &WorkstationPayloadSource,
+    stage_only: bool,
+) -> Result<StagedWorkstationGeneration, String> {
     validate_generation_install_preconditions(paths)?;
     let source_binary_sha256 = source.verify()?;
-    let staging = paths
-        .root
-        .join(".agent-browser/install-staging")
-        .join(format!(
-            "{}-{}",
-            env!("CARGO_PKG_VERSION"),
-            uuid::Uuid::new_v4()
-        ));
-    if staging.exists() {
-        fs::remove_dir_all(&staging).map_err(display_io("clear install staging", &staging))?;
-    }
+    let staging = if stage_only {
+        paths
+            .generations_dir
+            .join(format!(".stage-{}", uuid::Uuid::new_v4()))
+    } else {
+        paths
+            .root
+            .join(".agent-browser/install-staging")
+            .join(format!(
+                "{}-{}",
+                env!("CARGO_PKG_VERSION"),
+                uuid::Uuid::new_v4(),
+            ))
+    };
 
     let result = (|| {
         let staged_binary = staging.join("bin/agent-browser");
@@ -13378,7 +13850,27 @@ fn stage_payload_generation_from_source(
         )?;
         inject_failure("generation-preflight-ready")?;
 
-        commit_immutable_generation(&staging, &generation_path)?;
+        if stage_only {
+            // Seal before atomically publishing so a reader can never adopt
+            // a partially sealed generation. An existing directory is nonempty.
+            match fs::symlink_metadata(&generation_path) {
+                Ok(_) => return Err("candidate_stage_generation_already_exists".to_string()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(display_io(
+                        "inspect generation destination",
+                        &generation_path,
+                    )(error))
+                }
+            }
+            seal_generation_tree(&staging)?;
+            fs::rename(&staging, &generation_path).map_err(display_io(
+                "publish sealed workstation candidate",
+                &generation_path,
+            ))?;
+        } else {
+            commit_immutable_generation(&staging, &generation_path)?;
+        }
         inject_failure("generation-staged")?;
         Ok(StagedWorkstationGeneration {
             generation_id,
@@ -14726,7 +15218,7 @@ fn set_private_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn fail(message: &str, json: bool) -> ! {
+pub(crate) fn fail(message: &str, json: bool) -> ! {
     if json {
         println!(
             "{}",
@@ -21879,6 +22371,48 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
             &multi_source_transaction,
             &[]
         ));
+        let mut adopted = transaction.clone();
+        adopted.candidate_generation_id = "generation-replacement".to_string();
+        adopted.candidate_binary_sha256 = "d".repeat(64);
+        let mut adopted_report = report.clone();
+        adopted_report["data"]["runtimeMultiplicity"]["selectedGenerationId"] =
+            adopted.candidate_generation_id.clone().into();
+        adopted_report["data"]["liveDashboardRuntime"]["workstationUpgrade"]
+            ["selectedGenerationId"] = adopted.candidate_generation_id.clone().into();
+        assert!(!install_doctor_reports_expected_upgrade_ready(
+            &adopted_report,
+            &adopted,
+            &[]
+        ));
+        adopted.successor_fields.insert(
+            FORWARD_ADOPTIONS.to_string(),
+            serde_json::to_value([ForwardAdoption {
+                previous_generation_id: transaction.candidate_generation_id.clone(),
+                previous_binary_sha256: transaction.candidate_binary_sha256.clone(),
+                previous_support_manifest_sha256: transaction
+                    .candidate_support_manifest_sha256
+                    .clone(),
+                previous_stop_reason: None,
+                replacement_generation_id: adopted.candidate_generation_id.clone(),
+                replacement_binary_sha256: adopted.candidate_binary_sha256.clone(),
+                replacement_support_manifest_sha256: "e".repeat(64),
+                revision: 18,
+            }])
+            .unwrap(),
+        );
+        assert!(install_doctor_reports_expected_upgrade_ready(
+            &adopted_report,
+            &adopted,
+            &[]
+        ));
+        adopted_report["data"]["runtimeMultiplicity"]["runtimeHosts"][1]["socketIdentity"] =
+            "unix:foreign:42".into();
+        assert!(!install_doctor_reports_expected_upgrade_ready(
+            &adopted_report,
+            &adopted,
+            &[]
+        ));
+
         let mut unrelated = report;
         unrelated["data"]["daemonListenerInventory"]["listeners"] =
             serde_json::json!([{"pid": 41}, {"pid": 42}, {"pid": 43}]);
@@ -24163,6 +24697,390 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    struct ForwardAdoptionFixture {
+        root: PathBuf,
+        paths: InstallPaths,
+        args: WorkstationInstallArgs,
+        transaction: crate::runtime_adoption::UpgradeTransaction,
+        ledger: PathBuf,
+        drain: PathBuf,
+        state: PathBuf,
+        replacement: StagedWorkstationGeneration,
+        source: WorkstationPayloadSource,
+    }
+
+    impl ForwardAdoptionFixture {
+        fn new(root: PathBuf) -> Self {
+            let paths = install_paths(&root);
+            let state = root.join(".agent-browser/service/state.json");
+            write_private_json_atomic(&state, &serde_json::json!({
+                "schemaVersion": crate::native::service_state_migration::SERVICE_STATE_SCHEMA_VERSION,
+                "profileLeaseSchemaVersion": "agent-browser.profile-lease.v1",
+            })).unwrap();
+            let args = WorkstationInstallArgs {
+                mode: InstallMode::Apply,
+                json: true,
+                force_browserless_upgrade: false,
+                runtime_replacement_policy: RuntimeReplacementPolicy::Preserve,
+                expected_runtime_replacement_plan_digest: None,
+                dashboard_port: 4848,
+                guacamole_port: 8092,
+            };
+            let fixture_source = |label: &str| {
+                let path = root.join(label);
+                fs::write(&path, label).unwrap();
+                WorkstationPayloadSource::reviewed(path, workstation_bytes_sha256(label.as_bytes()))
+                    .unwrap()
+            };
+            let previous =
+                stage_payload_generation_from_source(&paths, &args, &fixture_source("stuck"))
+                    .unwrap();
+            select_generation(&paths, &previous.generation_id).unwrap();
+            let mut transaction = new_upgrade_transaction(
+                &paths,
+                previous.generation_id,
+                previous.binary_sha256,
+                previous.support_manifest_sha256,
+            );
+            transaction.state = crate::runtime_adoption::UpgradeTransactionState::CensusStable;
+            transaction.runtime_census_digest = Some("a".repeat(64));
+            let ledger = transaction_path(&root, &transaction.transaction_id);
+            prepare_service_state_migration_transaction(&root, &ledger, &mut transaction).unwrap();
+            commit_prepared_service_state_migration(&mut transaction).unwrap();
+            assert_eq!(
+                transaction.service_state_migration.as_ref().unwrap().status,
+                "committed_no_change"
+            );
+            transaction.state =
+                crate::runtime_adoption::UpgradeTransactionState::OperatorRecoveryRequired;
+            transaction.terminal_result = Some("forward_completion_required".to_string());
+            transaction.revision = 17;
+            transaction
+                .runtime_handoffs
+                .push(crate::runtime_adoption::UpgradeRuntimeHandoff {
+                    source_session: "retained-source".to_string(),
+                    candidate_session: "retained-candidate".to_string(),
+                    source_socket_dir: None,
+                    source_runtime_host: true,
+                    source_process_identity: None,
+                    mode: crate::runtime_adoption::BrowserAdoptionMode::CooperativeTransfer,
+                    committed: true,
+                    source_finalized: true,
+                    irreversible_source_revocation: false,
+                });
+            write_private_json_atomic(&ledger, &transaction).unwrap();
+            let drain = root.join(".agent-browser/runtime-adoption/admission-drain.json");
+            persist_admission_drain(&drain, &transaction).unwrap();
+            let source = fixture_source("replacement");
+            let before = Self::protected_hashes(&ledger, &paths.current_selector, &drain, &state);
+            let replacement = stage_payload_generation(&paths, &args, &source, true).unwrap();
+            assert_eq!(
+                before,
+                Self::protected_hashes(&ledger, &paths.current_selector, &drain, &state)
+            );
+            Self {
+                root,
+                paths,
+                args,
+                transaction,
+                ledger,
+                drain,
+                state,
+                replacement,
+                source,
+            }
+        }
+
+        fn protected_hashes(
+            ledger: &Path,
+            selector: &Path,
+            drain: &Path,
+            state: &Path,
+        ) -> [Option<String>; 4] {
+            [
+                workstation_file_sha256(ledger).ok(),
+                fs::read_link(selector)
+                    .ok()
+                    .map(|target| workstation_bytes_sha256(target.as_os_str().as_encoded_bytes())),
+                workstation_file_sha256(drain).ok(),
+                workstation_file_sha256(state).ok(),
+            ]
+        }
+
+        fn hashes(&self) -> [Option<String>; 4] {
+            Self::protected_hashes(
+                &self.ledger,
+                &self.paths.current_selector,
+                &self.drain,
+                &self.state,
+            )
+        }
+
+        fn guard(&self) -> InstallTransactionMutationGuard {
+            InstallTransactionMutationGuard {
+                transaction_id: self.transaction.transaction_id.clone(),
+                expected_revision: self.transaction.revision,
+                candidate_generation_id: self.transaction.candidate_generation_id.clone(),
+                census_digest: self.transaction.runtime_census_digest.clone(),
+            }
+        }
+
+        fn read(&self) -> crate::runtime_adoption::UpgradeTransaction {
+            serde_json::from_slice(&fs::read(&self.ledger).unwrap()).unwrap()
+        }
+    }
+
+    impl Drop for ForwardAdoptionFixture {
+        fn drop(&mut self) {
+            remove_generation_tree(&self.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn forward_adoption_reconciles_and_accepts_at_next_revision() {
+        let root = env::temp_dir().join(format!("forward-adoption-{}", uuid::Uuid::new_v4()));
+        let env_guard = EnvGuard::new(&["AGENT_BROWSER_WORKSTATION_ROOT"]);
+        env_guard.set("AGENT_BROWSER_WORKSTATION_ROOT", root.to_str().unwrap());
+        let fixture = ForwardAdoptionFixture::new(root);
+        let before = fixture.hashes();
+        let args = [
+            "install",
+            "transactions",
+            "adopt-forward",
+            "--transaction-id",
+            &fixture.transaction.transaction_id,
+            "--expected-revision",
+            "17",
+            "--candidate-generation",
+            &fixture.transaction.candidate_generation_id,
+            "--new-candidate-generation",
+            &fixture.replacement.generation_id,
+            "--census-digest",
+            fixture
+                .transaction
+                .runtime_census_digest
+                .as_deref()
+                .unwrap(),
+        ]
+        .map(str::to_string);
+        let (guard, replacement) = parse_forward_adoption_guard(&args).unwrap();
+        let result =
+            adopt_forward_install_transaction(&fixture.root, &guard, &replacement).unwrap();
+        assert_eq!(result["transaction"]["state"], "accepted");
+        let transaction = fixture.read();
+        assert_eq!(
+            transaction.transaction_id,
+            fixture.transaction.transaction_id
+        );
+        assert_eq!(
+            transaction.runtime_handoffs,
+            fixture.transaction.runtime_handoffs
+        );
+        assert_eq!(
+            transaction.service_state_migration,
+            fixture.transaction.service_state_migration
+        );
+        let history = forward_adoption_history(&transaction).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].revision, 18);
+        assert_eq!(
+            history[0].previous_generation_id,
+            fixture.transaction.candidate_generation_id
+        );
+        assert_eq!(history[0].replacement_generation_id, replacement);
+        assert!(transaction
+            .checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.name == "forward_adoption_post_commit_validating"));
+        assert_eq!(
+            transaction.dashboard_validation_summary.as_deref(),
+            Some("isolated_source_fixture_payload_validated")
+        );
+        assert_eq!(
+            selected_generation_id(&fixture.paths).as_deref(),
+            Some(replacement.as_str())
+        );
+        assert_eq!(fixture.hashes()[3], before[3]);
+        let inspected =
+            inspect_install_transaction(&fixture.root, &transaction.transaction_id).unwrap();
+        assert_eq!(inspected["admissionDraining"], false);
+    }
+
+    #[test]
+    fn forward_adoption_refusals_preserve_protected_bytes() {
+        use crate::runtime_adoption::UpgradeTransactionState;
+        let root =
+            env::temp_dir().join(format!("forward-adoption-guards-{}", uuid::Uuid::new_v4()));
+        let fixture = ForwardAdoptionFixture::new(root);
+        let replacement = &fixture.replacement.generation_id;
+        for guard in [
+            InstallTransactionMutationGuard {
+                transaction_id: format!("upgrade-{}", uuid::Uuid::new_v4()),
+                ..fixture.guard()
+            },
+            InstallTransactionMutationGuard {
+                expected_revision: 16,
+                ..fixture.guard()
+            },
+            InstallTransactionMutationGuard {
+                census_digest: Some("b".repeat(64)),
+                ..fixture.guard()
+            },
+            InstallTransactionMutationGuard {
+                candidate_generation_id: replacement.clone(),
+                ..fixture.guard()
+            },
+        ] {
+            let before = fixture.hashes();
+            assert!(adopt_forward_install_transaction(&fixture.root, &guard, replacement).is_err());
+            assert_eq!(fixture.hashes(), before);
+        }
+        let mut transaction = fixture.transaction.clone();
+        for case in 0..4 {
+            match case {
+                0 => transaction.state = UpgradeTransactionState::PostCommitValidating,
+                1 => transaction.terminal_result = Some("other".to_string()),
+                2 => {
+                    transaction
+                        .service_state_migration
+                        .as_mut()
+                        .unwrap()
+                        .committed = false
+                }
+                _ => {
+                    transaction.service_state_migration.as_mut().unwrap().status =
+                        "committed".to_string()
+                }
+            }
+            write_private_json_atomic(&fixture.ledger, &transaction).unwrap();
+            let before = fixture.hashes();
+            assert!(adopt_forward_install_transaction(
+                &fixture.root,
+                &fixture.guard(),
+                replacement
+            )
+            .is_err());
+            assert_eq!(fixture.hashes(), before);
+            transaction = fixture.transaction.clone();
+        }
+        write_private_json_atomic(&fixture.ledger, &transaction).unwrap();
+        for candidate in [
+            "missing",
+            "../outside",
+            fixture.transaction.candidate_generation_id.as_str(),
+        ] {
+            let before = fixture.hashes();
+            assert!(
+                adopt_forward_install_transaction(&fixture.root, &fixture.guard(), candidate)
+                    .is_err()
+            );
+            assert_eq!(fixture.hashes(), before);
+        }
+        let selected = fs::read_link(&fixture.paths.current_selector).unwrap();
+        let foreign_selector =
+            Path::new("foreign").join(&fixture.transaction.candidate_generation_id);
+        restore_generation_selector(&fixture.paths, Some(&foreign_selector)).unwrap();
+        let before = fixture.hashes();
+        assert!(
+            adopt_forward_install_transaction(&fixture.root, &fixture.guard(), replacement)
+                .is_err()
+        );
+        assert_eq!(fixture.hashes(), before);
+        restore_generation_selector(&fixture.paths, Some(&selected)).unwrap();
+
+        let drain = fs::read(&fixture.drain).unwrap();
+        fs::remove_file(&fixture.drain).unwrap();
+        let before = fixture.hashes();
+        assert!(
+            adopt_forward_install_transaction(&fixture.root, &fixture.guard(), replacement)
+                .is_err()
+        );
+        assert_eq!(fixture.hashes(), before);
+        let mut foreign: crate::runtime_adoption::RuntimeAdmissionDrain =
+            serde_json::from_slice(&drain).unwrap();
+        foreign.transaction_id = format!("upgrade-{}", uuid::Uuid::new_v4());
+        write_private_json_atomic(&fixture.drain, &foreign).unwrap();
+        let before = fixture.hashes();
+        assert!(
+            adopt_forward_install_transaction(&fixture.root, &fixture.guard(), replacement)
+                .is_err()
+        );
+        assert_eq!(fixture.hashes(), before);
+        fs::write(&fixture.drain, drain).unwrap();
+
+        let manifest = fixture.replacement.generation_path.join("generation.json");
+        let mut permissions = fs::metadata(&manifest).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(permissions.mode() | 0o200);
+        }
+        #[cfg(not(unix))]
+        permissions.set_readonly(false);
+        fs::set_permissions(&manifest, permissions).unwrap();
+        let before = fixture.hashes();
+        assert!(
+            adopt_forward_install_transaction(&fixture.root, &fixture.guard(), replacement)
+                .is_err()
+        );
+        assert_eq!(fixture.hashes(), before);
+        fs::write(&manifest, b"{}").unwrap();
+        seal_generation_tree(&manifest).unwrap();
+        assert!(
+            adopt_forward_install_transaction(&fixture.root, &fixture.guard(), replacement)
+                .is_err()
+        );
+        assert_eq!(fixture.hashes(), before);
+    }
+
+    #[test]
+    fn forward_adoption_stage_refuses_an_existing_sealed_generation() {
+        let root = env::temp_dir().join(format!("forward-adoption-stage-{}", uuid::Uuid::new_v4()));
+        let fixture = ForwardAdoptionFixture::new(root);
+        let before = fixture.hashes();
+        let manifest = fixture.replacement.generation_path.join("generation.json");
+        let seal = workstation_file_sha256(&manifest).unwrap();
+        let error = stage_payload_generation(&fixture.paths, &fixture.args, &fixture.source, true)
+            .err()
+            .unwrap();
+        assert_eq!(error, "candidate_stage_generation_already_exists");
+        assert_eq!(fixture.hashes(), before);
+        assert_eq!(workstation_file_sha256(&manifest).unwrap(), seal);
+    }
+
+    #[test]
+    fn forward_adoption_resumes_after_selector_interruption() {
+        let root = env::temp_dir().join(format!(
+            "forward-adoption-interrupted-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let env_guard = EnvGuard::new(&[
+            "AGENT_BROWSER_WORKSTATION_ROOT",
+            "AGENT_BROWSER_WORKSTATION_FAIL_AFTER",
+        ]);
+        env_guard.set("AGENT_BROWSER_WORKSTATION_ROOT", root.to_str().unwrap());
+        let fixture = ForwardAdoptionFixture::new(root);
+        let before = fixture.hashes();
+        env_guard.set("AGENT_BROWSER_WORKSTATION_FAIL_AFTER", "selector-staged");
+        let replacement = &fixture.replacement.generation_id;
+        let error = adopt_forward_install_transaction(&fixture.root, &fixture.guard(), replacement)
+            .unwrap_err();
+        assert!(error.contains("selector-staged"));
+        let interrupted = fixture.read();
+        assert_eq!(interrupted.revision, 18);
+        assert_eq!(interrupted.candidate_generation_id, *replacement);
+        assert_eq!(fixture.hashes()[1..], before[1..]);
+        env_guard.set("AGENT_BROWSER_WORKSTATION_FAIL_AFTER", "");
+        let guard = InstallTransactionMutationGuard {
+            expected_revision: interrupted.revision,
+            candidate_generation_id: replacement.clone(),
+            ..fixture.guard()
+        };
+        let result = resume_install_transaction(&fixture.root, &guard).unwrap();
+        assert_eq!(result["transaction"]["state"], "accepted");
+        assert!(!fixture.drain.exists());
     }
 
     #[test]

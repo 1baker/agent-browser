@@ -1641,7 +1641,10 @@ fn workstation_payload_status_for_root(root: &Path) -> serde_json::Value {
     })
 }
 
-fn workstation_payload_file_integrity(base: &Path, entries: Option<&Value>) -> (Vec<Value>, bool) {
+pub(crate) fn workstation_payload_file_integrity(
+    base: &Path,
+    entries: Option<&Value>,
+) -> (Vec<Value>, bool) {
     let Some(entries) = entries.and_then(Value::as_array) else {
         return (Vec::new(), false);
     };

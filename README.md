@@ -713,6 +713,28 @@ retained as a private terminal-detail artifact, and the close checkpoint keeps
 zero-effect history distinguishable in newer list and inspect output. A legacy
 `closed_zero_effect` enum advertises one exact guarded `close` action to
 normalize that record.
+When inspect reports `operator_recovery_required` with
+`forward_completion_required` and a `committed_no_change` migration, an operator
+can replace the payload while retaining the committed runtime effects. Build
+and review a `production_shaped` candidate first. Run staging from that
+candidate's own absolute executable path and pass the sealed build documents.
+Staging uses the current generation's ports, publishes only a new sealed
+artifact, and refuses a generation ID already in the store.
+
+```bash
+"$reviewed_binary" install candidate stage --binary "$reviewed_binary" --manifest "$candidate_manifest" --input-closure "$input_closure" --sealed-artifact "$sealed_artifact" --json
+"$reviewed_binary" install transactions adopt-forward --transaction-id "$transaction_id" --expected-revision "$revision" --candidate-generation "$current_candidate" --new-candidate-generation "$staged_generation" --census-digest "$census_digest" --json
+"$reviewed_binary" install transactions inspect --transaction-id "$transaction_id" --json
+```
+
+In plain English: Use `generationId` from stage and the exact current guard
+values from inspect. Adoption records both generations in `forwardAdoptions`,
+retains the transaction and admission drain owner, and runs post-commit
+reconciliation with the staged bytes. Inspect must report `accepted` and
+`admissionDraining: false`. If reconciliation stops after the adoption revision
+was written, inspect again and use exact guarded `resume` with the current
+ledger values. The previous guard is stale once the adoption revision is written.
+
 Rollback after generation and state commit restores the exact state snapshot
 and previous selector or enters typed operator recovery. There is no inferred
 latest transaction and no broad force-unlock operation.

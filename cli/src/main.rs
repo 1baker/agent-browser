@@ -2374,6 +2374,13 @@ fn main() {
             run_install_doctor(&flags);
             return;
         }
+        if clean.get(1).map(String::as_str) == Some("candidate") {
+            if clean.get(2).map(String::as_str) != Some("stage") {
+                workstation_install::fail("Expected install candidate stage", flags.json);
+            }
+            candidate::run_candidate_command(&clean[1..], flags.json);
+            return;
+        }
         if clean.get(1).map(|s| s.as_str()) == Some("workstation") {
             workstation_install::run_workstation_command(&args);
             return;

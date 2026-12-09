@@ -100,6 +100,19 @@ Do not call these commands as a substitute for ordinary task continuation.
 A new ordinary task command refreshes stale clean session state before acting;
 unpublished effects remain held for reconciliation without command replay.
 
+### Guarded forward adoption
+
+For an operator-approved recovery of an exact `operator_recovery_required`
+transaction with `forward_completion_required` and `committed_no_change`,
+use `install candidate stage` from the absolute reviewed production candidate
+executable with its sealed build documents. Staging returns `generationId`.
+Use that value as `--new-candidate-generation` on `install transactions
+adopt-forward`, with the transaction ID, revision, current candidate and
+census digest from inspect. The action preserves the drain owner and committed
+effects through reconciliation. Confirm acceptance and drain release using
+inspect. After an interruption use exact guarded resume from fresh inspect
+values. Source or fixture success grants no authority to run this procedure.
+
 ### Read-only reconcile preflight
 
 On Linux, use the captured transaction revision, route profile, and session to

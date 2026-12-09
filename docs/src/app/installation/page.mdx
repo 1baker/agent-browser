@@ -521,6 +521,26 @@ the bootstrap may instead use an exact retained RDP browser whose ready owner,
 valid target, reattach recommendation, and an unallocated ready route agree.
 This is advisory presentation evidence. The candidate may reattach the browser
 and record a generation-bound durable handoff receipt after deployment.
+### Forward adoption
+
+For an exact `operator_recovery_required / forward_completion_required`
+transaction with a `committed_no_change` migration, inspect the transaction
+and stage a reviewed, production-shaped candidate from its own absolute
+executable. Supply the original sealed build documents to staging.
+
+```bash
+"$reviewed_binary" install candidate stage --binary "$reviewed_binary" --manifest "$candidate_manifest" --input-closure "$input_closure" --sealed-artifact "$sealed_artifact" --json
+"$reviewed_binary" install transactions adopt-forward --transaction-id "$transaction_id" --expected-revision "$revision" --candidate-generation "$current_candidate" --new-candidate-generation "$staged_generation" --census-digest "$census_digest" --json
+"$reviewed_binary" install transactions inspect --transaction-id "$transaction_id" --json
+```
+
+In plain English: Staging publishes a sealed candidate artifact while admission
+remains held. Adoption uses `generationId` from the stage receipt and the exact
+guard fields from inspect. The ledger records both generations and retains the
+committed effects and drain owner. Reconciliation and acceptance run within
+adoption. Confirm `state: accepted` and `admissionDraining: false`. After an
+interrupted adoption, use guarded resume with the current values from inspect.
+
 While the workstation admission drain is active, bind this reattach to the
 exact current transaction ID and revision through its runtime admission claim.
 The candidate requalifies the current provider inventory immediately before

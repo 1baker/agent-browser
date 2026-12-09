@@ -36,6 +36,7 @@ struct InstallArguments {
 enum CandidateInstallMode {
     DryRun,
     Apply,
+    Stage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +86,7 @@ pub(crate) fn run_candidate_command(args: &[String], json_output: bool) {
         }),
         "build" => crate::candidate_build::run_candidate_build(args, json_output),
         "test" => crate::candidate_test::run_candidate_test(args, json_output),
-        "install" => parse_install_arguments(args).and_then(|parsed| {
+        "install" | "stage" => parse_install_arguments(args).and_then(|parsed| {
             if parsed.progress_json && !json_output {
                 return Err("--progress-json requires --apply and --json".to_string());
             }
@@ -96,6 +97,14 @@ pub(crate) fn run_candidate_command(args: &[String], json_output: bool) {
             let sealed_artifact = fs::read(&parsed.sealed_artifact)
                 .map_err(|error| format!("failed to read sealed artifact: {error}"))?;
             match parsed.mode {
+                CandidateInstallMode::Stage => {
+                    crate::workstation_install::stage_reviewed_candidate(
+                        Path::new(&parsed.binary),
+                        &manifest,
+                        &closure,
+                        &sealed_artifact,
+                    )
+                }
                 CandidateInstallMode::DryRun => install_candidate_documents(
                     Path::new(&parsed.binary),
                     &manifest,
@@ -303,6 +312,10 @@ fn candidate_recovery_args(args: &[String], json_output: bool) -> Result<Vec<Str
 }
 
 fn print_human_report(report: &Value) {
+    if let Some(generation) = report.get("generationId").and_then(Value::as_str) {
+        println!("Staged workstation generation: {generation}");
+        return;
+    }
     println!(
         "Candidate state: {}",
         report
@@ -366,13 +379,15 @@ fn parse_install_arguments(args: &[String]) -> Result<InstallArguments, String> 
     let mut manifest = None;
     let mut input_closure = None;
     let mut sealed_artifact = None;
-    let mut mode = None;
+    let stage = args.get(1).map(String::as_str) == Some("stage");
+    let mut mode = stage.then_some(CandidateInstallMode::Stage);
     let mut progress_json = false;
     let mut index = 0;
     while index < args.len() {
         let argument = args[index].as_str();
         let slot = match argument {
             "candidate" | "install" => None,
+            "stage" if stage && index == 1 => None,
             "--binary" => Some((&mut binary, "--binary")),
             "--manifest" => Some((&mut manifest, "--manifest")),
             "--input-closure" => Some((&mut input_closure, "--input-closure")),
