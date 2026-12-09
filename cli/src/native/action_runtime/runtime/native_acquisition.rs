@@ -111,8 +111,10 @@ pub(super) fn admit_cold_navigation(
     // Pin the identity evaluated above so launch cannot select another profile
     // from ambient defaults. Keep the original explicit lane unchanged.
     admitted["runtimeProfile"] = json!(profile_id);
-    if let Some(path) = metadata.user_data_dir {
-        admitted["profile"] = json!(path);
+    // A managed name already pins the directory. Turning its derived path
+    // into a profile selector would bypass managed parent preparation.
+    if let Some(profile) = options.profile {
+        admitted["profile"] = json!(profile);
     }
     admitted["identityAssurance"] = json!("self-declared");
     admitted["profileChildAccess"] =
