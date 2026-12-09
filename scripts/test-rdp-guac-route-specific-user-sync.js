@@ -20,6 +20,7 @@ const stateDir = join(fixtureRoot, 'state');
 const binDir = join(fixtureRoot, 'bin');
 const sqlPath = join(fixtureRoot, 'route-write.sql');
 const dockerLog = join(fixtureRoot, 'docker.jsonl');
+const xrdpConfig = join(fixtureRoot, 'xrdp.ini');
 const script = resolve('scripts/sync-rdp-guac-route-specific-user-pool.sh');
 const legacyScript = resolve('scripts/sync-rdp-guac-existing-user-route-pool.sh');
 
@@ -27,6 +28,7 @@ mkdirSync(join(guacDir, 'init'), { recursive: true });
 mkdirSync(binDir, { recursive: true });
 writeFileSync(join(guacDir, 'compose.yml'), 'services: {}\n');
 writeFileSync(join(guacDir, 'init', '001-initdb.sql'), '-- fixture schema\n');
+writeFileSync(xrdpConfig, '[Globals]\nport=3390\n');
 writeSecrets();
 
 writeFileSync(join(binDir, 'getent'), `#!/usr/bin/env bash
@@ -67,8 +69,12 @@ try {
   const dryRun = run(['--dry-run']);
   assert.equal(dryRun.status, 0, `dry run must succeed: ${dryRun.stdout}${dryRun.stderr}`);
   assert.match(dryRun.stdout, /No Guacamole records were changed\./);
+  assert.match(dryRun.stdout, /RDP target: host\.docker\.internal:3390/);
   assert.doesNotMatch(dryRun.stdout, /route-a-secret|route-b-secret/);
   assert.equal(readOptional(sqlPath), '', 'dry run must not execute route SQL');
+  const override = run(['--dry-run'], script, '3391');
+  assert.equal(override.status, 0, override.stderr);
+  assert.match(override.stdout, /RDP target: host\.docker\.internal:3391/);
 
   const legacyDryRun = run(['--dry-run'], legacyScript);
   assert.equal(
@@ -86,6 +92,7 @@ try {
   assert.doesNotMatch(applied.stdout, /route-a-secret|route-b-secret/);
 
   const sql = readFileSync(sqlPath, 'utf8');
+  assert.match(sql, /'port', '3390'/);
   assert.match(sql, /BEGIN;/, 'route migration must be transactional');
   assert.match(sql, /COMMIT;/, 'route migration must commit only after postconditions');
   assert.match(sql, /Agent Browser RDP Existing User Route A/);
@@ -135,7 +142,7 @@ function writeSecrets({ includeRouteBPassword = true } = {}) {
   writeFileSync(secretFile, `${lines.join('\n')}\n`, { mode: 0o600 });
 }
 
-function run(args, commandPath = script) {
+function run(args, commandPath = script, targetPort = '') {
   return spawnSync('bash', [commandPath, ...args], {
     cwd: process.cwd(),
     encoding: 'utf8',
@@ -146,6 +153,9 @@ function run(args, commandPath = script) {
       AGENT_BROWSER_GUACAMOLE_SECRET_FILE: secretFile,
       AGENT_BROWSER_GUACAMOLE_STATE_DIR: stateDir,
       AGENT_BROWSER_GUACAMOLE_IDENTITY_FILE: join(stateDir, 'guacamole-postgres-identity.json'),
+      AGENT_BROWSER_RDP_TARGET_HOST: 'host.docker.internal',
+      AGENT_BROWSER_RDP_TARGET_PORT: targetPort,
+      AGENT_BROWSER_XRDP_CONFIG: xrdpConfig,
       P79_DOCKER_LOG: dockerLog,
       P79_SQL_PATH: sqlPath,
     },

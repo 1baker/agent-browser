@@ -3,6 +3,8 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadAgentBrowserEnv } from './lib/agent-browser-env.js';
 import {
   routeDisplayInspectorPath,
@@ -271,6 +273,7 @@ from (
   select
     c.connection_id::text as "connectionId",
     c.connection_name as "connectionName",
+    c.parent_id as "parentId",
     c.protocol,
     max(case when p.parameter_name = 'hostname' then p.parameter_value end) as hostname,
     max(case when p.parameter_name = 'port' then p.parameter_value end) as port,
@@ -284,6 +287,7 @@ from (
   group by
     c.connection_id,
     c.connection_name,
+    c.parent_id,
     c.protocol,
     c.max_connections,
     c.max_connections_per_user
@@ -656,6 +660,43 @@ function readiness(status, evidence, nextAction, recovery) {
   return { status, evidence, nextAction, recovery };
 }
 
+function backendPortStatus(connections) {
+  const helper = fileURLToPath(new URL('./lib/rdp-route-user-pool.py', import.meta.url));
+  const secretFile = process.env.AGENT_BROWSER_GUACAMOLE_SECRET_FILE ||
+    join(process.env.AGENT_BROWSER_HOME || join(process.env.HOME || '', '.agent-browser'), 'secrets', 'guacamole.env');
+  const result = commandResult('python3', ['-I', helper, 'port-status', '--secret-file', secretFile], {
+    input: JSON.stringify(connections),
+  });
+  if (result.status !== 0) return null;
+  return JSON.parse(result.stdout);
+}
+
+function backendPortReadiness(portStatus) {
+  const component = 'rdp_backend_port_matches_xrdp';
+  if (!portStatus) {
+    return {
+      component,
+      ...readiness('blocked', 'Could not compare Guacamole connection ports with xrdp.ini.',
+        'inspect_rdp_backend_ports', 'Check that the route inventory and the Python route helper are available.'),
+    };
+  }
+  const { mismatches, xrdpPort, localRouteCount } = portStatus;
+  if (mismatches.length === 0) {
+    return {
+      component,
+      ...readiness('ready', `${localRouteCount} managed local Guacamole connection(s) agree with xrdp.ini port ${xrdpPort}.`,
+        'none', 'Managed local XRDP ports are aligned.'),
+    };
+  }
+  const evidence = mismatches.map(({ connectionId, oldPort }) =>
+    `connection ${connectionId}: Guacamole port ${oldPort}, xrdp.ini port ${xrdpPort}`).join('; ');
+  return {
+    component,
+    ...readiness('failed', evidence, 'repair_rdp_backend_port',
+      'Preview the port diff with pnpm sync:rdp-guac-route-specific-user-pool -- --repair-port. Add --apply to write the port changes.'),
+  };
+}
+
 const dockerReady = dockerContainerRunning('agent-browser-guacamole-postgres');
 const guacamoleReady = dockerContainerRunning('agent-browser-guacamole');
 const guacdReady = dockerContainerRunning('agent-browser-guacd');
@@ -688,6 +729,9 @@ const query = dockerReady ? queryGuacamoleConnections() : {
   connections: [],
 };
 const connections = query.connections || [];
+const portStatus = query.ok ? backendPortStatus(connections) : null;
+const portReadiness = backendPortReadiness(portStatus);
+const mismatchedPortIds = new Set(portStatus?.mismatches.map(({ connectionId }) => connectionId));
 const selectedConnections = routePoolCandidates(connections);
 const schema = dockerReady ? queryGuacamoleSchema() : {
   ok: false,
@@ -745,6 +789,7 @@ const ready = Boolean(
     query.ok &&
     permissions.ok &&
     hasMinimumSelectedConnections &&
+    portReadiness.status === 'ready' &&
     selectedRdpTargetsReady &&
     selectedRouteDisplaysReady &&
     (allSelectedTargetsDistinct || allowSharedTarget),
@@ -755,6 +800,8 @@ const routePoolJson = ready || hasMinimumSelectedConnections
       const displayProbe = routeDisplayProbes.get(connection.connectionId);
       const routeReady = guacamoleWebProbe.ok &&
         guacamoleLoginProbe.ok &&
+        portStatus !== null &&
+        !mismatchedPortIds.has(connection.connectionId) &&
         rdpProbe?.ok === true &&
         displayProbe?.ok === true;
       return routePoolEntry(connection, index, routeBases, {
@@ -905,6 +952,7 @@ const components = [
         : 'P03 requires routes that do not collapse onto the same shared desktop. Use distinct RDP targets or pass --allow-shared-target only for diagnostics.',
     ),
   },
+  portReadiness,
   ...selectedConnections.map((connection) => {
     const probe = rdpTcpProbes.get(connection.connectionId);
     return {

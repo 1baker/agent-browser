@@ -1832,6 +1832,11 @@ fn recommend_next_command(next_action: &str) -> Value {
             "requiresInteractiveSudo": false,
             "why": "The Guacamole token endpoint rejected the configured credentials; repair the agent-browser Guacamole secret file before opening route clients."
         }),
+        "repair_rdp_backend_port" => json!({
+            "command": "pnpm sync:rdp-guac-route-specific-user-pool -- --repair-port",
+            "requiresInteractiveSudo": false,
+            "why": "Preview the port-only diff for managed Guacamole connections to local XRDP. Add --apply to write the reviewed changes."
+        }),
         "run_rdp_gateway_readiness" => json!({
             "command": "pnpm test:rdp-gateway-readiness-live",
             "requiresInteractiveSudo": false,

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { request } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { connect } from 'node:net';
+import { fileURLToPath } from 'node:url';
 
 const requireHtml5Client = process.argv.includes('--require-html5-client');
 loadAgentBrowserEnv();
@@ -170,7 +171,10 @@ const commands = {
 const guacdContainerName = process.env.AGENT_BROWSER_GUACD_CONTAINER || 'agent-browser-guacd';
 const guacdContainerRunning = dockerContainerRunning(guacdContainerName);
 const guacdTcp = await tcpCheck('127.0.0.1', 4822);
-const xrdpTcp = await tcpCheck('127.0.0.1', 3389);
+const portHelper = fileURLToPath(new URL('./lib/rdp-route-user-pool.py', import.meta.url));
+const portResult = spawnSync('python3', ['-I', portHelper, 'xrdp-port'], { encoding: 'utf8' });
+const xrdpPort = portResult.status === 0 ? Number(portResult.stdout.trim()) : 3389;
+const xrdpTcp = await tcpCheck('127.0.0.1', xrdpPort);
 const html5Client = viewUrl ? await httpCheck(viewUrl) : { ok: false, url: null, error: 'AGENT_BROWSER_REMOTE_VIEW_URL is unset' };
 const privateDisplays = privateDisplayReadiness();
 const guacdReady = Boolean((commands.guacd && guacdTcp.ok) || guacdContainerRunning);
@@ -191,7 +195,7 @@ const readinessComponents = [
   {
     component: 'xrdp',
     status: commands.xrdp && xrdpTcp.ok ? 'ready' : 'failed',
-    evidence: commands.xrdp ? `xrdp command at ${commands.xrdp}; tcp 127.0.0.1:3389 ${xrdpTcp.ok ? 'reachable' : xrdpTcp.error}` : 'xrdp command not found',
+    evidence: commands.xrdp ? `xrdp command at ${commands.xrdp}; tcp 127.0.0.1:${xrdpPort} ${xrdpTcp.ok ? 'reachable' : xrdpTcp.error}` : 'xrdp command not found',
     nextAction: commands.xrdp && xrdpTcp.ok ? 'none' : 'start_or_install_xrdp',
     recovery: commands.xrdp && xrdpTcp.ok ? 'xrdp is reachable.' : 'Install or start xrdp, then rerun the RDP gateway readiness smoke.',
   },

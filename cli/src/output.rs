@@ -6821,6 +6821,8 @@ Examples:
   agent-browser doctor windows-browser --host 127.0.0.1 --port 9222 --json
   agent-browser doctor remote-view
   agent-browser doctor remote-view --json
+    Reports managed Guacamole port drift against the local XRDP configuration.
+    Preview a port repair from the checkout with pnpm sync:rdp-guac-route-specific-user-pool -- --repair-port.
   agent-browser doctor remote-view --session google-messages --route-id guacamole:1 --json
   agent-browser remote-view open https://www.linkedin.com/ --runtime-profile stealthcdp-default --browser-build stealthcdp_chromium --view-stream-provider rdp_gateway --service-name codex --agent-name Codex --task-name "Open browser task" --origin-kind agent
   agent-browser remote-view open linkedin.com --route-pool-entry-id pool-a --display :11 --dry-run

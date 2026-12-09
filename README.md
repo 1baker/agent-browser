@@ -3495,6 +3495,20 @@ stable issue codes with remediation text, drift findings, and the next setup
 action. It also reports the installed helper's route desktop template readiness
 as `helperDesktopSession` and emits `remote_view_route_desktop_helper_stale`
 when the root-owned helper still writes a terminal-first route desktop.
+
+The `rdp_backend_port_matches_xrdp` check reports the connection ID, effective
+Guacamole port and local XRDP port for each managed local mismatch. Provisioning
+and route sync read `[Globals] port` from `/etc/xrdp/xrdp.ini`, defaulting to 3389
+when the config does not give a numeric port. `AGENT_BROWSER_RDP_TARGET_PORT`
+still overrides the provisioning and full-sync port.
+
+From the checkout, run
+`pnpm sync:rdp-guac-route-specific-user-pool -- --repair-port` to preview the
+JSON diff. Add `--apply` to set only the `port` parameter for managed root-level
+RDP connections to `host.docker.internal`, using the local XRDP port. Each diff
+entry includes the connection ID and old and new ports. An empty array means
+there are no port changes.
+
 Embedded diagnostic timeouts use distinct `*_timed_out` issue codes and do not
 claim that the underlying install or readiness check failed. Run the reported
 direct helper command to resolve an inconclusive timeout. When route-display

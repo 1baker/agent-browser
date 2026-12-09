@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import string
 import sys
@@ -16,6 +17,108 @@ CANONICAL_SECRET = "XRDP_AGENT_BROWSER_ROUTE_USER_POOL_JSON"
 PASSWORD_ALPHABET = string.ascii_letters + string.digits + "-_."
 MAX_CONNECTIONS = 8
 MAX_CONNECTIONS_PER_USER = 8
+DEFAULT_RDP_PORT = "3389"
+LOCAL_XRDP_HOST = "host.docker.internal"
+
+
+def xrdp_port() -> str:
+    """Read the numeric listener port; Guacamole defaults to 3389."""
+    path = Path(os.environ.get("AGENT_BROWSER_XRDP_CONFIG") or "/etc/xrdp/xrdp.ini")
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError):
+        return DEFAULT_RDP_PORT
+
+    in_globals = False
+    for line in lines:
+        setting = re.split(r"[;#]", line, maxsplit=1)[0].strip()
+        if setting.startswith("[") and setting.endswith("]"):
+            in_globals = setting[1:-1].strip().lower() == "globals"
+        key, separator, value = setting.partition("=")
+        if in_globals and separator and key.strip().lower() == "port":
+            port = value.strip()
+            if re.fullmatch(r"[0-9]{1,5}", port) and 0 < int(port) <= 65535:
+                return str(int(port))
+            return DEFAULT_RDP_PORT
+    return DEFAULT_RDP_PORT
+
+
+def managed_route_names(routes: list[dict[str, str]]) -> set[str]:
+    return {
+        route[field]
+        for route in routes
+        for field in ("connectionName", "legacyConnectionName")
+        if route[field]
+    }
+
+
+def backend_port_status(connections: list[dict], names: set[str], port: str) -> dict:
+    local_routes = [
+        connection for connection in connections
+        if connection["protocol"] == "rdp"
+        and connection["parentId"] is None
+        and connection["hostname"] == LOCAL_XRDP_HOST
+        and connection["connectionName"] in names
+    ]
+    return {
+        "xrdpPort": port,
+        "localRouteCount": len(local_routes),
+        "mismatches": [
+            {
+                "connectionId": connection["connectionId"],
+                "oldPort": connection["port"] or DEFAULT_RDP_PORT,
+            }
+            for connection in local_routes
+            if (connection["port"] or DEFAULT_RDP_PORT) != port
+        ],
+    }
+
+
+def render_port_repair_sql(names: set[str], port: str, apply: bool) -> str:
+    quoted_names = ", ".join(quote(name) for name in sorted(names))
+    target_port = quote(port)
+    candidates = f"""
+WITH candidates AS (
+  SELECT c.connection_id,
+         COALESCE(NULLIF(port.parameter_value, ''), '{DEFAULT_RDP_PORT}') AS old_port,
+         {target_port} AS new_port
+  FROM guacamole_connection c
+  JOIN guacamole_connection_parameter host
+    ON host.connection_id = c.connection_id AND host.parameter_name = 'hostname'
+  LEFT JOIN guacamole_connection_parameter port
+    ON port.connection_id = c.connection_id AND port.parameter_name = 'port'
+  WHERE c.protocol = 'rdp'
+    AND c.parent_id IS NULL
+    AND c.connection_name IN ({quoted_names})
+    AND host.parameter_value = '{LOCAL_XRDP_HOST}'
+    AND COALESCE(NULLIF(port.parameter_value, ''), '{DEFAULT_RDP_PORT}') <> {target_port}
+)"""
+    diff = """
+SELECT COALESCE(json_agg(json_build_object(
+  'connectionId', candidates.connection_id,
+  'oldPort', old_port,
+  'newPort', new_port
+) ORDER BY candidates.connection_id), '[]'::json)
+FROM candidates"""
+    if not apply:
+        return f"{candidates}\n{diff};"
+
+    # Keep the candidate selection and diff consistent with concurrent record edits.
+    return f"""
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+LOCK TABLE guacamole_connection IN SHARE MODE;
+LOCK TABLE guacamole_connection_parameter IN SHARE ROW EXCLUSIVE MODE;
+{candidates}, changed AS (
+  INSERT INTO guacamole_connection_parameter (connection_id, parameter_name, parameter_value)
+  SELECT connection_id, 'port', new_port FROM candidates
+  ON CONFLICT (connection_id, parameter_name) DO UPDATE
+    SET parameter_value = EXCLUDED.parameter_value
+  RETURNING connection_id
+)
+{diff}
+JOIN changed USING (connection_id);
+COMMIT;""".strip()
 
 
 def read_env_file(path: Path) -> dict[str, str]:
@@ -354,6 +457,12 @@ def main() -> int:
         type=bounded_connection_limit,
         default=MAX_CONNECTIONS_PER_USER,
     )
+    subparsers.add_parser("xrdp-port")
+    port_status = subparsers.add_parser("port-status")
+    port_status.add_argument("--secret-file", type=Path, required=True)
+    port_repair = subparsers.add_parser("port-repair-sql")
+    port_repair.add_argument("--secret-file", type=Path, required=True)
+    port_repair.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "resolve":
@@ -365,7 +474,7 @@ def main() -> int:
             )
             if not args.quiet:
                 print(json.dumps(routes, separators=(",", ":")))
-        else:
+        elif args.command == "sql":
             routes = normalized_inventory(json.load(sys.stdin))
             if any(not route["password"] for route in routes):
                 raise ValueError("route_user_inventory_password_missing")
@@ -378,6 +487,18 @@ def main() -> int:
                     args.max_connections_per_user,
                 )
             )
+        elif args.command == "xrdp-port":
+            print(xrdp_port())
+        else:
+            routes = resolve_inventory(
+                args.secret_file, generate_passwords=False, allow_missing_passwords=True
+            )
+            names = managed_route_names(routes)
+            port = xrdp_port()
+            if args.command == "port-status":
+                print(json.dumps(backend_port_status(json.load(sys.stdin), names, port)))
+            else:
+                print(render_port_repair_sql(names, port, args.apply))
         return 0
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(str(error), file=sys.stderr)
