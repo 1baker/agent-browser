@@ -1150,6 +1150,7 @@ pub(crate) fn launch_options_from_env() -> LaunchOptions {
         runtime_profile: (!shared_runtime_host_process())
             .then(runtime_profile_from_env)
             .flatten(),
+        session_managed_runtime_profile: None,
         expected_browser_family: None,
         allow_file_access: env::var("AGENT_BROWSER_ALLOW_FILE_ACCESS")
             .map(|v| v == "1" || v == "true")
@@ -1264,6 +1265,7 @@ pub(crate) async fn handle_launch(cmd: &Value, state: &mut DaemonState) -> Resul
             .or_else(|| env::var("AGENT_BROWSER_PROXY_PASSWORD").ok()),
         profile: launch_profile_from_sources(cmd, !(runtime_attach_managed && has_cdp)),
         runtime_profile: runtime_profile_from_sources(cmd, true),
+        session_managed_runtime_profile: None,
         expected_browser_family: cmd
             .get("runtimeProfileBrowserFamily")
             .and_then(|v| v.as_str())

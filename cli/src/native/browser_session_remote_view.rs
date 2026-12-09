@@ -28,6 +28,19 @@ pub(crate) enum RuntimeSessionEffects {
     Remote(Box<RemoteEffects>),
 }
 
+impl RuntimeSessionEffects {
+    pub(super) fn replace_managed_runtime_profile(
+        &mut self,
+        name: Option<String>,
+    ) -> Option<String> {
+        let effects = match self {
+            Self::Local(effects) => effects,
+            Self::Remote(effects) => effects.browser_effects_mut(),
+        };
+        effects.replace_managed_runtime_profile(name)
+    }
+}
+
 pub(super) struct RemoteViewRuntimeContext {
     adapter: RemoteViewApplicationAdapter<RemoteViewApplicationHttp>,
     pool: RemoteViewSessionPool,

@@ -76,6 +76,11 @@ impl<
             activities: BTreeSet::new(),
         })
     }
+    /// Configure the underlying browser adapter before starting an operation.
+    pub fn browser_effects_mut(&mut self) -> &mut E {
+        &mut self.effects
+    }
+
     /// Configure demand-driven capacity. This performs no provider request.
     pub fn with_pool(mut self, pool: RemoteViewSessionPool) -> Result<Self, String> {
         if pool.name.is_empty() || pool.desired_desktops == 0 {

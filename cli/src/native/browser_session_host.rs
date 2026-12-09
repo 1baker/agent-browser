@@ -427,6 +427,7 @@ pub(crate) async fn execute_shared_remote_view_open(
         }
         require_managed_runtime_admission("launch", &command)?;
         validate_handoff_ttl(&command, current_unix_ms(), &agent_browser_service_model::BrowserRetentionPolicy::default())?;
+        let managed_runtime_profile = host.managed_runtime_profile_for_command(&command)?;
         let selected_build = optional_string(&command, "browserBuild");
         let selected_executable = selected_build
             .map(browser_build_executable)
@@ -459,19 +460,20 @@ pub(crate) async fn execute_shared_remote_view_open(
                 .select_browser_executable(expected.to_string_lossy().into_owned())?;
         }
 
-        // Restore retained runtime ownership before navigation uses its target.
-        // The manager handles live reuse and positively absent idle-cleaned owners.
-        if let Some(profile) = optional_string(&command, "runtimeProfile") {
-            let retained: Vec<String> = host.state.browsers.values()
-                .filter(|browser| browser.profile_id == profile)
-                .map(|browser| browser.id.clone())
-                .collect();
-            for browser_id in retained {
-                host.manager()?.recover_retained_browser(&browser_id)?;
-                host.commit_state()?;
+        let mut response = host.with_managed_runtime_profile(managed_runtime_profile, |host| {
+            // Recover retained owners before navigation uses their targets.
+            if let Some(profile) = optional_string(&command, "runtimeProfile") {
+                let retained: Vec<String> = host.state.browsers.values()
+                    .filter(|browser| browser.profile_id == profile)
+                    .map(|browser| browser.id.clone())
+                    .collect();
+                for browser_id in retained {
+                    host.manager()?.recover_retained_browser(&browser_id)?;
+                    host.commit_state()?;
+                }
             }
-        }
-        let mut response = host.execute_managed_command(&name, &command)?;
+            host.execute_managed_command(&name, &command)
+        })?;
         if let Some(response) = response
             .as_mut()
             .filter(|response| response["success"] == true)
@@ -532,6 +534,49 @@ pub(crate) async fn execute_shared_remote_view_open(
     .map_err(|_| "browser_session_host_join_failed")?
 }
 
+impl DefaultBrowserSessionHost {
+    fn managed_runtime_profile_for_command(
+        &self,
+        command: &serde_json::Value,
+    ) -> Result<Option<String>, String> {
+        // An explicit or configured path keeps path binding, even if it
+        // coincides with the default directory for the runtime name.
+        if command.get("profile").is_some()
+            || command
+                .get("params")
+                .and_then(|params| params.get("profile"))
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let Some(name) = optional_string(command, "runtimeProfile") else {
+            return Ok(None);
+        };
+        let Some(profile) = self.catalog.profiles.get(name) else {
+            return Ok(None);
+        };
+        if profile.kind != agent_browser_service_model::BrowserProfileKind::Named {
+            return Ok(None);
+        }
+        super::cdp::chrome::validate_session_managed_profile_path(
+            name,
+            Path::new(&profile.user_data_dir),
+        )?;
+        Ok(Some(name.to_owned()))
+    }
+
+    fn with_managed_runtime_profile<T>(
+        &mut self,
+        name: Option<String>,
+        operation: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let previous = self.effects.replace_managed_runtime_profile(name);
+        let result = operation(self);
+        self.effects.replace_managed_runtime_profile(previous);
+        result
+    }
+}
+
 pub(crate) async fn execute_shared_managed_command(
     shared: SharedBrowserSessionHost,
     name: String,
@@ -560,6 +605,15 @@ pub(crate) async fn execute_shared_managed_command(
             *host = Some(load_default_browser_session_host()?);
         }
         let host = host.as_mut().ok_or("browser_session_host_missing")?;
+        if matches!(command["action"].as_str(), Some("navigate" | "tab_new"))
+            && host.effects.admits_ordinary_sessions()
+        {
+            host.refresh_before_ordinary_command()?;
+            let managed_runtime_profile = host.managed_runtime_profile_for_command(&command)?;
+            return host.with_managed_runtime_profile(managed_runtime_profile, |host| {
+                host.execute_managed_command(&name, &command)
+            });
+        }
         host.execute_managed_command(&name, &command)
     })
     .await
@@ -3304,6 +3358,48 @@ mod tests {
     };
     use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn managed_binding_preserves_explicit_path_provenance() {
+        use agent_browser_service_model::BrowserProfileKind;
+
+        let name = "fixture-route";
+        let path = crate::runtime_profile::runtime_profile_user_data_dir(name).unwrap();
+        let mut catalog = BrowserProfileCatalog::default();
+        catalog.profiles.insert(
+            name.into(),
+            BrowserProfileCatalogEntry {
+                id: name.into(),
+                name: name.into(),
+                user_data_dir: path.to_str().unwrap().into(),
+                kind: BrowserProfileKind::Named,
+            },
+        );
+        let mut host = effect_policy_fixture_host(BrowserSessionState::default(), catalog);
+        let named = serde_json::json!({"runtimeProfile": name});
+        assert_eq!(
+            host.managed_runtime_profile_for_command(&named)
+                .unwrap()
+                .as_deref(),
+            Some(name)
+        );
+        for explicit in [
+            serde_json::json!({"runtimeProfile": name, "profile": path}),
+            serde_json::json!({"runtimeProfile": name, "params": {"profile": path}}),
+        ] {
+            assert_eq!(
+                host.managed_runtime_profile_for_command(&explicit),
+                Ok(None)
+            );
+        }
+        host.catalog.profiles.get_mut(name).unwrap().user_data_dir =
+            path.with_file_name("custom-data").to_str().unwrap().into();
+        assert_eq!(
+            host.managed_runtime_profile_for_command(&named)
+                .unwrap_err(),
+            "browser_session_managed_profile_path_mismatch"
+        );
+    }
 
     #[derive(Default)]
     struct FixtureRuntime {

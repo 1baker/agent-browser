@@ -635,6 +635,9 @@ pub struct LaunchOptions {
     pub proxy_password: Option<String>,
     pub profile: Option<String>,
     pub runtime_profile: Option<String>,
+    /// A session-owned runtime name used only to qualify managed binding.
+    /// Browser session persistence remains the owner of the launched process.
+    pub(crate) session_managed_runtime_profile: Option<String>,
     pub expected_browser_family: Option<String>,
     pub args: Vec<String>,
     pub allow_file_access: bool,
@@ -684,6 +687,7 @@ impl Default for LaunchOptions {
             proxy_password: None,
             profile: None,
             runtime_profile: None,
+            session_managed_runtime_profile: None,
             expected_browser_family: None,
             args: Vec::new(),
             allow_file_access: false,
@@ -1109,8 +1113,27 @@ fn resolve_launch_binding_path(
     }
     let requested = std::path::absolute(&profile.user_data_dir)
         .map_err(|error| format!("Cannot resolve Chrome profile directory: {error}"))?;
-    let managed = uses_managed_binding(options, &profile, &requested)?;
+    let managed = if let Some(name) = options.session_managed_runtime_profile.as_deref() {
+        validate_session_managed_profile_path(name, &requested)?;
+        true
+    } else {
+        uses_managed_binding(options, &profile, &requested)?
+    };
     Ok((profile, requested, managed))
+}
+
+pub(in crate::native) fn validate_session_managed_profile_path(
+    name: &str,
+    requested: &Path,
+) -> Result<(), String> {
+    const MISMATCH: &str = "browser_session_managed_profile_path_mismatch";
+    let expected =
+        crate::runtime_profile::runtime_profile_user_data_dir(name).map_err(|_| MISMATCH)?;
+    let resolved = resolve_profile(None, Some(name)).map_err(|_| MISMATCH)?;
+    if requested != expected || resolved.user_data_dir != expected {
+        return Err(MISMATCH.into());
+    }
+    Ok(())
 }
 
 fn uses_managed_binding(

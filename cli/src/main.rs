@@ -1163,6 +1163,7 @@ fn run_runtime_command(clean: &[String], flags: &Flags) {
                 proxy_password,
                 profile: flags.profile.clone(),
                 runtime_profile: flags.runtime_profile.clone(),
+                session_managed_runtime_profile: None,
                 expected_browser_family: flags.runtime_profile.as_ref().and_then(|name| {
                     flags
                         .configured_runtime_profile_browser_families
@@ -4702,6 +4703,39 @@ mod tests {
             assert!(command.get("profile").is_none(), "{action}");
             assert!(command_skips_browser_launch_for_prestart(&command));
         }
+    }
+
+    #[test]
+    fn native_remote_view_route_opener_preserves_the_managed_name() {
+        let guard = EnvGuard::new(&[
+            crate::runtime_host::RUNTIME_HOST_ENV,
+            "AGENT_BROWSER_REMOTE_VIEW_ORIGIN",
+        ]);
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "1");
+        guard.set("AGENT_BROWSER_REMOTE_VIEW_ORIGIN", "http://127.0.0.1:19103");
+        let args = [
+            "--json".into(),
+            "--session".into(),
+            "fixture-route".into(),
+            "--runtime-profile".into(),
+            "fixture-route".into(),
+            "--args".into(),
+            "--no-sandbox".into(),
+            "open".into(),
+            "https://synthetic.example/".into(),
+            "--headers".into(),
+            r#"{"X-Fixture":"route"}"#.into(),
+        ];
+        let flags = parse_flags(&args);
+        let mut open = parse_command(&clean_args(&args), &flags).unwrap();
+        assert!(apply_browser_session_manager_route(&mut open, &flags));
+        assert_eq!(open["action"], "navigate");
+        assert_eq!(open["sessionName"], "fixture-route");
+        assert_eq!(open["runtimeProfile"], "fixture-route");
+        assert_eq!(open["headers"]["X-Fixture"], "route");
+        assert!(open.get("profile").is_none());
+        assert!(open.get("browserBuild").is_none());
+        assert!(command_skips_browser_launch_for_prestart(&open));
     }
 
     #[test]

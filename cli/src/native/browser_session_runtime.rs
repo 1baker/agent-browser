@@ -35,6 +35,26 @@ pub(crate) struct BrowserManagerRuntimeConfig {
     pub(crate) remote_view_desktop_contexts: Vec<RemoteViewDesktopRuntimeContext>,
 }
 
+fn session_launch_options(
+    config: &BrowserManagerRuntimeConfig,
+    profile: &BrowserProfileCatalogEntry,
+    managed_runtime_profile: Option<String>,
+    display: Option<String>,
+    remote_desktop: bool,
+    environment: Option<std::collections::BTreeMap<String, String>>,
+) -> LaunchOptions {
+    LaunchOptions {
+        headless: config.headless && display.is_none(),
+        executable_path: config.executable_path.clone(),
+        profile: Some(profile.user_data_dir.clone()),
+        session_managed_runtime_profile: managed_runtime_profile,
+        display,
+        remote_headed: config.remote_headed || remote_desktop,
+        private_launch_environment: environment,
+        ..LaunchOptions::default()
+    }
+}
+
 pub(crate) trait BrowserRuntimeDriver {
     fn reconcile_profile_browser(
         &mut self,
@@ -183,6 +203,15 @@ impl<D> BrowserSessionEffectAdapter<D> {
 }
 
 pub(crate) use agent_browser_service_model::ManagedBrowserCommandEffects;
+
+impl BrowserSessionEffectAdapter<BrowserManagerRuntime> {
+    pub(super) fn replace_managed_runtime_profile(
+        &mut self,
+        name: Option<String>,
+    ) -> Option<String> {
+        std::mem::replace(&mut self.runtime.managed_runtime_profile, name)
+    }
+}
 
 impl<D: BrowserRuntimeDriver> ManagedBrowserCommandEffects for BrowserSessionEffectAdapter<D> {
     fn execute_command(
@@ -686,6 +715,7 @@ enum BrowserRuntimeCommand {
     },
     Launch {
         profile: BrowserProfileCatalogEntry,
+        managed_runtime_profile: Option<String>,
         desktop: Option<RemoteViewFixedDesktop>,
         environment: Option<std::collections::BTreeMap<String, String>>,
         recovery_browser: Option<ManagedBrowserInstance>,
@@ -744,6 +774,7 @@ enum BrowserRuntimeCommand {
 pub(crate) struct BrowserManagerRuntime {
     commands: mpsc::Sender<BrowserRuntimeCommand>,
     worker: Option<thread::JoinHandle<()>>,
+    managed_runtime_profile: Option<String>,
     #[cfg(test)]
     idle_retirement_after_check: Option<fn(&ManagedBrowserInstance) -> Result<(), String>>,
 }
@@ -793,6 +824,7 @@ pub(crate) fn retained_owner_admission_worker_fixture(
         BrowserManagerRuntime {
             commands,
             worker: Some(worker),
+            managed_runtime_profile: None,
             idle_retirement_after_check: None,
         },
         trace,
@@ -966,6 +998,13 @@ impl RetainedBrokerRuntime {
 }
 
 impl BrowserManagerRuntime {
+    fn managed_runtime_profile_for(&self, profile: &BrowserProfileCatalogEntry) -> Option<String> {
+        self.managed_runtime_profile
+            .as_ref()
+            .filter(|name| *name == &profile.id)
+            .cloned()
+    }
+
     pub(crate) fn retained_broker_runtime(&self) -> RetainedBrokerRuntime {
         RetainedBrokerRuntime {
             commands: self.commands.clone(),
@@ -999,6 +1038,7 @@ impl BrowserManagerRuntime {
             Ok(Ok(())) => Ok(Self {
                 commands,
                 worker: Some(worker),
+                managed_runtime_profile: None,
                 #[cfg(test)]
                 idle_retirement_after_check: None,
             }),
@@ -1055,6 +1095,12 @@ impl BrowserManagerRuntime {
 /// the coordinator; this adapter consumes private inputs and never retries.
 impl RemoteViewBrowserProcessEffects for BrowserManagerRuntime {
     fn preflight_launch(&mut self, profile: &BrowserProfileCatalogEntry) -> Result<(), String> {
+        if let Some(name) = self.managed_runtime_profile_for(profile) {
+            super::cdp::chrome::validate_session_managed_profile_path(
+                &name,
+                Path::new(&profile.user_data_dir),
+            )?;
+        }
         let (reply, receiver) = mpsc::channel();
         self.request(
             receiver,
@@ -1101,6 +1147,7 @@ impl RemoteViewBrowserProcessEffects for BrowserManagerRuntime {
             receiver,
             BrowserRuntimeCommand::Launch {
                 profile: profile.clone(),
+                managed_runtime_profile: self.managed_runtime_profile_for(profile),
                 desktop: Some(desktop),
                 environment: Some(environment),
                 recovery_browser: Some(browser.clone()),
@@ -1133,6 +1180,7 @@ impl RemoteViewBrowserProcessEffects for BrowserManagerRuntime {
             receiver,
             BrowserRuntimeCommand::Launch {
                 profile: profile.clone(),
+                managed_runtime_profile: self.managed_runtime_profile_for(profile),
                 desktop: Some(desktop),
                 environment: Some(environment),
                 recovery_browser: None,
@@ -1320,6 +1368,7 @@ impl BrowserRuntimeDriver for BrowserManagerRuntime {
             receiver,
             BrowserRuntimeCommand::Launch {
                 profile: profile.clone(),
+                managed_runtime_profile: self.managed_runtime_profile_for(profile),
                 desktop: desktop.cloned(),
                 environment: None,
                 recovery_browser: None,
@@ -1861,6 +1910,7 @@ fn run_browser_worker(
             }
             BrowserRuntimeCommand::Launch {
                 profile,
+                managed_runtime_profile,
                 desktop,
                 environment,
                 recovery_browser,
@@ -1911,15 +1961,14 @@ fn run_browser_worker(
                     )?;
                     let display = remote_display.or_else(|| config.display.clone());
                     let mut manager = BrowserManager::launch_with_sandbox_policy(
-                        LaunchOptions {
-                            headless: config.headless && display.is_none(),
-                            executable_path: config.executable_path.clone(),
-                            profile: Some(profile.user_data_dir.clone()),
+                        session_launch_options(
+                            &config,
+                            &profile,
+                            managed_runtime_profile,
                             display,
-                            remote_headed: config.remote_headed || desktop.is_some(),
-                            private_launch_environment: environment,
-                            ..LaunchOptions::default()
-                        },
+                            desktop.is_some(),
+                            environment,
+                        ),
                         Some("chrome"),
                         sandbox_required,
                     )
@@ -3920,6 +3969,79 @@ mod tests {
                 agent_browser_service_model::RemoteViewBrowserLaunchError::Preflight(reason.into())
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn named_runtime_profile_binding_prepares_missing_route_parent() {
+        use crate::native::cdp::chrome::{
+            inspect_cold_launch_binding, resolve_launch_profile, InspectedLaunchBinding,
+        };
+        use std::os::unix::fs::MetadataExt;
+
+        let fixture = TempDirectory::new();
+        let name = format!("ab1951-{}", uuid::Uuid::new_v4());
+        let requested = crate::runtime_profile::runtime_profile_user_data_dir(&name).unwrap();
+        let parent = requested.parent().unwrap();
+        fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        assert!(!parent.exists());
+        assert!(matches!(
+            inspect_cold_launch_binding(&name, &fixture.0).unwrap(),
+            InspectedLaunchBinding::WouldPrepare(path) if path == requested
+        ));
+        assert!(!parent.exists());
+
+        let profile = BrowserProfileCatalogEntry {
+            id: name.clone(),
+            name,
+            user_data_dir: requested.to_str().unwrap().into(),
+            kind: BrowserProfileKind::Named,
+        };
+        let options = session_launch_options(
+            &BrowserManagerRuntimeConfig::default(),
+            &profile,
+            Some(profile.id.clone()),
+            None,
+            false,
+            None,
+        );
+        let (resolved, binding) = resolve_launch_profile(&options).unwrap();
+        assert!(resolved.runtime_profile.is_none());
+        assert_eq!(binding.path(), requested);
+        let metadata = parent.metadata().unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o700);
+        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+        fs::remove_dir(parent).unwrap();
+
+        let external = fixture.0.join("missing/user-data");
+        let profile = BrowserProfileCatalogEntry {
+            user_data_dir: external.to_str().unwrap().into(),
+            ..profile
+        };
+        let options = session_launch_options(
+            &BrowserManagerRuntimeConfig::default(),
+            &profile,
+            None,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(
+            resolve_launch_profile(&options).err().as_deref(),
+            Some("private_epoch_held:profile_binding_path:parent_missing")
+        );
+        assert!(!external.parent().unwrap().exists());
+
+        let mismatch = LaunchOptions {
+            session_managed_runtime_profile: Some(profile.id),
+            ..options
+        };
+        assert_eq!(
+            resolve_launch_profile(&mismatch).err().as_deref(),
+            Some("browser_session_managed_profile_path_mismatch")
+        );
+        assert!(!parent.exists());
+        assert!(!external.parent().unwrap().exists());
     }
 
     #[test]
