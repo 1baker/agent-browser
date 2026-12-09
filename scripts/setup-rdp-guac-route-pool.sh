@@ -26,7 +26,6 @@ done
 GUAC_DIR="${AGENT_BROWSER_GUACAMOLE_DIR:-$HOME/.agent-browser/guacamole}"
 SECRET_FILE="${AGENT_BROWSER_GUACAMOLE_SECRET_FILE:-$HOME/.agent-browser/secrets/guacamole.env}"
 HOSTNAME="${AGENT_BROWSER_RDP_TARGET_HOST:-host.docker.internal}"
-PORT="${AGENT_BROWSER_RDP_TARGET_PORT:-3389}"
 PRIVILEGED_HELPER="${AGENT_BROWSER_PRIVILEGED_HELPER:-/usr/local/libexec/agent-browser/agent-browser-privileged-helper}"
 ROUTE_USER_HELPER="$SCRIPT_DIR/lib/rdp-route-user-pool.py"
 
@@ -44,6 +43,7 @@ if ! command -v python3 >/dev/null 2>&1; then
   echo "python3 is required" >&2
   exit 1
 fi
+PORT="${AGENT_BROWSER_RDP_TARGET_PORT:-$(python3 -I "$ROUTE_USER_HELPER" xrdp-port)}"
 
 ensure_guacamole_postgres() {
   bash "$SCRIPT_DIR/ensure-rdp-guac-postgres.sh" --apply

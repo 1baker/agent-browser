@@ -680,6 +680,17 @@ route-specific user inventory, one-time privileged helper readiness,
 remote-view config file presence with keys only, route-display state,
 agent display access to those XRDP displays, stable issue codes with
 remediation text, drift findings, and the next setup action.
+
+The <code>rdp_backend_port_matches_xrdp</code> check names the Guacamole and
+local XRDP ports for managed connection mismatches. Setup and full sync use
+<code>[Globals] port</code> from <code>/etc/xrdp/xrdp.ini</code>, with a 3389
+fallback and an explicit <code>AGENT_BROWSER_RDP_TARGET_PORT</code> override.
+From a checkout, preview the JSON diff with
+<code>pnpm sync:rdp-guac-route-specific-user-pool -- --repair-port</code>.
+Add <code>--apply</code> to change only the port parameter on managed root-level
+RDP connections to <code>host.docker.internal</code> to match local XRDP. An
+empty array means there are no port changes.
+
 Child diagnostic timeouts use distinct <code>*_timed_out</code> issue codes and
 do not prove install or readiness drift. Run the reported direct helper command
 for an inconclusive timeout. A completed missing-route-display result remains

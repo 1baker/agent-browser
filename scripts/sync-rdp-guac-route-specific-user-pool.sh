@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 DRY_RUN=0
+REPAIR_PORT=0
+APPLY=0
 for arg in "$@"; do
   case "$arg" in
     --)
@@ -11,18 +13,28 @@ for arg in "$@"; do
     --dry-run)
       DRY_RUN=1
       ;;
+    --repair-port)
+      REPAIR_PORT=1
+      ;;
+    --apply)
+      APPLY=1
+      ;;
     *)
       echo "Unknown argument: $arg" >&2
-      echo "Usage: bash scripts/sync-rdp-guac-route-specific-user-pool.sh [--dry-run]" >&2
+      echo "Usage: bash scripts/sync-rdp-guac-route-specific-user-pool.sh [--dry-run | --repair-port [--apply]]" >&2
       exit 2
       ;;
   esac
 done
 
+if (( APPLY && (! REPAIR_PORT || DRY_RUN) )); then
+  echo "--apply requires --repair-port without --dry-run" >&2
+  exit 2
+fi
+
 GUAC_DIR="${AGENT_BROWSER_GUACAMOLE_DIR:-$HOME/.agent-browser/guacamole}"
 SECRET_FILE="${AGENT_BROWSER_GUACAMOLE_SECRET_FILE:-$HOME/.agent-browser/secrets/guacamole.env}"
 HOSTNAME="${AGENT_BROWSER_RDP_TARGET_HOST:-host.docker.internal}"
-PORT="${AGENT_BROWSER_RDP_TARGET_PORT:-3389}"
 POSTGRES_CONTAINER="${AGENT_BROWSER_GUACAMOLE_POSTGRES_CONTAINER:-agent-browser-guacamole-postgres}"
 ROUTE_USER_HELPER="$SCRIPT_DIR/lib/rdp-route-user-pool.py"
 
@@ -65,6 +77,21 @@ compose() {
     docker compose "${compose_project_args[@]}" "${compose_env_args[@]}" "$@"
   )
 }
+
+# The repair only reads the configured route identities and changes port rows.
+if (( REPAIR_PORT )); then
+  repair_args=(port-repair-sql --secret-file "$SECRET_FILE")
+  if (( APPLY )); then
+    repair_args+=(--apply)
+  fi
+  SQL="$(python3 -I "$ROUTE_USER_HELPER" "${repair_args[@]}")"
+  diff="$(printf '%s\n' "$SQL" |
+    compose exec -T postgres psql -X -qAt -U guacamole_user -d guacamole_db -v ON_ERROR_STOP=1)"
+  printf '%s\n' "$diff"
+  exit 0
+fi
+
+PORT="${AGENT_BROWSER_RDP_TARGET_PORT:-$(python3 -I "$ROUTE_USER_HELPER" xrdp-port)}"
 
 ensure_guacamole_postgres() {
   bash "$SCRIPT_DIR/ensure-rdp-guac-postgres.sh" --apply
