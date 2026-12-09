@@ -169,33 +169,6 @@ pub(crate) mod service_commands {
         }
     }
 
-    #[cfg(test)]
-    mod managed_inventory_tests {
-        use super::*;
-        #[test]
-        fn managed_inventory_preserves_exact_owner_endpoint_and_does_not_claim_fresh_health() {
-            let browser = agent_browser_service_model::ManagedBrowserInstance {
-                id: "browser:reviewed:fixture".into(),
-                profile_id: "reviewed".into(),
-                pid: 4242,
-                cdp_endpoint: "http://127.0.0.1:9222".into(),
-                desktop: None,
-                active_session_ids: vec!["session:reviewed:1".into()],
-            };
-            let record = managed_browser_inventory_record(&browser);
-            assert_eq!(record.id, browser.id);
-            assert_eq!(record.pid, Some(browser.pid));
-            assert_eq!(
-                record.cdp_endpoint.as_deref(),
-                Some(browser.cdp_endpoint.as_str())
-            );
-            assert_eq!(record.active_session_ids, browser.active_session_ids);
-            assert_eq!(record.health, ServiceBrowserHealth::Reconnecting);
-            assert!(record.last_health_observation.is_none());
-            assert!(record.record_provenance.is_none());
-        }
-    }
-
     /// Return the service-owned tab collection without the full status payload.
     pub(crate) async fn handle_service_tabs(cmd: &Value) -> Result<Value, String> {
         let mut service_state = cmd
@@ -291,6 +264,33 @@ pub(crate) mod service_commands {
         challenges.sort_by(|left, right| left.id.cmp(&right.id));
         let count = challenges.len();
         Ok(json!({ "challenges": challenges, "count": count }))
+    }
+
+    #[cfg(test)]
+    mod managed_inventory_tests {
+        use super::*;
+        #[test]
+        fn managed_inventory_preserves_exact_owner_endpoint_and_does_not_claim_fresh_health() {
+            let browser = agent_browser_service_model::ManagedBrowserInstance {
+                id: "browser:reviewed:fixture".into(),
+                profile_id: "reviewed".into(),
+                pid: 4242,
+                cdp_endpoint: "http://127.0.0.1:9222".into(),
+                desktop: None,
+                active_session_ids: vec!["session:reviewed:1".into()],
+            };
+            let record = managed_browser_inventory_record(&browser);
+            assert_eq!(record.id, browser.id);
+            assert_eq!(record.pid, Some(browser.pid));
+            assert_eq!(
+                record.cdp_endpoint.as_deref(),
+                Some(browser.cdp_endpoint.as_str())
+            );
+            assert_eq!(record.active_session_ids, browser.active_session_ids);
+            assert_eq!(record.health, ServiceBrowserHealth::Reconnecting);
+            assert!(record.last_health_observation.is_none());
+            assert!(record.record_provenance.is_none());
+        }
     }
 }
 pub(crate) use service_commands::*;

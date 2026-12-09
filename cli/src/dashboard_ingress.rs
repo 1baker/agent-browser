@@ -2209,7 +2209,7 @@ mod tests {
             for _ in 0..2 {
                 let (mut connection, _) = listener.accept().unwrap();
                 let mut request = [0_u8; 1024];
-                connection.read(&mut request).unwrap();
+                assert!(connection.read(&mut request).unwrap() > 0);
                 let body = manifest.to_string();
                 write!(
                     connection,

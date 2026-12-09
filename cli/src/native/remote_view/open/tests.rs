@@ -1275,14 +1275,15 @@ async fn durable_resolution_adopts_the_exact_browser_without_provider_redirect()
         *runtime.events.lock().unwrap(),
         vec!["observe_browser", "adopt_retained_browser"]
     );
-    let adoption_requests = runtime.adoption_requests.lock().unwrap();
-    assert_eq!(adoption_requests.len(), 1);
-    assert_eq!(adoption_requests[0].source_session, "im-receipts");
-    assert_eq!(
-        adoption_requests[0].logical_browser_id,
-        "session:im-receipts"
-    );
-    drop(adoption_requests);
+    {
+        let adoption_requests = runtime.adoption_requests.lock().unwrap();
+        assert_eq!(adoption_requests.len(), 1);
+        assert_eq!(adoption_requests[0].source_session, "im-receipts");
+        assert_eq!(
+            adoption_requests[0].logical_browser_id,
+            "session:im-receipts"
+        );
+    }
     let retained = store.load().unwrap();
     assert_eq!(
         retained.remote_view_routes["route-a"].browser_id.as_deref(),

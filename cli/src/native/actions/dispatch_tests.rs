@@ -718,9 +718,7 @@ async fn run_retained_handle_recovery_fixture(target_present: bool) {
             };
             websocket
                 .send(Message::Text(
-                    json!({"id": command["id"], "result": result})
-                        .to_string()
-                        .into(),
+                    json!({"id": command["id"], "result": result}).to_string(),
                 ))
                 .await
                 .unwrap();

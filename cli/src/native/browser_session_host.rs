@@ -3346,6 +3346,48 @@ fn current_unix_ms() -> u64 {
         .unwrap_or_default()
 }
 
+fn response_identity_tab(
+    state: &BrowserSessionState,
+    session_id: &str,
+) -> Result<serde_json::Value, String> {
+    let tab = state
+        .sessions
+        .get(session_id)
+        .and_then(|session| session.current_tab_id.as_ref())
+        .ok_or("browser_session_current_tab_missing")?;
+    Ok(serde_json::json!(tab))
+}
+
+/// Reject malformed creation TTLs before profile registration or browser effects.
+fn validate_handoff_ttl(
+    command: &serde_json::Value,
+    now_ms: u64,
+    policy: &agent_browser_service_model::BrowserRetentionPolicy,
+) -> Result<(), String> {
+    policy.validate()?;
+    for ttl in [
+        policy.durable_handoff_ttl_ms,
+        policy.disposable_handoff_ttl_ms,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        now_ms
+            .checked_add(ttl)
+            .ok_or("browser_retention_policy_invalid")?;
+    }
+    if let Some(value) = command.get("handoffTtlMs") {
+        let ttl = value
+            .as_u64()
+            .filter(|ttl| *ttl > 0)
+            .ok_or("remote_view_handoff_ttl_invalid")?;
+        now_ms
+            .checked_add(ttl)
+            .ok_or("remote_view_handoff_ttl_invalid")?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4264,7 +4306,7 @@ mod tests {
             assignment: serde_json::from_value(fixture["assignment"].clone()).unwrap(),
         };
         let initial = store.load_session_state().unwrap();
-        let mut unsupported = BrowserSessionJsonStore::new(&directory.0.join("unsupported"));
+        let mut unsupported = BrowserSessionJsonStore::new(directory.0.join("unsupported"));
         assert_eq!(
             unsupported
                 .publish_session_state(&initial, &initial, Some(&intent))
@@ -4971,46 +5013,4 @@ mod tests {
         assert_eq!(*restarted.state(), before);
         assert_eq!(peer.load_session_state().unwrap(), newer);
     }
-}
-
-fn response_identity_tab(
-    state: &BrowserSessionState,
-    session_id: &str,
-) -> Result<serde_json::Value, String> {
-    let tab = state
-        .sessions
-        .get(session_id)
-        .and_then(|session| session.current_tab_id.as_ref())
-        .ok_or("browser_session_current_tab_missing")?;
-    Ok(serde_json::json!(tab))
-}
-
-/// Reject malformed creation TTLs before profile registration or browser effects.
-fn validate_handoff_ttl(
-    command: &serde_json::Value,
-    now_ms: u64,
-    policy: &agent_browser_service_model::BrowserRetentionPolicy,
-) -> Result<(), String> {
-    policy.validate()?;
-    for ttl in [
-        policy.durable_handoff_ttl_ms,
-        policy.disposable_handoff_ttl_ms,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        now_ms
-            .checked_add(ttl)
-            .ok_or("browser_retention_policy_invalid")?;
-    }
-    if let Some(value) = command.get("handoffTtlMs") {
-        let ttl = value
-            .as_u64()
-            .filter(|ttl| *ttl > 0)
-            .ok_or("remote_view_handoff_ttl_invalid")?;
-        now_ms
-            .checked_add(ttl)
-            .ok_or("remote_view_handoff_ttl_invalid")?;
-    }
-    Ok(())
 }

@@ -711,6 +711,104 @@ pub(super) fn reject_fenced_browser_publication(
     Ok(())
 }
 
+impl BrowserSessionSqliteStore {
+    fn admit_launch_with_recovery(
+        &mut self,
+        intent: &BrowserLaunchIntent,
+        expected: &BrowserSessionState,
+        recovery: Option<&agent_browser_service_model::ManagedBrowserInstance>,
+    ) -> Result<LaunchCustodyAdmission, LaunchCustodyStoreError> {
+        use LaunchCustodyStoreError as Error;
+        let pending = BrowserLaunchCustodyRecord::pending(intent.clone())
+            .map_err(|_| Error::InvalidRecord)?;
+        let transaction = self
+            .remote_view_mutation_connection()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Unavailable)?;
+        let state = current(&transaction)?;
+        if state != *expected {
+            return Err(Error::Conflict);
+        }
+        super::browser_idle_retirement_store::reject_retirement_admission(
+            &transaction,
+            &intent.profile_id,
+            &intent.assignment,
+        )
+        .map_err(|_| Error::Conflict)?;
+        let mut records = ledger(&transaction)?;
+        if assignment_fenced(&records, &intent.assignment) {
+            return Err(Error::ReleaseFenced);
+        }
+
+        if let Some(browser) = recovery {
+            let prior = records
+                .records
+                .values()
+                .filter(|record| {
+                    record.published
+                        && record.observed_browser_id.as_ref() == Some(&browser.id)
+                        && record.observed_pid == Some(browser.pid)
+                })
+                .collect::<Vec<_>>();
+            let prior_conflict = if let [prior] = prior.as_slice() {
+                (prior.intent.assignment != intent.assignment
+                    && (!state.idle_closed_browsers.contains_key(&browser.id)
+                        || !assignment_release_completed(&transaction, &prior.intent.assignment)?))
+                    || (*prior).clone().confirm_publication(&state).is_err()
+            } else {
+                !prior.is_empty()
+                    || (browser.desktop.is_some()
+                        && !state.shared_browser_ids.contains(&browser.id))
+            };
+            if state.browsers.get(&browser.id) != Some(browser)
+                || browser.profile_id != intent.profile_id
+                || prior_conflict
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        if let Some(record) = records.records.get(&intent.intent_id) {
+            if record.intent != *intent {
+                return Err(Error::Conflict);
+            }
+            return Ok(LaunchCustodyAdmission::Existing(Box::new(record.clone())));
+        }
+        if records.records.values().any(|record| {
+            !record.published
+                && !records.reconciled_absent.contains(&record.intent.intent_id)
+                && (record.intent.assignment.assignment_id == intent.assignment.assignment_id
+                    || record.intent.assignment.desktop_id == intent.assignment.desktop_id)
+                && record.intent.assignment != intent.assignment
+        }) || state.browsers.values().any(|browser| {
+            if state.idle_closed_browsers.contains_key(&browser.id) {
+                return false;
+            }
+            browser.desktop.as_ref().is_some_and(|desktop| {
+                desktop.desktop_id == intent.assignment.desktop_id
+                    && desktop.generation != intent.assignment.generation
+            })
+        }) {
+            return Err(Error::Conflict);
+        }
+        if state
+            .browsers
+            .values()
+            .any(|browser| browser.profile_id == intent.profile_id && recovery != Some(browser))
+            || records.records.values().any(|record| {
+                !record.published
+                    && !records.reconciled_absent.contains(&record.intent.intent_id)
+                    && record.intent.profile_id == intent.profile_id
+            })
+        {
+            return Err(Error::ProfileOccupied);
+        }
+        records.records.insert(intent.intent_id.clone(), pending);
+        save_document(&transaction, DOCUMENT, SCHEMA, &records).map_err(|_| Error::Unavailable)?;
+        transaction.commit().map_err(|_| Error::Unavailable)?;
+        Ok(LaunchCustodyAdmission::New)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1555,103 +1653,5 @@ mod tests {
         };
         assert!(record.published);
         assert_eq!(record.observed_pid, Some(42));
-    }
-}
-
-impl BrowserSessionSqliteStore {
-    fn admit_launch_with_recovery(
-        &mut self,
-        intent: &BrowserLaunchIntent,
-        expected: &BrowserSessionState,
-        recovery: Option<&agent_browser_service_model::ManagedBrowserInstance>,
-    ) -> Result<LaunchCustodyAdmission, LaunchCustodyStoreError> {
-        use LaunchCustodyStoreError as Error;
-        let pending = BrowserLaunchCustodyRecord::pending(intent.clone())
-            .map_err(|_| Error::InvalidRecord)?;
-        let transaction = self
-            .remote_view_mutation_connection()
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| Error::Unavailable)?;
-        let state = current(&transaction)?;
-        if state != *expected {
-            return Err(Error::Conflict);
-        }
-        super::browser_idle_retirement_store::reject_retirement_admission(
-            &transaction,
-            &intent.profile_id,
-            &intent.assignment,
-        )
-        .map_err(|_| Error::Conflict)?;
-        let mut records = ledger(&transaction)?;
-        if assignment_fenced(&records, &intent.assignment) {
-            return Err(Error::ReleaseFenced);
-        }
-
-        if let Some(browser) = recovery {
-            let prior = records
-                .records
-                .values()
-                .filter(|record| {
-                    record.published
-                        && record.observed_browser_id.as_ref() == Some(&browser.id)
-                        && record.observed_pid == Some(browser.pid)
-                })
-                .collect::<Vec<_>>();
-            let prior_conflict = if let [prior] = prior.as_slice() {
-                (prior.intent.assignment != intent.assignment
-                    && (!state.idle_closed_browsers.contains_key(&browser.id)
-                        || !assignment_release_completed(&transaction, &prior.intent.assignment)?))
-                    || (*prior).clone().confirm_publication(&state).is_err()
-            } else {
-                !prior.is_empty()
-                    || (browser.desktop.is_some()
-                        && !state.shared_browser_ids.contains(&browser.id))
-            };
-            if state.browsers.get(&browser.id) != Some(browser)
-                || browser.profile_id != intent.profile_id
-                || prior_conflict
-            {
-                return Err(Error::Conflict);
-            }
-        }
-        if let Some(record) = records.records.get(&intent.intent_id) {
-            if record.intent != *intent {
-                return Err(Error::Conflict);
-            }
-            return Ok(LaunchCustodyAdmission::Existing(Box::new(record.clone())));
-        }
-        if records.records.values().any(|record| {
-            !record.published
-                && !records.reconciled_absent.contains(&record.intent.intent_id)
-                && (record.intent.assignment.assignment_id == intent.assignment.assignment_id
-                    || record.intent.assignment.desktop_id == intent.assignment.desktop_id)
-                && record.intent.assignment != intent.assignment
-        }) || state.browsers.values().any(|browser| {
-            if state.idle_closed_browsers.contains_key(&browser.id) {
-                return false;
-            }
-            browser.desktop.as_ref().is_some_and(|desktop| {
-                desktop.desktop_id == intent.assignment.desktop_id
-                    && desktop.generation != intent.assignment.generation
-            })
-        }) {
-            return Err(Error::Conflict);
-        }
-        if state
-            .browsers
-            .values()
-            .any(|browser| browser.profile_id == intent.profile_id && recovery != Some(browser))
-            || records.records.values().any(|record| {
-                !record.published
-                    && !records.reconciled_absent.contains(&record.intent.intent_id)
-                    && record.intent.profile_id == intent.profile_id
-            })
-        {
-            return Err(Error::ProfileOccupied);
-        }
-        records.records.insert(intent.intent_id.clone(), pending);
-        save_document(&transaction, DOCUMENT, SCHEMA, &records).map_err(|_| Error::Unavailable)?;
-        transaction.commit().map_err(|_| Error::Unavailable)?;
-        Ok(LaunchCustodyAdmission::New)
     }
 }

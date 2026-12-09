@@ -1443,7 +1443,7 @@ mod tests {
     #[test]
     fn desktop_capture_overflow_subprocess_fixture() {
         if subprocess_fixture_active("desktop_capture_overflow_subprocess_fixture") {
-            std::io::stdout().write_all(&vec![b'x'; 128]).unwrap();
+            std::io::stdout().write_all(&[b'x'; 128]).unwrap();
             std::io::stdout().flush().unwrap();
         }
     }

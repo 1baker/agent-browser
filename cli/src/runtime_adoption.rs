@@ -4039,7 +4039,7 @@ mod tests {
     #[test]
     fn source_adapters_join_one_runtime_across_all_ten_readbacks() {
         let profile_digest = digest_text("profile-a");
-        let aliases = vec![
+        let aliases = [
             "browser:browser-a",
             "profile:profile-a",
             "pid:41",
@@ -5443,9 +5443,11 @@ mod tests {
     }
 
     fn cooperative_fragment(source: RuntimeCensusSource) -> RuntimeEvidenceSummary {
-        let mut evidence = RuntimeEvidenceSummary::default();
-        evidence.observation_rounds_agree = true;
-        evidence.registry_revision_stable = true;
+        let mut evidence = RuntimeEvidenceSummary {
+            observation_rounds_agree: true,
+            registry_revision_stable: true,
+            ..RuntimeEvidenceSummary::default()
+        };
         match source {
             RuntimeCensusSource::ServiceBrowserRecords => {
                 evidence.browser_live = true;
@@ -5588,9 +5590,11 @@ mod tests {
                 .map(|source| RuntimeCensusSourceSnapshot {
                     source,
                     source_revision: format!("{source:?}-stable"),
-                    logical_browser_ids: (source == observed_source)
-                        .then(|| vec![logical_browser_id.clone()])
-                        .unwrap_or_default(),
+                    logical_browser_ids: if source == observed_source {
+                        vec![logical_browser_id.clone()]
+                    } else {
+                        Default::default()
+                    },
                 })
                 .collect(),
             vec![RuntimeCensusCandidate {

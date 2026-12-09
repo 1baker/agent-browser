@@ -316,20 +316,22 @@ async fn status_projects_durable_presentation_capacity_without_launching() {
         PresentationCapacityAuthority, PresentationCapacityConfig, PresentationSlot,
     };
 
-    let mut state = ServiceState::default();
-    state.presentation_capacity = Some(
-        PresentationCapacityAuthority::new(
-            PresentationCapacityConfig {
-                warm_minimum: 1,
-                hard_maximum: 4,
-                human_priority_reserve: 1,
-                recovery_reserve: 1,
-                max_queue_depth: 8,
-            },
-            vec![PresentationSlot::warm_idle("slot-1")],
-        )
-        .unwrap(),
-    );
+    let state = ServiceState {
+        presentation_capacity: Some(
+            PresentationCapacityAuthority::new(
+                PresentationCapacityConfig {
+                    warm_minimum: 1,
+                    hard_maximum: 4,
+                    human_priority_reserve: 1,
+                    recovery_reserve: 1,
+                    max_queue_depth: 8,
+                },
+                vec![PresentationSlot::warm_idle("slot-1")],
+            )
+            .unwrap(),
+        ),
+        ..ServiceState::default()
+    };
 
     let response = project(state, false).await;
     let capacity = response

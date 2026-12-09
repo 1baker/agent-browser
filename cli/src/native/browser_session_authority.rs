@@ -455,7 +455,7 @@ mod tests {
             authority.browser_verdicts[0].state,
             BrowserSessionAuthorityVerdictState::NonViable
         );
-        assert_eq!(authority.browser_verdicts[0].viable, false);
+        assert!(!authority.browser_verdicts[0].viable);
     }
 
     #[test]

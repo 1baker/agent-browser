@@ -7,8 +7,10 @@ fn native_broker_retained_formal_owner_expiry_is_independent_of_native_expiry() 
     let now = chrono::DateTime::parse_from_rfc3339("2026-11-09T12:00:00Z")
         .unwrap()
         .to_utc();
-    let mut owner = agent_browser_service_model::BrowserSession::default();
-    owner.expires_at = Some("2026-11-09T12:00:01Z".into());
+    let mut owner = agent_browser_service_model::BrowserSession {
+        expires_at: Some("2026-11-09T12:00:01Z".into()),
+        ..agent_browser_service_model::BrowserSession::default()
+    };
     assert!(require_service_owner_current(&owner, now).is_ok());
     for expiry in ["2026-11-09T11:59:59Z", "2026-11-09T12:00:00Z", "unproven"] {
         owner.expires_at = Some(expiry.into());

@@ -536,34 +536,35 @@ async fn native_broker_controller_integrated_retained_issue_command_and_detach()
     .await
     .unwrap();
     assert!(Arc::ptr_eq(captured.client(), &client));
-    let packets = packets.lock().unwrap();
-    let operation_packets = &packets[before..];
-    assert_eq!(
-        operation_packets
+    {
+        let packets = packets.lock().unwrap();
+        let operation_packets = &packets[before..];
+        assert_eq!(
+            operation_packets
+                .iter()
+                .filter(|p| p["method"] == "Runtime.enable")
+                .count(),
+            1
+        );
+        assert!(operation_packets.iter().all(|p| matches!(
+            p["method"].as_str(),
+            Some("Target.getTargetInfo" | "Runtime.enable" | "Input.insertText")
+        )));
+        assert_eq!(
+            operation_packets
+                .iter()
+                .find(|p| p["method"] == "Runtime.enable")
+                .unwrap()["sessionId"],
+            PAGE_SESSION
+        );
+        let input: Vec<_> = operation_packets
             .iter()
-            .filter(|p| p["method"] == "Runtime.enable")
-            .count(),
-        1
-    );
-    assert!(operation_packets.iter().all(|p| matches!(
-        p["method"].as_str(),
-        Some("Target.getTargetInfo" | "Runtime.enable" | "Input.insertText")
-    )));
-    assert_eq!(
-        operation_packets
-            .iter()
-            .find(|p| p["method"] == "Runtime.enable")
-            .unwrap()["sessionId"],
-        PAGE_SESSION
-    );
-    let input: Vec<_> = operation_packets
-        .iter()
-        .filter(|p| p["method"] == "Input.insertText")
-        .collect();
-    assert_eq!(input.len(), 1);
-    assert_eq!(input[0]["sessionId"], PAGE_SESSION);
-    assert_eq!(input[0]["params"], json!({"text":"public synthetic input"}));
-    drop(packets);
+            .filter(|p| p["method"] == "Input.insertText")
+            .collect();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["sessionId"], PAGE_SESSION);
+        assert_eq!(input[0]["params"], json!({"text":"public synthetic input"}));
+    }
     drop(captured);
     drop(controller);
     drop(shared);

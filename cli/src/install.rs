@@ -2631,7 +2631,7 @@ fn runtime_lifecycle_authority_summary(state: Option<&ServiceState>) -> Value {
     }
     #[cfg(test)]
     {
-        return summarize_runtime_lifecycle_authority(&ServiceState::default());
+        summarize_runtime_lifecycle_authority(&ServiceState::default())
     }
     #[cfg(not(test))]
     match LockedServiceStateRepository::default_json()

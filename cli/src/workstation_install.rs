@@ -15863,9 +15863,8 @@ mod tests {
     fn transferred_owner_route_supersedes_legacy_logical_session_alias() {
         let logical_browser_id = "session:p116-alpha";
         let candidate_session = "handoff-candidate";
-        let mut service_state = crate::native::service_model::ServiceState::default();
-        service_state.runtime_owner_registry =
-            crate::runtime_owner_transfer::RuntimeOwnerRegistry::from_owner(
+        let mut service_state = crate::native::service_model::ServiceState {
+            runtime_owner_registry: crate::runtime_owner_transfer::RuntimeOwnerRegistry::from_owner(
                 crate::runtime_owner_transfer::ProfileOwner {
                     owner_id: "owner-candidate".to_string(),
                     profile_identity_digest: "profile-digest".to_string(),
@@ -15880,7 +15879,9 @@ mod tests {
                     pending_transfer: None,
                     last_transition: None,
                 },
-            );
+            ),
+            ..crate::native::service_model::ServiceState::default()
+        };
         service_state.browsers.insert(
             logical_browser_id.to_string(),
             crate::native::service_model::BrowserProcess {
@@ -15899,9 +15900,8 @@ mod tests {
     #[test]
     fn transferred_owner_route_still_rejects_conflicting_active_session() {
         let logical_browser_id = "session:p116-alpha";
-        let mut service_state = crate::native::service_model::ServiceState::default();
-        service_state.runtime_owner_registry =
-            crate::runtime_owner_transfer::RuntimeOwnerRegistry::from_owner(
+        let mut service_state = crate::native::service_model::ServiceState {
+            runtime_owner_registry: crate::runtime_owner_transfer::RuntimeOwnerRegistry::from_owner(
                 crate::runtime_owner_transfer::ProfileOwner {
                     owner_id: "owner-candidate".to_string(),
                     profile_identity_digest: "profile-digest".to_string(),
@@ -15916,7 +15916,9 @@ mod tests {
                     pending_transfer: None,
                     last_transition: None,
                 },
-            );
+            ),
+            ..crate::native::service_model::ServiceState::default()
+        };
         service_state.browsers.insert(
             logical_browser_id.to_string(),
             crate::native::service_model::BrowserProcess {
@@ -15938,9 +15940,8 @@ mod tests {
     #[test]
     fn orphan_owner_placeholder_route_defers_to_the_bound_browser_session() {
         let logical_browser_id = "session:p116-alpha";
-        let mut service_state = crate::native::service_model::ServiceState::default();
-        service_state.runtime_owner_registry =
-            crate::runtime_owner_transfer::RuntimeOwnerRegistry::from_owner(
+        let mut service_state = crate::native::service_model::ServiceState {
+            runtime_owner_registry: crate::runtime_owner_transfer::RuntimeOwnerRegistry::from_owner(
                 crate::runtime_owner_transfer::ProfileOwner {
                     owner_id: "owner-orphan".to_string(),
                     profile_identity_digest: "profile-digest".to_string(),
@@ -15955,7 +15956,9 @@ mod tests {
                     pending_transfer: None,
                     last_transition: None,
                 },
-            );
+            ),
+            ..crate::native::service_model::ServiceState::default()
+        };
         service_state.browsers.insert(
             logical_browser_id.to_string(),
             crate::native::service_model::BrowserProcess {
@@ -16156,9 +16159,8 @@ mod tests {
     #[test]
     fn live_owner_route_supersedes_a_retained_inactive_browser_alias() {
         let logical_browser_id = "session:p116-alpha";
-        let mut service_state = crate::native::service_model::ServiceState::default();
-        service_state.runtime_owner_registry =
-            crate::runtime_owner_transfer::RuntimeOwnerRegistry::from_owner(
+        let mut service_state = crate::native::service_model::ServiceState {
+            runtime_owner_registry: crate::runtime_owner_transfer::RuntimeOwnerRegistry::from_owner(
                 crate::runtime_owner_transfer::ProfileOwner {
                     owner_id: "owner-current".to_string(),
                     profile_identity_digest: "profile-digest".to_string(),
@@ -16173,7 +16175,9 @@ mod tests {
                     pending_transfer: None,
                     last_transition: None,
                 },
-            );
+            ),
+            ..crate::native::service_model::ServiceState::default()
+        };
         service_state.browsers.insert(
             logical_browser_id.to_string(),
             crate::native::service_model::BrowserProcess {
@@ -19557,9 +19561,12 @@ mod tests {
                     .map(|source| RuntimeCensusSourceSnapshot {
                         source,
                         source_revision: format!("{source:?}-stable"),
-                        logical_browser_ids: (source == RuntimeCensusSource::ServiceBrowserRecords)
-                            .then(|| vec![runtime_id.clone()])
-                            .unwrap_or_default(),
+                        logical_browser_ids: if source == RuntimeCensusSource::ServiceBrowserRecords
+                        {
+                            vec![runtime_id.clone()]
+                        } else {
+                            Default::default()
+                        },
                     })
                     .collect(),
                 vec![RuntimeCensusCandidate {
@@ -20607,7 +20614,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
         symlink("generation-old", &paths.current_selector).unwrap();
         let repository = crate::dashboard_ingress::DashboardIngressRepository::new(
-            &root.join(".agent-browser/dashboard-ingress.json"),
+            root.join(".agent-browser/dashboard-ingress.json"),
         );
         repository
             .initialize(crate::dashboard_ingress::DashboardBackend::new(
@@ -20712,7 +20719,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         let recorded: Value =
             serde_json::from_slice(&fs::read(&prepared.transaction_path).unwrap()).unwrap();
         let registry = crate::dashboard_ingress::DashboardIngressRepository::new(
-            &root.join(".agent-browser/dashboard-ingress.json"),
+            root.join(".agent-browser/dashboard-ingress.json"),
         )
         .load()
         .unwrap();
@@ -20773,7 +20780,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
             record["dashboardShadowFailure"]
         );
         let registry = crate::dashboard_ingress::DashboardIngressRepository::new(
-            &root.join(".agent-browser/dashboard-ingress.json"),
+            root.join(".agent-browser/dashboard-ingress.json"),
         )
         .load()
         .unwrap();
@@ -22923,8 +22930,10 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
                 reverse_nonce_digest: "7".repeat(64),
             })
             .unwrap();
-        let mut reversed_state = ServiceState::default();
-        reversed_state.runtime_owner_registry = reversed_registry;
+        let reversed_state = ServiceState {
+            runtime_owner_registry: reversed_registry,
+            ..ServiceState::default()
+        };
         assert!(legacy_transferred_owner_prepare_rejection_can_fallback(
             &reversed_state,
             &reversed_migration,

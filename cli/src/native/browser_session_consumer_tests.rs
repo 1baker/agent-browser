@@ -279,15 +279,15 @@ impl RemoteViewBrowserProcessEffects for Process {
         });
         Ok(BrowserLaunch {
             // Scripted current launch evidence, with an explicit legacy case.
-            process_identity: (!std::fs::read_to_string(self.root.join("legacy-launch-no-kernel"))
+            process_identity: std::fs::read_to_string(self.root.join("legacy-launch-no-kernel"))
                 .ok()
-                .is_some_and(|legacy| legacy.trim() == profile.id))
-            .then(|| RecordedProcessIdentity {
-                pid,
-                start_token: format!("synthetic-original:{pid}"),
-                executable_path: Some("/synthetic/chrome".into()),
-                browser_family: None,
-            }),
+                .is_none_or(|legacy| legacy.trim() != profile.id)
+                .then(|| RecordedProcessIdentity {
+                    pid,
+                    start_token: format!("synthetic-original:{pid}"),
+                    executable_path: Some("/synthetic/chrome".into()),
+                    browser_family: None,
+                }),
             browser_id: format!("browser:{}", profile.id),
             pid,
             cdp_endpoint: live.as_ref().map_or_else(

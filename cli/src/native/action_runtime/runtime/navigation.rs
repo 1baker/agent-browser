@@ -2770,10 +2770,7 @@ mod tests {
         assert_eq!(state, before);
 
         let later_consumer_failure = Err::<(), _>("navigation_transport_failed");
-        assert_eq!(
-            later_consumer_failure.unwrap_err(),
-            "navigation_transport_failed"
-        );
+        assert_eq!(later_consumer_failure, Err("navigation_transport_failed"));
         assert_eq!(state, before);
     }
 

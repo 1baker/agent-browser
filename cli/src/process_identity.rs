@@ -1127,6 +1127,12 @@ pub(crate) fn browser_family_for_path(path: Option<&Path>) -> Option<String> {
     None
 }
 
+/// Internal read-only entry point used by the namespace-neutral process observer.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_namespace_observer_entry(args: &[String]) -> Option<Result<(), String>> {
+    namespace_observer::run_entry(args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1548,10 +1554,4 @@ mod tests {
         assert_eq!(linux_process_state(&stat), Some("S"));
         assert_eq!(linux_start_ticks(&stat), Some("4242"));
     }
-}
-
-/// Internal read-only entry point used by the namespace-neutral process observer.
-#[cfg(target_os = "linux")]
-pub(crate) fn run_namespace_observer_entry(args: &[String]) -> Option<Result<(), String>> {
-    namespace_observer::run_entry(args)
 }

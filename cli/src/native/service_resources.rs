@@ -3629,9 +3629,12 @@ mod tests {
         let package_launch_identity_digest =
             crate::native::runtime_lifecycle::package_launch_identity_digest(&owner, Some(pid))
                 .unwrap();
-        let mut state = ServiceState::default();
-        state.runtime_owner_registry =
-            crate::runtime_owner_transfer::RuntimeOwnerRegistry::from_owner(owner.clone());
+        let mut state = ServiceState {
+            runtime_owner_registry: crate::runtime_owner_transfer::RuntimeOwnerRegistry::from_owner(
+                owner.clone(),
+            ),
+            ..ServiceState::default()
+        };
         crate::runtime_owner_transfer::edit_registry_fixture(&mut state.runtime_owner_registry)
             .lifecycle_rows
             .insert(

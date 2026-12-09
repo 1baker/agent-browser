@@ -937,9 +937,7 @@ mod tests {
             max_queue_depth: 64,
         };
         let mut state = ServiceState::default();
-        inventory
-            .overlay_service_state(&mut state, config.clone())
-            .unwrap();
+        inventory.overlay_service_state(&mut state, config).unwrap();
         state.browsers.insert(
             "browser-1".to_string(),
             crate::native::service_model::BrowserProcess {
@@ -972,9 +970,7 @@ mod tests {
             .route_pool
             .insert("development-route-1".to_string(), legacy_slot);
 
-        inventory
-            .overlay_service_state(&mut state, config.clone())
-            .unwrap();
+        inventory.overlay_service_state(&mut state, config).unwrap();
 
         assert_eq!(
             state.remote_view_routes["development-route-1"]

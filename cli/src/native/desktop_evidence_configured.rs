@@ -1488,9 +1488,11 @@ mod tests {
             readiness: Some(json!({ "state": "ready" })),
             ..DisplayAllocation::default()
         };
-        let viewer_lease_ids = passive_viewer
-            .then(|| vec!["viewer-1".to_string()])
-            .unwrap_or_default();
+        let viewer_lease_ids = if passive_viewer {
+            vec!["viewer-1".to_string()]
+        } else {
+            Default::default()
+        };
         let route = RemoteViewRoute {
             id: "route-1".to_string(),
             provider: ViewStreamProvider::RdpGateway,
@@ -1503,21 +1505,21 @@ mod tests {
             readiness: Some(json!({ "state": "ready" })),
             ..RemoteViewRoute::default()
         };
-        let viewer_leases = passive_viewer
-            .then(|| {
-                BTreeMap::from([(
-                    "viewer-1".to_string(),
-                    ViewerLease {
-                        id: "viewer-1".to_string(),
-                        route_id: Some("route-1".to_string()),
-                        browser_id: Some("browser-1".to_string()),
-                        viewer_role: "observer".to_string(),
-                        state: "active".to_string(),
-                        ..ViewerLease::default()
-                    },
-                )])
-            })
-            .unwrap_or_default();
+        let viewer_leases = if passive_viewer {
+            BTreeMap::from([(
+                "viewer-1".to_string(),
+                ViewerLease {
+                    id: "viewer-1".to_string(),
+                    route_id: Some("route-1".to_string()),
+                    browser_id: Some("browser-1".to_string()),
+                    viewer_role: "observer".to_string(),
+                    state: "active".to_string(),
+                    ..ViewerLease::default()
+                },
+            )])
+        } else {
+            Default::default()
+        };
         let mut slot = PresentationSlot::warm_idle("slot-1").with_binding("route-1", "display-1");
         slot.state = PresentationSlotState::Reserved;
         slot.lease_request_id = Some("episode-1".to_string());

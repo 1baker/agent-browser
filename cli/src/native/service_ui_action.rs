@@ -315,68 +315,6 @@ fn semantic_role_name_locator(step: &Map<String, Value>) -> Result<(&str, &str),
     Ok((role, name))
 }
 
-#[cfg(test)]
-mod semantic_click_tests {
-    use super::*;
-
-    fn step(locator: Value) -> Value {
-        json!({"type": "semantic_click", "locator": locator})
-    }
-
-    #[test]
-    fn semantic_click_accepts_only_one_exact_role_name_locator() {
-        assert!(validate_service_ui_step(&step(json!({
-            "strategy": "role_name",
-            "role": "menuitem",
-            "name": "Sync with QuickBooks",
-            "exact": true
-        })))
-        .is_ok());
-
-        for invalid in [
-            json!({"strategy": "role_name", "role": "menuitem"}),
-            json!({"strategy": "role_name", "role": "menuitem", "name": "Sync"}),
-            json!({"strategy": "role_name", "role": "menuitem", "name": "Sync", "exact": false}),
-            json!({"strategy": "css", "role": "menuitem", "name": "Sync"}),
-            json!({"strategy": "role_name", "role": "menu item", "name": "Sync"}),
-            json!({"strategy": "role_name", "role": "menuitem", "name": "Sync", "nth": 2}),
-        ] {
-            assert!(validate_service_ui_step(&step(invalid)).is_err());
-        }
-    }
-
-    #[test]
-    fn semantic_click_requires_one_accessibility_match() {
-        let node = json!({
-            "ignored": false,
-            "role": {"value": "menuitem"},
-            "name": {"value": "Lock all fields"},
-            "backendDOMNodeId": 41
-        });
-        assert_eq!(
-            unique_role_name_backend_node_id(
-                &json!({"nodes": [node.clone()]}),
-                "menuitem",
-                "Lock all fields"
-            )
-            .unwrap(),
-            41
-        );
-        assert!(unique_role_name_backend_node_id(
-            &json!({"nodes": []}),
-            "menuitem",
-            "Lock all fields"
-        )
-        .is_err());
-        assert!(unique_role_name_backend_node_id(
-            &json!({"nodes": [node.clone(), node]}),
-            "menuitem",
-            "Lock all fields"
-        )
-        .is_err());
-    }
-}
-
 /// Resolves exactly one live accessibility-tree match to its backend DOM node.
 /// Zero or multiple matches are ambiguous and therefore rejected.
 fn unique_role_name_backend_node_id(
@@ -603,4 +541,66 @@ pub(crate) fn service_ui_caller(cmd: &Value) -> Value {
         cmd.get("taskName").cloned().unwrap_or(Value::Null), "jobId" : cmd.get("id")
         .cloned().unwrap_or(Value::Null), }
     )
+}
+
+#[cfg(test)]
+mod semantic_click_tests {
+    use super::*;
+
+    fn step(locator: Value) -> Value {
+        json!({"type": "semantic_click", "locator": locator})
+    }
+
+    #[test]
+    fn semantic_click_accepts_only_one_exact_role_name_locator() {
+        assert!(validate_service_ui_step(&step(json!({
+            "strategy": "role_name",
+            "role": "menuitem",
+            "name": "Sync with QuickBooks",
+            "exact": true
+        })))
+        .is_ok());
+
+        for invalid in [
+            json!({"strategy": "role_name", "role": "menuitem"}),
+            json!({"strategy": "role_name", "role": "menuitem", "name": "Sync"}),
+            json!({"strategy": "role_name", "role": "menuitem", "name": "Sync", "exact": false}),
+            json!({"strategy": "css", "role": "menuitem", "name": "Sync"}),
+            json!({"strategy": "role_name", "role": "menu item", "name": "Sync"}),
+            json!({"strategy": "role_name", "role": "menuitem", "name": "Sync", "nth": 2}),
+        ] {
+            assert!(validate_service_ui_step(&step(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn semantic_click_requires_one_accessibility_match() {
+        let node = json!({
+            "ignored": false,
+            "role": {"value": "menuitem"},
+            "name": {"value": "Lock all fields"},
+            "backendDOMNodeId": 41
+        });
+        assert_eq!(
+            unique_role_name_backend_node_id(
+                &json!({"nodes": [node.clone()]}),
+                "menuitem",
+                "Lock all fields"
+            )
+            .unwrap(),
+            41
+        );
+        assert!(unique_role_name_backend_node_id(
+            &json!({"nodes": []}),
+            "menuitem",
+            "Lock all fields"
+        )
+        .is_err());
+        assert!(unique_role_name_backend_node_id(
+            &json!({"nodes": [node.clone(), node]}),
+            "menuitem",
+            "Lock all fields"
+        )
+        .is_err());
+    }
 }
