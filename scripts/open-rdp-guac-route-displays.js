@@ -7,6 +7,12 @@ import {
   canonicalRouteInventory,
   selectManagedRouteCandidates,
 } from './lib/rdp-route-inventory.js';
+import {
+  agentBrowserFailureReason,
+  guacamoleFailureReason,
+  reasonLine,
+  RouteOpenerError,
+} from './lib/rdp-route-opener-reasons.js';
 
 const reportOnly = process.argv.includes('--report-only');
 const dryRun = process.argv.includes('--dry-run');
@@ -16,8 +22,6 @@ const allowSingleRoute = process.argv.includes('--allow-single-route');
 const waitMs = numberArg('--wait-ms') ?? 8000;
 const agentBrowserTimeoutMs = numberArg('--agent-browser-timeout-ms') ?? 600000;
 const routeDisplayTimeoutMs = numberArg('--route-display-timeout-ms') ?? 600000;
-
-loadAgentBrowserEnv();
 
 function numberArg(name) {
   const index = process.argv.indexOf(name);
@@ -75,20 +79,28 @@ function agentBrowserCommand() {
     null;
 }
 
-function runAgentBrowser(args, label, options = {}) {
+function runAgentBrowser(args, label, { openingViewer = false } = {}) {
   const command = agentBrowserCommand();
   if (!command) {
-    throw new Error('agent_browser_command_missing: install agent-browser or set AGENT_BROWSER_ROUTE_DISPLAY_AGENT_BROWSER_CMD');
+    throw new RouteOpenerError(
+      openingViewer ? 'viewer_launch_failed' : 'unknown',
+      'agent_browser_command_missing: install agent-browser or set AGENT_BROWSER_ROUTE_DISPLAY_AGENT_BROWSER_CMD',
+    );
   }
   const result = commandResult(command, args, {
     timeout: agentBrowserTimeoutMs,
-    ...options,
   });
   if (result.error) {
-    throw new Error(`${label} failed using ${command}\n${result.error.message}`.trim());
+    throw new RouteOpenerError(
+      agentBrowserFailureReason(result, openingViewer),
+      `${label} failed using ${command}\n${result.error.message}`.trim(),
+    );
   }
   if (result.status !== 0) {
-    throw new Error(`${label} failed using ${command}\n${result.stdout}${result.stderr}`.trim());
+    throw new RouteOpenerError(
+      agentBrowserFailureReason(result, openingViewer),
+      `${label} failed using ${command}\n${result.stdout}${result.stderr}`.trim(),
+    );
   }
   return parseJson(result.stdout, label);
 }
@@ -104,8 +116,15 @@ function parseJson(text, label) {
 function routePoolFromEnv() {
   const raw = process.env.AGENT_BROWSER_RDP_ROUTE_POOL_JSON;
   if (!raw) return null;
-  const parsed = JSON.parse(raw);
-  if (!Array.isArray(parsed)) throw new Error('AGENT_BROWSER_RDP_ROUTE_POOL_JSON must be an array');
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new RouteOpenerError('route_pool_missing', error.message);
+  }
+  if (!Array.isArray(parsed)) {
+    throw new RouteOpenerError('route_pool_missing', 'AGENT_BROWSER_RDP_ROUTE_POOL_JSON must be an array');
+  }
   return canonicalRouteInventory(parsed);
 }
 
@@ -211,11 +230,16 @@ function inspectedRoute(inspection, route, index) {
   ) || inventory[index] || null;
 }
 
-function loadGuacamoleCredentials() {
+function loadGuacamoleCredentials(headerFailure) {
   const username = process.env.GUACAMOLE_ADMIN_USERNAME;
   const password = process.env.GUACAMOLE_ADMIN_PASSWORD;
   if (!username || !password) {
-    throw new Error('guacamole_credentials_missing: GUACAMOLE_ADMIN_USERNAME and GUACAMOLE_ADMIN_PASSWORD are required');
+    throw new RouteOpenerError(
+      headerFailure === 'guac_unreachable' || headerFailure === 'timeout'
+        ? headerFailure
+        : 'guac_auth_rejected',
+      'guacamole_credentials_missing: GUACAMOLE_ADMIN_USERNAME and GUACAMOLE_ADMIN_PASSWORD are required',
+    );
   }
   return { username, password };
 }
@@ -230,14 +254,16 @@ function guacamoleHeaderUser() {
 
 function acquireGuacamoleToken(baseUrl) {
   const headerUser = guacamoleHeaderUser();
+  let headerFailure;
   if (headerUser) {
     const headerToken = requestGuacamoleToken(baseUrl, {
       authMode: 'header',
       headerUser,
     });
     if (headerToken.ok) return headerToken;
+    headerFailure = headerToken.reason;
   }
-  const credentials = loadGuacamoleCredentials();
+  const credentials = loadGuacamoleCredentials(headerFailure);
   return requestGuacamoleToken(baseUrl, {
     authMode: 'password',
     username: credentials.username,
@@ -277,6 +303,7 @@ function requestGuacamoleToken(baseUrl, auth) {
       authMode: auth.authMode,
       statusCode: null,
       payload: null,
+      reason: guacamoleFailureReason(result),
       error: (result.stderr || result.stdout || 'curl failed').trim(),
     };
   }
@@ -292,6 +319,7 @@ function requestGuacamoleToken(baseUrl, auth) {
       authMode: auth.authMode,
       statusCode: Number.isInteger(statusCode) ? statusCode : null,
       payload: null,
+      reason: guacamoleFailureReason(result, statusCode),
       error: `failed to parse Guacamole token response: ${error.message}`,
     };
   }
@@ -305,6 +333,7 @@ function requestGuacamoleToken(baseUrl, auth) {
     authMode: auth.authMode,
     statusCode: Number.isInteger(statusCode) ? statusCode : null,
     payload,
+    reason: ok ? null : guacamoleFailureReason(result, statusCode, payload),
     error: ok ? null : `Guacamole ${auth.authMode} token endpoint returned HTTP ${Number.isInteger(statusCode) ? statusCode : 'unknown'} without a usable auth token`,
   };
 }
@@ -313,7 +342,7 @@ function openRoute(route, index) {
   const label = routeLabel(route, index);
   const slug = routeSlug(route, index);
   const url = routeUrl(route);
-  if (!url) throw new Error(`route_${slug}_url_missing: ${JSON.stringify(route)}`);
+  if (!url) throw new RouteOpenerError('route_url_missing', `route_${slug}_url_missing: ${JSON.stringify(route)}`);
   const existingDisplay = inspectedRoute(inspectRouteDisplays(), route, index)?.displayName;
   const forceViewer = process.env.AGENT_BROWSER_ROUTE_DISPLAY_FORCE_VIEWER === '1';
   if (existingDisplay && !forceViewer) {
@@ -341,7 +370,7 @@ function openRoute(route, index) {
   }
   const token = acquireGuacamoleToken(url);
   if (!token.ok) {
-    throw new Error(`guacamole_route_${slug}_login_failed: ${JSON.stringify({
+    throw new RouteOpenerError(token.reason, `guacamole_route_${slug}_login_failed: ${JSON.stringify({
       authMode: token.authMode,
       statusCode: token.statusCode,
       error: token.error,
@@ -349,7 +378,7 @@ function openRoute(route, index) {
   }
   const headerUser = guacamoleHeaderUser();
   if (token.authMode !== 'header' || !headerUser) {
-    throw new Error(`guacamole_route_${slug}_header_auth_required`);
+    throw new RouteOpenerError('guac_auth_rejected', `guacamole_route_${slug}_header_auth_required`);
   }
 
   // Route viewers use registered runtime profiles. `--profile` means a custom
@@ -375,7 +404,7 @@ function openRoute(route, index) {
     '--headers',
     JSON.stringify({ 'Remote-User': headerUser }),
   ];
-  const opened = runAgentBrowser(openArgs, `open Guacamole route ${label}`);
+  const opened = runAgentBrowser(openArgs, `open Guacamole route ${label}`, { openingViewer: true });
   let displayName;
   try {
     displayName = waitForRouteDisplay(route, index);
@@ -414,7 +443,6 @@ function openRoute(route, index) {
 }
 
 function waitForRouteDisplay(route, index) {
-  const label = routeLabel(route, index);
   const slug = routeSlug(route, index);
   const deadline = Date.now() + routeDisplayTimeoutMs;
   do {
@@ -423,7 +451,7 @@ function waitForRouteDisplay(route, index) {
     if (displayName) return displayName;
     sleep(5000);
   } while (Date.now() < deadline);
-  throw new Error(`route_${slug}_display_timeout: no route-specific Xorg display appeared`);
+  throw new RouteOpenerError('timeout', `route_${slug}_display_timeout: no route-specific Xorg display appeared`);
 }
 
 function inspectRouteDisplays() {
@@ -452,12 +480,16 @@ function sleep(ms) {
 }
 
 let output;
+let failure;
+let environmentLoaded = false;
 try {
+  loadAgentBrowserEnv();
+  environmentLoaded = true;
   const routes = canonicalRouteInventory(routePoolFromEnv() || routePoolFromDatabase() || routePoolFromDoctor());
   const requiredRouteCount = allowSingleRoute ? 1 : 2;
   if (routes.length < requiredRouteCount) {
     const requirement = requiredRouteCount === 1 ? 'at least one' : 'at least two';
-    throw new Error(`route_pool_missing: expected ${requirement} route-pool entries, got ${routes.length}`);
+    throw new RouteOpenerError('route_pool_missing', `route_pool_missing: expected ${requirement} route-pool entries, got ${routes.length}`);
   }
   const selectedRoutes = routes.map((route, index) => ({
     label: routeLabel(route, index),
@@ -491,16 +523,22 @@ try {
     };
   }
 } catch (error) {
-  output = {
-    success: false,
-    status: 'failed',
-    error: error.message,
-    nextStep: 'Run agent-browser doctor remote-view --json and repair the first reported remote-view issue.',
-  };
+  failure = error;
+  if (environmentLoaded) {
+    output = {
+      success: false,
+      status: 'failed',
+      error: error.message,
+      nextStep: 'Run agent-browser doctor remote-view --json and repair the first reported remote-view issue.',
+    };
+  }
 }
 
-console.log(JSON.stringify(output, null, 2));
+if (output) console.log(JSON.stringify(output, null, 2));
 
-if (!output.success && !reportOnly) {
+// Startup environment failures already exited before any JSON report on base.
+const diagnostic = reasonLine(output?.success, environmentLoaded && reportOnly, failure);
+if (diagnostic) {
+  process.stderr.write(diagnostic);
   process.exitCode = 1;
 }
