@@ -18,6 +18,7 @@ mod output;
 mod process_identity;
 mod remote_view_doctor;
 mod remote_view_helper_contract;
+mod remote_view_open_viewers;
 #[allow(dead_code)]
 mod runtime_adoption;
 mod runtime_host;
@@ -2173,6 +2174,28 @@ fn main() {
     {
         env::set_var("MSYS_NO_PATHCONV", "1");
         env::set_var("MSYS2_ARG_CONV_EXCL", "*");
+    }
+
+    // This command uses an explicit CDP endpoint and public route inventory.
+    // Dispatch before loading the shared environment or entering a daemon lane.
+    let mut viewer_args = env::args().skip(1).filter(|arg| arg != "--json");
+    if viewer_args.next().as_deref() == Some("remote-view")
+        && viewer_args.next().as_deref() == Some("open-viewers")
+    {
+        let args: Vec<_> = viewer_args.collect();
+        if args.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h")) {
+            print_command_help("remote-view open-viewers");
+            return;
+        }
+        let cdp = match args.as_slice() {
+            [key, endpoint] if key == "--cdp" => Some(endpoint.as_str()),
+            _ => None,
+        };
+        if let Err(error) = remote_view_open_viewers::run(cdp) {
+            eprintln!("{error}");
+            exit(1);
+        }
+        return;
     }
 
     if let Err(err) = agent_env::load_env_file() {

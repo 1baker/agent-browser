@@ -6402,6 +6402,15 @@ Examples:
         }
 
         // === Remote View ===
+        "remote-view open-viewers" => {
+            r##"
+Usage: agent-browser remote-view open-viewers --cdp http://127.0.0.1:<port>
+
+Open or refocus the public Guacamole viewers for ready Remote View routes.
+The JSON verdict gives the route ID, tab ID and any Authelia sign-in status.
+Complete Authelia sign-in yourself when needs_human_signin is authelia.
+"##
+        }
         "remote-view" => {
             r##"
 agent-browser remote-view - Route-bound remote-headed browser handoff
@@ -6411,6 +6420,7 @@ Revocation, identity mismatch and invalid issuance fail closed; ambiguous replie
 stay pending. Dashboard presentation reads do not issue grants.
 
 Usage: agent-browser remote-view open [url] [options]
+       agent-browser remote-view open-viewers --cdp http://127.0.0.1:<port>
        agent-browser remote-view resolve <handoff-id>
        agent-browser remote-view inspect <handoff-id>
        agent-browser remote-view extend <handoff-id> --ttl-ms <milliseconds>

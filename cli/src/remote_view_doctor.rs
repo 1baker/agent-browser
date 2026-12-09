@@ -269,7 +269,7 @@ struct RequestedRouteSubject {
     route_pool_ready: bool,
 }
 
-fn read_persisted_service_state() -> Result<ServiceState, String> {
+pub(crate) fn read_persisted_service_state() -> Result<ServiceState, String> {
     let path = crate::native::service_store::JsonServiceStateStore::default_path()?;
     match fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str(&raw).map_err(|error| {
