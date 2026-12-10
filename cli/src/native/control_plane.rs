@@ -2127,7 +2127,7 @@ async fn run_worker(
                         let execution = async {
                             let command = async {
                                 dispatch_entered = true;
-                                execute_command(&request.command, &mut state).await
+                                Box::pin(execute_command(&request.command, &mut state)).await
                             };
                             let Some(server) = &server else {
                                 return command.await;
@@ -2677,17 +2677,10 @@ mod tests {
         assert!(!serialized.contains("/sensitive/full/path"));
     }
 
-    fn temp_home(_label: &str) -> std::path::PathBuf {
-        let state_path =
-            JsonServiceStateStore::default_path().expect("test Service State path should resolve");
-        let path = state_path
-            .parent()
-            .and_then(std::path::Path::parent)
-            .and_then(std::path::Path::parent)
-            .expect("test Service State path should have a home root")
-            .to_path_buf();
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
+    fn temp_home(label: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("agent-browser-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
         path
     }
 
@@ -4783,8 +4776,20 @@ mod tests {
         assert_eq!(refused["terminalOutcome"]["state"], "rejected");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ordinary_retirement_between_admission_and_handler_refuses_dispatch() {
+    #[test]
+    fn ordinary_retirement_between_admission_and_handler_refuses_dispatch() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .on_thread_start(super::super::service_store::share_test_service_state_home())
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Box::pin(
+                verify_ordinary_retirement_between_admission_and_handler(),
+            ));
+    }
+
+    async fn verify_ordinary_retirement_between_admission_and_handler() {
         let home = temp_home("control-plane-ordinary-handler-entry");
         let guard = EnvGuard::new(&["HOME"]);
         guard.set("HOME", home.to_str().unwrap());

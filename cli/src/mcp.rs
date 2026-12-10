@@ -11770,13 +11770,10 @@ mod tests {
         let home = path.join("home");
         fs::create_dir(&home).unwrap();
         env.set("HOME", home.to_str().unwrap());
-        let test_state_home = std::env::temp_dir().join(format!(
-            "agent-browser-test-service-home-{}",
-            std::process::id()
-        ));
-        assert!(crate::native::service_store::default_service_state_path()
-            .unwrap()
-            .starts_with(test_state_home));
+        let service_state_path =
+            crate::native::service_store::default_service_state_path().unwrap();
+        assert!(!service_state_path.starts_with(&home));
+        assert!(service_state_path.starts_with(std::env::temp_dir()));
 
         let config = path.join("config.json");
         fs::write(&config, "{}").unwrap();

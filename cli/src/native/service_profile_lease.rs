@@ -2490,6 +2490,7 @@ mod tests {
 
     #[test]
     fn named_profile_registration_projection_and_foreign_guard() {
+        let _env = EnvGuard::new(&[]);
         let (mut state, authority, _) = state_with_lease();
         let profile_id = authority.profile_id.clone();
         state.profiles.get_mut(&profile_id).unwrap().user_data_dir = Some("Default".to_string());
@@ -2685,9 +2686,8 @@ mod tests {
     #[tokio::test]
     async fn registration_writes_private_capability_and_persists_only_its_digest() {
         let home = temp_service_home("register");
-        let guard = EnvGuard::new(&["HOME", "AGENT_BROWSER_TEST_ALLOW_LIVE_HOME"]);
+        let guard = EnvGuard::new(&["HOME"]);
         guard.set("HOME", home.to_str().unwrap());
-        guard.set("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1");
         let (mut state, _, _) = state_with_lease();
         state.service_principals = Default::default();
         crate::runtime_owner_transfer::edit_registry_fixture(&mut state.runtime_owner_registry)
@@ -2775,9 +2775,8 @@ mod tests {
     #[tokio::test]
     async fn lost_capability_rotates_only_under_exact_idle_compare_and_swap() {
         let home = temp_service_home("rotate-capability");
-        let guard = EnvGuard::new(&["HOME", "AGENT_BROWSER_TEST_ALLOW_LIVE_HOME"]);
+        let guard = EnvGuard::new(&["HOME"]);
         guard.set("HOME", home.to_str().unwrap());
-        guard.set("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1");
         let (mut state, _, _) = state_with_lease();
         state.service_principals = Default::default();
         crate::runtime_owner_transfer::edit_registry_fixture(&mut state.runtime_owner_registry)
@@ -2887,9 +2886,8 @@ mod tests {
     #[tokio::test]
     async fn capability_rotation_rejects_active_work_and_removes_staged_secret() {
         let home = temp_service_home("rotate-capability-active-work");
-        let guard = EnvGuard::new(&["HOME", "AGENT_BROWSER_TEST_ALLOW_LIVE_HOME"]);
+        let guard = EnvGuard::new(&["HOME"]);
         guard.set("HOME", home.to_str().unwrap());
-        guard.set("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1");
         let (state, authority, _) = state_with_lease();
         let registry_revision = state.service_principals.revision;
         save_default_state(state);
@@ -3129,9 +3127,8 @@ mod tests {
     #[tokio::test]
     async fn capability_file_mutation_is_revision_guarded_and_never_persisted() {
         let home = temp_service_home("mutate");
-        let guard = EnvGuard::new(&["HOME", "AGENT_BROWSER_TEST_ALLOW_LIVE_HOME"]);
+        let guard = EnvGuard::new(&["HOME"]);
         guard.set("HOME", home.to_str().unwrap());
-        guard.set("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1");
         let (state, _, lease_id) = state_with_lease();
         let lease_revision = inspect_profile_lease(&state, &lease_id, NOW)
             .unwrap()
@@ -3175,9 +3172,8 @@ mod tests {
     #[tokio::test]
     async fn public_release_terminalizes_the_canonical_claim_with_a_receipt() {
         let home = temp_service_home("canonical-release");
-        let guard = EnvGuard::new(&["HOME", "AGENT_BROWSER_TEST_ALLOW_LIVE_HOME"]);
+        let guard = EnvGuard::new(&["HOME"]);
         guard.set("HOME", home.to_str().unwrap());
-        guard.set("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1");
         let (mut state, authority, _) = state_with_lease();
         let claim_now = chrono::Utc::now();
         let claim = state
@@ -3263,9 +3259,8 @@ mod tests {
     #[tokio::test]
     async fn public_strict_recovery_refuses_unretained_service_state_plan() {
         let home = temp_service_home("canonical-strict-recovery");
-        let guard = EnvGuard::new(&["HOME", "AGENT_BROWSER_TEST_ALLOW_LIVE_HOME"]);
+        let guard = EnvGuard::new(&["HOME"]);
         guard.set("HOME", home.to_str().unwrap());
-        guard.set("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1");
         let (mut state, authority, _) = state_with_lease();
         let claim_now = chrono::Utc::now();
         let mut request = agent_browser_lease_authority::AcquireLeaseClaimRequest {

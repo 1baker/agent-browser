@@ -36,8 +36,44 @@ const RUNTIME_OWNER_REGISTRY_SCHEMA_VERSION: &str = "agent-browser.runtime-owner
 const RUNTIME_LIFECYCLE_REGISTRY_FILENAME: &str = "runtime-lifecycle-registry.json";
 const RUNTIME_LIFECYCLE_REGISTRY_SCHEMA_VERSION: &str =
     "agent-browser.runtime-lifecycle-registry.v1";
-static SERVICE_STATE_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static SERVICE_STATE_ACTIVE_MUTATION: OnceLock<Mutex<Option<&'static str>>> = OnceLock::new();
+static SERVICE_STATE_MUTATION_LOCK: OnceLock<Arc<ServiceStateMutationLock>> = OnceLock::new();
+
+#[derive(Default)]
+struct ServiceStateMutationLock {
+    mutex: Mutex<()>,
+    holder: Mutex<Option<&'static str>>,
+}
+
+fn service_state_mutation_lock(_state_path: Option<&Path>) -> Arc<ServiceStateMutationLock> {
+    // Production has one mutation lock. Unit tests host independent repositories
+    // in one process, so isolate them by the canonical directory containing
+    // state.json and its sidecars. Resolve it after file admission creates it.
+    #[cfg(test)]
+    if let Some(root) = _state_path.and_then(Path::parent).and_then(|parent| {
+        let directory = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        fs::canonicalize(directory).ok()
+    }) {
+        type LockRegistry = BTreeMap<PathBuf, std::sync::Weak<ServiceStateMutationLock>>;
+        static LOCKS: OnceLock<Mutex<LockRegistry>> = OnceLock::new();
+        let mut locks = LOCKS
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = locks.get(&root).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(ServiceStateMutationLock::default());
+        locks.insert(root, Arc::downgrade(&lock));
+        return lock;
+    }
+
+    Arc::clone(SERVICE_STATE_MUTATION_LOCK.get_or_init(Arc::default))
+}
 static SERVICE_STATE_LOCK_TELEMETRY: OnceLock<Mutex<ServiceStateLockTelemetryState>> =
     OnceLock::new();
 static SERVICE_STATE_LOCK_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -754,9 +790,9 @@ where
                 deadline,
                 "transaction_recovery",
             )?;
-            let lock = SERVICE_STATE_MUTATION_LOCK.get_or_init(|| Mutex::new(()));
+            let lock = service_state_mutation_lock(Some(path));
             let _guard =
-                acquire_service_state_process_lock(lock, deadline, "transaction_recovery")?;
+                acquire_service_state_process_lock(&lock, deadline, "transaction_recovery")?;
             self.store.load()?;
         }
     }
@@ -767,8 +803,8 @@ where
     ) -> Result<ServiceState, String> {
         let deadline = Instant::now() + timeout.max(Duration::from_millis(1));
         let Some(path) = self.store.state_path() else {
-            let lock = SERVICE_STATE_MUTATION_LOCK.get_or_init(|| Mutex::new(()));
-            let _guard = acquire_service_state_process_lock(lock, deadline, "snapshot")?;
+            let lock = service_state_mutation_lock(None);
+            let _guard = acquire_service_state_process_lock(&lock, deadline, "snapshot")?;
             return self.store.load();
         };
 
@@ -789,8 +825,8 @@ where
             deadline,
             "transaction_recovery",
         )?;
-        let lock = SERVICE_STATE_MUTATION_LOCK.get_or_init(|| Mutex::new(()));
-        let _guard = acquire_service_state_process_lock(lock, deadline, "transaction_recovery")?;
+        let lock = service_state_mutation_lock(Some(path));
+        let _guard = acquire_service_state_process_lock(&lock, deadline, "transaction_recovery")?;
         self.store.load()
     }
 
@@ -823,7 +859,6 @@ where
         mut mutator: impl FnMut(&mut ServiceState) -> Result<R, String>,
     ) -> Result<Option<R>, String> {
         let deadline = Instant::now() + timeout.max(Duration::from_millis(1));
-        let lock = SERVICE_STATE_MUTATION_LOCK.get_or_init(|| Mutex::new(()));
         if self.store.supports_prepared_save() {
             let path = self
                 .store
@@ -866,8 +901,9 @@ where
                         commit_deadline,
                         "prepared_noop_check",
                     )?;
+                    let lock = service_state_mutation_lock(Some(path));
                     let _process_guard = acquire_service_state_process_lock(
-                        lock,
+                        &lock,
                         commit_deadline,
                         "prepared_noop_check",
                     )?;
@@ -911,8 +947,9 @@ where
                     commit_deadline,
                     "prepared_commit",
                 )?;
+                let lock = service_state_mutation_lock(Some(path));
                 let process_guard =
-                    acquire_service_state_process_lock(lock, commit_deadline, "prepared_commit")?;
+                    acquire_service_state_process_lock(&lock, commit_deadline, "prepared_commit")?;
                 file_guard.set_state_summary(&candidate, Some(transaction.state_payload.len()));
                 file_guard.set_phase("load_current");
                 #[cfg(test)]
@@ -953,7 +990,8 @@ where
                 deadline,
                 "mutate",
             )?;
-            let process_guard = acquire_service_state_process_lock(lock, deadline, "mutate")?;
+            let lock = service_state_mutation_lock(Some(path));
+            let process_guard = acquire_service_state_process_lock(&lock, deadline, "mutate")?;
             file_guard.set_phase("load");
             let mut state = self.store.load()?;
             file_guard.set_state_summary(&state, None);
@@ -968,7 +1006,8 @@ where
             return Ok(Some(result));
         }
 
-        let _process_guard = acquire_service_state_process_lock(lock, deadline, "mutate")?;
+        let lock = service_state_mutation_lock(None);
+        let _process_guard = acquire_service_state_process_lock(&lock, deadline, "mutate")?;
         let mut state = self.store.load()?;
         if !predicate(&state) {
             return Ok(None);
@@ -995,9 +1034,9 @@ where
             deadline,
             "prepared_contended_commit",
         )?;
-        let lock = SERVICE_STATE_MUTATION_LOCK.get_or_init(|| Mutex::new(()));
+        let lock = service_state_mutation_lock(Some(path));
         let process_guard =
-            acquire_service_state_process_lock(lock, deadline, "prepared_contended_commit")?;
+            acquire_service_state_process_lock(&lock, deadline, "prepared_contended_commit")?;
         file_guard.set_phase("load_current");
         let baseline = if self.store.recovery_required() {
             self.store.load()?
@@ -1031,17 +1070,18 @@ where
     }
 }
 
-fn acquire_service_state_process_lock(
-    lock: &'static Mutex<()>,
+fn acquire_service_state_process_lock<'a>(
+    lock: &'a ServiceStateMutationLock,
     deadline: Instant,
     operation: &'static str,
-) -> Result<ServiceStateProcessGuard, String> {
+) -> Result<ServiceStateProcessGuard<'a>, String> {
     let started = Instant::now();
     loop {
-        match lock.try_lock() {
+        match lock.mutex.try_lock() {
             Ok(guard) => {
                 return Ok(service_state_process_guard(
                     guard,
+                    &lock.holder,
                     operation,
                     started.elapsed(),
                 ));
@@ -1057,16 +1097,17 @@ fn acquire_service_state_process_lock(
                 with_service_state_lock_telemetry(|telemetry| {
                     telemetry.counters.process_poison_recoveries += 1;
                 });
-                lock.clear_poison();
+                lock.mutex.clear_poison();
                 return Ok(service_state_process_guard(
                     poisoned.into_inner(),
+                    &lock.holder,
                     operation,
                     started.elapsed(),
                 ));
             }
             Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
-                let holder = SERVICE_STATE_ACTIVE_MUTATION
-                    .get_or_init(|| Mutex::new(None))
+                let holder = lock
+                    .holder
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .unwrap_or("unknown");
@@ -1086,30 +1127,35 @@ fn acquire_service_state_process_lock(
     }
 }
 
-fn service_state_process_guard(
-    guard: MutexGuard<'static, ()>,
+fn service_state_process_guard<'a>(
+    guard: MutexGuard<'a, ()>,
+    holder: &'a Mutex<Option<&'static str>>,
     operation: &'static str,
     wait: Duration,
-) -> ServiceStateProcessGuard {
-    *SERVICE_STATE_ACTIVE_MUTATION
-        .get_or_init(|| Mutex::new(None))
+) -> ServiceStateProcessGuard<'a> {
+    *holder
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(operation);
     let token = record_service_state_lock_acquired("process", operation, "exclusive", wait);
-    ServiceStateProcessGuard { guard, token }
+    ServiceStateProcessGuard {
+        guard,
+        holder,
+        token,
+    }
 }
 
-struct ServiceStateProcessGuard {
+struct ServiceStateProcessGuard<'a> {
     #[allow(dead_code)]
-    guard: MutexGuard<'static, ()>,
+    guard: MutexGuard<'a, ()>,
+    holder: &'a Mutex<Option<&'static str>>,
     token: u64,
 }
 
-impl Drop for ServiceStateProcessGuard {
+impl Drop for ServiceStateProcessGuard<'_> {
     fn drop(&mut self) {
         record_service_state_lock_released(self.token);
-        *SERVICE_STATE_ACTIVE_MUTATION
-            .get_or_init(|| Mutex::new(None))
+        *self
+            .holder
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
@@ -1261,30 +1307,56 @@ pub(crate) fn service_state_lock_diagnostics() -> ServiceStateLockDiagnostics {
     })
 }
 
+#[cfg(test)]
+struct TestServiceStateHome(PathBuf);
+
+#[cfg(test)]
+impl Drop for TestServiceStateHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SERVICE_STATE_HOME: std::cell::OnceCell<Arc<TestServiceStateHome>> =
+        const { std::cell::OnceCell::new() };
+}
+
+#[cfg(test)]
+fn test_service_state_home() -> Arc<TestServiceStateHome> {
+    TEST_SERVICE_STATE_HOME.with(|slot| {
+        Arc::clone(slot.get_or_init(|| {
+            Arc::new(TestServiceStateHome(std::env::temp_dir().join(format!(
+                "agent-browser-test-service-home-{}",
+                uuid::Uuid::new_v4()
+            ))))
+        }))
+    })
+}
+
+/// Install the calling fixture's Service State root on its own Tokio workers.
+#[cfg(test)]
+pub(crate) fn share_test_service_state_home() -> impl Fn() + Send + Sync + 'static {
+    let home = test_service_state_home();
+    move || {
+        TEST_SERVICE_STATE_HOME.with(|slot| {
+            assert!(slot.set(Arc::clone(&home)).is_ok());
+        });
+    }
+}
+
 pub fn default_service_state_path() -> Result<PathBuf, String> {
-    let Some(home) = dirs::home_dir() else {
-        return Err("Could not determine home directory for service state".to_string());
-    };
     #[cfg(test)]
-    let home = if std::env::var("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME")
-        .ok()
-        .as_deref()
-        != Some("1")
-    {
-        static TEST_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        TEST_HOME
-            .get_or_init(|| {
-                let root = std::env::temp_dir().join(format!(
-                    "agent-browser-test-service-home-{}",
-                    std::process::id()
-                ));
-                let _ = fs::create_dir_all(&root);
-                root
-            })
-            .clone()
-    } else {
-        home
-    };
+    if std::env::var("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME").as_deref() != Ok("1") {
+        return Ok(test_service_state_home()
+            .0
+            .join(".agent-browser")
+            .join(SERVICE_DIR)
+            .join(SERVICE_STATE_FILENAME));
+    }
+    let home = dirs::home_dir()
+        .ok_or_else(|| "Could not determine home directory for service state".to_string())?;
     Ok(home
         .join(".agent-browser")
         .join(SERVICE_DIR)
@@ -2867,8 +2939,9 @@ mod tests {
         store
             .save(&ServiceState::default())
             .expect("fixture state should save");
-        let lock = SERVICE_STATE_MUTATION_LOCK.get_or_init(|| Mutex::new(()));
+        let lock = service_state_mutation_lock(Some(&path));
         let process_guard = lock
+            .mutex
             .lock()
             .expect("fixture should hold the process mutation mutex");
         let repository = LockedServiceStateRepository::new(store);
@@ -2884,16 +2957,16 @@ mod tests {
 
     #[test]
     fn process_mutation_holder_metadata_clears_when_guard_drops() {
-        let lock = SERVICE_STATE_MUTATION_LOCK.get_or_init(|| Mutex::new(()));
+        let lock = ServiceStateMutationLock::default();
         let guard = acquire_service_state_process_lock(
-            lock,
+            &lock,
             Instant::now() + Duration::from_millis(20),
             "fixture_mutation",
         )
         .expect("fixture mutation should acquire the process mutex");
         assert_eq!(
-            *SERVICE_STATE_ACTIVE_MUTATION
-                .get_or_init(|| Mutex::new(None))
+            *lock
+                .holder
                 .lock()
                 .expect("holder metadata should remain readable"),
             Some("fixture_mutation")
@@ -2902,8 +2975,8 @@ mod tests {
         drop(guard);
 
         assert_eq!(
-            *SERVICE_STATE_ACTIVE_MUTATION
-                .get_or_init(|| Mutex::new(None))
+            *lock
+                .holder
                 .lock()
                 .expect("holder metadata should remain readable"),
             None
@@ -3015,10 +3088,10 @@ mod tests {
 
     #[test]
     fn process_lock_diagnostics_cleanup_and_recover_after_unwind() {
-        let lock = Box::leak(Box::new(Mutex::new(())));
+        let lock = ServiceStateMutationLock::default();
         let panic_result = std::panic::catch_unwind(|| {
             let _guard = acquire_service_state_process_lock(
-                lock,
+                &lock,
                 Instant::now() + Duration::from_millis(20),
                 "telemetry_unwind_fixture",
             )
@@ -3035,7 +3108,7 @@ mod tests {
             .counters
             .process_poison_recoveries;
         let recovered = acquire_service_state_process_lock(
-            lock,
+            &lock,
             Instant::now() + Duration::from_millis(20),
             "telemetry_poison_recovery_fixture",
         )
@@ -3051,12 +3124,15 @@ mod tests {
 
     #[test]
     fn process_lock_timeout_is_recorded_without_a_false_active_contender() {
-        let lock: &Mutex<()> = Box::leak(Box::new(Mutex::new(())));
-        let held = lock.lock().expect("fixture should hold the process mutex");
+        let lock = ServiceStateMutationLock::default();
+        let held = lock
+            .mutex
+            .lock()
+            .expect("fixture should hold the process mutex");
         let timeouts_before = service_state_lock_diagnostics().counters.process_timeouts;
 
         let error = match acquire_service_state_process_lock(
-            lock,
+            &lock,
             Instant::now() + Duration::from_millis(10),
             "telemetry_process_timeout_fixture",
         ) {
@@ -3160,8 +3236,8 @@ mod tests {
         let mutation = std::thread::spawn(move || repository.mutate(|_| Ok(())));
 
         save_entered.wait();
-        let process_lock_available = SERVICE_STATE_MUTATION_LOCK
-            .get_or_init(|| Mutex::new(()))
+        let process_lock_available = service_state_mutation_lock(Some(&path))
+            .mutex
             .try_lock()
             .is_ok();
         save_release.wait();
@@ -3175,6 +3251,37 @@ mod tests {
             "durable serialization and commit must not retain the process mutex"
         );
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn independent_service_state_roots_do_not_block_handoff_mutation() {
+        struct TestStore(PathBuf);
+
+        impl ServiceStateStore for TestStore {
+            fn load(&self) -> Result<ServiceState, String> {
+                Ok(ServiceState::default())
+            }
+
+            fn save(&self, _state: &ServiceState) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn state_path(&self) -> Option<&Path> {
+                Some(&self.0)
+            }
+        }
+
+        let path_a = unique_state_path("independent-state-a");
+        let path_b = unique_state_path("independent-state-b");
+        let repository_a = LockedServiceStateRepository::new(TestStore(path_a.clone()));
+        let repository_b = LockedServiceStateRepository::new(TestStore(path_b.clone()));
+        let value = repository_a.mutate(|_| {
+            repository_b.mutate_with_lock_timeout(Duration::from_millis(50), |_| Ok(7))
+        });
+        fs::remove_dir_all(path_a.parent().unwrap()).unwrap();
+        fs::remove_dir_all(path_b.parent().unwrap()).unwrap();
+        let value = value.expect("an unrelated root must allow repository B to mutate");
+        assert_eq!(value, 7);
     }
 
     #[test]
@@ -4295,8 +4402,9 @@ mod tests {
             ..ServiceState::default()
         };
         store.save(&state).unwrap();
-        let repository =
-            LockedServiceStateRepository::new(store).with_lock_timeout(Duration::from_millis(20));
+        let contender = LockedServiceStateRepository::new(store.clone())
+            .with_lock_timeout(Duration::from_millis(20));
+        let repository = LockedServiceStateRepository::new(store);
         let guarded = repository.hold_snapshot_for_effect().unwrap();
         let owner = runtime_owner("a");
         let request = crate::runtime_owner_transfer::OwnerTransferRequest {
@@ -4314,9 +4422,8 @@ mod tests {
             selected_target_identity_digest: "4".repeat(64),
             transfer_nonce_digest: "5".repeat(64),
         };
-        let authority =
-            crate::native::runtime_lifecycle::RuntimeLifecycleAuthority::new(&repository);
-        let error = authority.begin_transfer(request.clone()).unwrap_err();
+        let blocked = crate::native::runtime_lifecycle::RuntimeLifecycleAuthority::new(&contender);
+        let error = blocked.begin_transfer(request.clone()).unwrap_err();
         assert!(error.starts_with("service_state_lock_timeout:"), "{error}");
         assert!(
             error.contains("holder_lock_scope=retirement_fence"),
@@ -4335,10 +4442,12 @@ mod tests {
         .expect("the recommended job inspection must remain executable");
         assert_eq!(jobs["job"]["id"], "retained-job");
         assert!(
-            repository.hold_snapshot_for_effect().is_err(),
+            contender.hold_snapshot_for_effect().is_err(),
             "retirements stay serialized"
         );
         drop(guarded);
+        let authority =
+            crate::native::runtime_lifecycle::RuntimeLifecycleAuthority::new(&repository);
         let proposal = authority
             .begin_transfer(request)
             .expect("handoff can proceed after retirement releases");

@@ -5427,7 +5427,7 @@ mod tests {
             None,
             RuntimeHostWorkerOptions {
                 service_reconcile_interval_ms: None,
-                service_job_timeout_ms: Some(1_000),
+                service_job_timeout_ms: None,
                 service_monitor_interval_ms: None,
             },
         )
@@ -5444,32 +5444,50 @@ mod tests {
             Arc::new("fixture-auth".into()),
         ));
 
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        crate::test_utils::COMMAND_GATE.with(|slot| {
+            assert!(slot
+                .replace(Some(crate::test_utils::CommandGate {
+                    entered,
+                    release: release_rx,
+                }))
+                .is_none());
+        });
         let command = serde_json::json!({
             "id": "pending-command",
             "action": "dependent_batch",
             "bail": true,
             "commands": [
-                {"id": "step-1", "action": "__test_sleep", "ms": 250},
-                {"id": "step-2", "action": "__test_sleep", "ms": 250}
+                {"id": "step-1", "action": "__test_wait_for_release"}
             ],
             "_agentBrowserAuthToken": "fixture-auth"
         });
         let mut encoded = serde_json::to_vec(&command).unwrap();
         encoded.push(b'\n');
         client.write_all(&encoded).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("the command must enter dispatch before the client closes")
+            .unwrap();
         drop(client);
 
-        tokio::time::timeout(Duration::from_millis(150), task)
+        tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .expect("client EOF must release its connection before the command finishes")
             .unwrap();
 
-        router.shutdown().await;
-        let snapshot = LockedServiceStateRepository::default_json()
-            .unwrap()
-            .load_snapshot()
-            .unwrap();
+        let repository = LockedServiceStateRepository::default_json().unwrap();
+        let running = repository.load_snapshot().unwrap();
+        assert_eq!(
+            running.jobs["pending-command"].state,
+            super::super::service_model::JobState::Running
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), router.shutdown())
+            .await
+            .expect("the released command must finish during shutdown");
+        let snapshot = repository.load_snapshot().unwrap();
         let job = snapshot
             .jobs
             .get("pending-command")

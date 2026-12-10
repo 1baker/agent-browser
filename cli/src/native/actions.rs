@@ -1149,6 +1149,19 @@ async fn execute_command_after_navigation_admission(
         };
     }
     #[cfg(test)]
+    if action == "__test_wait_for_release" {
+        let gate = crate::test_utils::COMMAND_GATE
+            .with(|slot| slot.take())
+            .expect("the fixture must install a command gate");
+        gate.entered
+            .send(())
+            .expect("the fixture must wait for dispatch");
+        gate.release
+            .await
+            .expect("the fixture must release dispatch");
+        return success_response(&id, json!({}));
+    }
+    #[cfg(test)]
     if action == "__test_sleep" {
         let ms = cmd.get("ms").and_then(|value| value.as_u64()).unwrap_or(1);
         tokio::time::sleep(tokio::time::Duration::from_millis(ms)).await;

@@ -112,6 +112,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 #[tokio::test]
 async fn dependent_batch_executes_ordered_steps_under_one_command() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let result = execute_command(
         &json!(
@@ -122,7 +123,7 @@ async fn dependent_batch_executes_ordered_steps_under_one_command() {
         &mut state,
     )
     .await;
-    assert_eq!(result["success"], true);
+    assert_eq!(result["success"], true, "{result}");
     assert_eq!(result["data"]["completed"], 2);
     assert_eq!(result["data"]["hadError"], false);
     assert_eq!(result["data"]["results"][0]["result"]["sleptMs"], 2);
@@ -131,6 +132,7 @@ async fn dependent_batch_executes_ordered_steps_under_one_command() {
 }
 #[tokio::test]
 async fn dependent_batch_bails_before_a_step_after_rejected_lifecycle_action() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let result = execute_command(
         &json!(
@@ -141,7 +143,7 @@ async fn dependent_batch_bails_before_a_step_after_rejected_lifecycle_action() {
         &mut state,
     )
     .await;
-    assert_eq!(result["success"], true);
+    assert_eq!(result["success"], true, "{result}");
     assert_eq!(result["data"]["completed"], 1);
     assert_eq!(result["data"]["hadError"], true);
     assert_eq!(result["data"]["results"][0]["action"], "close");
@@ -159,6 +161,7 @@ async fn no_launch_batch_lists_existing_tabs_and_refuses_a_stale_browser() {
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message;
 
+    let _env = EnvGuard::new(&[]);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());
     let (observed_tx, mut observed) = tokio::sync::mpsc::unbounded_channel();
@@ -336,7 +339,15 @@ async fn no_launch_page_actions_rebind_only_an_existing_disconnected_child() {
                         json!({"result": {"type": "object", "objectId": "fixture-element"}})
                     }
                     "Runtime.callFunctionOn" => {
-                        json!({"result": {"type": "string", "value": "dom-click"}})
+                        let function = command["params"]["functionDeclaration"].as_str().unwrap();
+                        if function.contains("const href = String(el.href)") {
+                            // The fixture target is a button without an href.
+                            json!({"result": {"type": "object", "subtype": "null", "value": null}})
+                        } else if function.contains("return \"dom-click\"") {
+                            json!({"result": {"type": "string", "value": "dom-click"}})
+                        } else {
+                            json!({"result": {"type": "undefined"}})
+                        }
                     }
                     "Browser.getVersion" | "Page.getFrameTree" | "Input.insertText" => json!({}),
                     "Page.navigate" if command["params"]["url"] == "https://example.test/ready" => {

@@ -49,3 +49,13 @@ impl Drop for EnvGuard<'_> {
         }
     }
 }
+
+pub(crate) struct CommandGate {
+    pub entered: tokio::sync::oneshot::Sender<()>,
+    pub release: tokio::sync::oneshot::Receiver<()>,
+}
+
+thread_local! {
+    pub(crate) static COMMAND_GATE: std::cell::RefCell<Option<CommandGate>> =
+        const { std::cell::RefCell::new(None) };
+}

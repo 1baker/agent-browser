@@ -288,6 +288,7 @@ async fn test_service_route_pool_repair_dry_run_reports_stale_checkouts() {
 
 #[tokio::test]
 async fn test_service_route_pool_repair_scopes_terminal_quarantine_to_exact_lease() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!({
         "action": "service_route_pool_repair",
@@ -318,7 +319,7 @@ async fn test_service_route_pool_repair_scopes_terminal_quarantine_to_exact_leas
 
     let result = execute_command(&cmd, &mut state).await;
 
-    assert_eq!(result["success"], true);
+    assert_eq!(result["success"], true, "{result}");
     assert_eq!(
         result["data"]["candidates"]["rollbackIncompleteAcquisitions"],
         json!(["lease-a"])

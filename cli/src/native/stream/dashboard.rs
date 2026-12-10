@@ -4227,8 +4227,18 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn authenticated_pending_handoff_relays_recovery_without_acknowledging_use() {
+    #[test]
+    fn authenticated_pending_handoff_relays_recovery_without_acknowledging_use() {
+        tokio::runtime::Builder::new_current_thread()
+            .on_thread_start(crate::native::service_store::share_test_service_state_home())
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Box::pin(verify_authenticated_pending_handoff_recovery()));
+    }
+
+    #[cfg(unix)]
+    async fn verify_authenticated_pending_handoff_recovery() {
         use crate::native::browser_session_store::BrowserSessionSqliteStore;
         use tokio::io::AsyncBufReadExt;
         assert_ne!(
