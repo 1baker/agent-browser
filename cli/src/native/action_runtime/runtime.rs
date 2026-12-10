@@ -28,4 +28,6 @@ pub(crate) use cdp_free_execute::*;
 mod navigation;
 pub(crate) use navigation::*;
 mod registered_adoption;
-pub(crate) use registered_adoption::{handle_registered_orphan_adopt, preflight_registered_orphan};
+pub(crate) use registered_adoption::{
+    handle_registered_orphan_adopt, preflight_registered_orphan, repair_chromiumq_session,
+};

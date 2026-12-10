@@ -268,13 +268,13 @@ fn no_launch_cli_refuses_mixed_batch_before_connecting() {
 #[cfg(target_os = "linux")]
 #[test]
 fn adopt_registered_orphan_keeps_browser_pid() {
-    check_registered_orphan_adoption(false);
+    check_registered_orphan_adoption(false, false);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn adopt_registered_orphan_under_admission() {
-    check_registered_orphan_adoption(true);
+    check_registered_orphan_adoption(true, false);
 }
 
 #[test]
@@ -298,7 +298,13 @@ fn adopt_with_admission_disabled_keeps_existing_refusal() {
 }
 
 #[cfg(target_os = "linux")]
-fn check_registered_orphan_adoption(existing_host: bool) {
+#[test]
+fn chromiumq_open_or_attach_recovers_missing_session_row() {
+    check_registered_orphan_adoption(false, true);
+}
+
+#[cfg(target_os = "linux")]
+fn check_registered_orphan_adoption(existing_host: bool, chromiumq_entry: bool) {
     use futures_util::{SinkExt, StreamExt};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -485,6 +491,128 @@ exit 19
     )
     .unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+
+    if chromiumq_entry {
+        let mut profile_row = state["profiles"]["fixture"].clone();
+        profile_row["id"] = json!("baker-personal");
+        profile_row["name"] = json!("baker-personal");
+        state["profiles"] = json!({"baker-personal":profile_row});
+        state["sessions"] = json!({});
+        state["tabs"] = json!({});
+        state["browsers"]["session:fixture"]["profileId"] = json!("baker-personal");
+        state["browsers"]["session:fixture"]["viewStreams"] = json!([{
+            "id":"fixture-view","provider":"rdp_gateway","routeId":"fixture-route",
+            "viewportWidth":1280,"viewportHeight":720,"state":"ready"
+        }]);
+        state["remoteViewRoutes"] = json!({"fixture-route":{
+            "id":"fixture-route","provider":"rdp_gateway","browserId":"session:fixture",
+            "sessionId":"fixture","externalUrl":"https://viewer.example.test:9443/1"
+        }});
+        fs::write(
+            profile.join("DevToolsActivePort"),
+            format!("{}\n/devtools/browser/fixture\n", address.port()),
+        )
+        .unwrap();
+        fs::write(&state_path, state.to_string()).unwrap();
+        let configured_cli = |args: &[&str]| {
+            let mut command = fixture.cli(args);
+            command
+                .env("AGENT_BROWSER_RUNTIME_HOST", "1")
+                .env("AGENT_BROWSER_CONFIG", &config)
+                .env(
+                    "AGENT_BROWSER_REMOTE_VIEW_ORIGIN",
+                    format!("http://{address}"),
+                )
+                .env("AGENT_BROWSER_REMOTE_VIEW_POOL", "fixture")
+                .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "3000")
+                .env(
+                    "AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN",
+                    "https://viewer.example.test:9443",
+                )
+                .env("AGENT_BROWSER_EXECUTABLE_PATH", &launcher)
+                .env("ADOPT_FIXTURE_LAUNCH_MARKER", &launch_marker);
+            command
+        };
+        let call = || configured_cli(&["chromiumq", "--json"]).output().unwrap();
+        let help = fixture.cli(&["chromiumq", "--help"]).output().unwrap();
+        assert!(help.status.success());
+        assert!(String::from_utf8_lossy(&help.stdout).contains("3 attached"));
+        let mut unregistered = state.clone();
+        unregistered["browserProcessIdentities"] = json!({});
+        unregistered["browsers"] = json!({});
+        fs::write(&state_path, unregistered.to_string()).unwrap();
+        let refused = call();
+        assert_eq!(refused.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&refused.stdout)
+                .contains("chromiumq_unregistered_live_browser"),
+            "{refused:?}"
+        );
+        fs::write(&state_path, state.to_string()).unwrap();
+
+        let mut stale = state.clone();
+        stale["browserProcessIdentities"]["session:fixture"]["processIdentity"]["startToken"] =
+            json!("stale");
+        fs::write(&state_path, stale.to_string()).unwrap();
+        let refused = call();
+        assert_eq!(refused.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&refused.stdout)
+                .contains("chromiumq_process_identity_mismatch"),
+            "{refused:?}"
+        );
+        assert!(
+            serde_json::from_slice::<Value>(&fs::read(&state_path).unwrap()).unwrap()["sessions"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+        fs::write(&state_path, state.to_string()).unwrap();
+
+        let (first, second) = std::thread::scope(|scope| {
+            let peer = scope.spawn(&call);
+            (call(), peer.join().unwrap())
+        });
+        assert_eq!(first.status.code(), Some(3), "{first:?}");
+        let first: Value = serde_json::from_slice(&first.stdout).unwrap();
+        assert_eq!(second.status.code(), Some(3), "{second:?}");
+        let second: Value = serde_json::from_slice(&second.stdout).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first["sessionId"], "fixture");
+        assert_eq!(first["viewerUrl"], "https://viewer.example.test:9443/1");
+        let mut agent = configured_cli(&["mcp", "serve"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            agent.stdin.take().unwrap(),
+            "{}",
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"chromiumq_open_or_attach","arguments":{}}
+            })
+        )
+        .unwrap();
+        let agent = agent.wait_with_output().unwrap();
+        assert!(agent.status.success(), "{agent:?}");
+        let response: Value = serde_json::from_slice(&agent.stdout).unwrap();
+        let payload: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(payload["data"], first);
+        let recovered: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(
+            recovered["sessions"]["fixture"]["browserIds"],
+            json!(["session:fixture"])
+        );
+        assert_eq!(recovered["browsers"]["session:fixture"]["pid"], pid);
+        assert!(!launch_marker.exists());
+        assert!(!unexpected_browser_effect.load(Ordering::Relaxed));
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "retained");
+        return;
+    }
 
     let adopt = || {
         fixture

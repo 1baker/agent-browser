@@ -51,6 +51,9 @@ pub(super) fn tools() -> Vec<Value> {
         tools.push(tool);
     }
     tools.extend([
+        json!({"name":"chromiumq_open_or_attach","title":"Open or attach chromiumQ Remote View",
+            "description":"Return the viewer URL and verified baker-personal session. Page control uses existing explicit admission.",
+            "inputSchema":{"type":"object","additionalProperties":false,"properties":{}}}),
         json!({"name":"browser_tab","title":"Manage task tabs",
             "description":"List, open, select or close only this task's tabs. Reuse tabKey when opening to avoid duplicate tabs.",
             "inputSchema":{"type":"object","additionalProperties":false,

@@ -385,6 +385,9 @@ pub(crate) fn managed_remote_view_open_result(response: Value) -> Result<Value, 
             .unwrap_or("browser_session_navigation_failed")
             .to_string());
     }
+    if let Some(attached) = response.get("chromiumqAttachment") {
+        return Ok(attached.clone());
+    }
     let identity = response
         .get("browserSession")
         .ok_or("browser_session_open_identity_missing")?;
@@ -441,9 +444,28 @@ pub(crate) async fn handle_remote_view_open(
             .clone()
             .ok_or("browser_session_host_missing")?;
         let mut navigation = cmd.clone();
+        if cmd["chromiumqOpenOrAttach"] == true {
+            if cmd["noLaunch"] == true {
+                return Err("chromiumq_no_launch_conflict".into());
+            }
+            // This entry has one fixed profile and no caller-supplied target,
+            // route, executable path, or profile selectors.
+            navigation = json!({
+                "id": cmd["id"],
+                "chromiumqOpenOrAttach": true,
+                "sessionName": super::chromiumq::SESSION,
+                "runtimeProfile": super::chromiumq::PROFILE,
+                "browserBuild": "stealthcdp_chromium",
+                "url": "about:blank",
+                "serviceName": "chromiumq",
+                "agentName": "chromiumq",
+                "taskName": "Open baker-personal Remote View",
+                "originKind": "local"
+            });
+        }
         navigation["action"] = json!("navigate");
-        let name = optional_command_string(cmd, "sessionName")
-            .or_else(|| optional_command_string(cmd, "session"))
+        let name = optional_command_string(&navigation, "sessionName")
+            .or_else(|| optional_command_string(&navigation, "session"))
             .ok_or("browser_session_field_missing:sessionName")?;
         let response = crate::native::browser_session_host::execute_shared_remote_view_open(
             host, name, navigation,
@@ -451,6 +473,9 @@ pub(crate) async fn handle_remote_view_open(
         .await?
         .ok_or("browser_session_managed_open_not_selected")?;
         return managed_remote_view_open_result(response);
+    }
+    if cmd["chromiumqOpenOrAttach"] == true {
+        return Err("chromiumq_remote_view_not_configured".into());
     }
     if crate::native::browser_session_host::requests_native_chromiumq(cmd) {
         return Err("native_desktop_pool_mismatch".into());

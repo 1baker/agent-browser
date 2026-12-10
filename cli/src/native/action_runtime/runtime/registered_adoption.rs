@@ -156,6 +156,173 @@ pub(crate) fn preflight_registered_orphan(
         .map(|_| ())
 }
 
+/// Restore only a missing legacy session projection from its exact reciprocal
+/// browser, process, profile and Remote View route bindings.
+pub(crate) fn repair_chromiumq_session(
+    profile_path: &Path,
+    process: &crate::process_identity::ObservedProcessIdentity,
+) -> Result<Value, String> {
+    use crate::native::remote_view::open::chromiumq::{verify_identity, PROFILE};
+    use crate::native::service_model::ViewStreamProvider;
+    let repository = runtime_handoff_service_repository()?;
+    let original = repository.load_snapshot()?;
+    let candidates = original
+        .browsers
+        .values()
+        .filter(|browser| {
+            browser.profile_id.as_deref() == Some(PROFILE) && browser.pid == Some(process.pid)
+        })
+        .collect::<Vec<_>>();
+    let [browser] = candidates.as_slice() else {
+        return Err(
+            "chromiumq_unregistered_live_browser: close that browser window and rerun chromiumQ"
+                .into(),
+        );
+    };
+    let [session_name] = browser.active_session_ids.as_slice() else {
+        return Err("chromiumq_legacy_session_ambiguous".into());
+    };
+    if !crate::validation::is_valid_session_name(session_name) || session_name == "chromiumq-entry"
+    {
+        return Err("chromiumq_legacy_session_invalid".into());
+    }
+    let recorded = original
+        .browser_process_identities
+        .get(&browser.id)
+        .ok_or("chromiumq_legacy_process_unregistered")?;
+    let endpoint = browser
+        .cdp_endpoint
+        .as_deref()
+        .ok_or("chromiumq_endpoint_mismatch")?;
+    verify_identity(profile_path, process, &recorded.process_identity, endpoint)?;
+
+    let configured = env::var("AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN")
+        .map_err(|_| "remote_view_public_origin_missing")?;
+    let origin = crate::native::browser_session_remote_view::public_origin(&configured)?;
+    let routes = browser
+        .view_streams
+        .iter()
+        .filter(|stream| stream.provider == ViewStreamProvider::RdpGateway)
+        .filter_map(|stream| stream.route_id.as_ref())
+        .collect::<Vec<_>>();
+    let [route_id] = routes.as_slice() else {
+        return Err("chromiumq_legacy_viewer_binding_missing_or_ambiguous".into());
+    };
+    let route = original
+        .remote_view_routes
+        .get(*route_id)
+        .filter(|route| {
+            route.browser_id.as_deref() == Some(&browser.id)
+                && route.session_id.as_deref() == Some(session_name)
+                && route.display_allocation_id == browser.display_allocation_id
+        })
+        .ok_or("chromiumq_legacy_viewer_binding_mismatch")?;
+    let viewer = route
+        .external_url
+        .as_ref()
+        .and_then(|url| url::Url::parse(url).ok())
+        .filter(|url| {
+            url.origin() == origin.origin()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url
+                    .path()
+                    .strip_prefix('/')
+                    .is_some_and(|slot| slot.parse::<u32>().is_ok())
+        })
+        .ok_or("chromiumq_legacy_viewer_url_invalid")?;
+
+    let missing = !original.sessions.contains_key(session_name);
+    let mut projected = original.clone();
+    if missing {
+        projected.sessions.insert(
+            session_name.clone(),
+            BrowserSession {
+                id: session_name.clone(),
+                profile_id: Some(PROFILE.into()),
+                browser_ids: vec![browser.id.clone()],
+                ..BrowserSession::default()
+            },
+        );
+    }
+    let orphan = RegisteredOrphan::load(&projected, session_name)?;
+    if orphan.profile_digest != canonical_profile_identity_digest(profile_path)? {
+        return Err("chromiumq_legacy_profile_mismatch".into());
+    }
+    let already_attached = !missing
+        && original
+            .runtime_owner_registry
+            .owner(&orphan.profile_digest)
+            .is_some_and(|owner| {
+                owner.state == ProfileOwnerState::Ready
+                    && owner.daemon_session_route == *session_name
+                    && owner.browser_id == browser.id
+                    && owner.process_instance_digest == orphan.process_digest
+                    && owner.cdp_endpoint_identity_digest == orphan.endpoint_digest
+                    && owner.pending_transfer.is_none()
+            });
+    if !already_attached {
+        let mut command = json!({"id":uuid::Uuid::new_v4().to_string(),"action":"runtime_adopt"});
+        let drain = crate::runtime_adoption::runtime_admission_drain_path()?;
+        crate::runtime_adoption::require_runtime_admission(&drain, "runtime_adopt", &command)?;
+        if missing {
+            // Check the existing owner fences before restoring descriptive state.
+            // The adoption path rechecks actual daemon exit and owner authority.
+            let prior = orphan.prior_owner(&original, true)?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "chromiumq_legacy_verifier_unavailable")?
+                .block_on(verify_registered_orphan(&orphan))?;
+            repository.mutate(|current| {
+                if current.sessions.contains_key(session_name)
+                    || current.browsers.get(&browser.id) != Some(*browser)
+                    || current.browser_process_identities.get(&browser.id) != Some(recorded)
+                    || current.profiles.get(PROFILE) != original.profiles.get(PROFILE)
+                    || current.remote_view_routes.get(*route_id) != Some(route)
+                    || orphan.prior_owner(current, true)? != prior
+                {
+                    return Err("chromiumq_legacy_registration_changed".into());
+                }
+                verify_identity(profile_path, process, &recorded.process_identity, endpoint)?;
+                current
+                    .sessions
+                    .insert(session_name.clone(), orphan.session.clone());
+                Ok(())
+            })?;
+        }
+        let flags = crate::flags::parse_flags(&[]);
+        let options = crate::connection::DaemonOptions {
+            profile: None,
+            runtime_profile: None,
+            executable_path: None,
+            provider: None,
+            cdp: None,
+            auto_connect: false,
+            service_reconcile_interval_ms: Some(0),
+            service_monitor_interval_ms: Some(0),
+            ..crate::connection::DaemonOptions::from_flags(&flags)
+        };
+        match crate::connection::prepare_daemon_for_adoption(session_name, &options)? {
+            Some(nonce) => command["_adoptStartupNonce"] = json!(nonce),
+            None => command[crate::connection::REGISTERED_ADOPTION_HOST_FIELD] = json!(true),
+        }
+        let response = crate::connection::send_command_once(&command, session_name)?;
+        if !response.success {
+            return Err(response
+                .error
+                .unwrap_or_else(|| "chromiumq_legacy_adoption_failed".into()));
+        }
+    }
+    verify_identity(profile_path, process, &recorded.process_identity, endpoint)?;
+    Ok(
+        json!({"status":"attached","sessionId":session_name,"sessionName":session_name,
+        "profileId":PROFILE,"browserId":browser.id,"viewerUrl":viewer.as_str()}),
+    )
+}
+
 /// Adopt only in the daemon or isolated lane started by the explicit adopt command.
 pub(crate) async fn handle_registered_orphan_adopt(
     cmd: &Value,

@@ -6422,6 +6422,15 @@ Examples:
         }
 
         // === Remote View ===
+        "chromiumq" => {
+            r#"
+Usage: agent-browser chromiumq [--json]
+
+Open or attach the baker-personal browser through managed Remote View.
+Print the verified viewer URL. --json also returns the session identity.
+Exit codes: 0 opened, 3 attached, 2 refused (reason on stderr).
+"#
+        }
         "remote-view open-viewers" => {
             r##"
 Usage: agent-browser remote-view open-viewers --cdp http://127.0.0.1:<port>
@@ -7963,6 +7972,7 @@ Setup:
   install doctor             Check install drift, runtime multiplicity, and launch readiness
   doctor windows-browser     Diagnose WSL to Windows browser CDP routing
   doctor remote-view         Diagnose Guacamole and RDP remote-view setup
+  chromiumq                  Open or attach baker-personal in Remote View
   remote-view open <url>     Open a route-bound remote-headed browser and return view URLs
   setup windows-browser      Print a reviewed PowerShell setup script for Windows browser routing
   install --with-deps        Also install system dependencies (Linux)

@@ -2088,6 +2088,39 @@ fn main() {
     }
 
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "chromiumq") {
+        use native::remote_view::open::chromiumq;
+        if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) && args.len() == 2 {
+            print_command_help("chromiumq");
+            return;
+        }
+        let json_mode = args.get(1).is_some_and(|arg| arg == "--json") && args.len() == 2;
+        let result = if args.len() == 1 || json_mode {
+            agent_env::load_env_file()
+                .map_err(|error| error.to_string())
+                .and_then(|_| chromiumq::request(&parse_flags(&[])))
+        } else {
+            Err("chromiumq_invalid_arguments: use agent-browser chromiumq --help".into())
+        };
+        match result {
+            Ok(data) => {
+                if json_mode {
+                    println!("{data}");
+                } else if let Some(viewer) = data["viewerUrl"].as_str() {
+                    println!("{viewer}");
+                }
+                exit(if data["status"] == "attached" { 3 } else { 0 });
+            }
+            Err(error) => {
+                if json_mode {
+                    print_json_error(error);
+                } else {
+                    eprintln!("{error}");
+                }
+                exit(2);
+            }
+        }
+    }
     let (clean, no_launch) = flags::clean_args_with_no_launch(&args);
     if no_launch {
         if let Err(error) = agent_env::load_env_file() {

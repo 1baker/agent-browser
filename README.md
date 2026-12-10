@@ -6887,6 +6887,18 @@ join is proved. This does not establish a ready viewer or matched browser-build
 proof for clients that require them.
 
 
+### Open or attach baker-personal
+
+With the workstation wrapper installed, run `chromiumQ` in WSL to open or attach
+the named `baker-personal` profile through Agent Browser's managed Remote View.
+The command prints the verified viewer URL. `agent-browser chromiumq --json`
+and the local MCP tool `chromiumq_open_or_attach` also return the session ID.
+Page actions still require the existing explicit admission.
+
+Exit codes are 0 for opened, 3 for attached, and 2 for refused. On
+`chromiumq_worker_lost`, close that browser window and rerun `chromiumQ`.
+The next managed open reuses the retained profile directory.
+
 ### Launch chromiumQ on a native Remote View desktop
 
 With the owner configured for pool `ab01-dev`, pass

@@ -8,6 +8,7 @@ mod runtime_model;
 pub(crate) use runtime_model::*;
 mod runtime;
 pub(crate) use runtime::*;
+pub(crate) mod chromiumq;
 mod coordinator;
 pub(crate) use coordinator::*;
 mod planner;

@@ -539,6 +539,10 @@ pub(crate) async fn execute_shared_remote_view_open(
     command["humanHandoff"] = serde_json::json!(true);
     pending_human_retention(&command)?;
     tokio::task::spawn_blocking(move || {
+        let open_or_attach = command["chromiumqOpenOrAttach"] == true;
+        let _profile_lock = open_or_attach
+            .then(super::remote_view::open::chromiumq::profile_lock)
+            .transpose()?;
         let mut shared = shared
             .lock()
             .map_err(|_| "browser_session_host_lock_poisoned")?;
@@ -547,6 +551,13 @@ pub(crate) async fn execute_shared_remote_view_open(
         }
         let host = shared.as_mut().ok_or("browser_session_host_missing")?;
         host.refresh_before_ordinary_command()?;
+        // The same managed host lock fences selection, launch and publication
+        // for CLI and API calls. The provider also retains its launch fence.
+        if open_or_attach {
+            if let Some(result) = host.attach_chromiumq()? {
+                return Ok(Some(result));
+            }
+        }
         if command.get("url").is_none() && command.get("browserId").is_some() && command.get("targetId").is_some() {
             return host.prepare_existing_task_handoff(&name, &command).map(Some);
         }
@@ -641,6 +652,11 @@ pub(crate) async fn execute_shared_remote_view_open(
                 }))?;
                 response["presentationState"] = serde_json::json!("native_desktop");
                 response["operatorVisible"] = presentation["operatorVisible"].clone();
+                if open_or_attach {
+                    use super::remote_view::open::chromiumq;
+                    let viewer = chromiumq::managed_viewer(handoff_id)?;
+                    response["browserSession"]["viewerUrl"] = serde_json::json!(viewer);
+                }
                 return Ok(Some(response.clone()));
             }
             let now_ms = current_unix_ms();
@@ -663,6 +679,73 @@ pub(crate) async fn execute_shared_remote_view_open(
 }
 
 impl DefaultBrowserSessionHost {
+    fn attach_chromiumq(&mut self) -> Result<Option<serde_json::Value>, String> {
+        use super::remote_view::open::chromiumq;
+        use crate::process_identity::{observe_process, ProcessObservation};
+        let profile = self
+            .catalog
+            .profiles
+            .get(chromiumq::PROFILE)
+            .ok_or("chromiumq_profile_unregistered")?;
+        let path = Path::new(&profile.user_data_dir)
+            .canonicalize()
+            .map_err(|_| "chromiumq_profile_path_unavailable")?;
+        if self.catalog.profiles.values().any(|candidate| {
+            candidate.id != chromiumq::PROFILE
+                && Path::new(&candidate.user_data_dir)
+                    .canonicalize()
+                    .ok()
+                    .as_ref()
+                    == Some(&path)
+        }) {
+            return Err("chromiumq_profile_alias_ambiguous".into());
+        }
+        let processes = chromiumq::profile_processes(&path)?;
+        let managed = self
+            .state
+            .browsers
+            .values()
+            .filter(|browser| browser.profile_id == chromiumq::PROFILE)
+            .filter(|browser| !matches!(observe_process(browser.pid), ProcessObservation::Missing))
+            .collect::<Vec<_>>();
+        let (browser, process) = match chromiumq::select_profile(&managed, &processes)? {
+            chromiumq::ProfileSelection::Open => {
+                chromiumq::require_no_legacy_owner(&path)?;
+                return Ok(None);
+            }
+            chromiumq::ProfileSelection::Legacy(process) => {
+                let attached =
+                    super::action_runtime::runtime::repair_chromiumq_session(&path, process)?;
+                return Ok(Some(
+                    serde_json::json!({"success":true,"chromiumqAttachment":attached}),
+                ));
+            }
+            chromiumq::ProfileSelection::Managed(browser, process) => (browser, process),
+        };
+        let recorded = super::browser_launch_custody_store::published_process_identity(
+            self.persistence.remote_view_mutation_connection(),
+            browser,
+        )
+        .map_err(|_| "chromiumq_managed_process_unregistered")?
+        .ok_or("chromiumq_managed_process_unregistered")?;
+        chromiumq::verify_identity(&path, process, &recorded, &browser.cdp_endpoint)?;
+        let result = chromiumq::attach(
+            &self.state,
+            browser,
+            || {
+                self.retained_broker_runtime
+                    .as_ref()
+                    .ok_or("chromiumq_worker_lost: close that browser window and rerun chromiumQ")?
+                    .check_original_worker(browser.clone())
+            },
+            chromiumq::managed_viewer,
+        )?;
+        chromiumq::verify_identity(&path, process, &recorded, &browser.cdp_endpoint)?;
+        Ok(Some(
+            serde_json::json!({"success":true,"chromiumqAttachment":result}),
+        ))
+    }
+
     fn open_exact_chromiumq(
         &mut self,
         name: &str,

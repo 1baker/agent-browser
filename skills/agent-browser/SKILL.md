@@ -360,3 +360,15 @@ For an expired **completed** admission only, the operator may explicitly select 
 After one expired **COMPLETED continuation**, the local owner may explicitly select one `service owner-admission successor <private-request.json>` on the same exact `--session`. The closed `agent-browser.retained-owner-admission-successor-request.v1` retains the continuation's 18 fields and original-root links, and adds `successor: { parentAdmissionId, parentTerminalSha256, nextUseId }`. The parent must be that completed continuation with its exact terminal digest and consumed continuation marker. The private owner invocation and current policy remain mandatory; `nextUseId` binds one receiving use for audit, and cannot assert approval, assurance or Send authority. Physical identity, unchanged native/Service parent lease, target, subject and current permission bounds are revalidated. A fixed same-resource successor-once record is consumed before effects, independent of request/use IDs. No recursive successors, automatic renewal or refund are supported. The new `agent-browser.retained-owner-admission-successor-result.v1` preserves the original links and adds `parentAdmissionId`, `parentTerminalSha256` and `nextUseId`; strict receivers must explicitly support this new 11-field result. Native and Service finite deadlines advance together through the existing durable operation; partial publication stays consumed/inspect-only. All original and continuation claims/terminals and caller UNKNOWN history remain unchanged. Application retries, receiver arming and Send require their separate actual authorization.
 
 Continuation rechecks the same physical owner/target, exact published records and current profile policy without broader permissions or stronger assurance. It advances only the selected native finite expiry/activity bookkeeping and the expired ServiceState lease to the same deadline within the existing finite policy. IDs, profile, conversation/history, unrelated native fields and all original receipts remain unchanged. Native persistence and currentness checks precede service publication; failed or partial publication stays consumed and inspect-only, never COMPLETED. The broker still rejects expired native and service leases. Root's unused original request and an already-waiting receiver remain external operational release gates; this native operation does not prove global provider non-use or authorize Send. No automatic continuation occurs.
+
+## Open or attach baker-personal
+
+With the workstation wrapper installed, run `chromiumQ` in WSL to open or attach
+the named `baker-personal` profile through Agent Browser's managed Remote View.
+The command prints the verified viewer URL. `agent-browser chromiumq --json`
+and the local MCP tool `chromiumq_open_or_attach` also return the session ID.
+Page actions still require the existing explicit admission.
+
+Exit codes are 0 for opened, 3 for attached, and 2 for refused. On
+`chromiumq_worker_lost`, close that browser window and rerun `chromiumQ`.
+The next managed open reuses the retained profile directory.

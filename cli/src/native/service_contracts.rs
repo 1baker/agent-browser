@@ -293,6 +293,7 @@ pub const WORKFLOW_MCP_TOOL_NAMES: &[&str] = &[
     "browser_fill",
     "browser_screenshot",
     "browser_tab",
+    "chromiumq_open_or_attach",
     "browser_handoff",
     "browser_continue",
     "browser_close",

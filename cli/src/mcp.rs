@@ -5403,6 +5403,21 @@ fn call_service_mcp_tool(
             }
         }
     }
+    if name == "chromiumq_open_or_attach" {
+        let flags = crate::flags::parse_flags(&[]);
+        let result = crate::native::remote_view::open::chromiumq::request(&flags);
+        let (payload, is_error) = match result {
+            Ok(payload) => (payload, false),
+            Err(error) => (json!({"status":"refused","reason":error}), true),
+        };
+        return Ok(tool_response_from_payload(
+            name,
+            session,
+            json!({}),
+            payload,
+            is_error,
+        ));
+    }
     if name == SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME {
         return call_service_browser_capability_preflight(arguments, session, session_is_explicit);
     }
@@ -11999,6 +12014,7 @@ mod tests {
                 "browser_screenshot",
                 "browser_snapshot",
                 "browser_tab",
+                "chromiumq_open_or_attach",
                 SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME
             ]
         );
@@ -12056,6 +12072,7 @@ mod tests {
                 Some(
                     "browser_open"
                         | "browser_discover"
+                        | "chromiumq_open_or_attach"
                         | SERVICE_BROWSER_CAPABILITY_PREFLIGHT_MCP_TOOL_NAME
                 )
             ) {
