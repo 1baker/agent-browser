@@ -3604,6 +3604,9 @@ pub fn print_response_with_opts(resp: &Response, action: Option<&str>, opts: &Ou
         }
         // Tabs
         if let Some(tabs) = data.get("tabs").and_then(|v| v.as_array()) {
+            if data["selectedTarget"] == "stale" {
+                println!("Selected target: stale");
+            }
             for (i, tab) in tabs.iter().enumerate() {
                 let title = tab
                     .get("title")
@@ -5284,6 +5287,9 @@ Examples:
   agent-browser tab 2
   agent-browser tab close
   agent-browser tab close 1
+
+Managed tab list reports a stale selection when the selected target is gone.
+The list leaves that selection unresolved.
 "##
         }
 

@@ -649,15 +649,21 @@ pub(crate) async fn handle_dependent_batch(cmd: &Value, state: &mut DaemonState)
 /// recover, launch, or otherwise mutate browser/runtime state. The outer wrapper
 /// also retains that admission beside any later success or failure response.
 pub(crate) async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
-    execute_command_with_target_custody(cmd, state, false).await
+    execute_command_with_target_custody(cmd, state, None).await
 }
 
-/// The managed-session owner has selected and verified this exact target in
-/// its own runtime. Do not infer a second target from the legacy tab catalog.
+enum ManagedTarget {
+    Bound,
+    StaleTabList(Value),
+}
+
+/// The managed-session owner proved either an exact binding or the loss of
+/// that selection for tab listing. Keep explicit selectors bound to that task.
 pub(crate) async fn execute_managed_target_command(
     cmd: &Value,
     state: &mut DaemonState,
     target_id: &str,
+    stale_tab_list: Option<Value>,
 ) -> Value {
     if cmd
         .get("targetId")
@@ -676,18 +682,20 @@ pub(crate) async fn execute_managed_target_command(
             "browser_session_target_selector_conflict",
         );
     }
-    if state
-        .browser
-        .as_ref()
-        .and_then(|browser| browser.active_target_id().ok())
-        != Some(target_id)
+    if stale_tab_list.is_none()
+        && state
+            .browser
+            .as_ref()
+            .and_then(|browser| browser.active_target_id().ok())
+            != Some(target_id)
     {
         return error_response(
             cmd["id"].as_str().unwrap_or(""),
             "browser_session_target_unproven",
         );
     }
-    execute_command_with_target_custody(cmd, state, true).await
+    let target = stale_tab_list.map_or(ManagedTarget::Bound, ManagedTarget::StaleTabList);
+    execute_command_with_target_custody(cmd, state, Some(target)).await
 }
 
 pub(super) fn ordinary_host_allows_action(cmd: &Value) -> bool {
@@ -701,7 +709,7 @@ pub(super) fn ordinary_host_allows_action(cmd: &Value) -> bool {
 async fn execute_command_with_target_custody(
     cmd: &Value,
     state: &mut DaemonState,
-    managed_target: bool,
+    managed_target: Option<ManagedTarget>,
 ) -> Value {
     let id = cmd.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let no_launch = no_launch_requested(cmd);
@@ -1030,7 +1038,7 @@ async fn execute_command_after_navigation_admission(
     cmd: &Value,
     state: &mut DaemonState,
     navigation_admission: Option<Value>,
-    managed_target: bool,
+    managed_target: Option<ManagedTarget>,
 ) -> Value {
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
     let id = cmd
@@ -1149,7 +1157,9 @@ async fn execute_command_after_navigation_admission(
     if let Some(ref server) = state.stream_server {
         server.broadcast_command(action, &id, cmd);
     }
-    state.drain_cdp_events_background().await;
+    if !matches!(managed_target, Some(ManagedTarget::StaleTabList(_))) {
+        state.drain_cdp_events_background().await;
+    }
     if let Some(ref mut policy) = state.policy {
         let _ = policy.reload();
         match policy.check(action) {
@@ -1194,6 +1204,11 @@ async fn execute_command_after_navigation_admission(
                 );
             }
         }
+    }
+    // The runtime already observed a scoped inventory. Avoid page and launch
+    // preparation because there is no exact target to bind for this listing.
+    if let Some(ManagedTarget::StaleTabList(data)) = managed_target {
+        return success_response(&id, data);
     }
     if managed_request {
         let Some(host) = state.managed_session_host.clone() else {
@@ -1240,7 +1255,7 @@ async fn execute_command_after_navigation_admission(
         return response;
     }
     let explicit_service_handle = cmd.get("serviceTabHandle").is_some();
-    let bound_command = if !action_skips_browser_launch(action) && !managed_target {
+    let bound_command = if !action_skips_browser_launch(action) && managed_target.is_none() {
         match super::action_runtime::runtime::bind_native_service_tab_command(cmd, state) {
             Ok(command) => command,
             Err(error) => return error_response(&id, &format!("{error}; source=native/action_runtime/runtime/cdp_free_execute.rs::bind_native_service_tab_command")),

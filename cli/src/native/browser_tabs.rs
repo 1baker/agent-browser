@@ -21,8 +21,9 @@ pub(crate) mod action_commands {
     use crate::native::state;
     use agent_browser_cdp::types::{
         AttachToTargetParams, AttachToTargetResult, CdpEvent, CreateTargetResult,
-        DispatchMouseEventParams, ExceptionThrownEvent, JavascriptDialogOpeningEvent,
-        TargetCreatedEvent, TargetDestroyedEvent, TargetInfoChangedEvent,
+        DispatchMouseEventParams, ExceptionThrownEvent, GetTargetsResult,
+        JavascriptDialogOpeningEvent, TargetCreatedEvent, TargetDestroyedEvent,
+        TargetInfoChangedEvent,
     };
     use serde_json::{json, Map, Value};
     pub(crate) async fn handle_tab_list(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
@@ -34,6 +35,53 @@ pub(crate) mod action_commands {
         let tabs = mgr.tab_list(verbose);
         Ok(json!({ "tabs" : tabs }))
     }
+    /// Prove the logical selection is absent on the same browser connection.
+    /// Only pages already visible in this manager's listing are eligible.
+    pub(crate) async fn list_after_selected_target_loss(
+        manager: &BrowserManager,
+        command: &Value,
+        selected_target_id: &str,
+    ) -> Result<Option<Value>, String> {
+        let inventory: GetTargetsResult = manager
+            .client
+            .send_command_typed("Target.getTargets", &json!({}), None)
+            .await?;
+        if inventory
+            .target_infos
+            .iter()
+            .any(|target| target.target_id == selected_target_id)
+        {
+            return Ok(None);
+        }
+
+        let visible_targets = inventory
+            .target_infos
+            .iter()
+            .filter(|target| should_track_target(target))
+            .map(|target| (target.target_id.as_str(), target))
+            .collect::<std::collections::HashMap<_, _>>();
+        let verbose = command["verbose"] == true;
+        let mut tabs = Vec::new();
+        for page in manager.pages_list() {
+            let Some(target) = visible_targets.get(page.target_id.as_str()) else {
+                continue;
+            };
+            let mut row = json!({
+                "index": tabs.len(),
+                "title": target.title,
+                "url": target.url,
+                "type": target.target_type,
+                "active": false,
+            });
+            if verbose {
+                row["targetId"] = json!(page.target_id);
+                row["sessionId"] = json!(page.session_id);
+            }
+            tabs.push(row);
+        }
+        Ok(Some(json!({"tabs":tabs, "selectedTarget":"stale"})))
+    }
+
     pub(crate) fn handle_browser_pid(state: &DaemonState) -> Result<Value, String> {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         Ok(json!({ "pid" : mgr.browser_pid().or(state.attached_browser_pid) }))

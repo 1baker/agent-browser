@@ -2711,6 +2711,14 @@ agent-browser tab list --verbose
 
 `tab list --verbose` includes each tab's `targetId` and `sessionId`, which are useful when debugging daemon, CDP, or tab-tracking issues.
 
+In a managed session, `tab list` reports a stale selection when the selected
+target is gone. The list shows tracked tabs that are still present and leaves
+the selection unresolved. JSON output includes `data.selectedTarget: "stale"`.
+
+The first `tab new` after the CLI launches a browser it owns can reuse an
+untitled `about:blank` startup tab. When reuse occurs, the target ID stays the
+same.
+
 ### State Encryption
 
 Encrypt saved session data at rest with AES-256-GCM:

@@ -2303,18 +2303,44 @@ fn run_browser_worker(
                                 .clear_initial_task_marker(&tab.target_id, &marker)
                                 .await;
                         }
-                        attach_owned_target_if_missing(manager, &tab.target_id).await?;
-                        // Read the addressed task or popup inventory without
-                        // replacing the person's physical selection. Other
-                        // actions retain exact-target activation semantics.
-                        if matches!(
-                            command["action"].as_str(),
-                            Some("title" | "url" | "__observe_owned_popup_targets")
-                        ) {
-                            manager.bind_observation_target(&tab.target_id).await?;
-                        } else {
-                            manager.tab_switch_target_id(&tab.target_id).await?;
+                        let prepared = async {
+                            attach_owned_target_if_missing(manager, &tab.target_id).await?;
+                            // Read the addressed task or popup inventory without
+                            // replacing the person's physical selection.
+                            if matches!(
+                                command["action"].as_str(),
+                                Some("title" | "url" | "__observe_owned_popup_targets")
+                            ) {
+                                manager.bind_observation_target(&tab.target_id).await?;
+                            } else {
+                                manager.tab_switch_target_id(&tab.target_id).await?;
+                            }
+                            Ok::<(), String>(())
                         }
+                        .await;
+                        let stale_tab_list = match prepared {
+                            Ok(()) => None,
+                            Err(error)
+                                if command["action"] == "tab_list"
+                                    && !super::actions::no_launch_requested(&command)
+                                    && command.get("serviceTabHandle").is_none()
+                                    && target_preparation_may_be_stale(&error) =>
+                            {
+                                let _activity =
+                                    super::guarded_broker::private_receiver::command_guard(
+                                        manager,
+                                    )?;
+                                let list = super::browser_tabs::list_after_selected_target_loss(
+                                    manager,
+                                    &command,
+                                    &tab.target_id,
+                                )
+                                .await?
+                                .ok_or(error)?;
+                                Some(list)
+                            }
+                            Err(error) => return Err(error),
+                        };
                         if command["action"] == "__observe_owned_popup_targets" {
                             let observed = manager
                                 .client
@@ -2340,6 +2366,7 @@ fn run_browser_worker(
                             &command,
                             state,
                             &tab.target_id,
+                            stale_tab_list,
                         )
                         .await)
                     }),
@@ -2390,6 +2417,14 @@ fn run_browser_worker(
             manager.relinquish_browser_for_handoff();
         }
     }
+}
+
+// Transport, timeout and custody failures must retain their original error.
+fn target_preparation_may_be_stale(error: &str) -> bool {
+    error == "browser_session_owned_target_missing"
+        || error.starts_with("CDP error (Target.getTargetInfo): ")
+        || error.starts_with("CDP error (Target.attachToTarget): ")
+        || error.starts_with("CDP error (Target.activateTarget): ")
 }
 
 /// Attach a freshly attributed popup through the existing browser transport.
@@ -3117,6 +3152,203 @@ fn tab_acquisition(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn managed_tab_list_reports_stale_selected_target() {
+        let (response, commands) = managed_tab_list_fixture("gone", tab_list_command(), None).await;
+        let data = response.expect("tab list should survive a stale selected target");
+        assert_eq!(data["success"], true, "{data}");
+        assert_eq!(
+            data["data"],
+            serde_json::json!({
+                "selectedTarget":"stale",
+                "tabs":[{
+                    "index":0, "title":"Still here", "url":"https://synthetic.example/current",
+                    "type":"page", "active":false,
+                    "targetId":"survivor", "sessionId":"survivor-session"
+                }]
+            })
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .map(|cmd| cmd["method"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["Target.getTargetInfo", "Target.getTargets"],
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_tab_list_keeps_live_selected_target_output() {
+        let (response, commands) =
+            managed_tab_list_fixture("survivor", tab_list_command(), None).await;
+        let response = response.unwrap();
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(
+            response["data"],
+            serde_json::json!({"tabs":[{
+                "index":0, "title":"Survivor", "url":"https://synthetic.example/",
+                "type":"page", "active":true,
+                "targetId":"survivor", "sessionId":"survivor-session"
+            }]})
+        );
+        assert!(commands
+            .iter()
+            .all(|cmd| cmd["method"] != "Target.getTargets"));
+    }
+
+    #[tokio::test]
+    async fn managed_tab_list_requires_inventory_proof_for_stale_status() {
+        let (invalid, _) =
+            managed_tab_list_fixture("gone", tab_list_command(), Some(serde_json::json!({}))).await;
+        assert!(invalid
+            .unwrap_err()
+            .contains("Failed to deserialize CDP response for Target.getTargets"));
+
+        let (present, _) = managed_tab_list_fixture(
+            "gone",
+            tab_list_command(),
+            Some(serde_json::json!({"targetInfos":[{
+                "targetId":"gone", "type":"page", "title":"Selected", "url":"about:blank"
+            }]})),
+        )
+        .await;
+        assert_eq!(
+            present.unwrap_err(),
+            "CDP error (Target.getTargetInfo): No target with given id found",
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_tab_list_rejects_conflicting_explicit_selector() {
+        let mut command = tab_list_command();
+        command["targetId"] = serde_json::json!("survivor");
+        let (response, _) = managed_tab_list_fixture("gone", command, None).await;
+        let response = response.unwrap();
+        assert_eq!(response["success"], false, "{response}");
+        assert_eq!(
+            response["error"],
+            "browser_session_target_selector_conflict"
+        );
+    }
+
+    fn tab_list_command() -> Value {
+        serde_json::json!({"id":"list","action":"tab_list","verbose":true})
+    }
+
+    async fn managed_tab_list_fixture(
+        selected: &str,
+        command: Value,
+        recovery_inventory: Option<Value>,
+    ) -> (Result<Value, String>, Vec<Value>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "ws://{}/devtools/browser/fixture",
+            listener.local_addr().unwrap()
+        );
+        let trace = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let trace_server = trace.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut initial_inventory = true;
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let cmd: Value = serde_json::from_str(&text).unwrap();
+                trace_server.lock().unwrap().push(cmd.clone());
+                let result = match cmd["method"].as_str().unwrap() {
+                    "Target.getTargets" if initial_inventory => {
+                        initial_inventory = false;
+                        serde_json::json!({"targetInfos":[{
+                            "targetId":"survivor", "type":"page", "title":"Survivor",
+                            "url":"https://synthetic.example/"
+                        }]})
+                    }
+                    "Target.getTargets" => recovery_inventory.clone().unwrap_or_else(|| {
+                        serde_json::json!({"targetInfos":[{
+                            "targetId":"survivor", "type":"page", "title":"Still here",
+                            "url":"https://synthetic.example/current"
+                        },{
+                            "targetId":"untracked", "type":"page", "title":"Untracked",
+                            "url":"https://example.invalid/"
+                        }]})
+                    }),
+                    "Target.getTargetInfo" => {
+                        assert_eq!(cmd["params"]["targetId"], "gone");
+                        socket.send(Message::Text(serde_json::json!({
+                            "id":cmd["id"],
+                            "error":{"code":-32000,"message":"No target with given id found"}
+                        }).to_string())).await.unwrap();
+                        continue;
+                    }
+                    "Target.attachToTarget" => {
+                        assert_eq!(cmd["params"]["targetId"], "survivor");
+                        serde_json::json!({"sessionId":"survivor-session"})
+                    }
+                    "Runtime.evaluate" => {
+                        let value = if cmd["params"]["expression"] == "document.title" {
+                            "Survivor"
+                        } else {
+                            "https://synthetic.example/"
+                        };
+                        serde_json::json!({"result":{"type":"string","value":value}})
+                    }
+                    _ => serde_json::json!({}),
+                };
+                socket
+                    .send(Message::Text(
+                        serde_json::json!({"id":cmd["id"],"result":result}).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let client = agent_browser_cdp::client::CdpClient::connect(&endpoint)
+            .await
+            .unwrap();
+        let manager =
+            BrowserManager::connect_cdp_background(endpoint.clone(), std::sync::Arc::new(client))
+                .await
+                .unwrap();
+        trace.lock().unwrap().clear();
+        let selected = selected.to_owned();
+        let response = tokio::task::spawn_blocking(move || {
+            let mut runtime = BrowserManagerRuntime::start(Default::default()).unwrap();
+            let browser = ManagedBrowserInstance {
+                id: "fixture-browser".into(),
+                profile_id: "fixture-profile".into(),
+                pid: std::process::id(),
+                cdp_endpoint: endpoint,
+                desktop: None,
+                active_session_ids: vec!["fixture-session".into()],
+            };
+            let tab = ManagedBrowserTab {
+                id: "fixture-tab".into(),
+                target_id: selected,
+                browser_id: browser.id.clone(),
+                session_id: "fixture-session".into(),
+                created_at_ms: 1,
+                last_activity_at_ms: 1,
+            };
+            let mut state = DaemonState::new();
+            state.browser = Some(manager);
+            state.browser_session_manager_owned = true;
+            runtime
+                .retained_broker_runtime()
+                .install_effect_policy_fixture(browser.id.clone(), state)
+                .unwrap();
+            runtime.execute_command(&browser, &tab, &tab.session_id, "fixture", &command)
+        })
+        .await
+        .unwrap();
+        server.abort();
+        let commands = trace.lock().unwrap().clone();
+        (response, commands)
+    }
 
     #[test]
     fn sandbox_required_managed_runtime_needs_an_explicit_locked_executable() {

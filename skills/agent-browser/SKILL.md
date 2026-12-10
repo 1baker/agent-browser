@@ -232,6 +232,11 @@ agent-browser --session editing fill @e1 "Draft text"
 agent-browser --session editing click @e2
 ```
 
+A managed `tab list` can report `data.selectedTarget: "stale"` alongside the
+tracked tabs still present. The selection stays unresolved. The first
+`tab new` after a CLI-owned launch can reuse an untitled `about:blank` startup
+tab with the same target ID.
+
 For an existing daemon and healthy browser, use `--session <name> --no-launch`
 for tab listing or admitted page actions. Supply `--tab <target-id>` before
 the page command to select an already attached tab. A guarded batch checks all

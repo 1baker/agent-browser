@@ -2202,6 +2202,14 @@ agent-browser tab list --verbose
 
 `tab list --verbose` includes each tab's <code>targetId</code> and <code>sessionId</code>.
 
+In a managed session, `tab list` reports a stale selection when the selected
+target is gone. The list shows tracked tabs that are still present and leaves
+the selection unresolved. JSON output includes `data.selectedTarget: "stale"`.
+
+The first `tab new` after the CLI launches a browser it owns can reuse an
+untitled `about:blank` startup tab. When reuse occurs, the target ID stays the
+same.
+
 ## Batch execution
 
 Execute multiple commands in a single invocation. Commands can be passed as quoted arguments or piped as JSON via stdin.
