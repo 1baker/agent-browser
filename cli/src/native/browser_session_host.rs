@@ -690,16 +690,7 @@ impl DefaultBrowserSessionHost {
     fn attach_chromiumq(&mut self, path: &Path) -> Result<Option<serde_json::Value>, String> {
         use super::remote_view::open::chromiumq;
         use crate::process_identity::{observe_process, ProcessObservation};
-        if self.catalog.profiles.values().any(|candidate| {
-            candidate.id != chromiumq::PROFILE
-                && Path::new(&candidate.user_data_dir)
-                    .canonicalize()
-                    .ok()
-                    .as_deref()
-                    == Some(path)
-        }) {
-            return Err("chromiumq_profile_alias_ambiguous".into());
-        }
+        chromiumq::validate_profile_aliases(path, &self.catalog)?;
         let processes = chromiumq::profile_processes(path)?;
         let managed = self
             .state
@@ -729,9 +720,11 @@ impl DefaultBrowserSessionHost {
         .map_err(|_| "chromiumq_managed_process_unregistered")?
         .ok_or("chromiumq_managed_process_unregistered")?;
         chromiumq::verify_identity(path, process, &recorded, &browser.cdp_endpoint)?;
+        let targets = chromiumq::live_targets(&browser.cdp_endpoint)?;
+        let attachment = chromiumq::select_attachment(&self.state, browser, &targets)?;
         let result = chromiumq::attach(
-            &self.state,
             browser,
+            &attachment,
             || {
                 self.retained_broker_runtime
                     .as_ref()
@@ -741,6 +734,23 @@ impl DefaultBrowserSessionHost {
             chromiumq::managed_viewer,
         )?;
         chromiumq::verify_identity(path, process, &recorded, &browser.cdp_endpoint)?;
+        if !attachment.stale_sessions.is_empty() {
+            let rechecked_targets = chromiumq::live_targets(&browser.cdp_endpoint)?;
+            chromiumq::verify_identity(path, process, &recorded, &browser.cdp_endpoint)?;
+            if targets != rechecked_targets || self.state != self.persisted_state {
+                return Err("chromiumq_attachment_changed".into());
+            }
+            let mut next = self.state.clone();
+            next.browsers
+                .get_mut(&browser.id)
+                .ok_or("chromiumq_attachment_changed")?
+                .active_session_ids
+                .retain(|id| !attachment.stale_sessions.contains(&id.as_str()));
+            self.persistence
+                .compare_and_save_session_state(&self.state, &next)?;
+            self.state = next.clone();
+            self.persisted_state = next;
+        }
         Ok(Some(
             serde_json::json!({"success":true,"chromiumqAttachment":result}),
         ))

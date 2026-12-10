@@ -2095,6 +2095,19 @@ fn main() {
             print_command_help("chromiumq");
             return;
         }
+        if args.len() == 2 && args[1] == "--check" {
+            match agent_env::load_env_file()
+                .map_err(|error| error.to_string())
+                .and_then(|_| chromiumq::check())
+            {
+                Ok(plan) => println!("{plan}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    exit(2);
+                }
+            }
+            return;
+        }
         let json_mode = args.get(1).is_some_and(|arg| arg == "--json") && args.len() == 2;
         let result = if args.len() == 1 || json_mode {
             agent_env::load_env_file()

@@ -6424,13 +6424,15 @@ Examples:
         // === Remote View ===
         "chromiumq" => {
             r#"
-Usage: agent-browser chromiumq [--json]
+Usage: agent-browser chromiumq [--json | --check]
 
 Open or attach the configured baker-personal browser through Remote View.
 Set runtimeProfiles.baker-personal.userDataDir or use the profile catalog.
 Print the verified viewer URL. --json includes the existing session and PID on attach.
+--check prints a read-only decision from persisted inventory and current CDP targets.
+It reports the profile, PID, CDP port, selected session, handoff and stale links when available.
 A close_incomplete error includes the browser PID.
-Exit codes: 0 opened, 3 attached, 2 refused (reason on stderr).
+Exit codes: 0 opened or check completed, 3 attached, 2 refused (reason on stderr).
 "#
         }
         "remote-view open-viewers" => {

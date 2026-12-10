@@ -304,6 +304,50 @@ fn chromiumq_open_or_attach_recovers_missing_session_row() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn chromiumq_check_does_not_create_runtime_state() {
+    let fixture = Fixture::new();
+    let profile = fixture.root.join("profile");
+    fs::create_dir(&profile).unwrap();
+    let config = fixture.root.join("config.json");
+    fs::write(
+        &config,
+        json!({"runtimeProfiles":{"baker-personal":{"userDataDir":profile}}}).to_string(),
+    )
+    .unwrap();
+    let check = || {
+        let output = fixture
+            .cli(&["chromiumq", "--check"])
+            .env("AGENT_BROWSER_CONFIG", &config)
+            .env("AGENT_BROWSER_RUNTIME_HOST", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(!fixture.root.join(".agent-browser").exists());
+        assert!(!fixture.root.join("runtime-host.sock").exists());
+        assert!(!fixture.root.join("chromiumq-entry.sock").exists());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let open = check();
+    assert_eq!(open["action"], "open");
+    assert_eq!(open["inMemoryProvenance"], "unknown");
+
+    let mut browser = Command::new("/bin/bash")
+        .args(["-c", "read -r", "chrome"])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = browser.id();
+    let legacy = check();
+    browser.kill().unwrap();
+    browser.wait().unwrap();
+    assert_eq!(legacy["action"], "legacy_unbound");
+    assert_eq!(legacy["reason"], "no owned desktop binding");
+    assert_eq!(legacy["pid"], pid);
+}
+
+#[cfg(target_os = "linux")]
 fn check_registered_orphan_adoption(existing_host: bool, chromiumq_entry: bool) {
     use futures_util::{SinkExt, StreamExt};
     use std::os::unix::fs::PermissionsExt;

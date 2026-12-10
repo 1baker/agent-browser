@@ -6897,6 +6897,12 @@ viewer URL. `agent-browser chromiumq --json` and the local MCP tool
 `chromiumq_open_or_attach` include the existing session ID and browser PID
 when attached. Page actions still require explicit admission.
 
+Run `agent-browser chromiumq --check` to inspect the decision against the
+persisted SQLite inventory. It reports the action, profile path, PID, CDP port,
+session and handoff when available. It flags stale sessions using current CDP
+targets and leaves state unchanged. `legacy_unbound` means the existing process
+has no verified Remote View desktop binding.
+
 Exit codes are 0 for opened, 3 for attached, and 2 for refused. On
 `chromiumq_worker_lost`, close that browser window and rerun `chromiumQ`.
 If `close` reports `close_incomplete`, the reported browser PID may still be

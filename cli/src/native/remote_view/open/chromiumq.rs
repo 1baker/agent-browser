@@ -1,7 +1,10 @@
 //! Exact-profile selection for the chromiumQ Remote View entry.
 
-use agent_browser_service_model::{BrowserSessionState, ManagedBrowserInstance};
+use agent_browser_service_model::{
+    BrowserSessionState, ManagedBrowserInstance, ManagedBrowserSession, RemoteViewTabHandoff,
+};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 pub(crate) const PROFILE: &str = "baker-personal";
 pub(crate) const SESSION: &str = "chromiumq-baker-personal";
@@ -104,48 +107,230 @@ pub(crate) fn profile_lock() -> Result<std::fs::File, String> {
     lock_profile(&dir.join(format!("{SESSION}.lock")))
 }
 
+pub(crate) struct Attachment<'a> {
+    pub session: &'a ManagedBrowserSession,
+    pub handoff: &'a RemoteViewTabHandoff,
+    pub stale_sessions: Vec<&'a str>,
+}
+
+/// Classify only reciprocal records against a successfully observed target inventory.
+pub(crate) fn select_attachment<'a>(
+    state: &'a BrowserSessionState,
+    browser: &ManagedBrowserInstance,
+    targets: &HashSet<String>,
+) -> Result<Attachment<'a>, String> {
+    let mut eligible = None;
+    let mut stale_sessions = Vec::new();
+    let mut seen_sessions = HashSet::new();
+    for id in &browser.active_session_ids {
+        if !seen_sessions.insert(id) {
+            continue;
+        }
+        let Some(session) = state.sessions.get(id).filter(|session| {
+            session.id == *id && session.profile_id == PROFILE && session.browser_id == browser.id
+        }) else {
+            continue;
+        };
+        let Some(tab) = session.current_tab_id.as_ref().and_then(|tab_id| {
+            state.tabs.get(tab_id).filter(|tab| {
+                tab.id == *tab_id
+                    && tab.browser_id == browser.id
+                    && tab.session_id == session.id
+                    && !tab.target_id.is_empty()
+            })
+        }) else {
+            continue;
+        };
+        if !targets.contains(&tab.target_id) {
+            stale_sessions.push(session.id.as_str());
+            continue;
+        }
+        let mut handoffs = state
+            .remote_view_tab_handoffs
+            .iter()
+            .filter(|(id, handoff)| {
+                handoff.id.as_str() == id.as_str()
+                    && handoff.session_id == session.id
+                    && handoff.tab_id == tab.id
+            });
+        let Some((_, handoff)) = handoffs.next() else {
+            continue;
+        };
+        if handoffs.next().is_some() {
+            continue;
+        }
+        if eligible.replace((session, handoff)).is_some() {
+            return Err("chromiumq_managed_session_missing_or_ambiguous".into());
+        }
+    }
+    let (session, handoff) = eligible.ok_or("chromiumq_managed_session_missing_or_ambiguous")?;
+    Ok(Attachment {
+        session,
+        handoff,
+        stale_sessions,
+    })
+}
+
 /// Return the same logical session on every call while its worker remains available.
 pub(crate) fn attach(
-    state: &BrowserSessionState,
     browser: &ManagedBrowserInstance,
+    attachment: &Attachment<'_>,
     worker_ready: impl FnOnce() -> Result<bool, String>,
     viewer: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<Value, String> {
-    let mut sessions = browser
-        .active_session_ids
-        .iter()
-        .filter_map(|id| {
-            state.sessions.get(id).filter(|session| {
-                session.id == *id
-                    && session.profile_id == PROFILE
-                    && session.browser_id == browser.id
-            })
-        })
-        .collect::<Vec<_>>();
-    let session = if let [session] = sessions.as_slice() {
-        *session
-    } else {
-        sessions.retain(|session| session.name == SESSION);
-        let [session] = sessions.as_slice() else {
-            return Err("chromiumq_managed_session_missing_or_ambiguous".into());
-        };
-        *session
-    };
-    let mut handoffs = state.remote_view_tab_handoffs.values().filter(|handoff| {
-        handoff.session_id == session.id && Some(&handoff.tab_id) == session.current_tab_id.as_ref()
-    });
-    let handoff = handoffs.next().ok_or("chromiumq_viewer_binding_missing")?;
-    if handoffs.next().is_some() {
-        return Err("chromiumq_viewer_binding_ambiguous".into());
-    }
     if !worker_ready().unwrap_or(false) {
         return Err("chromiumq_worker_lost: close that browser window and rerun chromiumQ".into());
     }
+    let Attachment {
+        session, handoff, ..
+    } = attachment;
     Ok(json!({
         "status":"attached", "sessionId":session.id, "sessionName":session.name,
         "profileId":PROFILE, "browserId":browser.id, "pid":browser.pid, "handoffId":handoff.id,
         "viewerUrl":viewer(&handoff.id)?,
     }))
+}
+
+/// Read CDP target IDs from the verified browser endpoint without activating a tab.
+pub(crate) fn live_targets(endpoint: &str) -> Result<HashSet<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Target {
+        id: String,
+    }
+
+    let unavailable = || "chromiumq_target_inventory_unavailable".to_string();
+    let mut url = url::Url::parse(endpoint).map_err(|_| unavailable())?;
+    url.set_scheme("http").map_err(|_| unavailable())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| unavailable())?;
+    runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .map_err(|_| unavailable())?;
+        url.set_path("/json/version");
+        let response = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|_| unavailable())?;
+        if !response.status().is_success() {
+            return Err(unavailable());
+        }
+        let version: Value = response.json().await.map_err(|_| unavailable())?;
+        if version["webSocketDebuggerUrl"].as_str() != Some(endpoint) {
+            return Err(unavailable());
+        }
+        url.set_path("/json/list");
+        let response = client.get(url).send().await.map_err(|_| unavailable())?;
+        if !response.status().is_success() {
+            return Err(unavailable());
+        }
+        let inventory: Vec<Target> = response.json().await.map_err(|_| unavailable())?;
+        let mut ids = HashSet::new();
+        for target in inventory {
+            if target.id.is_empty() || !ids.insert(target.id) {
+                return Err(unavailable());
+            }
+        }
+        Ok(ids)
+    })
+}
+
+/// Run the open-or-attach decision against persisted inventory without a daemon.
+pub(crate) fn check() -> Result<Value, String> {
+    use crate::native::browser_session_store::BrowserSessionSqliteStore;
+    use crate::process_identity::{observe_process, ProcessObservation};
+    let db = BrowserSessionSqliteStore::default_sqlite_path()?;
+    let store = match std::fs::symlink_metadata(&db) {
+        Ok(_) => Some(BrowserSessionSqliteStore::open_for_chromiumq_check(&db)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("chromiumq_runtime_inventory_unavailable".into()),
+    };
+    let (state, catalog) = store
+        .as_ref()
+        .map(BrowserSessionSqliteStore::load_workspace_snapshot)
+        .transpose()?
+        .unwrap_or_default();
+    let path = configured_profile_path(
+        catalog
+            .profiles
+            .get(PROFILE)
+            .map(|row| row.user_data_dir.as_str()),
+    )?;
+    validate_profile_aliases(&path, &catalog)?;
+    let processes = profile_processes(&path)?;
+    let managed = state
+        .browsers
+        .values()
+        .filter(|browser| browser.profile_id == PROFILE)
+        .filter(|browser| !matches!(observe_process(browser.pid), ProcessObservation::Missing))
+        .collect::<Vec<_>>();
+    let mut result = json!({
+        "profilePath": path, "inMemoryProvenance": "unknown", "browserRowSource": null,
+        "pid": null, "cdpPort": null, "session": null, "handoffId": null
+    });
+    match select_profile(&managed, &processes)? {
+        ProfileSelection::Open => {
+            result["action"] = json!("open");
+            result["session"] = json!(SESSION);
+            result["proposedHandoff"] = json!(SESSION);
+        }
+        ProfileSelection::Legacy(process) => {
+            result["action"] = json!("legacy_unbound");
+            result["reason"] = json!("no owned desktop binding");
+            result["pid"] = json!(process.pid);
+            result["cdpPort"] =
+                json!(crate::native::cdp::chrome::read_devtools_active_port(&path)
+                    .map(|(port, _)| port));
+        }
+        ProfileSelection::Managed(browser, process) => {
+            let store = store
+                .as_ref()
+                .ok_or("chromiumq_runtime_inventory_unavailable")?;
+            let recorded = crate::native::browser_launch_custody_store::published_process_identity(
+                store.remote_view_read_connection(),
+                browser,
+            )
+            .map_err(|_| "chromiumq_managed_process_unregistered")?
+            .ok_or("chromiumq_managed_process_unregistered")?;
+            verify_identity(&path, process, &recorded, &browser.cdp_endpoint)?;
+            let targets = live_targets(&browser.cdp_endpoint)?;
+            verify_identity(&path, process, &recorded, &browser.cdp_endpoint)?;
+            let attachment = select_attachment(&state, browser, &targets)?;
+            result["action"] = json!("attach");
+            result["browserRowSource"] = json!("persisted_sqlite");
+            result["pid"] = json!(browser.pid);
+            result["session"] = json!(attachment.session.id);
+            result["handoffId"] = json!(attachment.handoff.id);
+            result["staleSessions"] = json!(attachment.stale_sessions);
+            result["cdpPort"] = json!(url::Url::parse(&browser.cdp_endpoint)
+                .ok()
+                .and_then(|url| url.port()));
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) fn validate_profile_aliases(
+    path: &std::path::Path,
+    catalog: &agent_browser_service_model::BrowserProfileCatalog,
+) -> Result<(), String> {
+    if catalog.profiles.values().any(|candidate| {
+        candidate.id != PROFILE
+            && std::path::Path::new(&candidate.user_data_dir)
+                .canonicalize()
+                .ok()
+                .as_deref()
+                == Some(path)
+    }) {
+        return Err("chromiumq_profile_alias_ambiguous".into());
+    }
+    Ok(())
 }
 
 pub(crate) enum ProfileSelection<'a> {
@@ -352,11 +537,20 @@ pub(crate) fn require_no_legacy_owner(profile: &std::path::Path) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_browser_service_model::{ManagedBrowserSession, RemoteViewTabHandoff};
+    use agent_browser_service_model::ManagedBrowserTab;
 
     #[test]
     fn chromiumq_open_or_attach_reuses_exact_session_and_viewer() {
-        let browser = ManagedBrowserInstance {
+        check_chromiumq_attachment(false);
+    }
+
+    #[test]
+    fn chromiumq_attach_ignores_stale_session() {
+        check_chromiumq_attachment(true);
+    }
+
+    fn check_chromiumq_attachment(with_stale_session: bool) {
+        let mut browser = ManagedBrowserInstance {
             id: "browser".into(),
             profile_id: PROFILE.into(),
             pid: 7,
@@ -378,25 +572,150 @@ mod tests {
             "id":"handoff","sessionId":session.id,"tabId":"tab"
         }))
         .unwrap();
+        let tab = ManagedBrowserTab {
+            id: "tab".into(),
+            target_id: "live-target".into(),
+            browser_id: browser.id.clone(),
+            session_id: session.id.clone(),
+            created_at_ms: 1,
+            last_activity_at_ms: 1,
+        };
         let mut state = BrowserSessionState::default();
+        if with_stale_session {
+            let stale = ManagedBrowserSession {
+                id: "stale".into(),
+                name: "chromiumq-old-fixture".into(),
+                current_tab_id: Some("stale-tab".into()),
+                ..session.clone()
+            };
+            browser.active_session_ids.push(stale.id.clone());
+            state.tabs.insert(
+                "stale-tab".into(),
+                ManagedBrowserTab {
+                    id: "stale-tab".into(),
+                    target_id: "stale-target".into(),
+                    session_id: stale.id.clone(),
+                    ..tab.clone()
+                },
+            );
+            state.sessions.insert(stale.id.clone(), stale);
+        }
         state.sessions.insert(session.id.clone(), session);
         state
             .remote_view_tab_handoffs
             .insert(handoff.id.clone(), handoff);
+        state.tabs.insert(tab.id.clone(), tab);
         let before = state.clone();
+        let targets = HashSet::from(["live-target".to_owned()]);
+        let attachment = select_attachment(&state, &browser, &targets).unwrap();
+        if with_stale_session {
+            assert_eq!(attachment.stale_sessions, ["stale"]);
+        } else {
+            assert!(attachment.stale_sessions.is_empty());
+        }
+
         let viewer = |id: &str| {
             assert_eq!(id, "handoff");
             Ok("https://viewer.example.test:9443/1".into())
         };
-        let first = attach(&state, &browser, || Ok(true), viewer).unwrap();
-        let second = attach(&state, &browser, || Ok(true), viewer).unwrap();
+        let first = attach(&browser, &attachment, || Ok(true), viewer).unwrap();
+        let second = attach(&browser, &attachment, || Ok(true), viewer).unwrap();
         assert_eq!(first, second);
         assert_eq!(first["status"], "attached");
         assert_eq!(first["sessionId"], "session");
         assert_eq!(first["viewerUrl"], "https://viewer.example.test:9443/1");
         assert_eq!(state, before);
-        let error = attach(&state, &browser, || Ok(false), |_| panic!("worker lost")).unwrap_err();
+        let error = attach(
+            &browser,
+            &attachment,
+            || Ok(false),
+            |_| panic!("worker lost"),
+        )
+        .unwrap_err();
         assert!(error.starts_with("chromiumq_worker_lost:"));
+        if with_stale_session {
+            let mut both_live = targets;
+            both_live.insert("stale-target".into());
+            let attachment = select_attachment(&state, &browser, &both_live).unwrap();
+            assert!(attachment.stale_sessions.is_empty());
+            assert_eq!(attachment.session.id, "session");
+
+            state.remote_view_tab_handoffs.insert(
+                "other".into(),
+                serde_json::from_value(json!({
+                    "id":"other", "sessionId":"stale", "tabId":"stale-tab"
+                }))
+                .unwrap(),
+            );
+            assert_eq!(
+                select_attachment(&state, &browser, &both_live)
+                    .err()
+                    .as_deref(),
+                Some("chromiumq_managed_session_missing_or_ambiguous"),
+            );
+        }
+    }
+
+    #[test]
+    fn chromiumq_target_inventory_requires_successful_exact_endpoint() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        for status in ["200 OK", "503 Unavailable"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!(
+                "ws://{}/devtools/browser/fixture",
+                listener.local_addr().unwrap()
+            );
+            std::thread::scope(|scope| {
+                listener.set_nonblocking(true).unwrap();
+                scope.spawn(|| {
+                    for (path, status, body) in [
+                        (
+                            "/json/version",
+                            "200 OK",
+                            json!({"webSocketDebuggerUrl": endpoint}).to_string(),
+                        ),
+                        (
+                            "/json/list",
+                            status,
+                            json!([{"id":"live-target"}]).to_string(),
+                        ),
+                    ] {
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+                        let mut socket = loop {
+                            match listener.accept() {
+                                Ok((socket, _)) => break socket,
+                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                                    && std::time::Instant::now() < deadline =>
+                                {
+                                    std::thread::sleep(std::time::Duration::from_millis(5));
+                                }
+                                Err(error) => panic!("target fixture accepts a request: {error}"),
+                            }
+                        };
+                        socket.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+                        let mut request = String::new();
+                        BufReader::new(&socket).read_line(&mut request).unwrap();
+                        assert!(request.starts_with(&format!("GET {path} ")));
+                        write!(
+                            socket,
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len(),
+                        ).unwrap();
+                    }
+                });
+                let targets = live_targets(&endpoint);
+                if status == "200 OK" {
+                    assert_eq!(targets.unwrap(), HashSet::from(["live-target".to_owned()]));
+                } else {
+                    assert_eq!(
+                        targets.unwrap_err(),
+                        "chromiumq_target_inventory_unavailable"
+                    );
+                }
+            });
+        }
     }
 
     #[test]

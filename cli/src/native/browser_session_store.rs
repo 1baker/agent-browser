@@ -109,6 +109,10 @@ impl BrowserSessionSqliteStore {
     pub(super) fn remote_view_mutation_connection(&mut self) -> &mut Connection {
         &mut self.connection
     }
+    pub(super) fn remote_view_read_connection(&self) -> &Connection {
+        &self.connection
+    }
+
     pub(crate) fn default_sqlite_path() -> Result<PathBuf, String> {
         let legacy_state_path = default_service_state_path()?;
         let service_directory = legacy_state_path
@@ -143,6 +147,32 @@ impl BrowserSessionSqliteStore {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|error| format!("browser_runtime_database_read_only_open_failed:{error}"))?;
         validate_runtime_schema(&connection)?;
+        Ok(Self { connection })
+    }
+
+    /// Check the active WAL projection without initializing its sidecars.
+    pub(super) fn open_for_chromiumq_check(path: &Path) -> Result<Self, String> {
+        let unavailable = || "chromiumq_runtime_inventory_unavailable".to_string();
+        for path in [
+            path.to_path_buf(),
+            path.with_extension("sqlite3-wal"),
+            path.with_extension("sqlite3-shm"),
+        ] {
+            if !fs::symlink_metadata(path)
+                .map_err(|_| unavailable())?
+                .is_file()
+            {
+                return Err(unavailable());
+            }
+        }
+        let mut uri = url::Url::from_file_path(path).map_err(|_| unavailable())?;
+        uri.query_pairs_mut().append_pair("readonly_shm", "1");
+        let connection = Connection::open_with_flags(
+            uri.as_str(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|_| unavailable())?;
+        validate_runtime_schema(&connection).map_err(|_| unavailable())?;
         Ok(Self { connection })
     }
 
@@ -2043,6 +2073,55 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn chromiumq_check_reads_active_wal_without_changing_state_or_sidecars() {
+        const READER_PATH: &str = "AGENT_BROWSER_CHROMIUMQ_TEST_READER_PATH";
+        if let Some(path) = std::env::var_os(READER_PATH) {
+            let reader =
+                BrowserSessionSqliteStore::open_for_chromiumq_check(Path::new(&path)).unwrap();
+            assert_eq!(
+                reader.load_session_state().unwrap().next_session_sequence,
+                42
+            );
+            return;
+        }
+        let directory = TempDirectory::new("chromiumq-check");
+        let path = directory.0.join(BROWSER_RUNTIME_DATABASE_FILENAME);
+        let connection = open_runtime_connection(&path).unwrap();
+        initialize_runtime_schema(&connection).unwrap();
+        let writer = BrowserSessionSqliteStore { connection };
+        let state = BrowserSessionState {
+            next_session_sequence: 42,
+            ..BrowserSessionState::default()
+        };
+        writer.save_session_state(&state).unwrap();
+        let files = [
+            path.clone(),
+            path.with_extension("sqlite3-wal"),
+            path.with_extension("sqlite3-shm"),
+        ];
+        let before = files.each_ref().map(|file| fs::read(file).unwrap());
+        // The candidate is a separate process from the runtime's SQLite writer.
+        let reader = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "native::browser_session_store::tests::chromiumq_check_reads_active_wal_without_changing_state_or_sidecars"])
+            .env(READER_PATH, &path)
+            .output()
+            .unwrap();
+        assert!(reader.status.success(), "{reader:?}");
+        for (file, bytes) in files.iter().zip(before) {
+            assert!(
+                fs::read(file).unwrap() == bytes,
+                "reader changed {}",
+                file.display()
+            );
+        }
+
+        drop(writer);
+        assert!(files[1..].iter().all(|file| !file.exists()));
+        assert!(BrowserSessionSqliteStore::open_for_chromiumq_check(&path).is_err());
+        assert!(files[1..].iter().all(|file| !file.exists()));
     }
 
     #[test]
