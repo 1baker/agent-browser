@@ -3183,6 +3183,11 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
 
         // === Close ===
         "close" | "quit" | "exit" => Ok(json!({ "id": id, "action": "close" })),
+        "adopt" if rest.is_empty() => Ok(json!({ "id": id, "action": "runtime_adopt" })),
+        "adopt" => Err(ParseError::InvalidValue {
+            message: "adopt takes no arguments".into(),
+            usage: "agent-browser --session <session> adopt",
+        }),
         "handoff" => {
             let subcommand = rest.first().copied().ok_or_else(|| {
                 ParseError::MissingArguments {

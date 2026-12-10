@@ -264,3 +264,336 @@ fn no_launch_cli_refuses_mixed_batch_before_connecting() {
     assert_eq!(response["error"], "no_launch_action_refused", "{response}");
     assert!(!fixture.root.join("dots-cli.sock").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn adopt_registered_orphan_keeps_browser_pid() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    struct BrowserFixture(std::process::Child);
+    impl Drop for BrowserFixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let fixture = Fixture::new();
+    let profile = fixture.root.join("profile");
+    fs::create_dir(&profile).unwrap();
+    let sentinel = profile.join("sentinel");
+    fs::write(&sentinel, "retained").unwrap();
+    let executable = fixture.root.join("chrome");
+    fs::copy("/bin/bash", &executable).unwrap();
+    let browser = BrowserFixture(
+        Command::new(&executable)
+            .args(["-c", "read -r", "chrome"])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = browser.0.id();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+    let address = listener.local_addr().unwrap();
+    let endpoint = format!("ws://{address}/devtools/browser/fixture");
+    let reported_endpoint = endpoint.clone();
+    let wrong_version = Arc::new(AtomicBool::new(false));
+    let wrong_endpoint = Arc::new(AtomicBool::new(false));
+    let wrong_endpoint_pid = Arc::new(AtomicBool::new(false));
+    let unexpected_browser_effect = Arc::new(AtomicBool::new(false));
+    let observations = (
+        wrong_version.clone(),
+        wrong_endpoint.clone(),
+        wrong_endpoint_pid.clone(),
+        unexpected_browser_effect.clone(),
+    );
+    runtime.spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let reported_endpoint = reported_endpoint.clone();
+            let (wrong_version, wrong_endpoint, wrong_endpoint_pid, unexpected_browser_effect) = observations.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 256];
+                let size = socket.peek(&mut request).await.unwrap_or(0);
+                if request[..size].starts_with(b"GET /json/version ") {
+                    let _ = socket.read(&mut request).await;
+                    let body = json!({
+                        "Browser": if wrong_version.load(Ordering::Relaxed) {
+                            "Chrome/149.0.0.1"
+                        } else {
+                            "Chrome/158.0.8127.36"
+                        },
+                        "Protocol-Version": "1.3",
+                        "webSocketDebuggerUrl": if wrong_endpoint.load(Ordering::Relaxed) {
+                            format!("ws://{address}/devtools/browser/other")
+                        } else {
+                            reported_endpoint
+                        },
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    return;
+                }
+                let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await else {
+                    return;
+                };
+                while let Some(Ok(Message::Text(command))) = ws.next().await {
+                    let command: Value = serde_json::from_str(&command).unwrap();
+                    let result = match command["method"].as_str().unwrap() {
+                        "SystemInfo.getProcessInfo" => {
+                            let reported_pid = if wrong_endpoint_pid.load(Ordering::Relaxed) { pid + 1 } else { pid };
+                            json!({"processInfo":[{"type":"browser","id":reported_pid}]})
+                        }
+                        "Browser.close" | "Target.createTarget" | "Target.closeTarget" => {
+                            unexpected_browser_effect.store(true, Ordering::Relaxed);
+                            json!({})
+                        }
+                        "Browser.getVersion" => json!({"product":"Chrome/158.0.8127.36","protocolVersion":"1.3"}),
+                        "Target.getTargets" => json!({"targetInfos":[{
+                            "targetId":"retained-tab","type":"page","title":"Fixture","url":"about:blank","attached":false
+                        }]}),
+                        "Target.attachToTarget" => json!({"sessionId":"retained-page"}),
+                        "Target.getTargetInfo" => json!({"targetInfo":{
+                            "targetId":"retained-tab","type":"page","title":"Fixture","url":"about:blank"
+                        }}),
+                        "Runtime.evaluate" => json!({"result":{"type":"number","value":2}}),
+                        _ => json!({}),
+                    };
+                    let mut reply = json!({"id":command["id"],"result":result});
+                    if let Some(session) = command.get("sessionId") {
+                        reply["sessionId"] = session.clone();
+                    }
+                    if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let ticks = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap();
+    let identity = json!({
+        "pid": pid,
+        "startToken": format!("linux:{}:{ticks}", boot.trim()),
+        "executablePath": executable,
+    });
+    let state_path = fixture.root.join(".agent-browser/service/state.json");
+    fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+    let mut state = json!({
+        "profiles": {"fixture": {
+            "id":"fixture","name":"fixture","userDataDir":profile,"browserBuild":"stealthcdp_chromium"
+        }},
+        "sessions": {"fixture":{
+            "id":"fixture","profileId":"fixture","browserIds":["session:fixture"],"lease":"exclusive",
+            "workLeaseId":"fixture-lease","workLeaseRevision":7,"tabIds":["target:retained-tab"]
+        }},
+        "tabs": {"target:retained-tab":{
+            "id":"target:retained-tab","browserId":"session:fixture","targetId":"retained-tab",
+            "ownerSessionId":"fixture","sessionId":"fixture","lifecycle":"ready",
+            "profileAccess":{
+                "schemaVersion":"agent-browser.profile-child-access.v1","parentPolicyRevision":1,
+                "accessDecisionId":"existing-fixture-child","subjectId":"service:agent-browser-cli/agent:fixture",
+                "identityAssurance":"self-declared","connectionState":"disconnected",
+                "permissions":["tab_control_own"]
+            }
+        }},
+        "browsers": {"session:fixture":{
+            "id":"session:fixture","profileId":"fixture","pid":pid,"cdpEndpoint":endpoint,
+            "health":"reconnecting","activeSessionIds":["fixture"]
+        }},
+        "browserProcessIdentities": {"session:fixture":{
+            "processIdentity":identity,"userDataDir":profile,"runtimeProfile":"fixture"
+        }}
+    });
+    let smoke = br#"{"success":true,"checks":{"navigatorWebdriver":"false"}}"#;
+    fs::write(fixture.root.join("smoke.json"), smoke).unwrap();
+    fs::write(
+        fixture.root.join("manifest.json"),
+        json!({
+            "schema":"chromiumQ.artifact.v1","artifactName":"chromiumq.fixture","platform":"linux",
+            "chromeVersion":"Chromium 158.0.8127.36",
+            "executable":{"relativePath":"chrome","sha256":format!("{:x}", Sha256::digest(fs::read(&executable).unwrap()))},
+            "smoke":{"relativePath":"smoke.json","sha256":format!("{:x}", Sha256::digest(smoke))}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let config = fixture.root.join("config.json");
+    fs::write(
+        &config,
+        json!({"service":{"browserBuildManifests":{"stealthcdp_chromium":{"manifestPath":fixture.root.join("manifest.json")}}}}).to_string(),
+    ).unwrap();
+
+    let launch_marker = fixture.root.join("browser-launched");
+    let launcher = fixture.root.join("unexpected-launch");
+    fs::write(
+        &launcher,
+        r#"#!/bin/sh
+printf launched > "$ADOPT_FIXTURE_LAUNCH_MARKER"
+exit 19
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let adopt = || {
+        fixture
+            .cli(&["--session", "fixture", "--json", "adopt"])
+            .env("AGENT_BROWSER_RUNTIME_HOST", "1")
+            .env("AGENT_BROWSER_CONFIG", &config)
+            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "3000")
+            .env("AGENT_BROWSER_EXECUTABLE_PATH", &launcher)
+            .env("ADOPT_FIXTURE_LAUNCH_MARKER", &launch_marker)
+            .output()
+            .unwrap()
+    };
+    let assert_refused = |candidate: &Value, expected: &str| {
+        let bytes = candidate.to_string();
+        fs::write(&state_path, &bytes).unwrap();
+        let output = adopt();
+        assert!(!output.status.success());
+        let response = String::from_utf8_lossy(&output.stdout);
+        assert!(response.contains(expected), "{response}");
+        assert_eq!(fs::read_to_string(&state_path).unwrap(), bytes);
+        assert!(!fixture.root.join("runtime-host.sock").exists());
+        assert!(!launch_marker.exists());
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "retained");
+    };
+    // A missing socket alone does not prove that its recorded daemon exited.
+    let daemon_identity_path = fixture.root.join("runtime-host.identity.json");
+    fs::write(&daemon_identity_path, identity.to_string()).unwrap();
+    assert_refused(&state, "runtime_adopt_daemon_present");
+    fs::remove_file(&daemon_identity_path).unwrap();
+
+    let mut wrong = state.clone();
+    wrong["sessions"]["fixture"]["browserIds"] = json!(["session:fixture", "session:other"]);
+    assert_refused(&wrong, "runtime_adopt_browser_ambiguous");
+    let mut wrong = state.clone();
+    wrong["browserProcessIdentities"]["session:fixture"]["processIdentity"]["startToken"] =
+        json!("reused");
+    assert_refused(&wrong, "runtime_adopt_process_mismatch");
+    let mut wrong = state.clone();
+    wrong["browserProcessIdentities"]["session:fixture"]["processIdentity"]["pid"] = json!(pid + 1);
+    assert_refused(&wrong, "runtime_adopt_process_mismatch");
+    let mut wrong = state.clone();
+    let wrong_profile = fixture.root.join("other-profile");
+    fs::create_dir(&wrong_profile).unwrap();
+    wrong["profiles"]["fixture"]["userDataDir"] = json!(wrong_profile);
+    assert_refused(&wrong, "runtime_adopt_profile_mismatch");
+    let mut wrong = state.clone();
+    wrong["browserProcessIdentities"]["session:fixture"]["processIdentity"]["executablePath"] =
+        json!(launcher);
+    assert_refused(&wrong, "runtime_adopt_process_mismatch");
+    let manifest_path = fixture.root.join("manifest.json");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    let mut wrong_manifest: Value = serde_json::from_str(&manifest).unwrap();
+    wrong_manifest["executable"] = json!({
+        "relativePath":"unexpected-launch",
+        "sha256":format!("{:x}", Sha256::digest(fs::read(&launcher).unwrap()))
+    });
+    fs::write(&manifest_path, wrong_manifest.to_string()).unwrap();
+    assert_refused(&state, "runtime_adopt_executable_digest_mismatch");
+    fs::write(&manifest_path, manifest).unwrap();
+    for (fault, error) in [
+        (&wrong_version, "runtime_adopt_endpoint_version_mismatch"),
+        (&wrong_endpoint, "runtime_adopt_endpoint_version_mismatch"),
+        (
+            &wrong_endpoint_pid,
+            "runtime_adopt_endpoint_process_mismatch",
+        ),
+    ] {
+        fault.store(true, Ordering::Relaxed);
+        assert_refused(&state, error);
+        fault.store(false, Ordering::Relaxed);
+    }
+
+    fs::write(&state_path, state.to_string()).unwrap();
+    let output = adopt();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let adopted: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(adopted["data"]["browserPid"], pid);
+    let eval = fixture
+        .cli(&[
+            "--session",
+            "fixture",
+            "--json",
+            "--no-launch",
+            "eval",
+            "1+1",
+        ])
+        .env("AGENT_BROWSER_RUNTIME_HOST", "1")
+        .output()
+        .unwrap();
+    assert!(
+        eval.status.success(),
+        "{}",
+        String::from_utf8_lossy(&eval.stdout)
+    );
+    let eval: Value = serde_json::from_slice(&eval.stdout).unwrap();
+    assert_eq!(eval["data"]["result"], 2);
+    state = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(state["browsers"]["session:fixture"]["pid"], pid);
+    assert_eq!(state["browsers"]["session:fixture"]["health"], "ready");
+    assert_eq!(state["sessions"]["fixture"]["lease"], "exclusive");
+    assert_eq!(state["sessions"]["fixture"]["workLeaseId"], "fixture-lease");
+    assert_eq!(state["sessions"]["fixture"]["workLeaseRevision"], 7);
+    let second = adopt();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stdout).contains("runtime_adopt_daemon_present"));
+
+    // Keep a dead daemon's exact identity record, as after abrupt loss.
+    let daemon_identity = fs::read(&daemon_identity_path).unwrap();
+    let daemon: Value = serde_json::from_slice(&daemon_identity).unwrap();
+    let daemon_pid = daemon["pid"].as_u64().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fixture.root.join("runtime-host.sock").exists() || daemon_identity_path.exists() {
+        assert!(Instant::now() < deadline, "fixture daemon did not exit");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    fs::write(&daemon_identity_path, daemon_identity).unwrap();
+    fs::write(
+        fixture.root.join("runtime-host.pid"),
+        daemon_pid.to_string(),
+    )
+    .unwrap();
+    let recovered = adopt();
+    assert!(
+        recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovered.stdout)
+    );
+    let recovered: Value = serde_json::from_slice(&recovered.stdout).unwrap();
+    assert_eq!(recovered["data"]["browserPid"], pid);
+    assert_eq!(recovered["data"]["sessionName"], "fixture");
+    let recovered_state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        recovered_state["sessions"]["fixture"],
+        state["sessions"]["fixture"]
+    );
+    assert!(!launch_marker.exists());
+    assert!(!unexpected_browser_effect.load(Ordering::Relaxed));
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "retained");
+}

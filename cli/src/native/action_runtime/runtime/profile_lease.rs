@@ -319,7 +319,8 @@ fn action_never_acquires_profile_lane(action: &str) -> bool {
     action.starts_with("service_")
         || matches!(
             action,
-            "runtime_handoff_prepare"
+            "runtime_adopt"
+                | "runtime_handoff_prepare"
                 | "runtime_handoff_resume"
                 | "runtime_handoff_abort"
                 | "runtime_handoff_rollback"

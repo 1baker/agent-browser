@@ -177,6 +177,15 @@ monitor for the same target identity. Software clients can call
 `upsertServiceProfileReadinessMonitor()` or persist the monitor through
 `POST /api/service/monitors/<id>`.
 
+## Recover a registered chromiumQ session
+
+On Linux, use `agent-browser --session <name> adopt` to recover a registered
+chromiumQ session after its daemon exits. The command verifies the browser PID
+and start time, installed build digest, profile directory, and recorded local
+DevTools endpoint before attaching. It refuses missing or conflicting evidence.
+A successful adoption preserves the browser process and profile lease. Resume
+the same session with `agent-browser --session <name> --no-launch eval '1+1'`.
+
 ## Runtime executable handoff
 
 `agent-browser handoff prepare` writes a private owner-generation proposal and

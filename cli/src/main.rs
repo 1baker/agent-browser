@@ -2631,6 +2631,40 @@ fn main() {
         flags.runtime_profile.as_deref(),
     );
 
+    if cmd["action"] == "runtime_adopt" {
+        let result = (|| {
+            if !flags.session_is_explicit {
+                return Err("runtime_adopt_explicit_session_required".into());
+            }
+            let options = DaemonOptions {
+                profile: None,
+                runtime_profile: None,
+                executable_path: None,
+                provider: None,
+                cdp: None,
+                auto_connect: false,
+                service_reconcile_interval_ms: Some(0),
+                service_monitor_interval_ms: Some(0),
+                ..DaemonOptions::from_flags(&flags)
+            };
+            let drain = runtime_adoption::runtime_admission_drain_path()?;
+            runtime_adoption::require_runtime_admission(&drain, "runtime_adopt", &cmd)?;
+            let nonce = connection::start_daemon_for_adoption(&flags.session, &options)?;
+            cmd["_adoptStartupNonce"] = json!(nonce);
+            let response = connection::send_command_once(&cmd, &flags.session)?;
+            if !response.success {
+                return Err(response
+                    .error
+                    .unwrap_or_else(|| "runtime_adopt_failed".into()));
+            }
+            response
+                .data
+                .ok_or_else(|| "runtime_adopt_result_missing".into())
+        })();
+        print_dashboard_ingress_result(result, flags.json);
+        return;
+    }
+
     let authority_selected_session = match cmd.get("action").and_then(|value| value.as_str()) {
         Some("service_profile_acquire") => {
             native::service_profile_acquisition::profile_acquisition_daemon_route(&cmd).map(Some)

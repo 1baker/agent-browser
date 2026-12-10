@@ -1039,6 +1039,52 @@ fn wait_for_runtime_host_publication(session: &str, timeout: Duration) {
 
 pub(crate) const NO_LAUNCH_SESSION_ABSENT: &str = "no_launch_session_absent";
 
+pub(crate) const REGISTERED_ADOPTION_STARTUP_ENV: &str =
+    "AGENT_BROWSER_REGISTERED_ADOPTION_STARTUP";
+
+/// Start only an absent daemon. An unresponsive live daemon is not an orphan.
+pub(crate) fn start_daemon_for_adoption(
+    session: &str,
+    options: &DaemonOptions,
+) -> Result<String, String> {
+    if !crate::validation::is_valid_session_name(session) {
+        return Err(crate::validation::session_name_error(session));
+    }
+    require_runtime_host_admission_for_launch()?;
+    let _lock = acquire_runtime_host_startup_lock(session)?;
+    if daemon_ready(session) {
+        return Err("runtime_adopt_daemon_present".into());
+    }
+    let prior_daemon_exited = match read_daemon_process_identity(session) {
+        Ok(identity) => {
+            if crate::process_identity::recorded_process_is_running(&identity)? {
+                return Err("runtime_adopt_daemon_present".into());
+            }
+            true
+        }
+        Err(DaemonIdentityReadError::Missing(_)) if !get_pid_path(session).exists() => false,
+        Err(_) => return Err("runtime_adopt_daemon_identity_unavailable".into()),
+    };
+    crate::native::action_runtime::runtime::preflight_registered_orphan(
+        session,
+        prior_daemon_exited,
+    )?;
+    let nonce = format!(
+        "{}:{}",
+        if prior_daemon_exited {
+            "exited"
+        } else {
+            "absent"
+        },
+        uuid::Uuid::new_v4()
+    );
+    cache_runtime_lane_config(session, options);
+    if start_daemon_with_adoption(session, options, Some(&nonce))?.already_running {
+        return Err("runtime_adopt_daemon_present".into());
+    }
+    Ok(nonce)
+}
+
 pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult, String> {
     ensure_daemon_with_start(session, opts, start_daemon)
 }
@@ -1116,6 +1162,14 @@ fn ensure_daemon_with_start(
 }
 
 fn start_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult, String> {
+    start_daemon_with_adoption(session, opts, None)
+}
+
+fn start_daemon_with_adoption(
+    session: &str,
+    opts: &DaemonOptions,
+    adopt_nonce: Option<&str>,
+) -> Result<DaemonResult, String> {
     require_runtime_host_admission_for_launch()?;
 
     // Remove only identity-proven stale host metadata. A temporarily
@@ -1171,6 +1225,10 @@ fn start_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult, Str
         let mut cmd = Command::new(&exe_path);
         apply_runtime_host_env(&mut cmd, session, opts);
         cmd.env(DAEMON_AUTH_TOKEN_ENV, &daemon_auth_token);
+        cmd.env_remove(REGISTERED_ADOPTION_STARTUP_ENV);
+        if let Some(nonce) = adopt_nonce {
+            cmd.env(REGISTERED_ADOPTION_STARTUP_ENV, nonce);
+        }
 
         unsafe {
             cmd.pre_exec(|| {
@@ -1193,6 +1251,8 @@ fn start_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult, Str
         use std::os::windows::process::CommandExt;
 
         let mut cmd = Command::new(&exe_path);
+        cmd.env_remove(REGISTERED_ADOPTION_STARTUP_ENV);
+        debug_assert!(adopt_nonce.is_none());
         apply_runtime_host_env(&mut cmd, session, opts);
         cmd.env(DAEMON_AUTH_TOKEN_ENV, &daemon_auth_token);
 

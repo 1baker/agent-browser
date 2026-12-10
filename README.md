@@ -1293,6 +1293,13 @@ Any overflow is represented by an explicit delivery-gap occurrence.
 daemon is unreachable, global close signals it only when its recorded process
 identity still matches; ambiguous metadata is preserved and reported.
 
+On Linux, use `agent-browser --session <name> adopt` to recover a registered
+chromiumQ session after its daemon exits. The command verifies the browser PID
+and start time, installed build digest, profile directory, and recorded local
+DevTools endpoint before attaching. It refuses missing or conflicting evidence.
+A successful adoption preserves the browser process and profile lease. Resume
+the same session with `agent-browser --session <name> --no-launch eval '1+1'`.
+
 `handoff prepare` writes a private proposal with process, profile, endpoint,
 target, and owner-generation evidence. The old daemon stays effect-capable.
 Run `handoff resume --source-session <old>` in the candidate session to attach

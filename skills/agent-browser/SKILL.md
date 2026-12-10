@@ -162,6 +162,13 @@ child-process evidence can support the selected scenario. A warm daemon can
 take a scoped dispatch or CDP reuse branch outside this diagnostic's scope.
 Candidate-source linkage relies on the retry-6 build record.
 
+On Linux, use `agent-browser --session <name> adopt` to recover a registered
+chromiumQ session after its daemon exits. The command verifies the browser PID
+and start time, installed build digest, profile directory, and recorded local
+DevTools endpoint before attaching. It refuses missing or conflicting evidence.
+A successful adoption preserves the browser process and profile lease. Resume
+the same session with `agent-browser --session <name> --no-launch eval '1+1'`.
+
 If stale transport recommends `handoff prepare` but returns `prepared=false`
 and `browserPresent=false`, there is no candidate to attach. On Linux, inspect
 `agent-browser install workstation --dry-run --runtime-replacement-policy preserve --json`

@@ -136,7 +136,7 @@ pub(crate) fn navigation_challenge_admission(command: &Value) -> Result<Option<V
 /// Upgrade handoffs share the durable service-state lock with active runtimes.
 /// Their owner transfer is bounded by the outer transaction, so tolerate a
 /// short writer burst instead of failing at the ordinary interactive budget.
-fn runtime_handoff_service_repository(
+pub(super) fn runtime_handoff_service_repository(
 ) -> Result<LockedServiceStateRepository<crate::native::service_store::JsonServiceStateStore>, String>
 {
     Ok(LockedServiceStateRepository::default_json()?
@@ -2151,7 +2151,9 @@ fn runtime_handoff_profile_digest(runtime_profile: &str) -> Result<String, Strin
     agent_browser_lease_authority::canonical_profile_identity_digest(&user_data_dir)
 }
 
-fn runtime_handoff_target_set_digest(manager: &BrowserManager) -> Result<String, String> {
+pub(super) fn runtime_handoff_target_set_digest(
+    manager: &BrowserManager,
+) -> Result<String, String> {
     let mut target_ids = manager
         .pages_list()
         .into_iter()
@@ -2167,13 +2169,13 @@ fn runtime_handoff_target_set_digest(manager: &BrowserManager) -> Result<String,
     runtime_handoff_json_digest(&target_ids)
 }
 
-fn runtime_handoff_json_digest(value: &impl serde::Serialize) -> Result<String, String> {
+pub(super) fn runtime_handoff_json_digest(value: &impl serde::Serialize) -> Result<String, String> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| format!("could not serialize runtime handoff evidence: {error}"))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-fn runtime_handoff_digest(value: &str) -> String {
+pub(super) fn runtime_handoff_digest(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 

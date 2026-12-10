@@ -892,10 +892,18 @@ impl BrowserManager {
         let _activity = super::guarded_broker::private_receiver::unscoped_command_guard()?;
         let ws_url = resolve_cdp_url(url).await?;
         let client = Arc::new(CdpClient::connect(&ws_url).await?);
+        Self::attach_retained_targets(ws_url, client, preferred_target_id).await
+    }
+
+    /// Attach existing targets on the same CDP connection that supplied identity proof.
+    pub(crate) async fn attach_retained_targets(
+        ws_url: String,
+        client: Arc<CdpClient>,
+        preferred_target_id: Option<&str>,
+    ) -> Result<Self, String> {
         let mut manager = Self {
             client,
             browser_process: None,
-
             retained_profile: None,
             ws_url,
             pages: Vec::new(),

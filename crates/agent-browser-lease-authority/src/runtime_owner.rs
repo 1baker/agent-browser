@@ -815,18 +815,22 @@ impl RuntimeOwnerRegistry {
                 ))
             }
             RuntimeLifecycleIntent::BeginTransfer(request) => {
-                let current_owner = registry
-                    .owner(&request.profile_identity_digest)
-                    .cloned()
-                    .ok_or_else(|| "runtime_lifecycle_owner_missing".to_string())?;
-                let proposal = registry.begin_transfer(request).map_err(owner_error)?;
-                let mut lifecycle = take_or_bootstrap_lifecycle(registry, &current_owner)?;
-                if lifecycle.owner_generation != proposal.previous_owner_generation {
-                    return Err("runtime_lifecycle_generation_mismatch".to_string());
+                let current_owner = registry.owner(&request.profile_identity_digest).cloned();
+                if current_owner.is_none() && request.mode != BrowserAdoptionMode::OrphanAdoption {
+                    return Err("runtime_lifecycle_owner_missing".into());
                 }
-                lifecycle.lifecycle_state = RuntimeLaneLifecycleState::Transferring;
-                lifecycle.cleanup_obligation_state = CleanupObligationState::Transferring;
-                store_lifecycle(registry, lifecycle)?;
+                let proposal = registry.begin_transfer(request).map_err(owner_error)?;
+                // An ownerless orphan observation has generation zero. Its
+                // lifecycle starts when the first effect-capable owner commits.
+                if let Some(current_owner) = current_owner {
+                    let mut lifecycle = take_or_bootstrap_lifecycle(registry, &current_owner)?;
+                    if lifecycle.owner_generation != proposal.previous_owner_generation {
+                        return Err("runtime_lifecycle_generation_mismatch".to_string());
+                    }
+                    lifecycle.lifecycle_state = RuntimeLaneLifecycleState::Transferring;
+                    lifecycle.cleanup_obligation_state = CleanupObligationState::Transferring;
+                    store_lifecycle(registry, lifecycle)?;
+                }
                 Ok(RuntimeLifecycleTransition::TransferPrepared(proposal))
             }
             RuntimeLifecycleIntent::CommitCandidate(attachment) => {

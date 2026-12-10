@@ -95,6 +95,7 @@ pub fn action_consequence(action: &str) -> ActionConsequence {
         | "cdp_detach"
         | "cdp_free_launch"
         | "external_byop_adopt"
+        | "runtime_adopt"
         | "runtime_handoff_prepare"
         | "runtime_handoff_resume"
         | "remote_view_open"

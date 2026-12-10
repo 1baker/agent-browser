@@ -5937,20 +5937,16 @@ fn test_runtime_handoff_descriptor_accepts_legacy_schema_v1_without_active_targe
 #[cfg(unix)]
 #[test]
 fn test_no_runtime_profile_handoff_identity_matches_at_resume_boundary() {
-    let root = unique_socket_dir("no-runtime-handoff-identity");
-    fs::create_dir_all(&root).unwrap();
-    let executable = root.join("handoff-chrome");
-    fs::copy("/bin/sleep", &executable).unwrap();
-    let mut child = std::process::Command::new(&executable)
+    // Spawn an existing executable so parallel forks cannot inherit a writable
+    // copy descriptor and make execve fail with ETXTBSY.
+    let executable = Path::new("/bin/sleep");
+    let mut child = std::process::Command::new(executable)
         .arg("30")
         .spawn()
         .unwrap();
-    let process_identity = crate::process_identity::capture_process_identity(
-        child.id(),
-        Some(&executable),
-        Some("chrome"),
-    )
-    .unwrap();
+    let process_identity =
+        crate::process_identity::capture_process_identity(child.id(), Some(executable), None)
+            .unwrap();
     let descriptor = RuntimeHandoffDescriptor {
         schema_version: 1,
         session_name: "no-runtime-profile".to_string(),
@@ -5966,30 +5962,25 @@ fn test_no_runtime_profile_handoff_identity_matches_at_resume_boundary() {
         prepared_at: "2026-08-10T12:00:00Z".to_string(),
     };
 
-    assert!(runtime_handoff_process_assessment(&descriptor, child.id()).authorizes_adoption());
-
+    let assessment = runtime_handoff_process_assessment(&descriptor, child.id());
     let _ = child.kill();
     let _ = child.wait();
-    let _ = fs::remove_dir_all(root);
+    assert!(assessment.authorizes_adoption(), "{assessment:?}");
 }
 
 #[cfg(unix)]
 #[test]
 fn test_no_runtime_profile_handoff_identity_mismatch_is_rejected_before_resume() {
-    let root = unique_socket_dir("no-runtime-handoff-mismatch");
-    fs::create_dir_all(&root).unwrap();
-    let executable = root.join("handoff-chrome");
-    fs::copy("/bin/sleep", &executable).unwrap();
-    let mut child = std::process::Command::new(&executable)
+    // Spawn an existing executable so parallel forks cannot inherit a writable
+    // copy descriptor and make execve fail with ETXTBSY.
+    let executable = Path::new("/bin/sleep");
+    let mut child = std::process::Command::new(executable)
         .arg("30")
         .spawn()
         .unwrap();
-    let mut process_identity = crate::process_identity::capture_process_identity(
-        child.id(),
-        Some(&executable),
-        Some("chrome"),
-    )
-    .unwrap();
+    let mut process_identity =
+        crate::process_identity::capture_process_identity(child.id(), Some(executable), None)
+            .unwrap();
     process_identity.start_token.push_str(":reused");
     let descriptor = RuntimeHandoffDescriptor {
         schema_version: 1,
@@ -6006,14 +5997,14 @@ fn test_no_runtime_profile_handoff_identity_mismatch_is_rejected_before_resume()
         prepared_at: "2026-08-10T12:00:00Z".to_string(),
     };
 
-    assert_eq!(
-        runtime_handoff_process_assessment(&descriptor, child.id()).ownership,
-        crate::process_identity::RuntimeProcessOwnership::ReusedUnrelated
-    );
-
+    let assessment = runtime_handoff_process_assessment(&descriptor, child.id());
     let _ = child.kill();
     let _ = child.wait();
-    let _ = fs::remove_dir_all(root);
+    assert_eq!(
+        assessment.ownership,
+        crate::process_identity::RuntimeProcessOwnership::ReusedUnrelated
+    );
+    assert_eq!(assessment.reason, "process_start_token_mismatch");
 }
 #[cfg(unix)]
 #[test]

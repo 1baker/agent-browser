@@ -4875,6 +4875,18 @@ Examples:
 "##
         }
 
+        "adopt" => {
+            r##"
+agent-browser adopt - Recover a registered chromiumQ session after daemon loss
+
+Usage: agent-browser --session <session> adopt [--json]
+
+Requires an absent daemon and matching registered process, build, profile,
+and local DevTools endpoint. Starts the replacement daemon and attaches to
+the existing browser. Browser and profile lease are preserved.
+"##
+        }
+
         // === Runtime executable handoff ===
         "handoff" => {
             r##"
@@ -7766,6 +7778,7 @@ Core Commands:
   snapshot                   Accessibility tree with refs (for AI)
   eval <js>                  Run JavaScript
   connect <port|url>         Connect to browser via CDP
+  adopt                         Recover a registered chromiumQ session after daemon loss
   handoff <prepare|resume|abort|rollback|finalize>
                              Transfer a live browser to a replacement daemon
   close [--all]              Close browser (--all closes every session)

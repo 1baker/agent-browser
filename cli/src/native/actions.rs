@@ -35,11 +35,12 @@ mod state_tests;
 use super::action_runtime::runtime::{
     active_browser_profile_mismatch, auto_launch, detect_browser_stale_state, handle_cdp_attach,
     handle_cdp_detach, handle_cdp_free_launch, handle_close, handle_external_byop_adopt,
-    handle_launch, handle_navigate, handle_recovery_close, handle_runtime_handoff_abort,
-    handle_runtime_handoff_finalize, handle_runtime_handoff_prepare, handle_runtime_handoff_resume,
-    handle_runtime_handoff_rollback, handle_snapshot, navigation_challenge_admission,
-    persist_browser_recovery_started_from_persisted_state, persist_current_browser_stale_health,
-    BackendType, CloseBehavior, DaemonState, PendingConfirmation,
+    handle_launch, handle_navigate, handle_recovery_close, handle_registered_orphan_adopt,
+    handle_runtime_handoff_abort, handle_runtime_handoff_finalize, handle_runtime_handoff_prepare,
+    handle_runtime_handoff_resume, handle_runtime_handoff_rollback, handle_snapshot,
+    navigation_challenge_admission, persist_browser_recovery_started_from_persisted_state,
+    persist_current_browser_stale_health, BackendType, CloseBehavior, DaemonState,
+    PendingConfirmation,
 };
 use super::auth::{
     handle_auth_show, handle_credentials_delete, handle_credentials_get, handle_credentials_list,
@@ -329,6 +330,7 @@ pub(crate) fn action_skips_browser_launch(action: &str) -> bool {
     matches!(
         action,
         "" | "launch"
+            | "runtime_adopt"
             | "runtime_handoff_prepare"
             | "runtime_handoff_resume"
             | "runtime_handoff_abort"
@@ -1438,6 +1440,7 @@ async fn execute_command_after_navigation_admission(
             "title" => handle_title(state).await,
             "content" => handle_content(state).await,
             "evaluate" => handle_evaluate(cmd, state, explicit_service_handle).await,
+            "runtime_adopt" => handle_registered_orphan_adopt(cmd, state).await,
             "runtime_handoff_prepare" => handle_runtime_handoff_prepare(state).await,
             "runtime_handoff_abort" => handle_runtime_handoff_abort(state),
             "runtime_handoff_resume" => handle_runtime_handoff_resume(cmd, state).await,
