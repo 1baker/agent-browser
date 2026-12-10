@@ -58,6 +58,10 @@ impl Fixture {
     }
 
     fn batch(&self, args: &[&str]) -> (bool, Value) {
+        self.batch_with_input(args, r#"[["tab","list","--verbose"]]"#)
+    }
+
+    fn batch_with_input(&self, args: &[&str], input: &str) -> (bool, Value) {
         let mut child = self
             .cli(args)
             .stdin(Stdio::piped())
@@ -69,7 +73,7 @@ impl Fixture {
             .stdin
             .take()
             .unwrap()
-            .write_all(br#"[["tab","list","--verbose"]]"#)
+            .write_all(input.as_bytes())
             .unwrap();
         let output = child.wait_with_output().unwrap();
         let response = serde_json::from_slice(&output.stdout)
@@ -84,9 +88,7 @@ impl Drop for Fixture {
     }
 }
 
-#[test]
-fn no_launch_dots_batch_returns_existing_session_results() {
-    let fixture = Fixture::new();
+fn daemon_fixture(fixture: &Fixture, data: Value) -> std::thread::JoinHandle<Value> {
     let listener = UnixListener::bind(fixture.root.join("dots-cli.sock")).unwrap();
     fs::write(fixture.root.join("dots-cli.token"), "fixture-token").unwrap();
     fs::write(
@@ -106,7 +108,7 @@ fn no_launch_dots_batch_returns_existing_session_results() {
     )
     .unwrap();
     listener.set_nonblocking(true).unwrap();
-    let peer = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             let (mut stream, _) = match listener.accept() {
@@ -128,15 +130,28 @@ fn no_launch_dots_batch_returns_existing_session_results() {
             let reply = json!({
                 "id": request["id"],
                 "success": true,
-                "data": {"results": [{"index": 0, "success": true, "result": {
-                    "tabs": [{"targetId": "fixture-tab"}]
-                }}], "hadError": false}
+                "data": data,
             });
             writeln!(stream, "{reply}").unwrap();
             return request;
         }
         panic!("fixture received no batch request");
-    });
+    })
+}
+
+#[test]
+fn no_launch_dots_batch_returns_existing_session_results() {
+    let fixture = Fixture::new();
+    let peer = daemon_fixture(
+        &fixture,
+        json!({
+            "results": [{
+                "index": 0, "success": true,
+                "result": {"tabs": [{"targetId": "fixture-tab"}]}
+            }],
+            "hadError": false
+        }),
+    );
 
     let (success, response) = fixture.batch(DOTS_ARGS);
     assert!(success, "{response}");
@@ -186,19 +201,66 @@ fn no_launch_keeps_unknown_global_flags_rejected() {
 }
 
 #[test]
-fn no_launch_refuses_click_before_connecting() {
+fn no_launch_page_actions_refuse_absent_endpoints_without_spawning() {
     let fixture = Fixture::new();
-    let output = fixture
-        .cli(&["--json", "--no-launch", "click", "@e1"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(
-        response["error"]
-            .as_str()
-            .unwrap()
-            .contains("no_launch_action_refused"),
-        "{response}"
+    for action in [
+        &["eval", "1+1"][..],
+        &["click", "@e1"],
+        &["type", "@e1", "fixture"],
+    ] {
+        let mut args = vec!["--json", "--session", "dots-cli", "--no-launch"];
+        args.extend_from_slice(action);
+        let output = fixture.cli(&args).output().unwrap();
+        assert!(!output.status.success());
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["error"], "no_launch_session_absent", "{response}");
+        for artifact in ["dots-cli.token", "dots-cli.pid", "dots-cli.sock"] {
+            assert!(!fixture.root.join(artifact).exists(), "{artifact}");
+        }
+    }
+}
+
+#[test]
+fn no_launch_cli_submits_one_preflight_batch_for_page_actions() {
+    let fixture = Fixture::new();
+    let peer = daemon_fixture(
+        &fixture,
+        json!({
+            "results": [
+                {"index": 0, "success": true, "result": {"result": 2}},
+                {"index": 1, "success": true, "result": {"clicked": "#button"}},
+                {"index": 2, "success": true, "result": {"typed": "x"}}
+            ],
+            "hadError": false
+        }),
     );
+    let args: Vec<_> = DOTS_ARGS
+        .iter()
+        .copied()
+        .filter(|arg| *arg != "--dependent")
+        .collect();
+    let (success, response) = fixture.batch_with_input(
+        &args,
+        r##"[["--tab","fixture-tab","eval","1+1"],["click","#button"],["type","#box","x"]]"##,
+    );
+    assert!(success, "{response}");
+    assert_eq!(response[0]["result"]["result"], 2, "{response}");
+    let request = peer.join().unwrap();
+    assert_eq!(request["action"], "dependent_batch");
+    assert_eq!(request["noLaunch"], true);
+    assert_eq!(request["commands"][0]["action"], "evaluate");
+    assert_eq!(request["commands"][0]["targetId"], "fixture-tab");
+    assert_eq!(request["commands"][1]["action"], "click");
+    assert_eq!(request["commands"][2]["action"], "type");
+    assert!(!fixture.root.join("dots-cli.pid").exists());
+}
+
+#[test]
+fn no_launch_cli_refuses_mixed_batch_before_connecting() {
+    let fixture = Fixture::new();
+    let (success, response) =
+        fixture.batch_with_input(DOTS_ARGS, r#"[["eval","1+1"],["tab","new"]]"#);
+    assert!(!success);
+    assert_eq!(response["error"], "no_launch_action_refused", "{response}");
+    assert!(!fixture.root.join("dots-cli.sock").exists());
 }

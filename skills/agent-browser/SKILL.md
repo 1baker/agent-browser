@@ -225,6 +225,13 @@ agent-browser --session editing fill @e1 "Draft text"
 agent-browser --session editing click @e2
 ```
 
+For an existing daemon and healthy browser, use `--session <name> --no-launch`
+for tab listing or admitted page actions. Supply `--tab <target-id>` before
+the page command to select an already attached tab. A guarded batch checks all
+steps before page effects. The same subject may reconnect an already-disconnected
+tab admission. A tab held by another live connection, a missing target, or any
+operation requiring launch, recovery, or profile lease changes is refused.
+
 ## Private browser activity holds
 
 If a command returns `private_epoch_held` or a viewer withholds protected data,

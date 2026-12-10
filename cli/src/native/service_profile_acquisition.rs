@@ -1178,7 +1178,10 @@ fn browser_requires_session_rejoin(
             .all(|session| !session_lease_is_current(session, observed_at))
 }
 
-fn session_lease_is_current(session: &BrowserSession, observed_at: &chrono::DateTime<Utc>) -> bool {
+pub(super) fn session_lease_is_current(
+    session: &BrowserSession,
+    observed_at: &chrono::DateTime<Utc>,
+) -> bool {
     if matches!(session.lease, LeaseState::Released | LeaseState::Expired) {
         return false;
     }

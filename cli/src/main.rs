@@ -3869,42 +3869,66 @@ fn parse_cli_command(
     flags: &Flags,
     no_launch: bool,
 ) -> Result<serde_json::Value, ParseError> {
-    if no_launch {
-        match args.split_first() {
-            Some((verb, rest)) if verb == "tab" || verb == "batch" => {
-                for option in rest.iter().filter(|arg| arg.starts_with('-')) {
-                    let allowed = match verb.as_str() {
-                        "tab" => option == "--verbose",
-                        _ => matches!(option.as_str(), "--dependent" | "--bail"),
-                    };
-                    if !allowed {
-                        return Err(ParseError::UnknownCommand {
-                            command: option.clone(),
-                        });
-                    }
-                }
-                if verb == "tab"
-                    && !matches!(
-                        rest.first().map(String::as_str),
-                        None | Some("list" | "--verbose")
-                    )
-                {
-                    return Err(ParseError::InvalidValue {
-                        message: "no_launch_action_refused".into(),
-                        usage: "tab list [--verbose]",
+    if !no_launch {
+        return parse_command(args, flags);
+    }
+    let (args, target) = match args.split_first() {
+        Some((flag, rest)) if flag == "--tab" => {
+            let Some((id, command)) = rest.split_first().filter(|(id, _)| !id.starts_with('-'))
+            else {
+                return Err(ParseError::MissingArguments {
+                    context: "--tab".into(),
+                    usage: "--tab <target-id> <page-action>",
+                });
+            };
+            (command, Some(id.strip_prefix("target:").unwrap_or(id)))
+        }
+        _ => (args, None),
+    };
+    if let Some((verb, rest)) = args.split_first() {
+        if verb == "tab" || verb == "batch" {
+            for option in rest.iter().filter(|arg| arg.starts_with('-')) {
+                let allowed = match verb.as_str() {
+                    "tab" => option == "--verbose",
+                    _ => matches!(option.as_str(), "--dependent" | "--bail"),
+                };
+                if !allowed {
+                    return Err(ParseError::UnknownCommand {
+                        command: option.clone(),
                     });
                 }
             }
-            Some((verb, _)) if !verb.starts_with('-') => {
-                return Err(ParseError::InvalidValue {
-                    message: "no_launch_action_refused".into(),
-                    usage: "tab list [--verbose] or batch",
-                });
-            }
-            _ => {}
         }
     }
-    parse_command(args, flags)
+    let mut command = parse_command(args, flags)?;
+    if command["action"] != "tab_list" {
+        if flags.auto_connect || flags.cdp.is_some() {
+            return Err(ParseError::InvalidValue {
+                message: "no_launch_action_refused".into(),
+                usage: "--no-launch <page-action>",
+            });
+        }
+        if let Some(profile) = flags.profile.as_ref().filter(|_| flags.cli_profile) {
+            command["profile"] = json!(profile);
+        }
+        if let Some(profile) = flags
+            .runtime_profile
+            .as_ref()
+            .filter(|_| flags.cli_runtime_profile)
+        {
+            command["runtimeProfile"] = json!(profile);
+        }
+    }
+    if let Some(target) = target {
+        if target.is_empty() || matches!(command["action"].as_str(), Some("batch" | "tab_list")) {
+            return Err(ParseError::InvalidValue {
+                message: "no_launch_action_refused".into(),
+                usage: "--tab <target-id> <page-action>",
+            });
+        }
+        command["targetId"] = json!(target);
+    }
+    Ok(command)
 }
 
 fn send_cli_command(
@@ -3913,11 +3937,6 @@ fn send_cli_command(
     no_launch: bool,
 ) -> Result<connection::Response, String> {
     if no_launch {
-        let options = DaemonOptions {
-            no_launch: true,
-            ..DaemonOptions::from_flags(flags)
-        };
-        ensure_daemon(&flags.session, &options)?;
         connection::send_existing_no_launch(command, &flags.session)
     } else {
         send_command(command, &flags.session)
@@ -3986,8 +4005,8 @@ fn run_batch(
         return;
     }
 
-    if dependent {
-        run_dependent_batch(flags, bail, &commands, no_launch);
+    if dependent || no_launch {
+        run_dependent_batch(flags, bail, &commands, no_launch, dependent);
         return;
     }
 
@@ -4096,7 +4115,13 @@ fn run_batch(
     }
 }
 
-fn run_dependent_batch(flags: &Flags, bail: bool, commands: &[Vec<String>], no_launch: bool) {
+fn run_dependent_batch(
+    flags: &Flags,
+    bail: bool,
+    commands: &[Vec<String>],
+    no_launch: bool,
+    dependent_output: bool,
+) {
     let parsed_commands = commands
         .iter()
         .map(|command| parse_cli_command(command, flags, no_launch))
@@ -4115,13 +4140,25 @@ fn run_dependent_batch(flags: &Flags, bail: bool, commands: &[Vec<String>], no_l
     for command in &mut parsed_commands {
         command["includeTimings"] = json!(true);
     }
-    let command = json!({
+    let mut command = json!({
         "id": gen_id(),
         "action": "dependent_batch",
         "commands": parsed_commands,
         "bail": bail,
         "includeTimings": true,
     });
+    if no_launch {
+        if let Some(profile) = flags.profile.as_ref().filter(|_| flags.cli_profile) {
+            command["profile"] = json!(profile);
+        }
+        if let Some(profile) = flags
+            .runtime_profile
+            .as_ref()
+            .filter(|_| flags.cli_runtime_profile)
+        {
+            command["runtimeProfile"] = json!(profile);
+        }
+    }
     let response = match send_cli_command(command, flags, no_launch) {
         Ok(response) => response,
         Err(error) => {
@@ -4140,11 +4177,46 @@ fn run_dependent_batch(flags: &Flags, bail: bool, commands: &[Vec<String>], no_l
             .and_then(|data| data.get("hadError"))
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
-    print_response_with_opts(
-        &response,
-        Some("dependent_batch"),
-        &OutputOptions::from_flags(flags),
-    );
+    if !dependent_output && response.success {
+        let steps = response
+            .data
+            .as_ref()
+            .and_then(|data| data["results"].as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut results = Vec::new();
+        for (args, step) in commands.iter().zip(steps) {
+            if flags.json {
+                results.push(json!({
+                    "command": args,
+                    "success": step["success"],
+                    "result": step["result"],
+                    "error": step["error"],
+                }));
+            } else {
+                let step_response = connection::Response {
+                    success: step["success"] == true,
+                    data: step.get("result").filter(|value| !value.is_null()).cloned(),
+                    error: step["error"].as_str().map(str::to_owned),
+                    ..Default::default()
+                };
+                print_response_with_opts(
+                    &step_response,
+                    step["action"].as_str(),
+                    &OutputOptions::from_flags(flags),
+                );
+            }
+        }
+        if flags.json {
+            println!("{}", json!(results));
+        }
+    } else {
+        print_response_with_opts(
+            &response,
+            Some("dependent_batch"),
+            &OutputOptions::from_flags(flags),
+        );
+    }
     if had_error {
         exit(1);
     }

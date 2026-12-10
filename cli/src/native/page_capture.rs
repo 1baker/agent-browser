@@ -125,10 +125,8 @@ pub(crate) mod action_commands {
         {
             Ok(result) => result,
             Err(err)
-                if err.contains("CDP response channel closed")
-                    || err.contains("Trying to work with closed connection")
-                    || err.contains("Session with given id not found")
-                    || err.contains("No session with given id") =>
+                if !crate::native::actions::no_launch_requested(cmd)
+                    && is_stale_page_session_error(&err) =>
             {
                 let desired_url = state
                     .browser

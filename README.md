@@ -2825,11 +2825,27 @@ agent-browser click @e2     # Click the "Home" link labeled [2]
 
 This is useful for multimodal AI models that can reason about visual layout, unlabeled icon buttons, canvas elements, or visual state that the text accessibility tree cannot capture.
 
+## Existing-session commands
+
+Use `agent-browser --session editing --no-launch eval '1+1'` to run an
+admitted page action in the current tab. Put `--tab <target-id>` before the
+page command to use another already attached, admitted tab.
+
+The guard supports tab listing and page actions such as `eval`, `click`,
+`type`, `fill`, `press`, `scroll`, `snapshot`, `screenshot`, `get`, `wait`,
+and `open` within the existing tab. It can reconnect an already-disconnected
+tab admission for the same subject. It refuses a tab held by a different live
+connection, any required launch or recovery, profile lease acquisition or
+renewal, and lifecycle commands such as `tab new`, `tab close`, and `close`.
+Guarded batches check every step before applying page actions.
+
 ## Options
 
 | Option | Description |
 |--------|-------------|
 | `--session <name>` | Use isolated session (or `AGENT_BROWSER_SESSION` env) |
+| `--no-launch [true/false]` | Use only an existing healthy daemon, browser, and admitted tab |
+| `--tab <target-id>` | Select an already attached tab before a guarded page command |
 | `--session-name <name>` | Auto-save/restore session state (or `AGENT_BROWSER_SESSION_NAME` env) |
 | `--runtime-profile <name>` | Managed runtime profile name (or `AGENT_BROWSER_RUNTIME_PROFILE` env) |
 | `--profile <path>` | Persistent custom user-data-dir path (or `AGENT_BROWSER_PROFILE` env) |

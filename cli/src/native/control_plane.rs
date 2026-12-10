@@ -1998,8 +1998,14 @@ async fn run_worker(
                         }
                         let no_launch = super::actions::no_launch_requested(&request.command);
                         let lease_decision = if no_launch {
-                            // Guarded listing observes the existing lane without acquiring a lease.
-                            SchedulerLeaseDecision::Ready
+                            if super::actions::no_launch_listing_only(&request.command) {
+                                SchedulerLeaseDecision::Ready
+                            } else {
+                                match super::actions::no_launch_profile_admission(&request.command, &state.session_id) {
+                                    Ok(()) => SchedulerLeaseDecision::Ready,
+                                    Err(error) => SchedulerLeaseDecision::Reject(error.into()),
+                                }
+                            }
                         } else {
                             let managed_selection = if let Some(host) = state.managed_session_host.clone() {
                                 let name = super::browser_session_host::managed_command_session_name(&state.session_id, &request.command);

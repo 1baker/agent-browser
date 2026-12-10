@@ -181,7 +181,12 @@ pub(crate) async fn handle_navigate(
             return Ok(data);
         }
     }
-    let pending_shared_profile_acquisition = state.pending_shared_profile_acquisition.take();
+    let no_launch = super::super::super::actions::no_launch_requested(cmd);
+    let pending_shared_profile_acquisition = if no_launch {
+        None
+    } else {
+        state.pending_shared_profile_acquisition.take()
+    };
     let runtime_owner_browser_id =
         crate::native::action_runtime::runtime::service_tab_handle_browser_id(state);
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
@@ -229,8 +234,13 @@ pub(crate) async fn handle_navigate(
     state.iframe_sessions.clear();
     state.active_frame_id = None;
     let navigation_session = mgr.active_session_id()?.to_string();
-    let navigation = cancellable(mgr.navigate(url, wait_until), cancellation.clone()).await;
-    if navigation.is_err()
+    let navigation = if no_launch {
+        cancellable(mgr.navigate_existing(url, wait_until), cancellation.clone()).await
+    } else {
+        cancellable(mgr.navigate(url, wait_until), cancellation.clone()).await
+    };
+    if !no_launch
+        && navigation.is_err()
         && cancellation
             .as_ref()
             .is_some_and(crate::native::cancellation::CancellationToken::is_cancelled)
@@ -260,13 +270,15 @@ pub(crate) async fn handle_navigate(
         object.insert("sharedAcquisition".to_string(), shared_acquisition.clone());
     }
     add_manual_login_hint_warning(cmd, &mut data);
-    persist_service_owned_navigate_tab(
-        cmd,
-        &state.session_id,
-        mgr,
-        &data,
-        Some(&runtime_owner_browser_id),
-    )?;
+    if !no_launch {
+        persist_service_owned_navigate_tab(
+            cmd,
+            &state.session_id,
+            mgr,
+            &data,
+            Some(&runtime_owner_browser_id),
+        )?;
+    }
     Ok(data)
 }
 pub(crate) fn read_runtime_handoff(session_name: &str) -> Result<RuntimeHandoffDescriptor, String> {

@@ -590,6 +590,7 @@ pub(crate) fn validate_guarded_service_tab_handle(
             .as_object()
             .ok_or("broker_service_handle_missing")?,
         command,
+        false,
     )
 }
 
@@ -665,6 +666,15 @@ pub(crate) fn validate_service_tab_handle_for_daemon(
     cmd: &Value,
     state: &DaemonState,
 ) -> Result<Option<ProfileChildAccess>, String> {
+    validate_service_tab_handle_admission(handle, cmd, state, false)
+}
+
+pub(crate) fn validate_service_tab_handle_admission(
+    handle: &Map<String, Value>,
+    cmd: &Value,
+    state: &DaemonState,
+    preflight: bool,
+) -> Result<Option<ProfileChildAccess>, String> {
     let action = cmd
         .get("action")
         .and_then(Value::as_str)
@@ -713,7 +723,7 @@ pub(crate) fn validate_service_tab_handle_for_daemon(
         crate::native::stream::verify_operator_focus(&snapshot, cmd)?;
         None
     } else {
-        authorize_profile_child_access(handle, cmd)?
+        authorize_profile_child_access(handle, cmd, preflight)?
     };
     if action != "tab_handle_refresh" {
         if let Some(error) = stale_error {
@@ -785,7 +795,9 @@ fn validate_handle_profile_selectors(
 fn authorize_profile_child_access(
     handle: &Map<String, Value>,
     cmd: &Value,
+    preflight: bool,
 ) -> Result<Option<ProfileChildAccess>, String> {
+    let no_launch = crate::native::actions::no_launch_requested(cmd);
     let Some(tab_id) = handle.get("tabId").and_then(Value::as_str) else {
         return Err("serviceTabHandle.tabId is required".to_string());
     };
@@ -794,6 +806,9 @@ fn authorize_profile_child_access(
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
     else {
+        if no_launch {
+            return Err("no_launch_admission_unavailable".into());
+        }
         if handle
             .get("profileAccess")
             .is_some_and(|value| !value.is_null())
@@ -828,7 +843,53 @@ fn authorize_profile_child_access(
         _ => ProfilePermission::TabControlOwn,
     };
     let repository = LockedServiceStateRepository::default_json()?;
-    repository.mutate(|service_state| {
+    let authorize = |service_state: &mut ServiceState| {
+        if no_launch {
+            let current = service_state
+                .service_tab_handle(tab_id)
+                .filter(|current| {
+                    current.valid
+                        && current.target_id.as_deref() == cmd["targetId"].as_str()
+                        && current.target_id.as_deref()
+                            == handle.get("targetId").and_then(Value::as_str)
+                        && Some(current.browser_id.as_str())
+                            == handle.get("browserId").and_then(Value::as_str)
+                        && current.session_name.as_deref()
+                            == handle.get("sessionName").and_then(Value::as_str)
+                })
+                .ok_or("no_launch_admission_unavailable")?;
+            let session_id = current
+                .session_name
+                .as_deref()
+                .ok_or("no_launch_admission_unavailable")?;
+            service_state
+                .sessions
+                .get(session_id)
+                .filter(|session| {
+                    session.id == session_id
+                        && crate::native::service_profile_acquisition::session_lease_is_current(
+                            session,
+                            &chrono::Utc::now(),
+                        )
+                })
+                .ok_or("no_launch_admission_unavailable")?;
+            let child = current
+                .profile_access
+                .as_ref()
+                .ok_or("no_launch_admission_unavailable")?;
+            if subject_id.is_none() || child.subject_id.as_deref() != subject_id {
+                return Err("no_launch_admission_unavailable".into());
+            }
+            let owner = child.connection_instance_id.as_deref();
+            if child.connection_state
+                == crate::native::service_profile_access_policy::ProfileConnectionState::Active
+                && owner != Some(connection_instance_id)
+                && !owner
+                    .is_some_and(crate::native::service_connection_lifetime::connection_host_ended)
+            {
+                return Err("no_launch_admission_busy".into());
+            }
+        }
         authorize_profile_child_access_in_state(
             service_state,
             handle,
@@ -838,7 +899,12 @@ fn authorize_profile_child_access(
             connection_instance_id,
             permission,
         )
-    })
+    };
+    if preflight {
+        authorize(&mut repository.load_snapshot()?)
+    } else {
+        repository.mutate(authorize)
+    }
 }
 
 fn authorize_profile_child_access_in_state(

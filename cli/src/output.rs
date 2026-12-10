@@ -7980,6 +7980,8 @@ Authentication:
 
 Options:
   --session <name>           Isolated session (or AGENT_BROWSER_SESSION env)
+  --no-launch [true|false]   Use an existing healthy session and admitted tab only
+  --tab <target-id>          Select an already attached tab before a --no-launch page command
   --executable-path <path>   Custom browser executable (or AGENT_BROWSER_EXECUTABLE_PATH)
   --extension <path>         Load browser extensions (repeatable)
   --args <args>              Browser launch args, comma or newline separated (or AGENT_BROWSER_ARGS)

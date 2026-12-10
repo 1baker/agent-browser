@@ -212,10 +212,321 @@ async fn no_launch_batch_lists_existing_tabs_and_refuses_a_stale_browser() {
 
     let effectful = json!({
         "action": "dependent_batch", "noLaunch": true,
-        "commands": [{"action": "click", "selector": "@e1", "noLaunch": false}],
+        "commands": [
+            {"action": "evaluate", "script": "1+1"},
+            {"action": "click", "selector": "@e1", "newTab": true}
+        ],
     });
     let refused = execute_command(&effectful, &mut state).await;
     assert_eq!(refused["error"], "no_launch_action_refused", "{refused}");
     assert!(observed.try_recv().is_err());
     peer.abort();
+}
+
+#[tokio::test]
+async fn no_launch_page_actions_rebind_only_an_existing_disconnected_child() {
+    use crate::native::service_profile_access_policy::{
+        ProfileChildAccess, ProfileConnectionState, ProfileIdentityAssurance, ProfilePermission,
+        PROFILE_CHILD_ACCESS_SCHEMA_V1,
+    };
+    use agent_browser_cdp::client::CdpClient;
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let home = std::env::temp_dir().join(format!("ab-guarded-page-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&home).unwrap();
+    let env = EnvGuard::new(&["HOME", "AGENT_BROWSER_HOME", "AGENT_BROWSER_SOCKET_DIR"]);
+    for variable in ["HOME", "AGENT_BROWSER_HOME", "AGENT_BROWSER_SOCKET_DIR"] {
+        env.set(variable, home.as_path().to_str().unwrap());
+    }
+    let session = "guarded-page-fixture";
+    let profile_id = "guarded-fixture-profile";
+    let browser_id = format!("session:{session}");
+    let tab_id = "target:synthetic-target";
+    let subject = crate::native::service_request_provenance::stable_self_declared_subject(
+        Some("agent-browser-cli"),
+        Some(session),
+        None,
+    )
+    .unwrap();
+    let connection = crate::native::service_connection_lifetime::new_connection_id();
+    let other_connection = crate::native::service_connection_lifetime::new_connection_id();
+    let repository = LockedServiceStateRepository::default_json().unwrap();
+    repository
+        .mutate(|snapshot| {
+            snapshot.profiles.insert(
+                profile_id.into(),
+                BrowserProfile {
+                    id: profile_id.into(),
+                    ..BrowserProfile::default()
+                },
+            );
+
+            snapshot.browsers.insert(
+                browser_id.clone(),
+                BrowserProcess {
+                    id: browser_id.clone(),
+                    health: ServiceBrowserHealth::Ready,
+                    profile_id: Some(profile_id.into()),
+                    active_session_ids: vec![session.to_string()],
+                    ..BrowserProcess::default()
+                },
+            );
+            snapshot.sessions.insert(
+                session.into(),
+                BrowserSession {
+                    id: session.into(),
+                    profile_id: Some(profile_id.into()),
+                    browser_ids: vec![browser_id.clone()],
+                    tab_ids: vec![tab_id.into()],
+                    ..BrowserSession::default()
+                },
+            );
+            snapshot.tabs.insert(
+                tab_id.into(),
+                BrowserTab {
+                    id: tab_id.into(),
+                    target_id: Some("synthetic-target".into()),
+                    browser_id: browser_id.clone(),
+                    owner_session_id: Some(session.into()),
+                    lifecycle: TabLifecycle::Ready,
+                    profile_access: Some(ProfileChildAccess {
+                        schema_version: PROFILE_CHILD_ACCESS_SCHEMA_V1.into(),
+                        parent_policy_revision: 1,
+                        access_decision_id: "fixture-child".into(),
+                        subject_id: Some(subject.clone()),
+                        identity_assurance: ProfileIdentityAssurance::SelfDeclared,
+                        connection_instance_id: Some(other_connection.clone()),
+                        connection_state: ProfileConnectionState::Disconnected,
+                        permissions: vec![ProfilePermission::TabControlOwn],
+                    }),
+                    ..BrowserTab::default()
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let (observed_tx, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = socket.next().await {
+            let command: Value = serde_json::from_str(&text).unwrap();
+            let method = command["method"].as_str().unwrap();
+            if !matches!(method, "Browser.getVersion" | "Target.getTargetInfo") {
+                assert_eq!(command["sessionId"], "synthetic-page");
+            }
+            observed_tx
+                .send((
+                    method.to_owned(),
+                    command["params"]["expression"].as_str().map(str::to_owned),
+                ))
+                .unwrap();
+            let result =
+                match method {
+                    "Runtime.evaluate" if command["params"]["expression"] == "1+1" => {
+                        json!({"result": {"type": "number", "value": 2}})
+                    }
+                    "Runtime.evaluate" => {
+                        json!({"result": {"type": "object", "objectId": "fixture-element"}})
+                    }
+                    "Runtime.callFunctionOn" => {
+                        json!({"result": {"type": "string", "value": "dom-click"}})
+                    }
+                    "Browser.getVersion" | "Page.getFrameTree" | "Input.insertText" => json!({}),
+                    "Page.navigate" if command["params"]["url"] == "https://example.test/ready" => {
+                        json!({"frameId": "fixture-frame"})
+                    }
+                    "Target.getTargetInfo" => {
+                        assert_eq!(command["params"]["targetId"], "synthetic-target");
+                        json!({"targetInfo": {
+                            "targetId": "synthetic-target", "type": "page",
+                            "url": "https://example.test/ready", "title": "Fixture"
+                        }})
+                    }
+                    "Page.navigate" | "Page.captureScreenshot" => {
+                        socket.send(Message::Text(json!({
+                        "id": command["id"],
+                        "error": {"code": -32000, "message": "No session with given id"},
+                    }).to_string())).await.unwrap();
+                        continue;
+                    }
+                    unexpected => panic!("unexpected CDP method: {unexpected}"),
+                };
+            socket
+                .send(Message::Text(
+                    json!({
+                        "id": command["id"], "result": result,
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+        }
+    });
+
+    let client = Arc::new(CdpClient::connect(&endpoint).await.unwrap());
+    let mut state = DaemonState::new();
+    state.session_id = session.into();
+    state.browser = Some(BrowserManager::recording_fixture(client.clone()));
+    let command = json!({
+        "action": "evaluate", "script": "1+1", "noLaunch": true,
+        "clientSubjectId": subject, "connectionInstanceId": connection,
+        "identityAssurance": "self-declared",
+        "serviceName": "agent-browser-cli", "agentName": session,
+    });
+    let mut mixed = command.clone();
+    mixed["action"] = json!("dependent_batch");
+    mixed["commands"] = json!([
+        {"action": "evaluate", "script": "1+1"},
+        {"action": "click", "targetId": "missing-target", "selector": "#button"}
+    ]);
+    let mut conflicting_profile = mixed.clone();
+    conflicting_profile["runtimeProfile"] = json!(profile_id);
+    conflicting_profile["commands"][1]["runtimeProfile"] = json!("different-profile");
+    let refused_profile = execute_command(&conflicting_profile, &mut state).await;
+    assert_eq!(
+        refused_profile["error"], "no_launch_action_refused",
+        "{refused_profile}"
+    );
+    let rejected_batch = execute_command(&mixed, &mut state).await;
+    assert_eq!(
+        rejected_batch["error"], "no_launch_target_absent",
+        "{rejected_batch}"
+    );
+    let initial = repository.load_snapshot().unwrap();
+    let child = initial.tabs[tab_id].profile_access.as_ref().unwrap();
+    assert_eq!(
+        child.connection_instance_id.as_deref(),
+        Some(other_connection.as_str())
+    );
+    assert_eq!(child.connection_state, ProfileConnectionState::Disconnected);
+
+    let evaluated = execute_command(&command, &mut state).await;
+    assert_eq!(evaluated["data"]["result"], 2, "{evaluated}");
+    let rebound = repository.load_snapshot().unwrap();
+    let child = rebound.tabs[tab_id].profile_access.as_ref().unwrap();
+    assert_eq!(
+        child.connection_instance_id.as_deref(),
+        Some(connection.as_str())
+    );
+    assert_eq!(child.connection_state, ProfileConnectionState::Active);
+
+    let mut busy = command.clone();
+    busy["connectionInstanceId"] = json!(other_connection);
+    let refused = execute_command(&busy, &mut state).await;
+    assert_eq!(refused["error"], "no_launch_admission_busy", "{refused}");
+
+    let mut batch = command.clone();
+    batch["action"] = json!("dependent_batch");
+    batch["commands"] = json!([
+        {"action": "click", "selector": "#button"},
+        {"action": "type", "selector": "#box", "text": "x"}
+    ]);
+    let actions = execute_command(&batch, &mut state).await;
+    assert_eq!(
+        actions["data"]["results"][0]["result"]["clicked"], "#button",
+        "{actions}"
+    );
+    assert_eq!(
+        actions["data"]["results"][1]["result"]["typed"], "x",
+        "{actions}"
+    );
+
+    let mut navigation = command.clone();
+    navigation["action"] = json!("navigate");
+    navigation["url"] = json!("https://example.test/ready");
+    navigation["waitUntil"] = json!("none");
+    let navigated = execute_command(&navigation, &mut state).await;
+    assert_eq!(
+        navigated["data"]["url"], "https://example.test/ready",
+        "{navigated}"
+    );
+    navigation["url"] = json!("https://example.test/stale");
+    let stale = execute_command(&navigation, &mut state).await;
+    assert_eq!(stale["error"], "no_launch_target_absent", "{stale}");
+
+    let mut screenshot = command.clone();
+    screenshot["action"] = json!("screenshot");
+    let stale_capture = execute_command(&screenshot, &mut state).await;
+    assert_eq!(
+        stale_capture["error"], "no_launch_target_absent",
+        "{stale_capture}"
+    );
+
+    let retained = repository.load_snapshot().unwrap();
+    assert_eq!(retained.profiles, initial.profiles);
+    assert_eq!(retained.sessions, initial.sessions);
+
+    repository
+        .mutate(|snapshot| {
+            snapshot.sessions.get_mut(session).unwrap().expires_at =
+                Some("2000-01-01T00:00:00Z".into());
+            Ok(())
+        })
+        .unwrap();
+    let expired = execute_command(&command, &mut state).await;
+    assert_eq!(
+        expired["error"], "no_launch_admission_unavailable",
+        "{expired}"
+    );
+    repository
+        .mutate(|snapshot| {
+            snapshot.sessions.get_mut(session).unwrap().expires_at = None;
+            snapshot.tabs.get_mut(tab_id).unwrap().profile_access = None;
+            Ok(())
+        })
+        .unwrap();
+    let absent_child = execute_command(&command, &mut state).await;
+    assert_eq!(
+        absent_child["error"], "no_launch_admission_unavailable",
+        "{absent_child}"
+    );
+
+    state
+        .browser
+        .as_mut()
+        .unwrap()
+        .remove_page_by_target_id("synthetic-target");
+    let absent_target = execute_command(&command, &mut state).await;
+    assert_eq!(
+        absent_target["error"], "no_launch_target_absent",
+        "{absent_target}"
+    );
+
+    let calls: Vec<_> = std::iter::from_fn(|| observed.try_recv().ok()).collect();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(method, expression)| method == "Runtime.evaluate"
+                && expression.as_deref() == Some("1+1"))
+            .count(),
+        1,
+        "{calls:?}"
+    );
+    for (method, count) in [
+        ("Page.navigate", 2),
+        ("Page.captureScreenshot", 1),
+        ("Input.insertText", 1),
+    ] {
+        assert_eq!(
+            calls.iter().filter(|(call, _)| call == method).count(),
+            count,
+            "{calls:?}"
+        );
+    }
+    assert!(Arc::ptr_eq(
+        &state.browser.as_ref().unwrap().client,
+        &client
+    ));
+    for suffix in ["pid", "sock", "token", "stream"] {
+        assert!(!home.as_path().join(format!("{session}.{suffix}")).exists());
+    }
+    peer.abort();
+    fs::remove_dir_all(home).unwrap();
 }

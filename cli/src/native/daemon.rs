@@ -2415,6 +2415,18 @@ async fn handle_connection<S>(
                     let refusal = super::actions::validate_no_launch_command(&cmd);
                     let response = match (refusal, router.lanes.get(&lane_session)) {
                         (Ok(()), Some(lane)) => {
+                            if !super::actions::no_launch_listing_only(&cmd) {
+                                super::service_request_provenance::attribute_native_session(
+                                    &mut cmd,
+                                    &lane_session,
+                                );
+                                crate::runtime_host::reconcile_lane_profile_defaults(
+                                    &mut cmd,
+                                    &lane.config,
+                                );
+                                // Same-subject child reconnect needs normal socket-close cleanup.
+                                disconnect_guard.ordinary_seen = true;
+                            }
                             lane.control_plane
                                 .submit_from_connection(cmd, &connection_instance_id)
                                 .await

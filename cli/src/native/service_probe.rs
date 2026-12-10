@@ -66,6 +66,9 @@ pub(crate) async fn ensure_retained_service_tab_browser(
         // release empties that manager. Re-run the full identity fence and
         // replace only the borrowed connection; never drop an owned process.
     }
+    if crate::native::actions::no_launch_requested(cmd) {
+        return Err("no_launch_target_absent".into());
+    }
     reattach_verified_retained_target(
         handle
             .get("browserId")

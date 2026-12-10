@@ -218,22 +218,107 @@ pub(crate) fn no_launch_requested(cmd: &Value) -> bool {
     !matches!(cmd.get("noLaunch"), None | Some(Value::Bool(false)))
 }
 
+const NO_LAUNCH_PROFILE_FIELDS: [&str; 3] = ["runtimeProfile", "profile", "profileId"];
+
 pub(crate) fn validate_no_launch_command(cmd: &Value) -> Result<(), &'static str> {
     if cmd["noLaunch"] != true {
         return Err("no_launch_flag_invalid");
     }
-    match cmd["action"].as_str() {
-        Some("tab_list") => Ok(()),
-        Some("dependent_batch")
-            if cmd["commands"].as_array().is_some_and(|commands| {
-                commands
-                    .iter()
-                    .all(|command| command["action"] == "tab_list")
-            }) =>
-        {
-            Ok(())
-        }
-        _ => Err("no_launch_action_refused"),
+    let allowed = if cmd["action"] == "dependent_batch" {
+        !no_launch_has_acquisition_options(cmd)
+            && cmd["commands"].as_array().is_some_and(|commands| {
+                commands.iter().all(|step| {
+                    no_launch_step_allowed(step)
+                        && NO_LAUNCH_PROFILE_FIELDS.iter().all(|field| {
+                            cmd.get(field)
+                                .zip(step.get(field))
+                                .is_none_or(|(parent, child)| parent == child)
+                        })
+                })
+            })
+    } else {
+        no_launch_step_allowed(cmd)
+    };
+    allowed.then_some(()).ok_or("no_launch_action_refused")
+}
+
+fn no_launch_has_acquisition_options(cmd: &Value) -> bool {
+    // These options request a separate lifecycle or browser-wide operation.
+    [
+        "profileChildAccess",
+        "leaseEffectAuthorization",
+        "serviceProfileRouteAuthorization",
+        "challengeTaskId",
+        "captureClipboardWrite",
+        "newTab",
+        "cdpUrl",
+        "cdpPort",
+        "autoConnect",
+        "provider",
+        "iosDevice",
+    ]
+    .iter()
+    .any(|key| {
+        [cmd, &cmd["params"]].into_iter().any(|scope| {
+            scope
+                .get(key)
+                .is_some_and(|value| !value.is_null() && value != false)
+        })
+    })
+}
+
+fn no_launch_step_allowed(cmd: &Value) -> bool {
+    if no_launch_has_acquisition_options(cmd) {
+        return false;
+    }
+    matches!(
+        cmd["action"].as_str(),
+        Some(
+            "tab_list"
+                | "evaluate"
+                | "click"
+                | "type"
+                | "fill"
+                | "press"
+                | "scroll"
+                | "snapshot"
+                | "screenshot"
+                | "gettext"
+                | "innerhtml"
+                | "inputvalue"
+                | "getattribute"
+                | "url"
+                | "title"
+                | "count"
+                | "boundingbox"
+                | "styles"
+                | "wait"
+                | "waitforurl"
+                | "waitforloadstate"
+                | "waitforfunction"
+                | "navigate"
+        )
+    )
+}
+
+pub(super) fn no_launch_listing_only(cmd: &Value) -> bool {
+    cmd["action"] == "tab_list"
+        || (cmd["action"] == "dependent_batch"
+            && cmd["commands"]
+                .as_array()
+                .is_some_and(|steps| steps.iter().all(|step| step["action"] == "tab_list")))
+}
+
+/// The ordinary profile gate can wait or use an emergency fallback. A guarded
+/// request needs a ready decision without waiting or rewriting its profile.
+pub(super) fn no_launch_profile_admission(cmd: &Value, session: &str) -> Result<(), &'static str> {
+    if matches!(
+        super::action_runtime::runtime::service_profile_lease_gate(cmd, session, None),
+        Ok(super::action_runtime::runtime::ServiceProfileLeaseGate::Ready)
+    ) {
+        Ok(())
+    } else {
+        Err("no_launch_admission_unavailable")
     }
 }
 
@@ -484,7 +569,14 @@ pub(crate) async fn handle_dependent_batch(cmd: &Value, state: &mut DaemonState)
             }
             continue;
         }
-        let effect = super::dependent_batch::target_effect(action);
+        let effect = if cmd["noLaunch"] == true
+            && (command.get("targetId").is_some() || command.get("tabId").is_some()
+                || command.get("serviceTabHandle").is_some())
+        {
+            super::dependent_batch::TargetEffect::Rebind
+        } else {
+            super::dependent_batch::target_effect(action)
+        };
         let binding_before = active_target_binding(state);
         if effect == super::dependent_batch::TargetEffect::Stable
             && expected_binding.is_some()
@@ -505,10 +597,9 @@ pub(crate) async fn handle_dependent_batch(cmd: &Value, state: &mut DaemonState)
             continue;
         }
         let step_started = std::time::Instant::now();
-        let mut guarded_step;
+        let guarded_step;
         let command = if cmd["noLaunch"] == true {
-            guarded_step = command.clone();
-            guarded_step["noLaunch"] = json!(true);
+            guarded_step = no_launch_batch_step(cmd, command);
             &guarded_step
         } else {
             command
@@ -661,23 +752,44 @@ async fn execute_command_with_target_custody(
     response
 }
 
-/// Observe only the browser already held by this lane. In particular, do not
-/// drain target events, select a managed route, or enter stale-browser recovery.
-async fn execute_no_launch_command(cmd: &Value, state: &mut DaemonState) -> Value {
-    let id = cmd["id"].as_str().unwrap_or("");
-    let action = cmd["action"].as_str().unwrap_or("");
+fn no_launch_batch_step(batch: &Value, step: &Value) -> Value {
+    let mut step = step.clone();
+    step["noLaunch"] = Value::Bool(true);
+    for field in [
+        "connectionInstanceId",
+        "clientSubjectId",
+        "servicePrincipalId",
+        "identityAssurance",
+        "serviceName",
+        "agentName",
+        "taskName",
+    ] {
+        if let Some(value) = batch.get(field) {
+            step[field] = value.clone();
+        } else {
+            step.as_object_mut()
+                .expect("validated batch step")
+                .remove(field);
+        }
+    }
+    for field in NO_LAUNCH_PROFILE_FIELDS {
+        if let Some(value) = batch.get(field) {
+            step[field] = value.clone();
+        }
+    }
+    step
+}
+
+fn check_no_launch_policy(action: &str, state: &mut DaemonState) -> Result<(), String> {
     if let Some(policy) = state.policy.as_mut() {
         let _ = policy.reload();
         match policy.check(action) {
             PolicyResult::Allow => {}
             PolicyResult::Deny(reason) => {
-                return error_response(
-                    id,
-                    &format!("Action '{action}' denied by policy: {reason}"),
-                );
+                return Err(format!("Action '{action}' denied by policy: {reason}"));
             }
             PolicyResult::RequiresConfirmation => {
-                return error_response(id, "no_launch_confirmation_required");
+                return Err("no_launch_confirmation_required".into());
             }
         }
     }
@@ -686,23 +798,220 @@ async fn execute_no_launch_command(cmd: &Value, state: &mut DaemonState) -> Valu
         .as_ref()
         .is_some_and(|policy| policy.requires_confirmation(action))
     {
-        return error_response(id, "no_launch_confirmation_required");
+        return Err("no_launch_confirmation_required".into());
     }
-    let result = if action == "dependent_batch" {
-        Box::pin(handle_dependent_batch(cmd, state)).await
-    } else {
-        let Some(browser) = state.browser.as_ref() else {
-            return error_response(id, "no_launch_browser_unavailable");
-        };
-        if !browser.is_connection_alive().await {
-            return error_response(id, "no_launch_browser_stale");
+    Ok(())
+}
+
+/// Resolve only an already attached target. The command must pass the same
+/// owner and child authorization checks. Only dispatch can reconnect an
+/// existing child, and neither mode changes the browser or profile grant.
+async fn admit_no_launch_page(
+    cmd: &Value,
+    state: &mut DaemonState,
+    preflight: bool,
+) -> Result<String, String> {
+    let action = cmd["action"].as_str().unwrap_or_default();
+    check_no_launch_policy(action, state)?;
+    if action == "navigate" {
+        let url = cmd["url"]
+            .as_str()
+            .filter(|url| !url.is_empty())
+            .ok_or("Missing 'url' parameter")?;
+        if let Some(filter) = state.domain_filter.read().await.as_ref() {
+            filter.check_url(url)?;
         }
-        handle_tab_list(cmd, state).await
+    }
+    let browser = state
+        .browser
+        .as_ref()
+        .ok_or("no_launch_browser_unavailable")?;
+    if !browser.is_connection_alive().await {
+        return Err("no_launch_browser_stale".into());
+    }
+    let mut targets = Vec::new();
+    for (value, prefix) in [
+        (cmd.get("targetId"), ""),
+        (cmd.get("tabId"), "target:"),
+        (cmd["serviceTabHandle"].get("targetId"), ""),
+    ] {
+        if let Some(value) = value.filter(|value| !value.is_null()) {
+            targets.push(
+                value
+                    .as_str()
+                    .and_then(|id| id.strip_prefix(prefix))
+                    .filter(|id| !id.is_empty())
+                    .ok_or("no_launch_target_absent")?,
+            );
+        }
+    }
+    let target = match targets.first().copied() {
+        Some(target) if targets.iter().all(|id| *id == target) => target,
+        Some(_) => return Err("no_launch_target_absent".into()),
+        None => browser
+            .active_target_id()
+            .map_err(|_| "no_launch_target_absent")?,
     };
-    match result {
+    let target_session = browser
+        .page_session_for_target(target)
+        .filter(|session| !session.is_empty())
+        .ok_or("no_launch_target_absent")?
+        .to_owned();
+    let target = target.to_owned();
+    no_launch_profile_admission(cmd, &state.session_id)?;
+    if active_manual_seeding_cdp_blocker(cmd, state).is_some()
+        || active_browser_profile_mismatch(cmd, state).is_some()
+    {
+        return Err("no_launch_admission_unavailable".into());
+    }
+    if crate::runtime_owner_transfer::action_requires_runtime_admission(action) {
+        let drain = crate::runtime_adoption::runtime_admission_drain_path()
+            .map_err(|_| "no_launch_admission_unavailable")?;
+        crate::runtime_adoption::require_runtime_admission(&drain, action, cmd)
+            .map_err(|_| "no_launch_admission_unavailable")?;
+    }
+    if crate::runtime_owner_transfer::action_requires_owner_effect_authority(action) {
+        super::runtime_lifecycle::admit_default_action_effect(
+            &mut state.runtime_owner_binding,
+            action,
+            &state.session_id,
+        )
+        .map_err(|_| "no_launch_admission_unavailable")?;
+    }
+
+    // Browser.getVersion alone cannot detect a detached or crashed page session.
+    browser
+        .client
+        .send_command_no_params("Page.getFrameTree", Some(&target_session))
+        .await
+        .map_err(|_| "no_launch_target_absent")?;
+    let mut exact = cmd.clone();
+    exact["targetId"] = json!(target);
+    let bound = super::action_runtime::runtime::bind_native_service_tab_command(&exact, state)
+        .map_err(|_| "no_launch_admission_unavailable")?;
+    let handle = bound["serviceTabHandle"]
+        .as_object()
+        .ok_or("no_launch_admission_unavailable")?;
+    super::action_runtime::runtime::validate_service_tab_handle_admission(
+        handle, &bound, state, preflight,
+    )
+    .map_err(|error| {
+        if error == "no_launch_admission_busy" {
+            error
+        } else {
+            "no_launch_admission_unavailable".into()
+        }
+    })?;
+    Ok(target)
+}
+
+/// Dispatch directly to page handlers after admission. The ordinary dispatcher
+/// can recover browser connections, select managed routes, and create pages.
+async fn execute_no_launch_command(cmd: &Value, state: &mut DaemonState) -> Value {
+    let id = cmd["id"].as_str().unwrap_or("");
+    match execute_no_launch_action(cmd, state).await {
         Ok(data) => success_response(id, data),
         Err(error) => error_response(id, &error),
     }
+}
+
+async fn execute_no_launch_action(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let action = cmd["action"].as_str().unwrap_or_default();
+    if action == "dependent_batch" {
+        check_no_launch_policy(action, state)?;
+        if !no_launch_listing_only(cmd) {
+            let mut batch = cmd.clone();
+            let mut current_target = state
+                .browser
+                .as_ref()
+                .and_then(|browser| browser.active_target_id().ok())
+                .map(str::to_owned);
+            for step in batch["commands"]
+                .as_array_mut()
+                .expect("validated guarded batch")
+            {
+                if step["action"] == "tab_list" {
+                    check_no_launch_policy("tab_list", state)?;
+                    continue;
+                }
+                let mut candidate = no_launch_batch_step(cmd, step);
+                if candidate.get("targetId").is_none()
+                    && candidate.get("tabId").is_none()
+                    && candidate.get("serviceTabHandle").is_none()
+                {
+                    candidate["targetId"] = json!(current_target);
+                }
+                let target = admit_no_launch_page(&candidate, state, true).await?;
+                step["targetId"] = json!(target);
+                current_target = Some(target);
+            }
+            return Box::pin(handle_dependent_batch(&batch, state)).await;
+        }
+        return Box::pin(handle_dependent_batch(cmd, state)).await;
+    }
+    if action == "tab_list" {
+        check_no_launch_policy(action, state)?;
+        let browser = state
+            .browser
+            .as_ref()
+            .ok_or("no_launch_browser_unavailable")?;
+        if !browser.is_connection_alive().await {
+            return Err("no_launch_browser_stale".into());
+        }
+        return handle_tab_list(cmd, state).await;
+    }
+
+    let target = admit_no_launch_page(cmd, state, false).await?;
+    let browser = state
+        .browser
+        .as_mut()
+        .ok_or("no_launch_browser_unavailable")?;
+    if browser.active_target_id().ok() != Some(&target) {
+        browser.select_attached_page(&target)?;
+        state.ref_map.clear();
+        state.iframe_sessions.clear();
+        state.active_frame_id = None;
+    }
+    let result = match action {
+        "evaluate" if cmd.get("serviceTabHandle").is_some() => {
+            let mut exact = cmd.clone();
+            exact["targetId"] = json!(target);
+            handle_evaluate(&exact, state, true).await
+        }
+        "evaluate" => handle_evaluate(cmd, state, false).await,
+        "click" => handle_click(cmd, state).await,
+        "type" => handle_type(cmd, state).await,
+        "fill" => handle_fill(cmd, state).await,
+        "press" => handle_press(cmd, state).await,
+        "scroll" => handle_scroll(cmd, state).await,
+        "snapshot" => handle_snapshot(cmd, state).await,
+        "screenshot" => handle_screenshot(cmd, state).await,
+        "gettext" => handle_gettext(cmd, state).await,
+        "innerhtml" => handle_innerhtml(cmd, state).await,
+        "inputvalue" => handle_inputvalue(cmd, state).await,
+        "getattribute" => handle_getattribute(cmd, state).await,
+        "url" => browser.get_url().await.map(|url| json!({ "url": url })),
+        "title" => browser
+            .get_title()
+            .await
+            .map(|title| json!({ "title": title })),
+        "count" => handle_count(cmd, state).await,
+        "boundingbox" => handle_boundingbox(cmd, state).await,
+        "styles" => handle_styles(cmd, state).await,
+        "wait" => handle_wait(cmd, state).await,
+        "waitforurl" => handle_waitforurl(cmd, state).await,
+        "waitforloadstate" => handle_waitforloadstate(cmd, state).await,
+        "waitforfunction" => handle_waitforfunction(cmd, state).await,
+        "navigate" => handle_navigate(cmd, state, None).await,
+        _ => Err("no_launch_action_refused".into()),
+    };
+    result.map_err(|error| {
+        if super::action_runtime::runtime::is_stale_page_session_error(&error) {
+            "no_launch_target_absent".into()
+        } else {
+            error
+        }
+    })
 }
 
 fn attach_navigation_challenge_admission(response: &mut Value, admission: Option<&Value>) {

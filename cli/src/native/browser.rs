@@ -1255,9 +1255,36 @@ impl BrowserManager {
     }
 
     pub async fn navigate(&mut self, url: &str, wait_until: WaitUntil) -> Result<Value, String> {
+        self.navigate_with_recovery(url, wait_until, true).await
+    }
+
+    pub(crate) async fn navigate_existing(
+        &mut self,
+        url: &str,
+        wait_until: WaitUntil,
+    ) -> Result<Value, String> {
+        self.navigate_with_recovery(url, wait_until, false).await
+    }
+
+    async fn navigate_with_recovery(
+        &mut self,
+        url: &str,
+        wait_until: WaitUntil,
+        recover: bool,
+    ) -> Result<Value, String> {
         let mut session_id = self.active_session_id()?.to_string();
         if navigation_requires_eager_bootstrap(wait_until) {
-            self.ensure_eager_domains(&session_id).await?;
+            if recover {
+                self.ensure_eager_domains(&session_id).await?;
+            } else if self.bootstrap_mode != CdpBootstrapMode::Eager
+                && !self.eager_session_ids.contains(&session_id)
+            {
+                // Observe network idle on this page without installing the
+                // ordinary eager bootstrap's target auto-attachment.
+                self.client
+                    .send_command_no_params("Network.enable", Some(&session_id))
+                    .await?;
+            }
         }
         let mut lifecycle_rx = self.client.subscribe();
 
@@ -1273,9 +1300,10 @@ impl BrowserManager {
         {
             Ok(result) => result,
             Err(err)
-                if err.contains("CDP response channel closed")
-                    || err.contains("Session with given id not found")
-                    || err.contains("No session with given id") =>
+                if recover
+                    && (err.contains("CDP response channel closed")
+                        || err.contains("Session with given id not found")
+                        || err.contains("No session with given id")) =>
             {
                 session_id = self.reattach_active_page_session().await?;
                 self.client
@@ -1957,6 +1985,13 @@ impl BrowserManager {
         let mut result = self.tab_switch(index).await?;
         result["targetId"] = json!(target_id);
         Ok(result)
+    }
+
+    /// Select an already attached page without issuing CDP activation or attachment.
+    pub(crate) fn select_attached_page(&mut self, target_id: &str) -> Result<(), String> {
+        self.active_page_index =
+            page_index_for_target_id(&self.pages, target_id).ok_or("no_launch_target_absent")?;
+        Ok(())
     }
 
     /// Bind an already attached target for observation without activating its

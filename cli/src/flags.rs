@@ -1628,7 +1628,7 @@ pub fn parse_flags(args: &[String]) -> Flags {
     let mut service_state = if is_explicit_service_state_validation(args) {
         ServiceState::default()
     } else if clean_args_with_no_launch(args).1 || is_native_remote_view_open_dry_run(args) {
-        // Existing-only tab inspection has no need to lock the service store.
+        // Existing-only CLI requests defer admission to the running daemon.
         configured_service_state.clone()
     } else {
         service_state_from_store(configured_service_state.clone())

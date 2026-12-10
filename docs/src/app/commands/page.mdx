@@ -2118,10 +2118,26 @@ agent-browser forward                 # Go forward
 agent-browser reload                  # Reload page
 ```
 
+## Use an existing session
+
+Run `agent-browser --session editing --no-launch eval '1+1'` to execute
+against the current admitted tab. Use `--tab <target-id>` before the page
+command to select another already attached and admitted tab. Supported actions
+include tab listing, page inspection and interaction, and navigation within an
+existing tab. The daemon checks every guarded batch step before page effects.
+
+An already-disconnected tab admission may reconnect for the same subject.
+A tab held by another live connection returns `no_launch_admission_busy`.
+Missing or stale sessions and targets return a refusal. The guard blocks
+lifecycle commands, browser or tab recovery, and profile lease acquisition
+or renewal.
+
 ## Global options
 
 ```bash
 --session <name>         # Isolated browser session
+--no-launch [true/false] # Use an existing healthy session and admitted tab
+--tab <target-id>        # Select an existing tab before a guarded page command
 --session-name <name>    # Auto-save/restore session state (cookies, localStorage)
 --profile <path>         # Persistent browser profile directory
 --state <path>           # Load storage state from JSON file
