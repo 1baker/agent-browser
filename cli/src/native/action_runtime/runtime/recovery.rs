@@ -199,6 +199,8 @@ pub(crate) struct DaemonState {
     /// Launch-time shared-profile acquisition evidence to attach to the next
     /// command response that consumes the auto-launched tab.
     pub(crate) pending_shared_profile_acquisition: Option<Value>,
+    /// One-time adoption authorization minted by the shared host for this lane.
+    pub(crate) registered_adoption_nonce: Option<String>,
     /// Present only while this daemon participates in a generation-bound
     /// browser owner transfer. Browser effects then fail closed against the
     /// locked service-state owner generation.
@@ -286,6 +288,7 @@ impl DaemonState {
             browser_recovery_policy_config: browser_recovery_policy_config_from_env(),
             current_cancellation: None,
             pending_shared_profile_acquisition: None,
+            registered_adoption_nonce: None,
             runtime_owner_binding: None,
             browser_session_manager_owned: false,
             managed_session_host: None,

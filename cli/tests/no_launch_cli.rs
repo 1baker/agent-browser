@@ -268,6 +268,37 @@ fn no_launch_cli_refuses_mixed_batch_before_connecting() {
 #[cfg(target_os = "linux")]
 #[test]
 fn adopt_registered_orphan_keeps_browser_pid() {
+    check_registered_orphan_adoption(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn adopt_registered_orphan_under_admission() {
+    check_registered_orphan_adoption(true);
+}
+
+#[test]
+fn adopt_with_admission_disabled_keeps_existing_refusal() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .cli(&["--session", "fixture", "--json", "adopt"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("runtime_host_admission_required"),
+        "{response}"
+    );
+    assert!(!fixture.root.join("fixture.sock").exists());
+    assert!(!fixture.root.join("runtime-host.sock").exists());
+}
+
+#[cfg(target_os = "linux")]
+fn check_registered_orphan_adoption(existing_host: bool) {
     use futures_util::{SinkExt, StreamExt};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -275,8 +306,8 @@ fn adopt_registered_orphan_keeps_browser_pid() {
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message;
 
-    struct BrowserFixture(std::process::Child);
-    impl Drop for BrowserFixture {
+    struct FixtureChild(std::process::Child);
+    impl Drop for FixtureChild {
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
@@ -290,7 +321,7 @@ fn adopt_registered_orphan_keeps_browser_pid() {
     fs::write(&sentinel, "retained").unwrap();
     let executable = fixture.root.join("chrome");
     fs::copy("/bin/bash", &executable).unwrap();
-    let browser = BrowserFixture(
+    let browser = FixtureChild(
         Command::new(&executable)
             .args(["-c", "read -r", "chrome"])
             .arg(format!("--user-data-dir={}", profile.display()))
@@ -527,6 +558,70 @@ exit 19
     }
 
     fs::write(&state_path, state.to_string()).unwrap();
+    let eval = || {
+        fixture
+            .cli(&[
+                "--session",
+                "fixture",
+                "--json",
+                "--no-launch",
+                "eval",
+                "1+1",
+            ])
+            .env("AGENT_BROWSER_RUNTIME_HOST", "1")
+            .output()
+            .unwrap()
+    };
+    let host = existing_host.then(|| {
+        let token_path = fixture.root.join("runtime-host.token");
+        fs::write(&token_path, "fixture-host-token").unwrap();
+        fs::set_permissions(token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let child = FixtureChild(
+            fixture
+                .cli(&[])
+                .env("AGENT_BROWSER_RUNTIME_HOST", "1")
+                .env("AGENT_BROWSER_RUNTIME_HOST_PROCESS", "1")
+                .env("AGENT_BROWSER_DAEMON_AUTH_TOKEN", "fixture-host-token")
+                .env("AGENT_BROWSER_SESSION", "unrelated")
+                .env("AGENT_BROWSER_CONFIG", &config)
+                .env("AGENT_BROWSER_EXECUTABLE_PATH", &launcher)
+                .env("ADOPT_FIXTURE_LAUNCH_MARKER", &launch_marker)
+                .env("AGENT_BROWSER_SERVICE_RECONCILE_INTERVAL_MS", "0")
+                .env("AGENT_BROWSER_SERVICE_MONITOR_INTERVAL_MS", "0")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::os::unix::net::UnixStream::connect(fixture.root.join("runtime-host.sock"))
+            .is_err()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "fixture runtime host did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child
+    });
+    if host.is_some() {
+        let mut wrong = state.clone();
+        wrong["browserProcessIdentities"]["session:fixture"]["processIdentity"]["startToken"] =
+            json!("reused");
+        let bytes = wrong.to_string();
+        fs::write(&state_path, &bytes).unwrap();
+        let rejected = adopt();
+        assert!(!rejected.status.success());
+        let response: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+        assert_eq!(response["error"], "runtime_adopt_process_mismatch");
+        assert_eq!(fs::read_to_string(&state_path).unwrap(), bytes);
+        assert!(!fixture.root.join("fixture.stream").exists());
+        let absent = eval();
+        assert!(!absent.status.success());
+        let response: Value = serde_json::from_slice(&absent.stdout).unwrap();
+        assert_eq!(response["error"], "no_launch_session_absent");
+        fs::write(&state_path, state.to_string()).unwrap();
+    }
     let output = adopt();
     assert!(
         output.status.success(),
@@ -535,18 +630,7 @@ exit 19
     );
     let adopted: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(adopted["data"]["browserPid"], pid);
-    let eval = fixture
-        .cli(&[
-            "--session",
-            "fixture",
-            "--json",
-            "--no-launch",
-            "eval",
-            "1+1",
-        ])
-        .env("AGENT_BROWSER_RUNTIME_HOST", "1")
-        .output()
-        .unwrap();
+    let eval = eval();
     assert!(
         eval.status.success(),
         "{}",
@@ -563,6 +647,19 @@ exit 19
     let second = adopt();
     assert!(!second.status.success());
     assert!(String::from_utf8_lossy(&second.stdout).contains("runtime_adopt_daemon_present"));
+
+    assert!(!launch_marker.exists());
+    assert!(!unexpected_browser_effect.load(Ordering::Relaxed));
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "retained");
+    if let Some(host) = host {
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("runtime-host.pid"))
+                .unwrap()
+                .trim(),
+            host.0.id().to_string()
+        );
+        return;
+    }
 
     // Keep a dead daemon's exact identity record, as after abrupt loss.
     let daemon_identity = fs::read(&daemon_identity_path).unwrap();

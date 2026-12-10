@@ -273,6 +273,18 @@ impl<T: Clone> RuntimeLaneRegistry<T> {
         self.lanes.read().ok()?.get(lane).cloned()
     }
 
+    /// Caller holds the router creation lock until the new lane is published.
+    pub(crate) fn require_capacity(&self) -> Result<(), String> {
+        let lanes = self
+            .lanes
+            .read()
+            .map_err(|_| "runtime_host_lane_registry_poisoned".to_string())?;
+        if lanes.len() >= self.max_lanes {
+            return Err("runtime_host_lane_capacity_exhausted".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn insert(&self, lane: String, value: T) -> Result<T, String> {
         let mut lanes = self
             .lanes

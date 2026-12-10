@@ -1491,49 +1491,102 @@ impl RuntimeHostRouter {
             service_monitor_interval_ms: self.service_monitor_interval_ms,
             ..Default::default()
         });
+        let lane = self
+            .build_runtime_lane(session, config, configuration_committed, None)
+            .await?;
+        self.lanes.insert(session.to_string(), lane)
+    }
+
+    async fn build_runtime_lane(
+        &self,
+        session: &str,
+        config: crate::runtime_host::RuntimeLaneConfig,
+        configuration_committed: bool,
+        adoption_nonce: Option<String>,
+    ) -> Result<RuntimeLane, String> {
         let stream_port = config.stream_port.unwrap_or(0);
-        let (stream_server, stream_client, stream_file) = match StreamServer::start_without_client(
-            stream_port,
-            session.to_string(),
-            true,
-        )
-        .await
-        {
-            Ok((server, client)) => {
-                let server = Arc::new(server);
-                let path = self.socket_dir.join(format!("{session}.stream"));
-                fs::write(&path, server.port().to_string()).map_err(|error| {
-                    format!("runtime_host_stream_metadata_write_failed: {error}")
-                })?;
-                secure_daemon_file(&path);
-                (Some(server), Some(client), Some(path))
-            }
-            Err(error) => {
-                return Err(format!("runtime_host_stream_start_failed: {error}"));
-            }
-        };
-        let lane = RuntimeLane {
+        let (server, stream_client) =
+            StreamServer::start_without_client(stream_port, session.to_string(), true)
+                .await
+                .map_err(|error| format!("runtime_host_stream_start_failed: {error}"))?;
+        let stream_server = Arc::new(server);
+        let mut state = DaemonState::new_for_runtime_lane_with_stream(
+            session,
+            Some(stream_client.clone()),
+            Some(stream_server.clone()),
+            &config,
+        )?
+        .with_managed_session_host(self.browser_sessions.clone());
+        state.registered_adoption_nonce = adoption_nonce;
+        let path = self.socket_dir.join(format!("{session}.stream"));
+        fs::write(&path, stream_server.port().to_string())
+            .map_err(|error| format!("runtime_host_stream_metadata_write_failed: {error}"))?;
+        secure_daemon_file(&path);
+        Ok(RuntimeLane {
             broker_generation: Arc::new(()),
             effect_policy_generation: uuid::Uuid::new_v4().to_string(),
             control_plane: ControlPlaneWorker::start_with_options(
-                DaemonState::new_for_runtime_lane_with_stream(
-                    session,
-                    stream_client.clone(),
-                    stream_server.clone(),
-                    &config,
-                )?
-                .with_managed_session_host(self.browser_sessions.clone()),
+                state,
                 config.service_reconcile_interval_ms.filter(|ms| *ms > 0),
                 config.service_job_timeout_ms,
                 config.service_monitor_interval_ms.filter(|ms| *ms > 0),
             ),
-            stream_client,
-            stream_server,
-            stream_file,
+            stream_client: Some(stream_client),
+            stream_server: Some(stream_server),
+            stream_file: Some(path),
             config,
             configuration_committed,
-        };
-        self.lanes.insert(session.to_string(), lane)
+        })
+    }
+
+    async fn adopt_registered_lane(
+        &self,
+        session: &str,
+        mut command: Value,
+        config: Option<crate::runtime_host::RuntimeLaneConfig>,
+        connection_id: &str,
+    ) -> Result<Value, String> {
+        if self.ordinary_dispatch_fence.is_some() || !crate::runtime_host::admission_enabled() {
+            return Err("runtime_adopt_shared_host_required".into());
+        }
+        let _creation_guard = self.creation_lock.lock().await;
+        if self.lanes.get(session).is_some() {
+            return Err("runtime_adopt_daemon_present".into());
+        }
+        self.lanes.require_capacity()?;
+        let drain = crate::runtime_adoption::runtime_admission_drain_path()?;
+        crate::runtime_adoption::require_runtime_admission(&drain, "runtime_adopt", &command)?;
+        let name = session.to_owned();
+        tokio::task::spawn_blocking(move || {
+            super::action_runtime::runtime::preflight_registered_orphan(&name, false)
+        })
+        .await
+        .map_err(|_| "runtime_adopt_preflight_worker_failed")??;
+        let mut config = config.unwrap_or_default();
+        config.service_reconcile_interval_ms = Some(0);
+        config.service_monitor_interval_ms = Some(0);
+
+        // The reachable process is the shared host, not a prior owner.
+        // Only the registered-orphan checks can authorize this adoption.
+        let nonce = format!("absent:{}", uuid::Uuid::new_v4());
+        command["_adoptStartupNonce"] = serde_json::json!(nonce);
+        let lane = self
+            .build_runtime_lane(session, config, true, Some(nonce))
+            .await?;
+        let response = lane
+            .control_plane
+            .submit_from_connection(command, connection_id)
+            .await;
+        // Publish only after the worker commits the registered owner.
+        if response["success"] == true {
+            self.lanes.insert(session.to_string(), lane)?;
+        } else {
+            self.shutdown_lane(&lane).await;
+            if let Some(path) = lane.stream_file {
+                let _ = fs::remove_file(path);
+            }
+        }
+        Ok(response)
     }
 
     /// Register the real original-name control-plane lane for explicit owner
@@ -2395,6 +2448,11 @@ async fn handle_connection<S>(
                     }
                 }
 
+                let shared_adopt = cmd["action"] == "runtime_adopt"
+                    && cmd[crate::connection::REGISTERED_ADOPTION_HOST_FIELD] == true;
+                let explicit_lane = cmd
+                    .get(crate::runtime_host::RUNTIME_HOST_LANE_FIELD)
+                    .is_some();
                 let lane_session = match crate::runtime_host::take_lane(&mut cmd, fallback_session)
                 {
                     Ok(session) => session,
@@ -2461,6 +2519,33 @@ async fn handle_connection<S>(
                     .get("action")
                     .and_then(|value| value.as_str())
                     .map(str::to_owned);
+                if shared_adopt {
+                    if let Some(ref tx) = idle_reset_tx {
+                        let _ = tx.try_send(());
+                    }
+                    let id = cmd["id"].clone();
+                    let result = if explicit_lane {
+                        router
+                            .adopt_registered_lane(
+                                &lane_session,
+                                cmd,
+                                lane_config,
+                                &connection_instance_id,
+                            )
+                            .await
+                    } else {
+                        Err("runtime_adopt_explicit_session_required".into())
+                    };
+                    let response = result.unwrap_or_else(
+                        |error| serde_json::json!({"id":id,"success":false,"error":error}),
+                    );
+                    let mut serialized = serialize_daemon_response(response).await;
+                    serialized.push('\n');
+                    if writer.write_all(serialized.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 if action.as_deref() == Some("retained_manager_effect_policy") {
                     let current = router.clone();
                     let selected_lane = lane_session.clone();

@@ -156,18 +156,23 @@ pub(crate) fn preflight_registered_orphan(
         .map(|_| ())
 }
 
-/// Adopt only in the daemon and lane started by the explicit adopt command.
+/// Adopt only in the daemon or isolated lane started by the explicit adopt command.
 pub(crate) async fn handle_registered_orphan_adopt(
     cmd: &Value,
     state: &mut DaemonState,
 ) -> Result<Value, String> {
-    let startup = env::var(crate::connection::REGISTERED_ADOPTION_STARTUP_ENV)
-        .ok()
-        .filter(|startup| {
-            cmd["_adoptStartupNonce"].as_str() == Some(startup.as_str())
-                && env::var("AGENT_BROWSER_SESSION").as_deref() == Ok(state.session_id.as_str())
-        })
-        .ok_or("runtime_adopt_startup_required")?;
+    let supplied = cmd["_adoptStartupNonce"].as_str();
+    let startup = match state.registered_adoption_nonce.as_deref() {
+        Some(nonce) if supplied == Some(nonce) => state.registered_adoption_nonce.take(),
+        Some(_) => None,
+        None => env::var(crate::connection::REGISTERED_ADOPTION_STARTUP_ENV)
+            .ok()
+            .filter(|startup| {
+                supplied == Some(startup.as_str())
+                    && env::var("AGENT_BROWSER_SESSION").as_deref() == Ok(state.session_id.as_str())
+            }),
+    }
+    .ok_or("runtime_adopt_startup_required")?;
     if state.browser.is_some() {
         return Err("runtime_adopt_browser_already_attached".into());
     }

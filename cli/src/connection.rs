@@ -1039,21 +1039,25 @@ fn wait_for_runtime_host_publication(session: &str, timeout: Duration) {
 
 pub(crate) const NO_LAUNCH_SESSION_ABSENT: &str = "no_launch_session_absent";
 
+pub(crate) const REGISTERED_ADOPTION_HOST_FIELD: &str = "_adoptExistingHost";
+
 pub(crate) const REGISTERED_ADOPTION_STARTUP_ENV: &str =
     "AGENT_BROWSER_REGISTERED_ADOPTION_STARTUP";
 
-/// Start only an absent daemon. An unresponsive live daemon is not an orphan.
-pub(crate) fn start_daemon_for_adoption(
+/// Select a reachable shared host, or start a host only after verifying the
+/// orphan and the prior process. The shared host checks its own lane registry.
+pub(crate) fn prepare_daemon_for_adoption(
     session: &str,
     options: &DaemonOptions,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     if !crate::validation::is_valid_session_name(session) {
         return Err(crate::validation::session_name_error(session));
     }
     require_runtime_host_admission_for_launch()?;
     let _lock = acquire_runtime_host_startup_lock(session)?;
     if daemon_ready(session) {
-        return Err("runtime_adopt_daemon_present".into());
+        cache_runtime_lane_config(session, options);
+        return Ok(None);
     }
     let prior_daemon_exited = match read_daemon_process_identity(session) {
         Ok(identity) => {
@@ -1082,7 +1086,7 @@ pub(crate) fn start_daemon_for_adoption(
     if start_daemon_with_adoption(session, options, Some(&nonce))?.already_running {
         return Err("runtime_adopt_daemon_present".into());
     }
-    Ok(nonce)
+    Ok(Some(nonce))
 }
 
 pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult, String> {

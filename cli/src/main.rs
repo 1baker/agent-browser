@@ -2649,8 +2649,10 @@ fn main() {
             };
             let drain = runtime_adoption::runtime_admission_drain_path()?;
             runtime_adoption::require_runtime_admission(&drain, "runtime_adopt", &cmd)?;
-            let nonce = connection::start_daemon_for_adoption(&flags.session, &options)?;
-            cmd["_adoptStartupNonce"] = json!(nonce);
+            match connection::prepare_daemon_for_adoption(&flags.session, &options)? {
+                Some(nonce) => cmd["_adoptStartupNonce"] = json!(nonce),
+                None => cmd[connection::REGISTERED_ADOPTION_HOST_FIELD] = json!(true),
+            }
             let response = connection::send_command_once(&cmd, &flags.session)?;
             if !response.success {
                 return Err(response
