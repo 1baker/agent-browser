@@ -987,9 +987,12 @@ Set `runtimeProfiles.baker-personal.userDataDir` or register the existing
 directory in the profile catalog. An attachment returns the running session's
 viewer URL. `agent-browser chromiumq --json` and the local MCP tool
 `chromiumq_open_or_attach` include the existing session ID and browser PID
-when attached. The verified browser, live target, and owned desktop can be
-reused after the original worker exits. Page actions still require explicit
-admission.
+when attached. If a reachable shared host is running an older build, the CLI
+reports both generations and the host PID. Have the operator stop that host,
+then retry. The new host recreates the browserless entry lane. It can reuse the
+verified registered browser and its handoff, and `tab new` can open a tab in
+that same browser after verifying the retained process, endpoint and target.
+Page actions still require explicit admission.
 
 Run `agent-browser chromiumq --check` to inspect the decision against the
 persisted SQLite inventory. It reports the action, profile path, PID, CDP port,

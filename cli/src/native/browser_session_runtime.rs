@@ -2768,9 +2768,15 @@ async fn recorded_browser_is_live(
         return Ok(false);
     }
     if !browsers.contains_key(&browser.id) {
-        let manager = match attach_recorded_browser(browser).await {
-            Ok(manager) => manager,
-            Err(_) => return Ok(false),
+        let manager = if browser.profile_id == super::remote_view::open::chromiumq::PROFILE
+            && browser.desktop.is_some()
+        {
+            reattach_registered_chromiumq(browser).await?
+        } else {
+            match attach_recorded_browser(browser).await {
+                Ok(manager) => manager,
+                Err(_) => return Ok(false),
+            }
         };
         let mut state = DaemonState::new();
         state.browser = Some(manager);
@@ -2823,6 +2829,57 @@ pub(super) async fn attach_verified_browser_endpoint(
         return Err("browser_session_profile_endpoint_identity_conflict".into());
     }
     BrowserManager::connect_cdp_background(endpoint, client).await
+}
+
+/// Rebuild the worker's CDP connection from the exact published chromiumQ
+/// process and a live target bound to one of its managed sessions.
+async fn reattach_registered_chromiumq(
+    browser: &ManagedBrowserInstance,
+) -> Result<BrowserManager, String> {
+    use super::browser_launch_custody_store::published_process_identity;
+    use super::browser_session_store::BrowserSessionSqliteStore;
+    use super::remote_view::open::chromiumq;
+
+    let store = BrowserSessionSqliteStore::open_read_only(
+        &BrowserSessionSqliteStore::default_sqlite_path()?,
+    )?;
+    let catalog = store.load_profile_catalog()?.catalog;
+    let path = chromiumq::configured_profile_path(
+        catalog
+            .profiles
+            .get(chromiumq::PROFILE)
+            .map(|row| row.user_data_dir.as_str()),
+    )?;
+    chromiumq::validate_profile_aliases(&path, &catalog)?;
+    let recorded = published_process_identity(store.remote_view_read_connection(), browser)
+        .map_err(|_| "chromiumq_managed_process_unregistered")?
+        .ok_or("chromiumq_managed_process_unregistered")?;
+    let processes = chromiumq::profile_processes(&path)?;
+    let [process] = processes.as_slice() else {
+        return Err("chromiumq_profile_process_changed: rerun chromiumQ".into());
+    };
+    chromiumq::verify_identity(&path, process, &recorded, &browser.cdp_endpoint)?;
+    let manager =
+        attach_verified_browser_endpoint(&browser.cdp_endpoint, browser.pid, process.clone())
+            .await?;
+    chromiumq::verify_identity(&path, process, &recorded, &browser.cdp_endpoint)?;
+    if published_process_identity(store.remote_view_read_connection(), browser)
+        .map_err(|_| "chromiumq_managed_process_unregistered")?
+        .as_ref()
+        != Some(&recorded)
+    {
+        return Err("chromiumq_process_identity_mismatch".into());
+    }
+    let state = store.load_session_state()?;
+    if state.browsers.get(&browser.id) != Some(browser)
+        || !browser.active_session_ids.iter().any(|session_id| {
+            chromiumq::registered_current_tab(&state, browser, session_id)
+                .is_some_and(|(_, tab)| manager.page_session_for_target(&tab.target_id).is_some())
+        })
+    {
+        return Err("chromiumq_managed_session_missing_or_ambiguous".into());
+    }
+    Ok(manager)
 }
 
 async fn attach_recorded_browser(

@@ -889,14 +889,33 @@ fn allow_legacy_daemon_sha_reuse() -> bool {
     )
 }
 
+fn runtime_host_pid(session: &str) -> Option<u32> {
+    fs::read_to_string(get_pid_path(session))
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid != 0)
+}
+
 fn daemon_executable_sha_matches(session: &str, expected_sha256: &str) -> bool {
+    let shared = crate::runtime_host::admission_enabled();
+    if shared {
+        if let Some(generation) = crate::runtime_host::read_manifest_generation(
+            &get_socket_dir(),
+            runtime_host_pid(session),
+        ) {
+            return generation == expected_sha256;
+        }
+    }
     let sha_path = get_executable_sha_path(session);
     match fs::read_to_string(&sha_path) {
         Ok(value) => {
             let value = value.trim();
-            value == expected_sha256 || daemon_executable_sha_pending_within_grace(&sha_path, value)
+            value == expected_sha256
+                || (!shared && daemon_executable_sha_pending_within_grace(&sha_path, value))
         }
-        Err(_) => allow_legacy_daemon_sha_reuse(),
+        Err(_) => !shared && allow_legacy_daemon_sha_reuse(),
     }
 }
 
@@ -1089,6 +1108,20 @@ pub(crate) fn prepare_daemon_for_adoption(
     Ok(Some(nonce))
 }
 
+/// A reachable shared endpoint stays in place until its operator stops it.
+fn stale_runtime_host_error(session: &str, cli_generation: Option<String>) -> String {
+    let pid = runtime_host_pid(session);
+    let generation = crate::runtime_host::read_manifest_generation(&get_socket_dir(), pid)
+        .unwrap_or_else(|| "unknown".to_owned());
+    let cli = cli_generation
+        .or_else(|| current_executable_sha256().ok())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let pid = pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string());
+    format!(
+        "runtime_host_generation_mismatch: running host generation {generation} (PID {pid}), CLI generation {cli}; stop the old host (ops), then retry"
+    )
+}
+
 pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult, String> {
     ensure_daemon_with_start(session, opts, start_daemon)
 }
@@ -1118,17 +1151,19 @@ fn ensure_daemon_with_start(
         // (daemon has a 100ms shutdown delay, so we wait longer)
         thread::sleep(Duration::from_millis(150));
         if daemon_ready(session) {
-            // Check version: if the running daemon is from a different CLI
-            // version (e.g. after an upgrade), kill it and start a fresh one.
-            let sha_matches = if running_daemon_uses_current_executable(session) == Some(true) {
-                true
+            // Check compatibility before routing ordinary commands. A reachable
+            // older host stays available for explicit operator recovery.
+            let shared = crate::runtime_host::admission_enabled();
+            let same_executable = running_daemon_uses_current_executable(session) == Some(true);
+            let cli_generation = if same_executable {
+                None
             } else {
-                current_executable_sha256()
-                    .ok()
-                    .as_deref()
-                    .map(|sha| daemon_executable_sha_matches(session, sha))
-                    .unwrap_or(true)
+                current_executable_sha256().ok()
             };
+            let sha_matches = same_executable
+                || cli_generation
+                    .as_deref()
+                    .map_or(!shared, |sha| daemon_executable_sha_matches(session, sha));
             let version_matches = daemon_version_matches(session);
             let auth_token_available = daemon_auth_token_available(session);
             if unsafe_claim_any_allows_daemon_reuse(auth_token_available) {
@@ -1150,6 +1185,9 @@ fn ensure_daemon_with_start(
                 ));
             }
             if !version_matches || !sha_matches {
+                if shared {
+                    return Err(stale_runtime_host_error(session, cli_generation));
+                }
                 let browserless_recovery = runtime_handoff_recovery_command()
                     .map(|command| format!("run `{command}` and follow the returned transaction plan before retrying"))
                     .unwrap_or_else(|| "automatic runtime replacement is unavailable on this platform; retain the runtime for operator-directed replacement".to_string());
@@ -1957,6 +1995,53 @@ mod tests {
         options.allow_stale_daemon_handoff = true;
         assert!(ensure_daemon(session, &options).is_ok());
         assert!(get_socket_path(session).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reachable_stale_shared_host_names_generations_and_preserves_host() {
+        let root = std::env::temp_dir().join(format!("ab-stale-shared-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            crate::runtime_host::RUNTIME_HOST_ENV,
+        ]);
+        guard.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "1");
+        let session = "chromiumq-entry";
+        let socket = get_socket_path(session);
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let pid = std::process::id();
+        fs::write(get_pid_path(session), pid.to_string()).unwrap();
+        fs::write(get_version_path(session), "0.0.0-fixture").unwrap();
+        let digest = current_executable_sha256().unwrap();
+        let old_generation = "a".repeat(64);
+        crate::runtime_host::write_manifest(&root, old_generation.clone()).unwrap();
+        fs::write(get_executable_sha_path(session), "pending").unwrap();
+        assert!(!daemon_executable_sha_matches(session, &digest));
+        assert!(daemon_executable_sha_matches(session, &old_generation));
+        write_daemon_auth_token(session, "fixture-token").unwrap();
+
+        let flags = crate::flags::parse_flags(&[]);
+        let options = DaemonOptions::from_flags(&flags);
+        let error = ensure_daemon_with_start(session, &options, |_, _| {
+            panic!("a reachable incompatible shared host must never be replaced automatically")
+        })
+        .err()
+        .unwrap();
+        assert!(error.contains(&old_generation), "{error}");
+        assert!(error.contains(&pid.to_string()), "{error}");
+        assert!(error.contains(&digest), "{error}");
+        assert!(
+            error.contains("stop the old host (ops), then retry"),
+            "{error}"
+        );
+        assert!(daemon_ready(session));
+        assert_eq!(
+            fs::read_to_string(get_pid_path(session)).unwrap(),
+            pid.to_string()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

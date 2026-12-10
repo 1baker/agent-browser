@@ -231,6 +231,20 @@ pub(crate) fn write_manifest(
     Ok((path, manifest))
 }
 
+/// Read the published generation only for the currently addressed endpoint.
+pub(crate) fn read_manifest_generation(socket_dir: &Path, pid: Option<u32>) -> Option<String> {
+    let path = socket_dir.join("runtime-host.json");
+    let manifest: RuntimeHostManifest = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let socket = socket_dir.join(format!("{RUNTIME_HOST_ENDPOINT_KEY}.sock"));
+    let generation = manifest.executable_generation;
+    (manifest.schema_version == "agent-browser.runtime-host.v1"
+        && Some(manifest.pid) == pid
+        && manifest.socket_identity == runtime_host_socket_identity(&socket).ok()?
+        && generation.len() == 64
+        && generation.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then_some(generation)
+}
+
 #[cfg(unix)]
 fn runtime_host_socket_identity(path: &Path) -> Result<String, String> {
     use std::os::unix::fs::MetadataExt;

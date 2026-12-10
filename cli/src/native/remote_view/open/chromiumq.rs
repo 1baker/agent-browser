@@ -1,7 +1,8 @@
 //! Exact-profile selection for the chromiumQ Remote View entry.
 
 use agent_browser_service_model::{
-    BrowserSessionState, ManagedBrowserInstance, ManagedBrowserSession, RemoteViewTabHandoff,
+    BrowserSessionState, ManagedBrowserInstance, ManagedBrowserSession, ManagedBrowserTab,
+    RemoteViewTabHandoff,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -11,6 +12,8 @@ pub(crate) const SESSION: &str = "chromiumq-baker-personal";
 const ENTRY_LANE: &str = "chromiumq-entry";
 
 /// Use the same authenticated daemon action for the local CLI and local MCP.
+/// Once the old shared host exits, ordinary daemon startup recreates the
+/// browserless entry lane and the new host reads the exact retained registration.
 pub(crate) fn request(flags: &crate::flags::Flags) -> Result<Value, String> {
     let options = crate::connection::DaemonOptions {
         profile: None,
@@ -113,6 +116,27 @@ pub(crate) struct Attachment<'a> {
     pub stale_sessions: Vec<&'a str>,
 }
 
+/// Find the reciprocal session and current-tab records for a registered browser.
+pub(crate) fn registered_current_tab<'a>(
+    state: &'a BrowserSessionState,
+    browser: &ManagedBrowserInstance,
+    session_id: &str,
+) -> Option<(&'a ManagedBrowserSession, &'a ManagedBrowserTab)> {
+    let session = state.sessions.get(session_id).filter(|session| {
+        session.id == session_id
+            && session.profile_id == PROFILE
+            && session.browser_id == browser.id
+    })?;
+    let tab_id = session.current_tab_id.as_ref()?;
+    let tab = state.tabs.get(tab_id).filter(|tab| {
+        tab.id == *tab_id
+            && tab.browser_id == browser.id
+            && tab.session_id == session.id
+            && !tab.target_id.is_empty()
+    })?;
+    Some((session, tab))
+}
+
 /// Classify only reciprocal records against a successfully observed target inventory.
 pub(crate) fn select_attachment<'a>(
     state: &'a BrowserSessionState,
@@ -126,19 +150,7 @@ pub(crate) fn select_attachment<'a>(
         if !seen_sessions.insert(id) {
             continue;
         }
-        let Some(session) = state.sessions.get(id).filter(|session| {
-            session.id == *id && session.profile_id == PROFILE && session.browser_id == browser.id
-        }) else {
-            continue;
-        };
-        let Some(tab) = session.current_tab_id.as_ref().and_then(|tab_id| {
-            state.tabs.get(tab_id).filter(|tab| {
-                tab.id == *tab_id
-                    && tab.browser_id == browser.id
-                    && tab.session_id == session.id
-                    && !tab.target_id.is_empty()
-            })
-        }) else {
+        let Some((session, tab)) = registered_current_tab(state, browser, id) else {
             continue;
         };
         if !targets.contains(&tab.target_id) {

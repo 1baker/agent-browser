@@ -3891,7 +3891,9 @@ mod tests {
                         .parse()
                         .unwrap();
                     let endpoint = std::env::var("AB_CHROMIUMQ_FIXTURE_CDP").unwrap();
-                    publish_chromiumq_fixture(pid, endpoint, HANDOFF);
+                    let target = std::env::var("AB_CHROMIUMQ_FIXTURE_TARGET")
+                        .unwrap_or_else(|_| "fixture-target".into());
+                    publish_chromiumq_fixture(pid, endpoint, &target, HANDOFF);
                     Ok(json!({"published":true}))
                 }
                 "check" => super::super::remote_view::open::chromiumq::check(),
@@ -4129,7 +4131,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn publish_chromiumq_fixture(pid: u32, endpoint: String, handoff: &str) {
+    fn publish_chromiumq_fixture(pid: u32, endpoint: String, target: &str, handoff: &str) {
         use agent_browser_service_model::{RecordedProcessIdentity, RemoteViewFixedDesktop};
         use serde_json::{json, Value};
 
@@ -4193,7 +4195,7 @@ mod tests {
             "fixture-tab".into(),
             serde_json::from_value(json!({
                 "id":"fixture-tab","browserId":"fixture-browser","sessionId":"fixture-session",
-                "targetId":"fixture-target","createdAtMs":1,"lastActivityAtMs":1
+                "targetId":target,"createdAtMs":1,"lastActivityAtMs":1
             }))
             .unwrap(),
         );
