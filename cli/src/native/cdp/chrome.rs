@@ -893,15 +893,22 @@ fn apply_linux_remote_headed_rendering_flags(args: &mut Vec<String>, options: &L
         &["Vulkan", "DefaultANGLEVulkan", "VulkanFromANGLE"],
     );
     push_launch_arg_if_absent(args, &options.args, "--disable-vulkan", "--disable-vulkan");
-    push_launch_arg_if_absent(args, &options.args, "--disable-gpu", "--disable-gpu");
     push_launch_arg_if_absent(
         args,
         &options.args,
         "--disable-gpu-compositing",
         "--disable-gpu-compositing",
     );
-    push_launch_arg_if_absent(args, &options.args, "--use-gl", "--use-gl=desktop");
-    push_launch_arg_if_absent(args, &options.args, "--use-angle", "--use-angle=gl");
+    // Use CPU-backed ANGLE for WebGL unless the caller disabled the GPU.
+    if !has_launch_arg(&options.args, "--disable-gpu") {
+        push_launch_arg_if_absent(args, &options.args, "--use-gl", "--use-gl=angle");
+        push_launch_arg_if_absent(
+            args,
+            &options.args,
+            "--use-angle",
+            "--use-angle=swiftshader",
+        );
+    }
 }
 
 fn apply_remote_headed_window_flags(args: &mut Vec<String>, options: &LaunchOptions) {
@@ -4545,7 +4552,7 @@ int main(void) {
             .expect("disable-features should be present");
 
         assert!(result.args.iter().any(|arg| arg == "--disable-vulkan"));
-        assert!(result.args.iter().any(|arg| arg == "--disable-gpu"));
+        assert!(!has_launch_arg(&result.args, "--disable-gpu"));
         assert!(result
             .args
             .iter()
@@ -4555,11 +4562,18 @@ int main(void) {
             .args
             .iter()
             .any(|arg| arg == "--hide-crash-restore-bubble"));
-        assert!(result.args.iter().any(|arg| arg == "--use-gl=desktop"));
-        assert!(result.args.iter().any(|arg| arg == "--use-angle=gl"));
-        assert!(disable_features.contains("Vulkan"));
-        assert!(disable_features.contains("DefaultANGLEVulkan"));
-        assert!(disable_features.contains("VulkanFromANGLE"));
+        assert!(result.args.iter().any(|arg| arg == "--use-gl=angle"));
+        assert!(result
+            .args
+            .iter()
+            .any(|arg| arg == "--use-angle=swiftshader"));
+        let disabled_features = disable_features
+            .trim_start_matches("--disable-features=")
+            .split(',')
+            .collect::<Vec<_>>();
+        for feature in ["Vulkan", "DefaultANGLEVulkan", "VulkanFromANGLE"] {
+            assert!(disabled_features.contains(&feature), "{feature}");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -4572,22 +4586,56 @@ int main(void) {
                 "--use-gl=egl".to_string(),
                 "--use-angle=swiftshader-webgl".to_string(),
                 "--disable-vulkan".to_string(),
-                "--disable-features=Translate".to_string(),
+                "--disable-features=MediaRouter".to_string(),
             ],
             ..Default::default()
         };
         let result = build_chrome_args(&opts, true).unwrap();
 
-        assert!(!result.args.iter().any(|arg| arg == "--use-gl=desktop"));
-        assert!(!result.args.iter().any(|arg| arg == "--use-angle=gl"));
+        for (key, expected) in [
+            ("--use-gl", "--use-gl=egl"),
+            ("--use-angle", "--use-angle=swiftshader-webgl"),
+            ("--disable-vulkan", "--disable-vulkan"),
+        ] {
+            let matching_args: Vec<_> = result
+                .args
+                .iter()
+                .filter(|arg| has_launch_arg(std::slice::from_ref(*arg), key))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(matching_args, [expected]);
+        }
         assert_eq!(
             result
                 .args
                 .iter()
-                .filter(|arg| *arg == "--disable-vulkan")
+                .rfind(|arg| arg.starts_with("--disable-features="))
+                .map(String::as_str),
+            Some("--disable-features=MediaRouter")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_args_remote_headed_honors_explicit_disable_gpu() {
+        let opts = LaunchOptions {
+            headless: false,
+            remote_headed: true,
+            args: vec!["--disable-gpu".to_string()],
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts, true).unwrap();
+
+        assert_eq!(
+            result
+                .args
+                .iter()
+                .filter(|arg| *arg == "--disable-gpu")
                 .count(),
             1
         );
+        assert!(!has_launch_arg(&result.args, "--use-gl"));
+        assert!(!has_launch_arg(&result.args, "--use-angle"));
     }
 
     #[test]
