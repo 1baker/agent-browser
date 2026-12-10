@@ -2041,6 +2041,7 @@ fn force_close_session_from_metadata(session: &str) -> Result<bool, String> {
             "refusing to close shared runtime-host control metadata as a browser lane".to_string(),
         );
     }
+    native::remote_view::open::chromiumq::require_legacy_browser_closed(session)?;
     let pid_path = get_socket_dir().join(format!("{}.pid", session));
     let pid = fs::read_to_string(&pid_path)
         .ok()

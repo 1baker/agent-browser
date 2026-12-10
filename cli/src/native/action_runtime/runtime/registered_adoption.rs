@@ -319,7 +319,7 @@ pub(crate) fn repair_chromiumq_session(
     verify_identity(profile_path, process, &recorded.process_identity, endpoint)?;
     Ok(
         json!({"status":"attached","sessionId":session_name,"sessionName":session_name,
-        "profileId":PROFILE,"browserId":browser.id,"viewerUrl":viewer.as_str()}),
+        "profileId":PROFILE,"browserId":browser.id,"pid":process.pid,"viewerUrl":viewer.as_str()}),
     )
 }
 

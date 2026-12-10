@@ -321,13 +321,17 @@ fn check_registered_orphan_adoption(existing_host: bool, chromiumq_entry: bool) 
     }
 
     let fixture = Fixture::new();
-    let profile = fixture.root.join("profile");
-    fs::create_dir(&profile).unwrap();
+    let profile = fixture.root.join(if chromiumq_entry {
+        ".local/share/agent-browser-dev/profiles/baker-personal/user-data"
+    } else {
+        "profile"
+    });
+    fs::create_dir_all(&profile).unwrap();
     let sentinel = profile.join("sentinel");
     fs::write(&sentinel, "retained").unwrap();
     let executable = fixture.root.join("chrome");
     fs::copy("/bin/bash", &executable).unwrap();
-    let browser = FixtureChild(
+    let mut browser = FixtureChild(
         Command::new(&executable)
             .args(["-c", "read -r", "chrome"])
             .arg(format!("--user-data-dir={}", profile.display()))
@@ -497,23 +501,41 @@ exit 19
         profile_row["id"] = json!("baker-personal");
         profile_row["name"] = json!("baker-personal");
         state["profiles"] = json!({"baker-personal":profile_row});
-        state["sessions"] = json!({});
-        state["tabs"] = json!({});
-        state["browsers"]["session:fixture"]["profileId"] = json!("baker-personal");
-        state["browsers"]["session:fixture"]["viewStreams"] = json!([{
+        const SESSION: &str = "chromiumq-4";
+        const BROWSER: &str = "session:chromiumq-4";
+        let mut remote_browser = state["browsers"]["session:fixture"].take();
+        remote_browser["id"] = json!(BROWSER);
+        remote_browser["activeSessionIds"] = json!([SESSION]);
+        remote_browser["profileId"] = json!("baker-personal");
+        remote_browser["host"] = json!("remote_headed");
+        remote_browser["displayName"] = json!(":190");
+        remote_browser["displayAllocationId"] = json!("fixture-display");
+        remote_browser["viewStreams"] = json!([{
             "id":"fixture-view","provider":"rdp_gateway","routeId":"fixture-route",
             "viewportWidth":1280,"viewportHeight":720,"state":"ready"
         }]);
+        state["browsers"] = json!({(BROWSER): remote_browser});
+        let mut process_identity = state["browserProcessIdentities"]["session:fixture"].take();
+        process_identity["runtimeProfile"] = json!("baker-personal");
+        state["browserProcessIdentities"] = json!({(BROWSER): process_identity});
+        state["sessions"] = json!({});
+        state["tabs"] = json!({});
         state["remoteViewRoutes"] = json!({"fixture-route":{
-            "id":"fixture-route","provider":"rdp_gateway","browserId":"session:fixture",
-            "sessionId":"fixture","externalUrl":"https://viewer.example.test:9443/1"
+            "id":"fixture-route","provider":"rdp_gateway","browserId":BROWSER,
+            "sessionId":SESSION,"displayAllocationId":"fixture-display",
+            "externalUrl":"https://viewer.example.test:9443/1","state":"ready"
+        }});
+        state["displayAllocations"] = json!({"fixture-display":{
+            "id":"fixture-display","displayName":":190","ownerSessionId":SESSION,
+            "ownerBrowserId":BROWSER,"profileId":"baker-personal",
+            "browserBuild":"stealthcdp_chromium","host":"remote_headed",
+            "routeIds":["fixture-route"],"state":"ready"
         }});
         fs::write(
             profile.join("DevToolsActivePort"),
             format!("{}\n/devtools/browser/fixture\n", address.port()),
         )
         .unwrap();
-        fs::write(&state_path, state.to_string()).unwrap();
         let configured_cli = |args: &[&str]| {
             let mut command = fixture.cli(args);
             command
@@ -537,6 +559,17 @@ exit 19
         let help = fixture.cli(&["chromiumq", "--help"]).output().unwrap();
         assert!(help.status.success());
         assert!(String::from_utf8_lossy(&help.stdout).contains("3 attached"));
+        let missing = call();
+        assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+        assert!(
+            String::from_utf8_lossy(&missing.stdout)
+                .contains("runtimeProfiles.baker-personal.userDataDir"),
+            "{missing:?}"
+        );
+        let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        settings["runtimeProfiles"]["baker-personal"]["userDataDir"] =
+            json!("~/.local/share/agent-browser-dev/profiles/baker-personal/user-data");
+        fs::write(&config, settings.to_string()).unwrap();
         let mut unregistered = state.clone();
         unregistered["browserProcessIdentities"] = json!({});
         unregistered["browsers"] = json!({});
@@ -551,7 +584,7 @@ exit 19
         fs::write(&state_path, state.to_string()).unwrap();
 
         let mut stale = state.clone();
-        stale["browserProcessIdentities"]["session:fixture"]["processIdentity"]["startToken"] =
+        stale["browserProcessIdentities"][BROWSER]["processIdentity"]["startToken"] =
             json!("stale");
         fs::write(&state_path, stale.to_string()).unwrap();
         let refused = call();
@@ -578,7 +611,9 @@ exit 19
         assert_eq!(second.status.code(), Some(3), "{second:?}");
         let second: Value = serde_json::from_slice(&second.stdout).unwrap();
         assert_eq!(first, second);
-        assert_eq!(first["sessionId"], "fixture");
+        assert_eq!(first["status"], "attached");
+        assert_eq!(first["pid"], pid);
+        assert_eq!(first["sessionId"], SESSION);
         assert_eq!(first["viewerUrl"], "https://viewer.example.test:9443/1");
         let mut agent = configured_cli(&["mcp", "serve"])
             .stdin(Stdio::piped())
@@ -604,13 +639,52 @@ exit 19
         assert_eq!(payload["data"], first);
         let recovered: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
         assert_eq!(
-            recovered["sessions"]["fixture"]["browserIds"],
-            json!(["session:fixture"])
+            recovered["sessions"][SESSION]["browserIds"],
+            json!([BROWSER])
         );
-        assert_eq!(recovered["browsers"]["session:fixture"]["pid"], pid);
+        assert_eq!(recovered["browsers"][BROWSER]["pid"], pid);
         assert!(!launch_marker.exists());
         assert!(!unexpected_browser_effect.load(Ordering::Relaxed));
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "retained");
+
+        let assert_close_incomplete = |closed: std::process::Output| {
+            let response: Value = serde_json::from_slice(&closed.stdout).unwrap();
+            assert!(!closed.status.success(), "{response}");
+            let error = response["error"].as_str().unwrap();
+            assert!(error.contains("close_incomplete"), "{response}");
+            assert!(error.contains(&format!("pid={pid}")), "{response}");
+            assert!(PathBuf::from(format!("/proc/{pid}/exe")).exists());
+        };
+        // The managed CLI, native lane, and stale-daemon fallback must all
+        // refuse to claim the browser closed while this exact PID survives.
+        assert_close_incomplete(
+            configured_cli(&["--session", SESSION, "--json", "close"])
+                .output()
+                .unwrap(),
+        );
+        assert_close_incomplete(
+            configured_cli(&["--json", "close"])
+                .env("AGENT_BROWSER_SESSION", SESSION)
+                .output()
+                .unwrap(),
+        );
+        assert_close_incomplete(
+            configured_cli(&["--session", SESSION, "--json", "close"])
+                .env("AGENT_BROWSER_RUNTIME_HOST", "0")
+                .output()
+                .unwrap(),
+        );
+        assert!(!unexpected_browser_effect.load(Ordering::Relaxed));
+        // A stale browser registration can be closed once its process has exited.
+        browser.0.kill().unwrap();
+        browser.0.wait().unwrap();
+        let closed = configured_cli(&["--session", SESSION, "--json", "close"])
+            .env("AGENT_BROWSER_RUNTIME_HOST", "0")
+            .output()
+            .unwrap();
+        assert!(closed.status.success(), "{closed:?}");
+        let response: Value = serde_json::from_slice(&closed.stdout).unwrap();
+        assert_eq!(response["data"]["closed"], true);
         return;
     }
 

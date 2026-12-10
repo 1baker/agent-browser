@@ -2247,6 +2247,26 @@ async fn handle_close_with_context(
     state: &mut DaemonState,
     preserve_registered_work: bool,
 ) -> Result<Value, String> {
+    use crate::native::remote_view::open::chromiumq;
+    let browser = state.browser.as_ref();
+    let manager_profile = browser
+        .and_then(BrowserManager::runtime_profile_name)
+        .map(str::to_owned);
+    let profile = state
+        .attached_runtime_profile
+        .as_deref()
+        .or(manager_profile.as_deref());
+    let browser_pid = state
+        .attached_browser_pid
+        .or_else(|| browser.and_then(BrowserManager::browser_pid));
+    if !preserve_registered_work
+        && state.close_behavior == CloseBehavior::Detach
+        && profile == Some(chromiumq::PROFILE)
+    {
+        if let Some(pid) = browser_pid {
+            chromiumq::require_browser_pid_exited(pid)?;
+        }
+    }
     // A recovered manager borrows CDP and has no Child to reap. Pin its exact
     // process before Browser.close can make PID-based discovery disappear.
     let retained_close = if let Some(binding) = state.runtime_owner_binding.as_ref().filter(|_| {
@@ -2341,7 +2361,6 @@ async fn handle_close_with_context(
         }
     }
     if let Some(ref mut mgr) = state.browser {
-        let runtime_profile = mgr.runtime_profile_name().map(str::to_string);
         if (attached_runtime_profile.is_some() || attached_browser_pid.is_some())
             && close_behavior == CloseBehavior::CloseBrowser
         {
@@ -2350,7 +2369,7 @@ async fn handle_close_with_context(
                 .send_command_no_params("Browser.close", None)
                 .await;
         }
-        if close_behavior == CloseBehavior::Detach && runtime_profile.is_some() {
+        if close_behavior == CloseBehavior::Detach && manager_profile.is_some() {
             mgr.detach_runtime_browser()?;
         } else {
             let outcome = mgr.close_with_outcome().await?;
@@ -2363,13 +2382,6 @@ async fn handle_close_with_context(
             shutdown_outcome.force_kill_succeeded |= outcome.force_kill_succeeded;
             shutdown_outcome.force_kill_failed |= outcome.force_kill_failed;
             shutdown_outcome.errors.extend(outcome.errors);
-            if let Some(runtime_profile) = runtime_profile {
-                if attached_runtime_profile.as_deref() != Some(runtime_profile.as_str())
-                    && browser_shutdown_confirmed(&shutdown_outcome)
-                {
-                    let _ = clear_runtime_state(&runtime_profile);
-                }
-            }
         }
     }
     if let Some(runtime_profile) = attached_runtime_profile.as_ref() {
@@ -2386,9 +2398,6 @@ async fn handle_close_with_context(
                 shutdown_outcome.force_kill_succeeded |= outcome.force_kill_succeeded;
                 shutdown_outcome.force_kill_failed |= outcome.force_kill_failed;
                 shutdown_outcome.errors.extend(outcome.errors);
-            }
-            if browser_shutdown_confirmed(&shutdown_outcome) {
-                let _ = clear_runtime_state(runtime_profile);
             }
         }
     } else if close_behavior == CloseBehavior::CloseBrowser {
@@ -2434,13 +2443,32 @@ async fn handle_close_with_context(
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
     }
-    state.browser = None;
-    if close_behavior == CloseBehavior::CloseBrowser
-        && !browser_shutdown_confirmed(&shutdown_outcome)
+    let process_exit_error = if close_behavior == CloseBehavior::CloseBrowser
+        && !shutdown_outcome.exact_process_exited
     {
-        state.attached_runtime_profile = attached_runtime_profile;
-        state.attached_browser_pid = attached_browser_pid;
-        state.close_behavior = CloseBehavior::CloseBrowser;
+        browser_pid.and_then(|pid| chromiumq::require_browser_pid_exited(pid).err())
+    } else {
+        None
+    };
+    if let Some(error) = process_exit_error.as_ref() {
+        shutdown_outcome.errors.push(error.clone());
+    }
+    state.browser = None;
+    if close_behavior == CloseBehavior::CloseBrowser {
+        if browser_shutdown_confirmed(&shutdown_outcome) {
+            if let Some(profile) = attached_runtime_profile.as_deref() {
+                let _ = clear_runtime_state(profile);
+            }
+            if let Some(profile) = manager_profile.as_deref() {
+                if attached_runtime_profile.as_deref() != Some(profile) {
+                    let _ = clear_runtime_state(profile);
+                }
+            }
+        } else {
+            state.attached_runtime_profile = attached_runtime_profile;
+            state.attached_browser_pid = browser_pid;
+            state.close_behavior = CloseBehavior::CloseBrowser;
+        }
     }
     state.launch_hash = None;
     state.screencasting = false;
@@ -2475,6 +2503,9 @@ async fn handle_close_with_context(
         server.shutdown();
     }
     state.ref_map.clear();
+    if let Some(error) = process_exit_error {
+        return Err(error);
+    }
     if managed_close_claim.is_some()
         && close_behavior == CloseBehavior::CloseBrowser
         && browser_terminal_evidence(&shutdown_outcome).is_none()

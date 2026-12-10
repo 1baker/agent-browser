@@ -42,6 +42,42 @@ pub(crate) fn request(flags: &crate::flags::Flags) -> Result<Value, String> {
     Ok(result)
 }
 
+/// Resolve an existing configured profile directory without the runtime default.
+pub(crate) fn configured_profile_path(
+    catalog_path: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    let config = crate::flags::load_config(&[])?;
+    let configured = config
+        .runtime_profiles
+        .as_ref()
+        .and_then(|profiles| profiles.get(PROFILE))
+        .and_then(|profile| profile.user_data_dir.as_deref())
+        .or_else(|| {
+            config
+                .service
+                .as_ref()?
+                .profiles
+                .as_ref()?
+                .get(PROFILE)?
+                .user_data_dir
+                .as_deref()
+        });
+    let path = configured.or(catalog_path).filter(|path| !path.trim().is_empty()).ok_or(
+        "chromiumq_profile_unconfigured: set runtimeProfiles.baker-personal.userDataDir or register baker-personal in the profile catalog",
+    )?;
+    if !path.starts_with("~/") && !std::path::Path::new(path).is_absolute() {
+        return Err(
+            "chromiumq_profile_path_unavailable: baker-personal requires an absolute directory"
+                .into(),
+        );
+    }
+    let path = crate::runtime_profile::resolve_profile(Some(path), Some(PROFILE))?.user_data_dir;
+    path.canonicalize()
+        .ok()
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| "chromiumq_profile_path_unavailable: check runtimeProfiles.baker-personal.userDataDir or the profile catalog".into())
+}
+
 /// Serialize the decision with its launch or attachment across runtime hosts.
 pub(crate) fn lock_profile(path: &std::path::Path) -> Result<std::fs::File, String> {
     let mut options = std::fs::OpenOptions::new();
@@ -107,7 +143,7 @@ pub(crate) fn attach(
     }
     Ok(json!({
         "status":"attached", "sessionId":session.id, "sessionName":session.name,
-        "profileId":PROFILE, "browserId":browser.id, "handoffId":handoff.id,
+        "profileId":PROFILE, "browserId":browser.id, "pid":browser.pid, "handoffId":handoff.id,
         "viewerUrl":viewer(&handoff.id)?,
     }))
 }
@@ -255,6 +291,33 @@ pub(crate) fn managed_viewer(handoff: &str) -> Result<String, String> {
         .join(&route)
         .map(|viewer| viewer.to_string())
         .map_err(|_| "remote_view_presentation_path_invalid".into())
+}
+
+/// A legacy route may have a live browser even after its CLI daemon exits.
+pub(crate) fn require_legacy_browser_closed(session: &str) -> Result<(), String> {
+    let state = crate::native::service_store::load_default_service_state_snapshot()?;
+    for browser in state.browsers.values().filter(|browser| {
+        browser.profile_id.as_deref() == Some(PROFILE)
+            && browser
+                .active_session_ids
+                .iter()
+                .any(|name| name == session)
+    }) {
+        if let Some(pid) = browser.pid {
+            require_browser_pid_exited(pid)?;
+        }
+    }
+    Ok(())
+}
+
+/// Report success only after the known browser PID has left the process table.
+pub(crate) fn require_browser_pid_exited(pid: u32) -> Result<(), String> {
+    use crate::process_identity::{observe_process, ProcessObservation};
+    if matches!(observe_process(pid), ProcessObservation::Missing) {
+        Ok(())
+    } else {
+        Err(format!("close_incomplete:pid={pid}"))
+    }
 }
 
 pub(crate) fn require_no_legacy_owner(profile: &std::path::Path) -> Result<(), String> {

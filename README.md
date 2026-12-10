@@ -6890,14 +6890,17 @@ proof for clients that require them.
 ### Open or attach baker-personal
 
 With the workstation wrapper installed, run `chromiumQ` in WSL to open or attach
-the named `baker-personal` profile through Agent Browser's managed Remote View.
-The command prints the verified viewer URL. `agent-browser chromiumq --json`
-and the local MCP tool `chromiumq_open_or_attach` also return the session ID.
-Page actions still require the existing explicit admission.
+the configured `baker-personal` profile through Agent Browser's Remote View.
+Set `runtimeProfiles.baker-personal.userDataDir` or register the existing
+directory in the profile catalog. An attachment returns the running session's
+viewer URL. `agent-browser chromiumq --json` and the local MCP tool
+`chromiumq_open_or_attach` include the existing session ID and browser PID
+when attached. Page actions still require explicit admission.
 
 Exit codes are 0 for opened, 3 for attached, and 2 for refused. On
 `chromiumq_worker_lost`, close that browser window and rerun `chromiumQ`.
-The next managed open reuses the retained profile directory.
+If `close` reports `close_incomplete`, the reported browser PID may still be
+running.
 
 ### Launch chromiumQ on a native Remote View desktop
 

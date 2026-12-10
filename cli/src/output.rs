@@ -6426,8 +6426,10 @@ Examples:
             r#"
 Usage: agent-browser chromiumq [--json]
 
-Open or attach the baker-personal browser through managed Remote View.
-Print the verified viewer URL. --json also returns the session identity.
+Open or attach the configured baker-personal browser through Remote View.
+Set runtimeProfiles.baker-personal.userDataDir or use the profile catalog.
+Print the verified viewer URL. --json includes the existing session and PID on attach.
+A close_incomplete error includes the browser PID.
 Exit codes: 0 opened, 3 attached, 2 refused (reason on stderr).
 "#
         }

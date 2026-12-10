@@ -554,9 +554,17 @@ pub(crate) async fn execute_shared_remote_view_open(
         // The same managed host lock fences selection, launch and publication
         // for CLI and API calls. The provider also retains its launch fence.
         if open_or_attach {
-            if let Some(result) = host.attach_chromiumq()? {
+            use super::remote_view::open::chromiumq;
+            let catalog_profile = host.catalog.profiles.get(chromiumq::PROFILE);
+            let path = chromiumq::configured_profile_path(
+                catalog_profile.map(|profile| profile.user_data_dir.as_str()),
+            )?;
+            if let Some(result) = host.attach_chromiumq(&path)? {
                 return Ok(Some(result));
             }
+            // The exact-open path uses explicit profile registration and cannot
+            // fall back to a default named runtime directory.
+            command["profile"] = serde_json::json!(path);
         }
         if command.get("url").is_none() && command.get("browserId").is_some() && command.get("targetId").is_some() {
             return host.prepare_existing_task_handoff(&name, &command).map(Some);
@@ -679,28 +687,20 @@ pub(crate) async fn execute_shared_remote_view_open(
 }
 
 impl DefaultBrowserSessionHost {
-    fn attach_chromiumq(&mut self) -> Result<Option<serde_json::Value>, String> {
+    fn attach_chromiumq(&mut self, path: &Path) -> Result<Option<serde_json::Value>, String> {
         use super::remote_view::open::chromiumq;
         use crate::process_identity::{observe_process, ProcessObservation};
-        let profile = self
-            .catalog
-            .profiles
-            .get(chromiumq::PROFILE)
-            .ok_or("chromiumq_profile_unregistered")?;
-        let path = Path::new(&profile.user_data_dir)
-            .canonicalize()
-            .map_err(|_| "chromiumq_profile_path_unavailable")?;
         if self.catalog.profiles.values().any(|candidate| {
             candidate.id != chromiumq::PROFILE
                 && Path::new(&candidate.user_data_dir)
                     .canonicalize()
                     .ok()
-                    .as_ref()
-                    == Some(&path)
+                    .as_deref()
+                    == Some(path)
         }) {
             return Err("chromiumq_profile_alias_ambiguous".into());
         }
-        let processes = chromiumq::profile_processes(&path)?;
+        let processes = chromiumq::profile_processes(path)?;
         let managed = self
             .state
             .browsers
@@ -710,12 +710,12 @@ impl DefaultBrowserSessionHost {
             .collect::<Vec<_>>();
         let (browser, process) = match chromiumq::select_profile(&managed, &processes)? {
             chromiumq::ProfileSelection::Open => {
-                chromiumq::require_no_legacy_owner(&path)?;
+                chromiumq::require_no_legacy_owner(path)?;
                 return Ok(None);
             }
             chromiumq::ProfileSelection::Legacy(process) => {
                 let attached =
-                    super::action_runtime::runtime::repair_chromiumq_session(&path, process)?;
+                    super::action_runtime::runtime::repair_chromiumq_session(path, process)?;
                 return Ok(Some(
                     serde_json::json!({"success":true,"chromiumqAttachment":attached}),
                 ));
@@ -728,7 +728,7 @@ impl DefaultBrowserSessionHost {
         )
         .map_err(|_| "chromiumq_managed_process_unregistered")?
         .ok_or("chromiumq_managed_process_unregistered")?;
-        chromiumq::verify_identity(&path, process, &recorded, &browser.cdp_endpoint)?;
+        chromiumq::verify_identity(path, process, &recorded, &browser.cdp_endpoint)?;
         let result = chromiumq::attach(
             &self.state,
             browser,
@@ -740,7 +740,7 @@ impl DefaultBrowserSessionHost {
             },
             chromiumq::managed_viewer,
         )?;
-        chromiumq::verify_identity(&path, process, &recorded, &browser.cdp_endpoint)?;
+        chromiumq::verify_identity(path, process, &recorded, &browser.cdp_endpoint)?;
         Ok(Some(
             serde_json::json!({"success":true,"chromiumqAttachment":result}),
         ))
@@ -2429,7 +2429,13 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
                 }))
             }
             "browser_session_close" => {
-                let session_id = self.session_id_from_command(command)?;
+                let session_id = self.session_id_from_command(command).or_else(|error| {
+                    if error.starts_with("browser_session_not_found_by_name:") {
+                        let name = required_string(command, "sessionName")?;
+                        super::remote_view::open::chromiumq::require_legacy_browser_closed(name)?;
+                    }
+                    Err(error)
+                })?;
                 let preserve = match command.get("leaveOpen") {
                     Some(value) => value
                         .as_bool()
