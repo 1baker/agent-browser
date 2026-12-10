@@ -899,14 +899,16 @@ fn apply_linux_remote_headed_rendering_flags(args: &mut Vec<String>, options: &L
         "--disable-gpu-compositing",
         "--disable-gpu-compositing",
     );
-    // Use CPU-backed ANGLE for WebGL unless the caller disabled the GPU.
+    // The tested chromiumQ 158 build lacks vk_swiftshader_icd.json. On Xvfb,
+    // ANGLE OpenGL reached Mesa llvmpipe with the GPU blocklist override.
     if !has_launch_arg(&options.args, "--disable-gpu") {
         push_launch_arg_if_absent(args, &options.args, "--use-gl", "--use-gl=angle");
+        push_launch_arg_if_absent(args, &options.args, "--use-angle", "--use-angle=gl");
         push_launch_arg_if_absent(
             args,
             &options.args,
-            "--use-angle",
-            "--use-angle=swiftshader",
+            "--ignore-gpu-blocklist",
+            "--ignore-gpu-blocklist",
         );
     }
 }
@@ -4563,10 +4565,11 @@ int main(void) {
             .iter()
             .any(|arg| arg == "--hide-crash-restore-bubble"));
         assert!(result.args.iter().any(|arg| arg == "--use-gl=angle"));
+        assert!(result.args.iter().any(|arg| arg == "--use-angle=gl"));
         assert!(result
             .args
             .iter()
-            .any(|arg| arg == "--use-angle=swiftshader"));
+            .any(|arg| arg == "--ignore-gpu-blocklist"));
         let disabled_features = disable_features
             .trim_start_matches("--disable-features=")
             .split(',')
@@ -4586,6 +4589,7 @@ int main(void) {
                 "--use-gl=egl".to_string(),
                 "--use-angle=swiftshader-webgl".to_string(),
                 "--disable-vulkan".to_string(),
+                "--ignore-gpu-blocklist".to_string(),
                 "--disable-features=MediaRouter".to_string(),
             ],
             ..Default::default()
@@ -4596,6 +4600,7 @@ int main(void) {
             ("--use-gl", "--use-gl=egl"),
             ("--use-angle", "--use-angle=swiftshader-webgl"),
             ("--disable-vulkan", "--disable-vulkan"),
+            ("--ignore-gpu-blocklist", "--ignore-gpu-blocklist"),
         ] {
             let matching_args: Vec<_> = result
                 .args
@@ -4636,6 +4641,7 @@ int main(void) {
         );
         assert!(!has_launch_arg(&result.args, "--use-gl"));
         assert!(!has_launch_arg(&result.args, "--use-angle"));
+        assert!(!has_launch_arg(&result.args, "--ignore-gpu-blocklist"));
     }
 
     #[test]
