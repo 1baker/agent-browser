@@ -722,17 +722,7 @@ impl DefaultBrowserSessionHost {
         chromiumq::verify_identity(path, process, &recorded, &browser.cdp_endpoint)?;
         let targets = chromiumq::live_targets(&browser.cdp_endpoint)?;
         let attachment = chromiumq::select_attachment(&self.state, browser, &targets)?;
-        let result = chromiumq::attach(
-            browser,
-            &attachment,
-            || {
-                self.retained_broker_runtime
-                    .as_ref()
-                    .ok_or("chromiumq_worker_lost: close that browser window and rerun chromiumQ")?
-                    .check_original_worker(browser.clone())
-            },
-            chromiumq::managed_viewer,
-        )?;
+        let result = chromiumq::attach(browser, &attachment, chromiumq::managed_viewer)?;
         chromiumq::verify_identity(path, process, &recorded, &browser.cdp_endpoint)?;
         if !attachment.stale_sessions.is_empty() {
             let rechecked_targets = chromiumq::live_targets(&browser.cdp_endpoint)?;
@@ -3879,6 +3869,345 @@ mod tests {
     };
     use std::fs;
     use std::path::PathBuf;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chromiumq_fresh_hosts_attach_same_managed_browser() {
+        use serde_json::{json, Value};
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        const CHILD_MODE: &str = "AB_CHROMIUMQ_FIXTURE_CHILD_MODE";
+        const TEST: &str =
+            "native::browser_session_host::tests::chromiumq_fresh_hosts_attach_same_managed_browser";
+        const HANDOFF: &str = "fixture-handoff";
+        if let Ok(mode) = std::env::var(CHILD_MODE) {
+            let result = match mode.as_str() {
+                "publish" => {
+                    let pid = std::env::var("AB_CHROMIUMQ_FIXTURE_PID")
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let endpoint = std::env::var("AB_CHROMIUMQ_FIXTURE_CDP").unwrap();
+                    publish_chromiumq_fixture(pid, endpoint, HANDOFF);
+                    Ok(json!({"published":true}))
+                }
+                "check" => super::super::remote_view::open::chromiumq::check(),
+                "attach" => tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(execute_shared_remote_view_open(
+                        Arc::new(Mutex::new(None)),
+                        "chromiumq-entry".into(),
+                        json!({"action":"remote_view_open","chromiumqOpenOrAttach":true}),
+                    ))
+                    .map(|result| result.unwrap()["chromiumqAttachment"].clone()),
+                _ => panic!("unknown fixture mode"),
+            };
+            println!(
+                "fixture-result={}",
+                result.unwrap_or_else(|error| json!({"error":error}))
+            );
+            return;
+        }
+
+        struct FixtureBrowser(Child);
+        impl Drop for FixtureBrowser {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let root = TempDirectory::new();
+        let profile = root.0.join("fixture-profile");
+        fs::create_dir(&profile).unwrap();
+        let chrome = root.0.join("chrome");
+        fs::copy("/bin/bash", &chrome).unwrap();
+        let mut browser_process = FixtureBrowser(
+            Command::new(&chrome)
+                .args(["-c", "printf 'ready\n'; read -r", "chrome"])
+                .arg(format!("--user-data-dir={}", profile.display()))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut ready = String::new();
+        BufReader::new(browser_process.0.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let pid = browser_process.0.id();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint = format!("ws://{address}/devtools/browser/fixture");
+        fs::write(
+            profile.join("DevToolsActivePort"),
+            format!("{}\n/devtools/browser/fixture\n", address.port()),
+        )
+        .unwrap();
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../docs/dev/contracts/remote-view-application-r3.v1.fixture.json"
+        ))
+        .unwrap();
+        let mut inventory = fixture["inventory"].clone();
+        inventory["desktops"][0]["viewing"] = json!({
+            "lifecycleGeneration":7, "desktopId":"33333333-3333-4333-8333-333333333333",
+            "generation":4, "publicRoute":"/1"
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = {
+            let _entered = runtime.enter();
+            tokio::net::TcpListener::from_std(listener).unwrap()
+        };
+        let reported_endpoint = endpoint.clone();
+        let target_present = Arc::new(AtomicBool::new(true));
+        let server_target_present = target_present.clone();
+        let network = std::thread::spawn(move || {
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+            runtime.block_on(async {
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut reader = tokio::io::BufReader::new(socket);
+                    let mut request = String::new();
+                    if reader.read_line(&mut request).await.unwrap() == 0 {
+                        return;
+                    }
+                    let body = match request.split_whitespace().nth(1) {
+                        Some("/json/version") => json!({"webSocketDebuggerUrl":reported_endpoint}),
+                        Some("/json/list") if server_target_present.load(Ordering::Relaxed) => {
+                            json!([{"id":"fixture-target"}])
+                        }
+                        Some("/json/list") => json!([]),
+                        Some("/v1/consumer") => inventory.clone(),
+                        _ => panic!("unexpected fixture request {request:?}"),
+                    }.to_string();
+                    let mut header = String::new();
+                    let mut content_length = 0;
+                    loop {
+                        header.clear();
+                        if reader.read_line(&mut header).await.unwrap() == 0 {
+                            return;
+                        }
+                        if header == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = header.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().unwrap();
+                            }
+                        }
+                    }
+                    if request.starts_with("POST ") {
+                        let mut payload = vec![0; content_length];
+                        reader.read_exact(&mut payload).await.unwrap();
+                        let payload: Value = serde_json::from_slice(&payload).unwrap();
+                        assert_eq!(payload["request"]["operation"], "inventory");
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                    );
+                    reader.get_mut().write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+        });
+
+        let config = root.0.join("config.json");
+        fs::write(
+            &config,
+            json!({
+                "runtimeProfiles":{"baker-personal":{"userDataDir":profile}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let marker = root.0.join("unexpected-launch");
+        let launcher = root.0.join("launcher");
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            &launcher,
+            "#!/bin/sh\ntouch \"$AB_LAUNCH_MARKER\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let call = |mode: &str| {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env_clear()
+                .env("HOME", &root.0)
+                .env("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1")
+                .env(CHILD_MODE, mode)
+                .env("AB_CHROMIUMQ_FIXTURE_PID", pid.to_string())
+                .env("AB_CHROMIUMQ_FIXTURE_CDP", &endpoint)
+                .env("AGENT_BROWSER_CONFIG", &config)
+                .env("AGENT_BROWSER_SOCKET_DIR", &root.0)
+                .env("AGENT_BROWSER_RUNTIME_HOST", "1")
+                .env(
+                    "AGENT_BROWSER_REMOTE_VIEW_ORIGIN",
+                    format!("http://{address}"),
+                )
+                .env("AGENT_BROWSER_REMOTE_VIEW_POOL", "main")
+                .env(
+                    "AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN",
+                    "https://fixture.example.test",
+                )
+                .env("AGENT_BROWSER_EXECUTABLE_PATH", &launcher)
+                .env("AB_LAUNCH_MARKER", &marker)
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            let out = String::from_utf8(child.stdout).unwrap();
+            serde_json::from_str::<Value>(
+                out.lines()
+                    .find_map(|line| line.strip_prefix("fixture-result="))
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        // The publisher exits after recording an exact managed launch while
+        // the synthetic browser and its target remain available.
+        assert_eq!(call("publish"), json!({"published":true}));
+        let store =
+            BrowserSessionSqliteStore::open(&root.0.join(".agent-browser/service")).unwrap();
+        let published = store.load_session_state().unwrap();
+        let check = call("check");
+        assert_eq!(check["action"], "attach", "{check}");
+        assert_eq!(check["worker"], "unavailable");
+        assert_eq!(check["session"], "fixture-session");
+        assert_eq!(check["handoffId"], HANDOFF);
+        // A filesystem entry alone supplies no cache or liveness evidence.
+        let socket_path = root.0.join("runtime-host.sock");
+        let socket = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        assert_eq!(call("check")["worker"], "unknown");
+        drop(socket);
+        fs::remove_file(socket_path).unwrap();
+        let first = call("attach");
+        assert_eq!(first["status"], "attached", "{first}");
+        assert_eq!(first, call("attach"));
+        assert_eq!(first["pid"], pid);
+        assert_eq!(first["sessionId"], "fixture-session");
+        assert_eq!(first["handoffId"], HANDOFF);
+        assert_eq!(first["viewerUrl"], "https://fixture.example.test/1");
+        target_present.store(false, Ordering::Relaxed);
+        assert_eq!(
+            call("attach")["error"],
+            "chromiumq_managed_session_missing_or_ambiguous"
+        );
+        assert_eq!(
+            call("check")["error"],
+            "chromiumq_managed_session_missing_or_ambiguous"
+        );
+        target_present.store(true, Ordering::Relaxed);
+
+        fs::write(
+            profile.join("DevToolsActivePort"),
+            format!("{}\n/devtools/browser/other\n", address.port()),
+        )
+        .unwrap();
+        assert_eq!(
+            call("attach")["error"],
+            "chromiumq_process_identity_mismatch"
+        );
+        assert!(!marker.exists());
+        assert_eq!(store.load_session_state().unwrap(), published);
+        // An empty request stops the fixture listener.
+        drop(std::net::TcpStream::connect(address).unwrap());
+        network.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn publish_chromiumq_fixture(pid: u32, endpoint: String, handoff: &str) {
+        use agent_browser_service_model::{RecordedProcessIdentity, RemoteViewFixedDesktop};
+        use serde_json::{json, Value};
+
+        let crate::process_identity::ProcessObservation::Observed(observed) =
+            crate::process_identity::observe_process(pid)
+        else {
+            panic!("fixture browser identity missing");
+        };
+
+        let mut store = BrowserSessionSqliteStore::default_sqlite().unwrap();
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../docs/dev/contracts/remote-view-application-r3.v1.fixture.json"
+        ))
+        .unwrap();
+        let intent = BrowserLaunchIntent {
+            intent_id: uuid::Uuid::new_v4().to_string(),
+            profile_id: "baker-personal".into(),
+            assignment: serde_json::from_value(fixture["assignment"].clone()).unwrap(),
+        };
+        let initial = store.load_session_state().unwrap();
+        store.admit_launch_intent(&intent, &initial).unwrap();
+        let launch = BrowserLaunch {
+            process_identity: Some(RecordedProcessIdentity {
+                pid,
+                start_token: observed.start_token.unwrap(),
+                executable_path: observed.executable_path,
+                browser_family: observed.browser_family,
+            }),
+            browser_id: "fixture-browser".into(),
+            pid,
+            cdp_endpoint: endpoint,
+            desktop: Some(RemoteViewFixedDesktop {
+                desktop_id: intent.assignment.desktop_id.clone(),
+                generation: intent.assignment.generation,
+                friendly_route_label: "fixture".into(),
+            }),
+        };
+        store.observe_launch_intent(&intent, &launch).unwrap();
+        let mut published = initial.clone();
+        published.browsers.insert(
+            launch.browser_id.clone(),
+            ManagedBrowserInstance {
+                id: launch.browser_id,
+                profile_id: intent.profile_id.clone(),
+                pid,
+                cdp_endpoint: launch.cdp_endpoint,
+                desktop: launch.desktop,
+                active_session_ids: vec!["fixture-session".into()],
+            },
+        );
+        published.sessions.insert(
+            "fixture-session".into(),
+            serde_json::from_value(json!({
+                "id":"fixture-session","name":"fixture-session","profileId":intent.profile_id,
+                "browserId":"fixture-browser","createdAtMs":1,"lastActivityAtMs":1,
+                "expiresAtMs":u64::MAX,"currentTabId":"fixture-tab"
+            }))
+            .unwrap(),
+        );
+        published.tabs.insert(
+            "fixture-tab".into(),
+            serde_json::from_value(json!({
+                "id":"fixture-tab","browserId":"fixture-browser","sessionId":"fixture-session",
+                "targetId":"fixture-target","createdAtMs":1,"lastActivityAtMs":1
+            }))
+            .unwrap(),
+        );
+        published.remote_view_tab_handoffs.insert(
+            handoff.into(),
+            serde_json::from_value(json!({
+                "id":handoff,"sessionId":"fixture-session","tabId":"fixture-tab","createdAtMs":1
+            }))
+            .unwrap(),
+        );
+        store
+            .publish_launch_intent(&intent, &initial, &published)
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn native_open_dry_run_leaves_existing_session_untouched() {

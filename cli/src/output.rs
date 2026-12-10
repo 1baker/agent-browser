@@ -6431,6 +6431,9 @@ Set runtimeProfiles.baker-personal.userDataDir or use the profile catalog.
 Print the verified viewer URL. --json includes the existing session and PID on attach.
 --check prints a read-only decision from persisted inventory and current CDP targets.
 It reports the profile, PID, CDP port, selected session, handoff and stale links when available.
+A verified managed attachment can survive the original worker's exit.
+Worker status is unavailable for a missing worker socket, unknown if readiness
+is unproven, and not_applicable when there is no managed attachment.
 A close_incomplete error includes the browser PID.
 Exit codes: 0 opened or check completed, 3 attached, 2 refused (reason on stderr).
 "#

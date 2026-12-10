@@ -643,10 +643,6 @@ fn bound_baker_jpeg(mut jpeg: String) -> Option<(u32, u32, String)> {
 }
 
 enum BrowserRuntimeCommand {
-    CheckOriginalWorker {
-        browser: ManagedBrowserInstance,
-        reply: mpsc::Sender<Result<bool, String>>,
-    },
     #[cfg(target_os = "linux")]
     CaptureBakerView {
         browser: ManagedBrowserInstance,
@@ -853,17 +849,6 @@ pub(crate) struct RetainedBrokerRuntime {
 }
 
 impl RetainedBrokerRuntime {
-    pub(super) fn check_original_worker(
-        &self,
-        browser: ManagedBrowserInstance,
-    ) -> Result<bool, String> {
-        let (reply, receiver) = mpsc::channel();
-        self.request(
-            BrowserRuntimeCommand::CheckOriginalWorker { browser, reply },
-            receiver,
-        )
-    }
-
     pub(crate) fn inspect_effect_policy(
         &self,
         browser: ManagedBrowserInstance,
@@ -1935,21 +1920,6 @@ fn run_browser_worker(
                     let previous = std::mem::replace(&mut config.executable_path, path);
                     let _ = reply.send(Ok(previous));
                 }
-            }
-            BrowserRuntimeCommand::CheckOriginalWorker { browser, reply } => {
-                let manager = browsers
-                    .get_mut(&browser.id)
-                    .and_then(|state| state.browser.as_mut());
-                let ready = match manager {
-                    Some(manager)
-                        if manager.get_cdp_url() == browser.cdp_endpoint
-                            && manager.browser_pid().is_none_or(|pid| pid == browser.pid) =>
-                    {
-                        runtime.block_on(manager.is_connection_alive())
-                    }
-                    _ => false,
-                };
-                let _ = reply.send(Ok(ready));
             }
             BrowserRuntimeCommand::IsLive { browser, reply } => {
                 let result = runtime.block_on(recorded_browser_is_live(&mut browsers, &browser));

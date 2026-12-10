@@ -6895,16 +6895,20 @@ Set `runtimeProfiles.baker-personal.userDataDir` or register the existing
 directory in the profile catalog. An attachment returns the running session's
 viewer URL. `agent-browser chromiumq --json` and the local MCP tool
 `chromiumq_open_or_attach` include the existing session ID and browser PID
-when attached. Page actions still require explicit admission.
+when attached. The verified browser, live target, and owned desktop can be
+reused after the original worker exits. Page actions still require explicit
+admission.
 
 Run `agent-browser chromiumq --check` to inspect the decision against the
 persisted SQLite inventory. It reports the action, profile path, PID, CDP port,
 session and handoff when available. It flags stale sessions using current CDP
-targets and leaves state unchanged. `legacy_unbound` means the existing process
-has no verified Remote View desktop binding.
+targets and leaves state unchanged. For a managed attachment, `worker` is
+`unavailable` when the routed worker socket is absent and `unknown` when
+the check cannot establish worker readiness. It is `not_applicable` for
+other actions. `legacy_unbound` means the existing process has no verified
+Remote View desktop binding.
 
-Exit codes are 0 for opened, 3 for attached, and 2 for refused. On
-`chromiumq_worker_lost`, close that browser window and rerun `chromiumQ`.
+Exit codes are 0 for opened, 3 for attached, and 2 for refused.
 If `close` reports `close_incomplete`, the reported browser PID may still be
 running.
 

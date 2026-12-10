@@ -8,10 +8,10 @@ use std::collections::HashSet;
 
 pub(crate) const PROFILE: &str = "baker-personal";
 pub(crate) const SESSION: &str = "chromiumq-baker-personal";
+const ENTRY_LANE: &str = "chromiumq-entry";
 
 /// Use the same authenticated daemon action for the local CLI and local MCP.
 pub(crate) fn request(flags: &crate::flags::Flags) -> Result<Value, String> {
-    let session = "chromiumq-entry";
     let options = crate::connection::DaemonOptions {
         profile: None,
         runtime_profile: None,
@@ -23,13 +23,13 @@ pub(crate) fn request(flags: &crate::flags::Flags) -> Result<Value, String> {
         service_monitor_interval_ms: Some(0),
         ..crate::connection::DaemonOptions::from_flags(flags)
     };
-    crate::connection::ensure_daemon(session, &options)?;
+    crate::connection::ensure_daemon(ENTRY_LANE, &options)?;
     let response = crate::connection::send_command_once(
         &json!({
             "action":"remote_view_open", "id":uuid::Uuid::new_v4().to_string(),
             "chromiumqOpenOrAttach":true,
         }),
-        session,
+        ENTRY_LANE,
     )?;
     if !response.success {
         return Err(response
@@ -171,16 +171,12 @@ pub(crate) fn select_attachment<'a>(
     })
 }
 
-/// Return the same logical session on every call while its worker remains available.
+/// Return the verified handoff without requiring the original worker's cache.
 pub(crate) fn attach(
     browser: &ManagedBrowserInstance,
     attachment: &Attachment<'_>,
-    worker_ready: impl FnOnce() -> Result<bool, String>,
     viewer: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<Value, String> {
-    if !worker_ready().unwrap_or(false) {
-        return Err("chromiumq_worker_lost: close that browser window and rerun chromiumQ".into());
-    }
     let Attachment {
         session, handoff, ..
     } = attachment;
@@ -272,7 +268,8 @@ pub(crate) fn check() -> Result<Value, String> {
         .collect::<Vec<_>>();
     let mut result = json!({
         "profilePath": path, "inMemoryProvenance": "unknown", "browserRowSource": null,
-        "pid": null, "cdpPort": null, "session": null, "handoffId": null
+        "pid": null, "cdpPort": null, "session": null, "handoffId": null,
+        "worker": "not_applicable"
     });
     match select_profile(&managed, &processes)? {
         ProfileSelection::Open => {
@@ -303,6 +300,7 @@ pub(crate) fn check() -> Result<Value, String> {
             verify_identity(&path, process, &recorded, &browser.cdp_endpoint)?;
             let attachment = select_attachment(&state, browser, &targets)?;
             result["action"] = json!("attach");
+            result["worker"] = json!(worker_status());
             result["browserRowSource"] = json!("persisted_sqlite");
             result["pid"] = json!(browser.pid);
             result["session"] = json!(attachment.session.id);
@@ -314,6 +312,18 @@ pub(crate) fn check() -> Result<Value, String> {
         }
     }
     Ok(result)
+}
+
+/// A missing routed endpoint makes the worker unavailable to this invocation.
+/// An existing pathname cannot establish the original worker's in-memory cache.
+fn worker_status() -> &'static str {
+    #[cfg(unix)]
+    if std::fs::symlink_metadata(crate::connection::get_socket_path(ENTRY_LANE))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return "unavailable";
+    }
+    "unknown"
 }
 
 pub(crate) fn validate_profile_aliases(
@@ -618,21 +628,13 @@ mod tests {
             assert_eq!(id, "handoff");
             Ok("https://viewer.example.test:9443/1".into())
         };
-        let first = attach(&browser, &attachment, || Ok(true), viewer).unwrap();
-        let second = attach(&browser, &attachment, || Ok(true), viewer).unwrap();
+        let first = attach(&browser, &attachment, viewer).unwrap();
+        let second = attach(&browser, &attachment, viewer).unwrap();
         assert_eq!(first, second);
         assert_eq!(first["status"], "attached");
         assert_eq!(first["sessionId"], "session");
         assert_eq!(first["viewerUrl"], "https://viewer.example.test:9443/1");
         assert_eq!(state, before);
-        let error = attach(
-            &browser,
-            &attachment,
-            || Ok(false),
-            |_| panic!("worker lost"),
-        )
-        .unwrap_err();
-        assert!(error.starts_with("chromiumq_worker_lost:"));
         if with_stale_session {
             let mut both_live = targets;
             both_live.insert("stale-target".into());
