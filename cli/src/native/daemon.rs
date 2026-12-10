@@ -4211,6 +4211,17 @@ mod tests {
         .unwrap();
     }
 
+    fn run_retained_owner_fixture(fixture: impl std::future::Future<Output = ()>) {
+        // The fixture's JSON and SQLite state share a root on the async test
+        // thread and on the production path's blocking workers.
+        tokio::runtime::Builder::new_current_thread()
+            .on_thread_start(super::super::service_store::share_test_service_state_home())
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Box::pin(fixture));
+    }
+
     fn owner_prepare_fixture() -> (
         crate::test_utils::EnvGuard<'static>,
         PathBuf,
@@ -4366,8 +4377,14 @@ mod tests {
         serde_json::from_str(&line).unwrap()
     }
 
-    #[tokio::test]
-    async fn retained_owner_prepare_disabled_timers_keep_constructed_control_worker_alive() {
+    #[test]
+    fn retained_owner_prepare_disabled_timers_keep_constructed_control_worker_alive() {
+        run_retained_owner_fixture(
+            verify_retained_owner_prepare_disabled_timers_keep_constructed_control_worker_alive(),
+        );
+    }
+
+    async fn verify_retained_owner_prepare_disabled_timers_keep_constructed_control_worker_alive() {
         let (_guard, home, mut request) = owner_prepare_fixture();
         request.construct_shared_host = false;
         let router = owner_prepare_router(&home, "bootstrap");
@@ -4409,8 +4426,14 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
-    #[tokio::test]
-    async fn retained_owner_prepare_authenticated_stop_uses_same_stored_lifetime() {
+    #[test]
+    fn retained_owner_prepare_authenticated_stop_uses_same_stored_lifetime() {
+        run_retained_owner_fixture(
+            verify_retained_owner_prepare_authenticated_stop_uses_same_stored_lifetime(),
+        );
+    }
+
+    async fn verify_retained_owner_prepare_authenticated_stop_uses_same_stored_lifetime() {
         let (guard, home, request) = owner_prepare_fixture();
         let router = owner_prepare_router(&home, "bootstrap");
         let config = owner_prepare_config(&request.scope);
@@ -4461,8 +4484,14 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
-    #[tokio::test]
-    async fn retained_owner_prepare_lane_only_and_cold_inspection_do_not_construct_host() {
+    #[test]
+    fn retained_owner_prepare_lane_only_and_cold_inspection_do_not_construct_host() {
+        run_retained_owner_fixture(
+            verify_retained_owner_prepare_lane_only_and_cold_inspection_do_not_construct_host(),
+        );
+    }
+
+    async fn verify_retained_owner_prepare_lane_only_and_cold_inspection_do_not_construct_host() {
         let (_guard, home, mut request) = owner_prepare_fixture();
         let router = owner_prepare_router(&home, "bootstrap");
         let config = owner_prepare_config(&request.scope);
@@ -4489,8 +4518,14 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
-    #[tokio::test]
-    async fn retained_owner_prepare_refuses_scope_config_and_generation_changes() {
+    #[test]
+    fn retained_owner_prepare_refuses_scope_config_and_generation_changes() {
+        run_retained_owner_fixture(
+            verify_retained_owner_prepare_refuses_scope_config_and_generation_changes(),
+        );
+    }
+
+    async fn verify_retained_owner_prepare_refuses_scope_config_and_generation_changes() {
         let (_guard, home, mut request) = owner_prepare_fixture();
         request.construct_shared_host = false;
         let router = owner_prepare_router(&home, "bootstrap");
@@ -4542,8 +4577,14 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
-    #[tokio::test]
-    async fn retained_owner_prepare_partial_host_failure_preserves_committed_lane() {
+    #[test]
+    fn retained_owner_prepare_partial_host_failure_preserves_committed_lane() {
+        run_retained_owner_fixture(
+            verify_retained_owner_prepare_partial_host_failure_preserves_committed_lane(),
+        );
+    }
+
+    async fn verify_retained_owner_prepare_partial_host_failure_preserves_committed_lane() {
         let (guard, home, request) = owner_prepare_fixture();
         let router = owner_prepare_router(&home, "bootstrap");
         guard.set("AGENT_BROWSER_SESSION_IDLE_TIMEOUT_MS", "not-a-number");
@@ -4571,8 +4612,14 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
-    #[tokio::test]
-    async fn retained_owner_prepare_partial_policy_load_preserves_stream_evidence() {
+    #[test]
+    fn retained_owner_prepare_failed_policy_load_does_not_publish_stream() {
+        run_retained_owner_fixture(
+            verify_retained_owner_prepare_failed_policy_load_does_not_publish_stream(),
+        );
+    }
+
+    async fn verify_retained_owner_prepare_failed_policy_load_does_not_publish_stream() {
         let (_guard, home, mut request) = owner_prepare_fixture();
         request.construct_shared_host = false;
         let router = owner_prepare_router(&home, "bootstrap");
@@ -4584,7 +4631,8 @@ mod tests {
         assert_eq!(response["data"]["laneCommitObserved"], false);
         assert_eq!(response["data"]["partialStatePossible"], true);
         assert_eq!(response["data"]["rollbackPerformed"], false);
-        assert!(home
+        // The lane validates its policy before publishing the reserved stream.
+        assert!(!home
             .join(format!("{}.stream", request.scope.session_name))
             .exists());
         assert!(router
@@ -4596,8 +4644,14 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
-    #[tokio::test]
-    async fn retained_owner_prepare_concurrent_same_config_keeps_one_generation() {
+    #[test]
+    fn retained_owner_prepare_concurrent_same_config_keeps_one_generation() {
+        run_retained_owner_fixture(
+            verify_retained_owner_prepare_concurrent_same_config_keeps_one_generation(),
+        );
+    }
+
+    async fn verify_retained_owner_prepare_concurrent_same_config_keeps_one_generation() {
         let (_guard, home, mut request) = owner_prepare_fixture();
         request.construct_shared_host = false;
         let router = owner_prepare_router(&home, "bootstrap");
@@ -4621,8 +4675,14 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
-    #[tokio::test]
-    async fn retained_owner_prepare_refuses_uncommitted_bootstrap_and_launch_profile() {
+    #[test]
+    fn retained_owner_prepare_refuses_uncommitted_bootstrap_and_launch_profile() {
+        run_retained_owner_fixture(
+            verify_retained_owner_prepare_refuses_uncommitted_bootstrap_and_launch_profile(),
+        );
+    }
+
+    async fn verify_retained_owner_prepare_refuses_uncommitted_bootstrap_and_launch_profile() {
         let (_guard, home, mut request) = owner_prepare_fixture();
         request.construct_shared_host = false;
         let router = owner_prepare_router(&home, &request.scope.session_name);
@@ -4664,8 +4724,12 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
-    #[tokio::test]
-    async fn manager_effect_policy_authenticated_production_route_uses_existing_worker_without_writes(
+    #[test]
+    fn manager_effect_policy_authenticated_production_route_uses_existing_worker_without_writes() {
+        run_retained_owner_fixture(verify_manager_effect_policy_authenticated_production_route_uses_existing_worker_without_writes());
+    }
+
+    async fn verify_manager_effect_policy_authenticated_production_route_uses_existing_worker_without_writes(
     ) {
         use super::super::manager_effect_policy as policy;
         use super::super::service_store::{JsonServiceStateStore, ServiceStateStore};
@@ -4885,8 +4949,16 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
-    #[tokio::test]
-    async fn manager_effect_policy_disconnect_never_recovers_an_unrelated_pending_transaction() {
+    #[test]
+    fn manager_effect_policy_disconnect_never_recovers_an_unrelated_pending_transaction() {
+        run_retained_owner_fixture(
+            verify_manager_effect_policy_disconnect_never_recovers_an_unrelated_pending_transaction(
+            ),
+        );
+    }
+
+    async fn verify_manager_effect_policy_disconnect_never_recovers_an_unrelated_pending_transaction(
+    ) {
         use super::super::manager_effect_policy as policy;
         use super::super::service_store::{JsonServiceStateStore, ServiceStateStore};
         use sha2::{Digest, Sha256};

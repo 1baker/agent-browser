@@ -418,12 +418,13 @@ fn minimal_command(action: &str, id: &str) -> Value {
 fn registered_dispatch_actions() -> BTreeSet<String> {
     let source = include_str!("actions.rs");
     let dispatch = source
-        .split_once("match action {")
-        .expect("execute_command dispatch match should remain present")
-        .1
         .split_once("_ => Err(format!(\"Not yet implemented: {}\", action)),")
         .expect("execute_command unknown-action arm should remain present")
-        .0;
+        .0
+        // The restricted no-launch dispatcher has an earlier action match.
+        .rsplit_once("match action {")
+        .expect("execute_command dispatch match should remain present")
+        .1;
     let dispatch_arm_indent = dispatch
         .lines()
         .find_map(|line| {
