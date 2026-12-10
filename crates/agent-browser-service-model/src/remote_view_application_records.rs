@@ -66,6 +66,18 @@ pub struct RemoteViewApplicationDesktopLifecycle {
     pub state: RemoteViewResourceState,
     pub allocated: bool,
     pub readiness_scope: RemoteViewApplicationReadinessScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness_error: Option<RemoteViewApplicationDesktopReadinessError>,
+}
+
+/// Remote View's desktop viewing join uses the snake_case DomainError shape.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteViewApplicationDesktopReadinessError {
+    pub schema_version: u32,
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -98,6 +110,14 @@ pub struct RemoteViewApplicationInventory {
 }
 
 impl RemoteViewApplicationInventory {
+    pub(crate) fn desktop_has_readiness_error(&self, desktop_id: &str) -> bool {
+        self.desktops
+            .iter()
+            .find(|desktop| desktop.desktop_id == desktop_id)
+            .and_then(|desktop| desktop.lifecycle.as_ref())
+            .is_some_and(|lifecycle| lifecycle.readiness_error.is_some())
+    }
+
     /// This validates resource membership and external lifecycle mode. Inventory
     /// availability alone does not establish live launch or viewing readiness.
     pub fn validate_external(

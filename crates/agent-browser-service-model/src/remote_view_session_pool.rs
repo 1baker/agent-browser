@@ -149,9 +149,10 @@ pub fn prepare_remote_view_session_pool<
             if unresolved && !confirmed.contains(assignment) {
                 continue;
             }
-            if !store
-                .pool_assignment_available(assignment)
-                .map_err(|_| "remote_view_pool_custody_unavailable".to_string())?
+            if inventory.desktop_has_readiness_error(&assignment.desktop_id)
+                || !store
+                    .pool_assignment_available(assignment)
+                    .map_err(|_| "remote_view_pool_custody_unavailable".to_string())?
             {
                 unavailable = true;
                 continue;
@@ -295,6 +296,9 @@ pub(crate) fn acquire_exact_session_desktop<
         .any(|previous| previous.desktop_id == assignment.desktop_id)
     {
         return Err("native_desktop_assignment_ambiguous".into());
+    }
+    if current.desktop_has_readiness_error(&assignment.desktop_id) {
+        return Err("remote_view_runtime_assignment_unavailable".into());
     }
     if !store
         .pool_assignment_available(&assignment)

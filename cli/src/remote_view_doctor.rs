@@ -75,6 +75,8 @@ pub fn run_remote_view_doctor(raw_args: &[String], json_mode: bool) -> i32 {
             );
         } else if ready {
             println!("Native Remote View provider is ready.");
+        } else if let Some(field) = readiness["decodeField"].as_str() {
+            println!("Native Remote View provider inventory failed to decode field {field}.");
         } else {
             println!(
                 "Native Remote View provider is blocked: {}",

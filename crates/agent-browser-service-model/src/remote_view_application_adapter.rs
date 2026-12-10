@@ -31,7 +31,7 @@ pub trait RemoteViewApplicationTransport {
     ) -> Result<Value, RemoteViewApplicationTransportError>;
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RemoteViewApplicationAdapterError {
     InvalidApplication,
     MutationStore(crate::RemoteViewApplicationMutationStoreError),
@@ -41,6 +41,30 @@ pub enum RemoteViewApplicationAdapterError {
     IdleReleaseDeferred,
     Transport(RemoteViewApplicationTransportError),
     Response(RemoteViewApplicationResponseError),
+    /// A bounded field identifier from strict inventory decoding.
+    InventoryDecodeField(String),
+}
+
+fn inventory_decode_error(error: serde_json::Error) -> RemoteViewApplicationAdapterError {
+    // Serde's other diagnostics can include provider values, including enum
+    // variants and invalid strings. Extract only plain field identifiers.
+    let message = error.to_string();
+    let field = message
+        .strip_prefix("unknown field `")
+        .and_then(|tail| tail.rsplit_once("`, expected").map(|(field, _)| field))
+        .or_else(|| message.strip_prefix("missing field `")?.strip_suffix('`'));
+    match field {
+        Some(field)
+            if !field.is_empty()
+                && field.len() <= 64
+                && field
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')) =>
+        {
+            RemoteViewApplicationAdapterError::InventoryDecodeField(field.to_owned())
+        }
+        _ => RemoteViewApplicationResponseError::InvalidShape.into(),
+    }
 }
 
 impl From<RemoteViewApplicationTransportError> for RemoteViewApplicationAdapterError {
@@ -124,8 +148,8 @@ impl<T: RemoteViewApplicationTransport> RemoteViewApplicationAdapter<T> {
         &mut self,
     ) -> Result<RemoteViewApplicationInventory, RemoteViewApplicationAdapterError> {
         let response = self.request(RemoteViewApplicationRequest::Inventory {})?;
-        let inventory: RemoteViewApplicationInventory = serde_json::from_value(response)
-            .map_err(|_| RemoteViewApplicationResponseError::InvalidShape)?;
+        let inventory: RemoteViewApplicationInventory =
+            serde_json::from_value(response).map_err(inventory_decode_error)?;
         inventory.validate_external(&self.application)?;
         Ok(inventory)
     }

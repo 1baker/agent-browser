@@ -1086,6 +1086,9 @@ pub fn run_install_doctor(flags: &Flags) {
                 "native Remote View pool",
                 report.pointer("/data/remoteViewPrivileges/pool"),
             );
+            if let Some(field) = report.pointer("/data/remoteViewPrivileges/decodeField") {
+                print_doctor_field("native Remote View inventory decode field", Some(field));
+            }
         }
         Some("unbound_development") => print_doctor_field(
             "development installation binding ready",

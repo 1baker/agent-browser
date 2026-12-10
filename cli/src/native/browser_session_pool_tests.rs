@@ -23,6 +23,7 @@ struct Provider {
     occupied_desktops: std::collections::BTreeSet<String>,
     fail_new_windows: bool,
     pool_maximum: Option<u32>,
+    inventory_readiness_error: bool,
     pool_name: Option<&'static str>,
     window_pid: Option<u32>,
     inactive_window: bool,
@@ -400,6 +401,21 @@ impl RemoteViewApplicationTransport for PoolTransport {
                     .iter()
                     .map(|assignment| &assignment.desktop_id)
                     .collect::<Vec<_>>());
+                if let Some(assignment) = provider
+                    .assignments
+                    .last()
+                    .filter(|_| provider.inventory_readiness_error)
+                {
+                    inventory["desktops"][0]["desktopId"] = assignment.desktop_id.clone().into();
+                    inventory["desktops"][0]["lifecycle"]["generation"] =
+                        assignment.generation.into();
+                    inventory["desktops"][0]["lifecycle"]["readinessError"] = serde_json::json!({
+                        "schema_version": 1,
+                        "code": "viewing_unavailable",
+                        "message": "Fixture viewing join failed",
+                        "retryable": true
+                    });
+                }
                 Ok(inventory)
             }
             RemoteViewApplicationRequest::Acquire {
@@ -7613,5 +7629,32 @@ fn native_chromiumq_exact_placement_fails_closed_on_inventory_or_unknown_acquire
                 1
             );
         }
+    }
+}
+
+#[test]
+fn inventory_readiness_error_rejects_desktop_for_ordinary_and_exact_open() {
+    for key in [None, Some("native-fixture".to_owned())] {
+        let fixture = Fixture::new();
+        let provider = Rc::new(RefCell::new(Provider {
+            inventory_readiness_error: true,
+            ..Provider::default()
+        }));
+        let calls = Rc::new(Cell::new(0));
+        let mut consumer = host(&fixture, provider.clone(), calls.clone());
+        consumer.fixture_effects().replace_exact_open_key(key);
+        assert_eq!(
+            consumer
+                .open(OpenBrowserSession::disposable(
+                    "fixture-only",
+                    "default",
+                    100
+                ))
+                .unwrap_err(),
+            "remote_view_runtime_assignment_unavailable"
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(provider.borrow().acquisitions.len(), 1);
+        assert!(!provider.borrow().operations.contains(&"observe_assignment"));
     }
 }

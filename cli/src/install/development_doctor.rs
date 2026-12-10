@@ -165,6 +165,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn inventory_readiness_error_diagnostic_reports_field_only() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_REMOTE_VIEW_ORIGIN",
+            "AGENT_BROWSER_REMOTE_VIEW_POOL",
+            "AGENT_BROWSER_REMOTE_VIEW_APPLICATION",
+            "AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE",
+        ]);
+        guard.set("AGENT_BROWSER_REMOTE_VIEW_ORIGIN", &origin);
+        guard.set("AGENT_BROWSER_REMOTE_VIEW_POOL", "main");
+        guard.set("AGENT_BROWSER_REMOTE_VIEW_APPLICATION", "agent-browser");
+        guard.remove("AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE");
+
+        let mut fixture: Value = serde_json::from_str(include_str!(
+            "../../../docs/dev/contracts/remote-view-application-r3.v1.fixture.json"
+        ))
+        .unwrap();
+        fixture["inventory"]["desktops"][0]["lifecycle"]["unexpectedField"] =
+            json!("fixture-value-must-remain-private");
+        let body = fixture["inventory"].to_string();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&mut socket);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            request.read_exact(&mut vec![0; length.unwrap()]).unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let report = native_provider_readiness(None);
+        server.join().unwrap();
+        assert_eq!(report["ready"], false);
+        assert_eq!(report["reason"], "inventory_unavailable_or_invalid");
+        assert_eq!(report["decodeField"], "unexpectedField");
+        assert!(!report
+            .to_string()
+            .contains("fixture-value-must-remain-private"));
+        assert!(!report.to_string().contains("expected one of"));
+    }
+
     struct Fixture {
         root: std::path::PathBuf,
         binary: std::path::PathBuf,
@@ -282,9 +343,12 @@ mod tests {
 pub(super) fn native_provider_readiness(
     settings: Option<&crate::workstation_install::RemoteViewSettings>,
 ) -> Value {
+    let mut decode_field = None;
     let result = (|| {
         use crate::native::remote_view_application_http::RemoteViewApplicationHttp;
-        use agent_browser_service_model::RemoteViewApplicationAdapter;
+        use agent_browser_service_model::{
+            RemoteViewApplicationAdapter, RemoteViewApplicationAdapterError,
+        };
         let get = |key| match settings {
             Some(settings) => settings.get(key).map(str::to_owned),
             None => std::env::var(key).ok(),
@@ -307,9 +371,12 @@ pub(super) fn native_provider_readiness(
         .map_err(|_| "origin_invalid")?;
         let mut adapter = RemoteViewApplicationAdapter::new(application, transport)
             .map_err(|_| "application_invalid")?;
-        let inventory = adapter
-            .inventory()
-            .map_err(|_| "inventory_unavailable_or_invalid")?;
+        let inventory = adapter.inventory().map_err(|error| {
+            if let RemoteViewApplicationAdapterError::InventoryDecodeField(field) = error {
+                decode_field = Some(field);
+            }
+            "inventory_unavailable_or_invalid"
+        })?;
         if !inventory.policy.pools.contains_key(&pool) {
             return Err("pool_not_admitted");
         }
@@ -321,7 +388,13 @@ pub(super) fn native_provider_readiness(
     match result {
         Ok(pool) => json!({"mode":"native_remote_view","ready":true,"helperRequired":false,
             "proofScope":"provider_inventory","pool":pool}),
-        Err(reason) => json!({"mode":"native_remote_view","ready":false,"helperRequired":false,
-            "proofScope":"provider_inventory","reason":reason}),
+        Err(reason) => {
+            let mut report = json!({"mode":"native_remote_view","ready":false,"helperRequired":false,
+                "proofScope":"provider_inventory","reason":reason});
+            if let Some(field) = decode_field {
+                report["decodeField"] = json!(field);
+            }
+            report
+        }
     }
 }

@@ -983,6 +983,7 @@ fn owned_desktop_route(
         .ok_or("remote_view_handoff_desktop_unavailable")?;
     if lifecycle.generation != generation
         || lifecycle.state != RemoteViewResourceState::Ready
+        || lifecycle.readiness_error.is_some()
         || lifecycle.readiness_scope != RemoteViewApplicationReadinessScope::LiveResource
         || viewing.lifecycle_generation != generation
         || viewing.desktop_id.is_empty()
@@ -1282,6 +1283,24 @@ mod desktop_handoff_tests {
             .as_mut()
             .unwrap()
             .lifecycle_generation = 7;
+        let lifecycle = inventory.desktops[0].lifecycle.as_mut().unwrap();
+        lifecycle.readiness_error = Some(
+            agent_browser_service_model::RemoteViewApplicationDesktopReadinessError {
+                schema_version: 1,
+                code: "viewing_unavailable".into(),
+                message: "Fixture viewing join failed".into(),
+                retryable: true,
+            },
+        );
+        assert_eq!(
+            owned_desktop_route(&inventory, &id, 7).unwrap_err(),
+            "remote_view_handoff_desktop_unavailable"
+        );
+        inventory.desktops[0]
+            .lifecycle
+            .as_mut()
+            .unwrap()
+            .readiness_error = None;
         inventory.assignments.clear();
         assert!(owned_desktop_route(&inventory, &id, 7).is_err());
     }

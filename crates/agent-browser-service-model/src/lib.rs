@@ -239,14 +239,15 @@ pub use remote_view_application_mutation::{
 };
 pub use remote_view_application_records::{
     RemoteViewApplicationActivation, RemoteViewApplicationDesktop,
-    RemoteViewApplicationDesktopLifecycle, RemoteViewApplicationDesktopViewing,
-    RemoteViewApplicationEvent, RemoteViewApplicationEventBinding,
-    RemoteViewApplicationEventObservation, RemoteViewApplicationEvents, RemoteViewApplicationGrant,
-    RemoteViewApplicationGrantRequest, RemoteViewApplicationInventory, RemoteViewApplicationPolicy,
-    RemoteViewApplicationPool, RemoteViewApplicationPoolLifecycleManager,
-    RemoteViewApplicationPoolPolicy, RemoteViewApplicationViewIssuance,
-    RemoteViewApplicationViewObservation, RemoteViewApplicationViewReadiness,
-    RemoteViewApplicationViewRevocation, RemoteViewApplicationWindow, RemoteViewApplicationWindows,
+    RemoteViewApplicationDesktopLifecycle, RemoteViewApplicationDesktopReadinessError,
+    RemoteViewApplicationDesktopViewing, RemoteViewApplicationEvent,
+    RemoteViewApplicationEventBinding, RemoteViewApplicationEventObservation,
+    RemoteViewApplicationEvents, RemoteViewApplicationGrant, RemoteViewApplicationGrantRequest,
+    RemoteViewApplicationInventory, RemoteViewApplicationPolicy, RemoteViewApplicationPool,
+    RemoteViewApplicationPoolLifecycleManager, RemoteViewApplicationPoolPolicy,
+    RemoteViewApplicationViewIssuance, RemoteViewApplicationViewObservation,
+    RemoteViewApplicationViewReadiness, RemoteViewApplicationViewRevocation,
+    RemoteViewApplicationWindow, RemoteViewApplicationWindows,
 };
 pub use remote_view_application_response::{
     RemoteViewApplicationReadinessScope, RemoteViewApplicationResponseError,

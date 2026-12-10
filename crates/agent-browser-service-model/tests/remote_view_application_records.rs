@@ -256,3 +256,31 @@ fn view_grants_reject_expiry_revocation_target_drift_and_raw_route_urls() {
         assert!(validate(&changed).is_err(), "{path}");
     }
 }
+
+#[test]
+fn inventory_accepts_optional_readiness_error_and_rejects_unknown_fields() {
+    let mut wire = fixture()["inventory"].clone();
+    wire["desktops"][0]["lifecycle"]["readinessError"] = Value::Null;
+    let inventory: RemoteViewApplicationInventory = serde_json::from_value(wire.clone()).unwrap();
+    inventory.validate_external("agent-browser").unwrap();
+
+    wire["desktops"][0]["lifecycle"]["state"] = json!("unhealthy");
+    wire["desktops"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("viewing");
+    wire["desktops"][0]["lifecycle"]["readinessError"] = json!({
+        "schema_version": 1,
+        "code": "viewing_unavailable",
+        "message": "Fixture viewing join failed",
+        "retryable": true
+    });
+    round_trip::<RemoteViewApplicationInventory>(&wire);
+
+    let mut extra = wire.clone();
+    extra["desktops"][0]["lifecycle"]["unexpectedField"] = json!(true);
+    assert!(serde_json::from_value::<RemoteViewApplicationInventory>(extra).is_err());
+
+    wire["desktops"][0]["lifecycle"]["readinessError"]["unexpectedField"] = json!(true);
+    assert!(serde_json::from_value::<RemoteViewApplicationInventory>(wire).is_err());
+}

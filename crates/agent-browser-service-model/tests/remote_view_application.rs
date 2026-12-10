@@ -507,3 +507,40 @@ fn transport_observation_fences_retained_grant_generation_and_post_read_expiry()
         assert!(steps.borrow().is_empty(), "{case}");
     }
 }
+
+#[test]
+fn inventory_adapter_exposes_only_safe_decode_field_identifiers() {
+    let fixture = fixture();
+    let inventory = &fixture["inventory"];
+    let mut unknown = inventory.clone();
+    unknown["desktops"][0]["lifecycle"]["unexpectedField"] = json!("private-value");
+    let mut missing = inventory.clone();
+    missing["desktops"][0]["lifecycle"]
+        .as_object_mut()
+        .unwrap()
+        .remove("generation");
+    let mut invalid_value = inventory.clone();
+    invalid_value["desktops"][0]["lifecycle"]["state"] = json!("private-value");
+    let mut unsafe_key = inventory.clone();
+    unsafe_key["desktops"][0]["lifecycle"]["field`\nprivate-value"] = json!(true);
+
+    for (wire, expected) in [
+        (unknown, Some("unexpectedField")),
+        (missing, Some("generation")),
+        (invalid_value, None),
+        (unsafe_key, None),
+    ] {
+        let steps = Rc::new(RefCell::new(VecDeque::from([(
+            fixture["requests"][0].clone(),
+            Ok(wire),
+        )])));
+        let mut adapter =
+            RemoteViewApplicationAdapter::new("agent-browser".into(), ScriptedTransport(steps))
+                .unwrap();
+        let expected_error = match expected {
+            Some(field) => RemoteViewApplicationAdapterError::InventoryDecodeField(field.into()),
+            None => RemoteViewApplicationResponseError::InvalidShape.into(),
+        };
+        assert_eq!(adapter.inventory().unwrap_err(), expected_error);
+    }
+}
