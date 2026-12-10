@@ -141,8 +141,28 @@ pub(crate) struct RuntimeHostIdentityEvidence {
     pub(crate) binary_sha256: String,
     pub(crate) pid: u32,
     pub(crate) process_start_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) executable_path: Option<String>,
     pub(crate) socket_identity: String,
     pub(crate) observation_only: bool,
+}
+
+impl RuntimeHostIdentityEvidence {
+    /// Compare a fresh capture with a persisted record, requiring the
+    /// executable path when the persisted record contains one.
+    pub(crate) fn matches_capture(&self, captured: &Self) -> bool {
+        self.endpoint_key == captured.endpoint_key
+            && self.generation_id == captured.generation_id
+            && self.binary_sha256 == captured.binary_sha256
+            && self.pid == captured.pid
+            && self.process_start_token == captured.process_start_token
+            && self
+                .executable_path
+                .as_ref()
+                .is_none_or(|path| captured.executable_path.as_ref() == Some(path))
+            && self.socket_identity == captured.socket_identity
+            && self.observation_only == captured.observation_only
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,7 +228,10 @@ pub(crate) fn record_runtime_host_identity(
     } else {
         &mut convergence.old_host
     };
-    if slot.as_ref().is_some_and(|recorded| recorded != &evidence) {
+    if slot
+        .as_ref()
+        .is_some_and(|recorded| !recorded.matches_capture(&evidence))
+    {
         return Err("runtime_host_identity_changed".to_string());
     }
     *slot = Some(evidence);
@@ -3744,6 +3767,7 @@ mod tests {
             binary_sha256: transaction.candidate_binary_sha256.clone(),
             pid: 41001,
             process_start_token: "start-41001".to_string(),
+            executable_path: None,
             socket_identity: "socket-41001".to_string(),
             observation_only: true,
         };

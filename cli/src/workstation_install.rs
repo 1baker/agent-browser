@@ -8805,23 +8805,36 @@ fn bootstrap_cold_runtime_host(
     transaction: &crate::runtime_adoption::UpgradeTransaction,
     socket_dir: &Path,
 ) -> Result<CapturedRuntimeHost, String> {
-    let bootstrap_session = candidate_runtime_host_bootstrap_session(&transaction.transaction_id);
-    run_candidate_agent_json_in_socket_dir_with(
-        binary,
-        &bootstrap_session,
-        &transaction.transaction_id,
-        transaction.revision,
-        socket_dir,
-        &["stream", "status"],
-        |command| {
-            // Even when the generations use identical executables, startup
-            // must leave ordinary same-binary ingress recovery to the parent CAS.
-            command.env(
-                "AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE",
-                socket_dir.join("bootstrap-ingress.json"),
-            );
-        },
-    )?;
+    bootstrap_cold_runtime_host_with(generation, sha256, socket_dir, || {
+        let bootstrap_session =
+            candidate_runtime_host_bootstrap_session(&transaction.transaction_id);
+        run_candidate_agent_json_in_socket_dir_with(
+            binary,
+            &bootstrap_session,
+            &transaction.transaction_id,
+            transaction.revision,
+            socket_dir,
+            &["stream", "status"],
+            |command| {
+                // Even when the generations use identical executables, startup
+                // must leave ordinary same-binary ingress recovery to the parent CAS.
+                command.env(
+                    "AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE",
+                    socket_dir.join("bootstrap-ingress.json"),
+                );
+            },
+        )?;
+        Ok(())
+    })
+}
+
+fn bootstrap_cold_runtime_host_with(
+    generation: &str,
+    sha256: &str,
+    socket_dir: &Path,
+    launch: impl FnOnce() -> Result<(), String>,
+) -> Result<CapturedRuntimeHost, String> {
+    launch()?;
     let captured = capture_runtime_host_identity(socket_dir, generation, sha256, true)?;
     if recorded_runtime_host_is_absent(&captured.0)? {
         return Err("cold_runtime_host_process_not_running".to_string());
@@ -8927,7 +8940,7 @@ fn complete_prior_boot_runtime_transfer(
         || backend.socket_dir != socket_dir
         || recorded
             .as_ref()
-            .is_some_and(|receipt| receipt.candidate != identity)
+            .is_some_and(|receipt| !receipt.candidate.matches_capture(&identity))
     {
         return Err("prior_boot_candidate_runtime_host_identity_changed".to_string());
     }
@@ -11594,6 +11607,7 @@ fn capture_runtime_host_identity(
         binary_sha256: executable_sha256.clone(),
         pid: identity.pid,
         process_start_token: identity.start_token,
+        executable_path: identity.executable_path,
         socket_identity: manifest.socket_identity.clone(),
         observation_only,
     };
@@ -12297,7 +12311,7 @@ fn commit_candidate_runtime_host_ingress(
             &transaction.candidate_binary_sha256,
             expected_candidate.observation_only,
         )?;
-        if observed_candidate != expected_candidate {
+        if !expected_candidate.matches_capture(&observed_candidate) {
             return Err(
                 "runtime host ingress candidate identity changed before restage".to_string(),
             );
@@ -13382,7 +13396,7 @@ fn recorded_runtime_host_is_absent(
     let expected = crate::process_identity::RecordedProcessIdentity {
         pid: evidence.pid,
         start_token: evidence.process_start_token.clone(),
-        executable_path: None,
+        executable_path: evidence.executable_path.clone(),
         browser_family: None,
     };
     crate::process_identity::recorded_process_is_running(&expected).map(|running| !running)
@@ -16701,6 +16715,7 @@ mod tests {
                     binary_sha256,
                     pid: identity.pid,
                     process_start_token: identity.start_token.clone(),
+                    executable_path: None,
                     socket_identity: socket_identity.to_string(),
                     observation_only: false,
                 }),
@@ -16755,6 +16770,7 @@ mod tests {
             binary_sha256: "c".repeat(64),
             pid: 42,
             process_start_token: "fixture-start-token".to_string(),
+            executable_path: None,
             socket_identity: "unix:fixture:browserless-old-host".to_string(),
             observation_only: false,
         });
@@ -17387,6 +17403,7 @@ mod tests {
             binary_sha256: "a".repeat(64),
             pid: u32::MAX,
             process_start_token: "missing-process".to_string(),
+            executable_path: None,
             socket_identity: "unix:missing-runtime-host".to_string(),
             observation_only: false,
         };
@@ -17401,15 +17418,86 @@ mod tests {
             std::process::id(),
             uuid::Uuid::new_v4()
         ));
-        fs::create_dir_all(&fixture).unwrap();
         let binary_sha256 = workstation_bytes_sha256(b"candidate-binary");
+        let process = crate::process_identity::RecordedProcessIdentity {
+            pid: 4100,
+            start_token: "fixture:4100".to_string(),
+            executable_path: Some("/opt/agent-browser".to_string()),
+            browser_family: None,
+        };
+        write_runtime_host_sidecars(&fixture, &binary_sha256, &process);
+        fs::write(fixture.join("runtime-host.sha256"), "pending").unwrap();
+
+        let (identity, backend) =
+            capture_runtime_host_identity(&fixture, "candidate-generation", &binary_sha256, true)
+                .expect("the synchronous manifest is the executable identity authority");
+
+        assert_eq!(identity.binary_sha256, binary_sha256);
+        assert_eq!(backend.pid, process.pid);
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn captured_runtime_host_path_controls_liveness_and_legacy_replay() {
+        let fixture = env::temp_dir().join(format!(
+            "agent-browser-runtime-host-identity-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let binary_sha256 = workstation_bytes_sha256(b"candidate-binary");
+        let process = fixture_runtime_host_process();
+        write_runtime_host_sidecars(&fixture, &binary_sha256, &process);
+        let (identity, _) =
+            capture_runtime_host_identity(&fixture, "candidate-generation", &binary_sha256, true)
+                .unwrap();
+
+        assert_eq!(recorded_runtime_host_is_absent(&identity), Ok(false));
+
+        let mut wrong_process = process;
+        wrong_process.executable_path = Some("/fixture/unrelated-agent-browser".to_string());
+        write_runtime_host_sidecars(&fixture, &binary_sha256, &wrong_process);
+        let (wrong_identity, _) =
+            capture_runtime_host_identity(&fixture, "candidate-generation", &binary_sha256, true)
+                .unwrap();
+        let refusal = recorded_runtime_host_is_absent(&wrong_identity).unwrap_err();
+        assert!(refusal.contains("recorded_executable_or_family_mismatch"));
+        assert!(!identity.matches_capture(&wrong_identity));
+
+        let mut legacy_json = serde_json::to_value(&identity).unwrap();
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("executablePath");
+        let legacy: RuntimeHostIdentityEvidence = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.matches_capture(&identity));
+        assert!(!identity.matches_capture(&legacy));
+        assert!(recorded_runtime_host_is_absent(&legacy).is_err());
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fixture_runtime_host_process() -> crate::process_identity::RecordedProcessIdentity {
+        crate::process_identity::capture_process_identity(
+            std::process::id(),
+            Some(&env::current_exe().unwrap()),
+            None,
+        )
+        .expect("capture the fixture's running test process")
+    }
+
+    fn write_runtime_host_sidecars(
+        fixture: &Path,
+        binary_sha256: &str,
+        process: &crate::process_identity::RecordedProcessIdentity,
+    ) {
+        fs::create_dir_all(fixture).unwrap();
         fs::write(
             fixture.join("runtime-host.json"),
             serde_json::to_vec(&crate::runtime_host::RuntimeHostManifest {
                 schema_version: "agent-browser.runtime-host.v1".to_string(),
-                host_id: "runtime-host:4100".to_string(),
-                pid: 4100,
-                executable_generation: binary_sha256.clone(),
+                host_id: format!("runtime-host:{}", process.pid),
+                pid: process.pid,
+                executable_generation: binary_sha256.to_string(),
                 socket_identity: "unix:fixture-runtime-host".to_string(),
                 authentication_record: "runtime-host.token".to_string(),
                 max_lanes: crate::runtime_host::DEFAULT_MAX_RUNTIME_LANES,
@@ -17419,24 +17507,9 @@ mod tests {
         .unwrap();
         fs::write(
             fixture.join("runtime-host.identity.json"),
-            serde_json::to_vec(&crate::process_identity::RecordedProcessIdentity {
-                pid: 4100,
-                start_token: "linux:boot:4100".to_string(),
-                executable_path: Some("/opt/agent-browser".to_string()),
-                browser_family: None,
-            })
-            .unwrap(),
+            serde_json::to_vec(process).unwrap(),
         )
         .unwrap();
-        fs::write(fixture.join("runtime-host.sha256"), "pending").unwrap();
-
-        let (identity, backend) =
-            capture_runtime_host_identity(&fixture, "candidate-generation", &binary_sha256, true)
-                .expect("the synchronous manifest is the executable identity authority");
-
-        assert_eq!(identity.binary_sha256, binary_sha256);
-        assert_eq!(backend.pid, 4100);
-        fs::remove_dir_all(fixture).unwrap();
     }
 
     #[test]
@@ -17637,6 +17710,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn prior_boot_runtime_transfer_cold_selects_and_reselects_previous_generation() {
+        use std::os::unix::fs::PermissionsExt;
+
         let root = env::temp_dir().join(format!("ab-cold-transfer-{}", uuid::Uuid::new_v4()));
         let paths = install_paths(&root);
         let prepare_binary = |generation: &str, bytes: &[u8]| {
@@ -17644,13 +17719,15 @@ mod tests {
             let binary = generation_path.join("bin/agent-browser");
             fs::create_dir_all(binary.parent().unwrap()).unwrap();
             fs::write(&binary, bytes).unwrap();
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
             fs::create_dir_all(generation_path.join("support")).unwrap();
             fs::write(generation_path.join("support/manifest.json"), b"{}").unwrap();
             seal_generation_tree(&generation_path).unwrap();
             workstation_file_sha256(&binary).unwrap()
         };
         let old_hash = prepare_binary("fixture-old", b"old generation fixture");
-        let candidate_hash = prepare_binary("fixture-candidate", b"candidate generation fixture");
+        // The staged fixture stays alive while its stdin is open.
+        let candidate_hash = prepare_binary("fixture-candidate", &fs::read("/bin/cat").unwrap());
         let support_hash = workstation_bytes_sha256(b"{}");
         let mut transaction = new_upgrade_transaction(
             &paths,
@@ -17704,6 +17781,7 @@ mod tests {
                     binary_sha256: hash.to_string(),
                     pid,
                     process_start_token: format!("fixture-token-{pid}"),
+                    executable_path: None,
                     socket_identity: socket_identity.clone(),
                     observation_only: true,
                 },
@@ -17718,8 +17796,8 @@ mod tests {
                 },
             )
         };
-        let candidate = fake_host(101, "fixture-candidate", &candidate_hash, &candidate_socket);
-        assert!(complete_selected_runtime_host_before_transfer(
+        let mut fixture_process = None;
+        let transferred = complete_selected_runtime_host_before_transfer(
             &paths,
             &mut prepared,
             &repository,
@@ -17734,13 +17812,34 @@ mod tests {
                 assert_eq!(generation, "fixture-candidate");
                 assert_eq!(digest, candidate_hash);
                 assert_eq!(socket, candidate_socket);
-                Ok(candidate.clone())
+                bootstrap_cold_runtime_host_with(generation, digest, socket, || {
+                    let child = Command::new(binary)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .spawn()
+                        .unwrap();
+                    let process = crate::process_identity::capture_process_identity(
+                        child.id(),
+                        Some(binary),
+                        None,
+                    )
+                    .expect("capture the staged fixture executable");
+                    write_runtime_host_sidecars(socket, digest, &process);
+                    fixture_process = Some((child, process));
+                    Ok(())
+                })
             },
-        )
-        .unwrap());
+        );
+        let (mut child, process) = fixture_process.expect("fixture was launched");
+        assert!(child.wait().unwrap().success());
+        assert!(transferred.unwrap());
 
         let selected = repository.load().unwrap();
-        assert_eq!(selected.selected_backend(), &candidate.1);
+        let backend = selected.selected_backend();
+        assert_eq!(backend.generation_id, "fixture-candidate");
+        assert_eq!(backend.binary_sha256, candidate_hash);
+        assert_eq!(backend.pid, process.pid);
+        assert_eq!(backend.socket_dir, candidate_socket);
         assert!(selected.fallback_backend().is_none());
         let saved: crate::runtime_adoption::UpgradeTransaction =
             serde_json::from_slice(&fs::read(&prepared.transaction_path).unwrap()).unwrap();
@@ -17748,7 +17847,19 @@ mod tests {
         assert_eq!(receipt.previous_ingress, prior);
         assert_eq!(receipt.selected_host, "absent_prior_boot");
         assert_eq!(receipt.rollback, "cold_reselect_previous_generation");
+        assert_eq!(receipt.candidate.pid, process.pid);
+        assert_eq!(receipt.candidate.process_start_token, process.start_token);
+        assert_eq!(receipt.candidate.executable_path, process.executable_path);
+        assert_eq!(receipt.candidate.binary_sha256, candidate_hash);
+        assert_eq!(
+            recorded_runtime_host_is_absent(&receipt.candidate),
+            Ok(true)
+        );
         let convergence = saved.runtime_host_convergence.as_ref().unwrap();
+        assert_eq!(
+            convergence.candidate_host.as_ref(),
+            Some(&receipt.candidate)
+        );
         assert!(convergence.lanes.is_empty());
         assert!(convergence.old_host.is_none());
         assert!(saved.runtime_handoffs.is_empty());
@@ -19890,6 +20001,7 @@ mod tests {
             binary_sha256: "a".repeat(64),
             pid: 1234,
             process_start_token: "candidate-start".to_string(),
+            executable_path: None,
             socket_identity: "candidate-socket".to_string(),
             observation_only: true,
         };
@@ -20343,6 +20455,7 @@ mod tests {
                 binary_sha256: "a".repeat(64),
                 pid: 41,
                 process_start_token: "linux:boot:41".to_string(),
+                executable_path: None,
                 socket_identity: "unix:1:41".to_string(),
                 observation_only: true,
             }),
@@ -23321,6 +23434,7 @@ exit 83
                 binary_sha256: if observation_only { "a" } else { "c" }.repeat(64),
                 pid,
                 process_start_token: format!("linux:boot:{pid}"),
+                executable_path: None,
                 socket_identity: format!("unix:1:{pid}"),
                 observation_only,
             };
@@ -23772,6 +23886,7 @@ exit 83
                     binary_sha256: "c".repeat(64),
                     pid: 41,
                     process_start_token: "linux:boot:41".to_string(),
+                    executable_path: None,
                     socket_identity: "unix:1:41".to_string(),
                     observation_only: false,
                 }),
@@ -25869,6 +25984,7 @@ exit 83
             binary_sha256: transaction.candidate_binary_sha256.clone(),
             pid: 4242,
             process_start_token: "linux:fixture:4242".into(),
+            executable_path: None,
             socket_identity: "unix:1:4242".into(),
             observation_only: true,
         };
@@ -26029,6 +26145,7 @@ exit 83
                     binary_sha256: staged.binary_sha256.clone(),
                     pid: 4242,
                     process_start_token: "linux:fixture:4242".into(),
+                    executable_path: None,
                     socket_identity: "unix:1:4242".into(),
                     observation_only: true,
                 })
@@ -26073,6 +26190,7 @@ exit 83
                 binary_sha256: transaction.candidate_binary_sha256.clone(),
                 pid: 327959,
                 process_start_token: "linux:fixture:11250444".into(),
+                executable_path: None,
                 socket_identity: "unix:100:9721".into(),
                 observation_only: true,
             };

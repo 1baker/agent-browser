@@ -445,7 +445,7 @@ fn observe_candidate(
         true,
     )?;
     let inventory = crate::install::daemon_listener_inventory(None);
-    if observed != *expected
+    if !expected.matches_capture(&observed)
         || inventory["available"] != true
         || !matches!(inventory["listeners"].as_array().map(Vec::as_slice), Some([listener])
             if listener_matches(listener, expected, &socket))
