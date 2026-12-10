@@ -149,6 +149,11 @@ fn populate_authoritative_stores(profile_path: &str, endpoint: &str) -> Value {
         })
         .unwrap();
 
+    let _ = populate_managed_store(profile_path, endpoint, TAB);
+    handle
+}
+
+fn populate_managed_store(profile_path: &str, endpoint: &str, tab_id: &str) -> u64 {
     let store = BrowserSessionSqliteStore::default_sqlite().unwrap();
     let mut catalog = store.load_profile_catalog().unwrap().catalog;
     catalog.profiles.insert(
@@ -173,7 +178,7 @@ fn populate_authoritative_stores(profile_path: &str, endpoint: &str) -> Value {
             created_at_ms: now,
             last_activity_at_ms: now,
             expires_at_ms: now + 300_000,
-            current_tab_id: Some(TAB.into()),
+            current_tab_id: Some(tab_id.into()),
         },
     );
     managed.browsers.insert(
@@ -188,9 +193,9 @@ fn populate_authoritative_stores(profile_path: &str, endpoint: &str) -> Value {
         },
     );
     managed.tabs.insert(
-        TAB.into(),
+        tab_id.into(),
         ManagedBrowserTab {
-            id: TAB.into(),
+            id: tab_id.into(),
             target_id: TARGET.into(),
             browser_id: BROWSER.into(),
             session_id: SESSION.into(),
@@ -199,7 +204,7 @@ fn populate_authoritative_stores(profile_path: &str, endpoint: &str) -> Value {
         },
     );
     store.save_session_state(&managed).unwrap();
-    handle
+    now
 }
 
 fn selected(command: Value, handle: &Value) -> Value {
@@ -1170,12 +1175,9 @@ async fn native_broker_cache_only_socket_delivery_fences_cache_publication() {
         gateway
             .register_prepare_fixture_process(BROWSER.into(), process)
             .unwrap();
-        let shared = Arc::new(Mutex::new(Some(host)));
-        let fixture = crate::native::daemon::RetainedBrokerSocketFixture::new(
-            root.0.clone(),
-            LANE,
-            shared.clone(),
-        );
+        let fixture =
+            crate::native::daemon::RetainedBrokerSocketFixture::new(root.0.clone(), LANE, host);
+        let shared = fixture.shared_host();
         let mut command = normalized_cache_request(&handle);
         command["_agentBrowserAuthToken"] = json!("public-synthetic-cache-auth");
         let command = crate::runtime_host::attach_lane(command, LANE);
@@ -1359,4 +1361,239 @@ async fn native_broker_cache_only_socket_delivery_fences_cache_publication() {
         drop(shared);
         cdp_server.abort();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_managed_open_keeps_exact_no_launch_lane() {
+    use crate::native::{
+        remote_view::open::managed_remote_view_open_result, retained_owner_admission,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let root = TempRoot::new();
+    let _env = fixture_environment(&root);
+    let packets = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let observed = packets.clone();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let command: Value = serde_json::from_str(&text).unwrap();
+            observed.lock().unwrap().push(command.clone());
+            let result = match command["method"].as_str().unwrap() {
+                "Target.getTargets" => json!({"targetInfos":[
+                    {"targetId":TARGET,"type":"page","url":URL,"title":"Fixture target","attached":true},
+                    {"targetId":"other","type":"page","url":"https://example.test/other","title":"Other target","attached":true}
+                ]}),
+                "Target.attachToTarget" if command["params"]["targetId"] == TARGET => {
+                    json!({"sessionId": PAGE_SESSION})
+                }
+                "Target.attachToTarget" => json!({"sessionId": "other-page-session"}),
+                "Target.getTargetInfo" => json!({"targetInfo":{"targetId":TARGET,
+                    "type":"page","url":URL,"title":"Fixture target","attached":true}}),
+                "Page.getFrameTree" => {
+                    json!({"frameTree":{"frame":{"id":"root","url":URL,"securityOrigin":"https://example.test"}}})
+                }
+                "Runtime.evaluate" if command["params"]["expression"] == "1+1" => {
+                    json!({"result":{"type":"number","value":2}})
+                }
+                "Runtime.evaluate" => json!({"result":{"type":"string","value":URL}}),
+                _ => json!({}),
+            };
+            ws.send(Message::Text(
+                json!({"id":command["id"],"result":result}).to_string(),
+            ))
+            .await
+            .unwrap();
+        }
+    });
+    let client = Arc::new(CdpClient::connect(&endpoint).await.unwrap());
+    let manager = BrowserManager::connect_cdp_background(endpoint.clone(), client)
+        .await
+        .unwrap();
+    assert_eq!(manager.page_session_for_target(TARGET), Some(PAGE_SESSION));
+    let now = populate_managed_store(root.0.join("profile").to_str().unwrap(), &endpoint, TARGET);
+    let host = load_default_browser_session_host().unwrap();
+    let crate::process_identity::ProcessObservation::Observed(process) =
+        crate::process_identity::observe_process(std::process::id())
+    else {
+        panic!("fixture process identity");
+    };
+    host.retained_runtime_for_fixture()
+        .install_fixture_cache(BROWSER.into(), manager, process)
+        .unwrap();
+
+    // Synthesize the Remote View provider's successful presentation result
+    // over the committed managed identities and original connected worker.
+    let opened = managed_remote_view_open_result(json!({
+        "success": true,
+        "browserSession":{"sessionName":LANE,"sessionId":SESSION,"browserId":BROWSER,
+            "profileId":PROFILE,"tabId":TARGET,"targetId":TARGET},
+        "operatorVisible":{"state":"ready"}
+    }))
+    .unwrap();
+    assert_eq!(opened["status"], "opened");
+    let fixture =
+        crate::native::daemon::RetainedBrokerSocketFixture::new(root.0.clone(), LANE, host);
+    let shared = fixture.shared_host();
+    let (client, socket) = tokio::net::UnixStream::pair().unwrap();
+    let server_task = tokio::spawn(async move { fixture.serve(socket).await });
+    let mut client = BufReader::new(client);
+
+    async fn send(
+        client: &mut BufReader<tokio::net::UnixStream>,
+        lane: &str,
+        command: Value,
+    ) -> Value {
+        let mut command = crate::runtime_host::attach_lane(command, lane);
+        command["_agentBrowserAuthToken"] = json!("public-synthetic-cache-auth");
+        client
+            .get_mut()
+            .write_all(format!("{command}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            client.read_line(&mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    let eval = json!({"id":"guarded-eval","action":"evaluate","noLaunch":true,
+        "script":"1+1","targetId":opened["targetId"],"serviceName":SERVICE,
+        "agentName":AGENT,"taskName":TASK});
+    let mut without_admission = eval.clone();
+    without_admission["id"] = json!("unadmitted");
+    let unadmitted = send(&mut client, LANE, without_admission).await;
+    assert_eq!(
+        unadmitted["error"], "no_launch_admission_unavailable",
+        "{unadmitted}"
+    );
+    let repository = LockedServiceStateRepository::default_json().unwrap();
+    let initial = repository.load_snapshot().unwrap();
+    assert!(initial.tabs.is_empty());
+    let inventory = crate::native::service_inventory::handle_service_browsers(
+        &json!({"serviceState": initial}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inventory["browsers"][0]["health"], "reconnecting");
+
+    let admission = retained_owner_admission::Request::parse(json!({
+        "schemaVersion":retained_owner_admission::REQUEST_SCHEMA,"admissionId":"fresh-fixture-001",
+        "sessionName":LANE,"sessionId":SESSION,"browserId":BROWSER,"profileId":PROFILE,
+        "tabId":TARGET,"targetId":TARGET,"expectedPid":std::process::id(),
+        "expectedStartToken":"fixture-start","expectedExecutableSha256":"a".repeat(64),
+        "expiresAtMs":now+240_000,"minimumRemainingMs":120_000,
+        "serviceName":SERVICE,"agentName":AGENT,"taskName":TASK
+    }))
+    .unwrap();
+    let admission_result = shared
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .admit_retained_service_for_fixture(&admission, &root.0.join("admissions"), now)
+        .unwrap();
+    assert_eq!(
+        admission_result["serviceTabHandle"]["valid"], true,
+        "{admission_result}"
+    );
+    let before = packets.lock().unwrap().len();
+    let mut wrong_target = eval.clone();
+    wrong_target["id"] = json!("wrong-target");
+    wrong_target["targetId"] = json!("other");
+    let wrong = send(&mut client, LANE, wrong_target).await;
+    let absent = send(&mut client, "missing-lane", eval.clone()).await;
+    assert_eq!(absent["error"], "no_launch_session_absent", "{absent}");
+    assert_eq!(wrong["error"], "no_launch_target_absent", "{wrong}");
+
+    let mut conflicting_selectors = eval.clone();
+    conflicting_selectors["id"] = json!("conflicting-selectors");
+    conflicting_selectors["tabId"] = json!("target:other");
+    let ambiguous = send(&mut client, LANE, conflicting_selectors).await;
+    assert_eq!(ambiguous["error"], "no_launch_target_absent", "{ambiguous}");
+
+    let mut other_subject = eval.clone();
+    other_subject["id"] = json!("other-subject");
+    other_subject["taskName"] = json!("another caller task");
+    let refused = send(&mut client, LANE, other_subject).await;
+    assert_eq!(
+        refused["error"], "no_launch_admission_unavailable",
+        "{refused}"
+    );
+
+    let listed = send(
+        &mut client,
+        LANE,
+        json!({
+            "id":"managed-list","action":"tab_list","noLaunch":true,"verbose":true
+        }),
+    )
+    .await;
+    let tabs = listed["data"]["tabs"]
+        .as_array()
+        .expect("managed lane tab list");
+    assert_eq!(tabs.len(), 1, "{listed}");
+    assert_eq!(tabs[0]["targetId"], TARGET);
+
+    let attached = send(&mut client, LANE, eval.clone()).await;
+    assert_eq!(attached["data"]["result"], 2, "{attached}");
+    let mut configured = eval.clone();
+    configured["id"] = json!("configured-managed-profile");
+    configured["runtimeProfile"] = json!(PROFILE);
+    configured["browserId"] = json!(BROWSER);
+    configured["sessionName"] = json!(SESSION);
+    let profiled = send(&mut client, LANE, configured).await;
+    assert_eq!(profiled["data"]["result"], 2, "{profiled}");
+
+    let snapshot = repository.load_snapshot().unwrap();
+    let inventory = crate::native::service_inventory::handle_service_browsers(
+        &json!({"serviceState": snapshot}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inventory["browsers"][0]["id"], BROWSER);
+    assert_eq!(inventory["browsers"][0]["health"], "ready");
+    {
+        let observed = packets.lock().unwrap();
+        let packets = &observed[before..];
+        for command in packets {
+            assert!(
+                !matches!(
+                    command["method"].as_str(),
+                    Some(
+                        "Target.createTarget"
+                            | "Target.attachToTarget"
+                            | "Target.activateTarget"
+                            | "Page.navigate"
+                    )
+                ),
+                "{command}"
+            );
+        }
+        let page_effects = packets
+            .iter()
+            .filter(|command| command["method"] == "Runtime.evaluate")
+            .collect::<Vec<_>>();
+        assert_eq!(page_effects.len(), 2, "{page_effects:?}");
+        for command in page_effects {
+            assert_eq!(command["sessionId"], PAGE_SESSION);
+        }
+    }
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    let mut stale = eval;
+    stale["id"] = json!("stale-transport");
+    let stale = send(&mut client, LANE, stale).await;
+    assert_eq!(stale["error"], "no_launch_browser_stale", "{stale}");
+
+    drop(client);
+    server_task.await.unwrap();
 }

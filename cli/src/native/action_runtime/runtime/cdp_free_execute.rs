@@ -374,6 +374,9 @@ pub(crate) fn validate_service_tab_handle_route_for_current_session(
     validate_service_tab_handle_route(handle, session_id, None)
 }
 pub(crate) fn service_tab_handle_browser_id(state: &DaemonState) -> String {
+    if let Some(tab) = &state.guarded_managed_tab {
+        return tab.browser_id.clone();
+    }
     state
         .runtime_owner_binding
         .as_ref()
@@ -483,7 +486,12 @@ pub(crate) fn bind_native_service_tab_command(
     if targets.len() != 1 {
         return Err("service_tab_target_unproven: target is missing or ambiguous; request the exact owned tab handle".into());
     }
-    let tab_id = format!("target:{}", targets[0]);
+    let target_id = &targets[0];
+    let tab_id = match &state.guarded_managed_tab {
+        Some(tab) if &tab.target_id == target_id => tab.id.clone(),
+        Some(_) => return Err("service_tab_target_unproven: managed target changed".into()),
+        None => format!("target:{target_id}"),
+    };
     let tab = snapshot
         .tabs
         .get(&tab_id)

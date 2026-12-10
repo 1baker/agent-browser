@@ -2219,6 +2219,29 @@ fn run_browser_worker(
             BrowserRuntimeCommand::Execute {
                 browser,
                 tab,
+                session_id,
+                session_name,
+                command,
+                reply,
+            } if super::actions::no_launch_requested(&command) => {
+                let result = runtime.block_on(execute_existing_managed_no_launch(
+                    browsers.get_mut(&browser.id),
+                    &browser,
+                    tab,
+                    session_id,
+                    session_name,
+                    &command,
+                ));
+                let response = result.unwrap_or_else(|error| {
+                    serde_json::json!({
+                        "id":command["id"],"success":false,"error":error,
+                    })
+                });
+                let _ = reply.send(Ok(response));
+            }
+            BrowserRuntimeCommand::Execute {
+                browser,
+                tab,
                 command,
                 reply,
                 ..
@@ -2690,6 +2713,50 @@ fn prepare_retained_cache(
         .ok_or("retained_cache_prepare_held")?
         .client = Some(client.clone());
     Ok(client)
+}
+
+/// Enter the existing policy and child admission checks on an already attached
+/// worker client. Ordinary preparation can attach, activate or clear a target.
+async fn execute_existing_managed_no_launch(
+    state: Option<&mut DaemonState>,
+    browser: &ManagedBrowserInstance,
+    tab: ManagedBrowserTab,
+    session_id: String,
+    session_name: String,
+    command: &Value,
+) -> Result<Value, &'static str> {
+    let state = state
+        .filter(|state| state.browser_session_manager_owned)
+        .ok_or("no_launch_browser_unavailable")?;
+    let manager = state
+        .browser
+        .as_mut()
+        .ok_or("no_launch_browser_unavailable")?;
+    if manager.get_cdp_url() != browser.cdp_endpoint
+        || manager.browser_pid().is_some_and(|pid| pid != browser.pid)
+        || manager.poll_process_exit().is_some()
+        || !recorded_browser_process_exists(browser)
+    {
+        return Err("no_launch_browser_stale");
+    }
+    if manager.page_session_for_target(&tab.target_id).is_none() {
+        return Err("no_launch_target_absent");
+    }
+
+    let previous_id = std::mem::replace(&mut state.session_id, session_id);
+    let previous_name = state.session_name.replace(session_name);
+    let previous_owner = state.runtime_owner_binding.take();
+    let previous_profile = state
+        .attached_runtime_profile
+        .replace(browser.profile_id.clone());
+    state.guarded_managed_tab = Some(tab);
+    let response = super::actions::execute_command(command, state).await;
+    state.guarded_managed_tab = None;
+    state.attached_runtime_profile = previous_profile;
+    state.runtime_owner_binding = previous_owner;
+    state.session_name = previous_name;
+    state.session_id = previous_id;
+    Ok(response)
 }
 
 async fn recorded_browser_is_live(

@@ -490,7 +490,10 @@ pub(crate) fn active_manual_seeding_cdp_blocker(
         crate::native::service_store::LockedServiceStateRepository::default_json().ok()?;
     let service_state =
         crate::native::service_store::ServiceStateRepository::load_snapshot(&repository).ok()?;
-    let active_browser_id = super::action_runtime::runtime::service_browser_id(&state.session_id);
+    let active_browser_id = state.guarded_managed_tab.as_ref().map_or_else(
+        || super::action_runtime::runtime::service_browser_id(&state.session_id),
+        |tab| tab.browser_id.clone(),
+    );
     let profile_id = cmd
         .get("profileId")
         .or_else(|| cmd.get("runtimeProfile"))
@@ -736,6 +739,28 @@ async fn execute_command_with_target_custody(
         Err(error) => return error_response(id, &error),
     };
     if no_launch {
+        if state.browser.is_none() {
+            if let Some(host) = state.managed_session_host.clone() {
+                let admission = async {
+                    check_no_launch_lane_policy(cmd, state).await?;
+                    super::browser_session_host::execute_shared_existing_no_launch(
+                        host,
+                        state.session_id.clone(),
+                        state
+                            .runtime_owner_binding
+                            .as_ref()
+                            .map(|binding| binding.claim.logical_browser_id.clone()),
+                        cmd.clone(),
+                    )
+                    .await
+                }
+                .await;
+                return match admission {
+                    Ok(response) => response,
+                    Err(error) => error_response(id, &error),
+                };
+            }
+        }
         return execute_no_launch_command(cmd, state).await;
     }
     let _service_state_lock_timeout_override =
@@ -809,6 +834,43 @@ fn check_no_launch_policy(action: &str, state: &mut DaemonState) -> Result<(), S
         .is_some_and(|policy| policy.requires_confirmation(action))
     {
         return Err("no_launch_confirmation_required".into());
+    }
+    Ok(())
+}
+
+// The original managed worker also checks its own policy. Apply the addressed
+// daemon lane's restrictions before handing off the already attributed request.
+async fn check_no_launch_lane_policy(cmd: &Value, state: &mut DaemonState) -> Result<(), String> {
+    let action = cmd["action"].as_str().unwrap_or_default();
+    check_no_launch_policy(action, state)?;
+    let steps = cmd["commands"]
+        .as_array()
+        .filter(|_| action == "dependent_batch");
+    for step in steps.into_iter().flatten() {
+        check_no_launch_policy(step["action"].as_str().unwrap_or_default(), state)?;
+    }
+    if let Some(effect) = std::iter::once(cmd)
+        .chain(steps.into_iter().flatten())
+        .filter_map(|command| command["action"].as_str())
+        .find(|action| {
+            crate::runtime_owner_transfer::action_requires_owner_effect_authority(action)
+        })
+    {
+        super::runtime_lifecycle::admit_default_action_effect(
+            &mut state.runtime_owner_binding,
+            effect,
+            &state.session_id,
+        )
+        .map_err(|_| "no_launch_admission_unavailable")?;
+    }
+    let filter = state.domain_filter.read().await;
+    if let Some(filter) = filter.as_ref() {
+        for command in std::iter::once(cmd).chain(steps.into_iter().flatten()) {
+            if command["action"] == "navigate" {
+                let url = command["url"].as_str().ok_or("Missing 'url' parameter")?;
+                filter.check_url(url)?;
+            }
+        }
     }
     Ok(())
 }

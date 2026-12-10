@@ -1129,9 +1129,9 @@ impl RetainedBrokerSocketFixture {
     pub(crate) fn new(
         socket_dir: PathBuf,
         name: &str,
-        shared: super::browser_session_host::SharedBrowserSessionHost,
+        host: super::browser_session_host::DefaultBrowserSessionHost,
     ) -> Self {
-        let mut router = RuntimeHostRouter::new(
+        let router = RuntimeHostRouter::new(
             socket_dir,
             name,
             None,
@@ -1144,11 +1144,14 @@ impl RetainedBrokerSocketFixture {
             },
         )
         .expect("disposable socket router");
-        router.browser_sessions = shared;
+        *router.browser_sessions.lock().unwrap() = Some(host);
         Self {
             router,
             name: name.into(),
         }
+    }
+    pub(crate) fn shared_host(&self) -> super::browser_session_host::SharedBrowserSessionHost {
+        self.router.browser_sessions.clone()
     }
     pub(crate) fn lane(&self) -> RetainedBrokerLane {
         self.router

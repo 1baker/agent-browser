@@ -764,6 +764,25 @@ impl DefaultBrowserSessionHost {
     }
 }
 
+/// Route only to the already loaded owner of this exact named managed session.
+pub(crate) async fn execute_shared_existing_no_launch(
+    shared: SharedBrowserSessionHost,
+    name: String,
+    lane_owner_browser: Option<String>,
+    command: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut shared = shared.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => "no_launch_admission_busy",
+            std::sync::TryLockError::Poisoned(_) => "no_launch_browser_unavailable",
+        })?;
+        let host = shared.as_mut().ok_or("no_launch_browser_unavailable")?;
+        host.execute_existing_no_launch(&name, lane_owner_browser.as_deref(), command)
+    })
+    .await
+    .map_err(|_| "no_launch_browser_unavailable")?
+}
+
 pub(crate) async fn execute_shared_managed_command(
     shared: SharedBrowserSessionHost,
     name: String,
@@ -1987,6 +2006,25 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         result
     }
 
+    #[cfg(test)]
+    pub(crate) fn admit_retained_service_for_fixture(
+        &mut self,
+        request: &super::retained_owner_admission::Request,
+        receipt_root: &Path,
+        now: u64,
+    ) -> Result<serde_json::Value, String>
+    where
+        E: ManagedBrowserCommandEffects,
+    {
+        self.admit_retained_service(
+            request,
+            &super::service_store::LockedServiceStateRepository::default_json()?,
+            receipt_root,
+            |_, _| Ok(()),
+            || now,
+        )
+    }
+
     pub(crate) fn handle_command(&mut self, command: &serde_json::Value) -> serde_json::Value
     where
         E: ManagedBrowserCommandEffects,
@@ -2848,6 +2886,120 @@ where
         let response =
             self.effects
                 .execute_command(&browser, &tab, &session.id, &session.name, command)?;
+        if !self.effects.pending_browser_activity_ids().is_empty() {
+            self.commit_state()?;
+        }
+        Ok(response)
+    }
+
+    fn execute_existing_no_launch(
+        &mut self,
+        name: &str,
+        lane_owner_browser: Option<&str>,
+        mut command: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::{json, Value};
+
+        if self.state != self.persisted_state
+            || self.persistence.load_session_state()? != self.persisted_state
+            || self.effects.pending_launch_intent().is_some()
+            || !self.effects.pending_idle_retirement_ids().is_empty()
+        {
+            return Err("no_launch_browser_stale".into());
+        }
+        let state = &self.persisted_state;
+        let mut sessions = state
+            .sessions
+            .values()
+            .filter(|session| session.name == name);
+        let session = sessions.next().ok_or("no_launch_browser_unavailable")?;
+        if sessions.next().is_some() || session.expires_at_ms <= current_unix_ms() {
+            return Err("no_launch_browser_stale".into());
+        }
+        let browser = state
+            .browsers
+            .get(&session.browser_id)
+            .filter(|browser| {
+                browser.profile_id == session.profile_id
+                    && browser.active_session_ids.contains(&session.id)
+                    && !state.idle_closed_browsers.contains_key(&browser.id)
+            })
+            .ok_or("no_launch_browser_unavailable")?;
+        if lane_owner_browser.is_some_and(|id| id != browser.id) {
+            return Err("no_launch_admission_unavailable".into());
+        }
+        let tab = session
+            .current_tab_id
+            .as_ref()
+            .and_then(|id| state.tabs.get(id))
+            .filter(|tab| tab.browser_id == browser.id && tab.session_id == session.id)
+            .ok_or("no_launch_target_absent")?;
+
+        let profile = self
+            .catalog
+            .profiles
+            .get(&session.profile_id)
+            .or_else(|| {
+                state
+                    .disposable_profiles
+                    .get(&session.profile_id)
+                    .map(|allocation| &allocation.profile)
+            })
+            .ok_or("no_launch_admission_unavailable")?;
+        let target_selector = format!("target:{}", tab.target_id);
+        let pin = |request: &mut Value| -> Result<(), String> {
+            for (field, expected) in [
+                ("browserId", browser.id.as_str()),
+                ("sessionId", session.id.as_str()),
+                ("profileId", session.profile_id.as_str()),
+                ("runtimeProfile", session.profile_id.as_str()),
+                ("profile", profile.user_data_dir.as_str()),
+                ("targetId", tab.target_id.as_str()),
+                ("tabId", target_selector.as_str()),
+            ] {
+                if [request.get(field), request["params"].get(field)]
+                    .into_iter()
+                    .flatten()
+                    .any(|value| !value.is_null() && value.as_str() != Some(expected))
+                {
+                    return Err("no_launch_target_absent".into());
+                }
+            }
+            if request
+                .get("sessionName")
+                .filter(|value| !value.is_null())
+                .is_some_and(|value| {
+                    value.as_str() != Some(name) && value.as_str() != Some(session.id.as_str())
+                })
+            {
+                return Err("no_launch_target_absent".into());
+            }
+            if let Some(handle) = request.get("serviceTabHandle") {
+                if handle["browserId"] != browser.id
+                    || handle["sessionName"] != session.id
+                    || handle["tabId"] != tab.id
+                    || handle["targetId"] != tab.target_id
+                {
+                    return Err("no_launch_target_absent".into());
+                }
+            }
+            request["targetId"] = json!(tab.target_id);
+            Ok(())
+        };
+        pin(&mut command)?;
+        if command["action"] == "dependent_batch" {
+            for step in command["commands"]
+                .as_array_mut()
+                .ok_or("no_launch_action_refused")?
+            {
+                pin(step)?;
+            }
+        }
+
+        self.effects.begin_operation(state)?;
+        let response = self
+            .effects
+            .execute_command(browser, tab, &session.id, name, &command)?;
         if !self.effects.pending_browser_activity_ids().is_empty() {
             self.commit_state()?;
         }

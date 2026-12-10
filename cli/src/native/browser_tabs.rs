@@ -32,7 +32,15 @@ pub(crate) mod action_commands {
             .get("verbose")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let tabs = mgr.tab_list(verbose);
+        let mut tabs = mgr.tab_list(verbose);
+        if let Some(tab) = &state.guarded_managed_tab {
+            let index = mgr
+                .pages_list()
+                .iter()
+                .position(|page| page.target_id == tab.target_id)
+                .ok_or("no_launch_target_absent")?;
+            tabs.retain(|tab| tab["index"].as_u64() == Some(index as u64));
+        }
         Ok(json!({ "tabs" : tabs }))
     }
     /// Prove the logical selection is absent on the same browser connection.

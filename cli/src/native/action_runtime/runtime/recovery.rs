@@ -210,6 +210,8 @@ pub(crate) struct DaemonState {
     /// commands bypass the legacy runtime-owner registry and must never fall
     /// back to the legacy auto-launch path.
     pub(crate) browser_session_manager_owned: bool,
+    /// Selected by the managed session owner for the duration of one guarded command.
+    pub(crate) guarded_managed_tab: Option<agent_browser_service_model::ManagedBrowserTab>,
     pub(crate) managed_session_host:
         Option<crate::native::browser_session_host::SharedBrowserSessionHost>,
     /// In-memory custody for a browser committed by the protected lease
@@ -291,6 +293,7 @@ impl DaemonState {
             registered_adoption_nonce: None,
             runtime_owner_binding: None,
             browser_session_manager_owned: false,
+            guarded_managed_tab: None,
             managed_session_host: None,
             #[cfg(target_os = "linux")]
             protected_browser_owner: None,
