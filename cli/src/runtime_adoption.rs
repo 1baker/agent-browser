@@ -5644,9 +5644,9 @@ mod tests {
             workstation,
             &[
                 "prepare_payload_transaction_with_replacement(",
-                "prepare_workstation_host(parsed.json)",
+                "prepare_workstation_host(parsed.json, parsed.remote_view_settings.as_ref())",
                 "activate_prepared_payload_transaction(prepared, &paths, isolated_root)",
-                "quiesce_existing_user_units(&paths)",
+                "quiesce_existing_user_units(&paths, native)",
                 "commit_prepared_payload_transaction(&paths, &parsed, prepared)",
                 "begin_post_commit_validation(&paths, prepared)",
                 "reconcile_workstation_locked_for_upgrade(",
