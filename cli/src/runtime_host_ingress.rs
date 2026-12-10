@@ -761,7 +761,11 @@ impl RuntimeHostIngressRepository {
             let generation = candidate.generation_id.clone();
             registry.boot_epoch = crate::process_identity::current_boot_epoch();
             registry.stage_candidate_with_dead_selection(transaction_id, candidate, true)?;
-            registry.commit_candidate(transaction_id, &generation)
+            registry.commit_candidate(transaction_id, &generation)?;
+            // The previous selection was proven dead. Never make it a live
+            // rollback target under the newly published boot epoch.
+            registry.fallback_backend = None;
+            Ok(())
         })
     }
 
@@ -1105,6 +1109,31 @@ mod tests {
             pid,
             socket_identity: format!("socket-{generation}"),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prior_boot_cold_replacement_does_not_publish_a_live_fallback() {
+        let root = std::env::temp_dir().join(format!("ab-prior-ingress-{}", uuid::Uuid::new_v4()));
+        let path = root.join("ingress.json");
+        let repository = RuntimeHostIngressRepository::new(&path);
+        let old = backend(&root, "old", std::process::id());
+        let mut prior = repository.initialize(old).unwrap();
+        prior.boot_epoch = Some("fixture:prior-boot".to_string());
+        write_registry_atomic(&path, &prior).unwrap();
+        let candidate = backend(&root, "candidate", 42);
+
+        let selected = repository
+            .commit_cold_replacement(&prior, "upgrade-fixture", candidate.clone())
+            .unwrap();
+
+        assert_eq!(selected.selected_backend(), &candidate);
+        assert_eq!(
+            selected.boot_epoch_status(),
+            crate::process_identity::BootEpochStatus::Current
+        );
+        assert!(selected.fallback_backend().is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn legacy_backend(root: &Path) -> RuntimeHostBackend {

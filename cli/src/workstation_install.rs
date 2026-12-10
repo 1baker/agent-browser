@@ -33,6 +33,11 @@
 //! old selector, candidate process absence, dashboard route, and stable census
 //! prove that the failed transaction preserved its rollback generation.
 
+use crate::process_identity::BootEpochStatus;
+use crate::runtime_adoption::RuntimeHostIdentityEvidence;
+use crate::runtime_host_ingress::{
+    RuntimeHostBackend, RuntimeHostIngressRegistry, RuntimeHostIngressRepository,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
@@ -6798,8 +6803,9 @@ fn install_doctor_reports_expected_upgrade_ready(
     let supervisor_transition_ready = expected_upgrade_supervisor_transition_ready(data, expected);
     let runtime_host_transition_ready =
         expected_upgrade_runtime_host_transition_ready(data, expected);
-    let cold_forward = expected.successor_fields.contains_key(COLD_FORWARD_HOST);
-    if cold_forward && (!exact_upgrade_projection || !runtime_host_transition_ready) {
+    let cold_runtime = expected.successor_fields.contains_key(COLD_FORWARD_HOST)
+        || expected.successor_fields.contains_key(PRIOR_BOOT_TRANSFER);
+    if cold_runtime && (!exact_upgrade_projection || !runtime_host_transition_ready) {
         return false;
     }
     let upgrade_projection_absent = upgrade
@@ -6866,7 +6872,7 @@ fn install_doctor_reports_expected_upgrade_ready(
             }
             if runtime_host_transition_ready
                 && (code == Some("daemon_socket_multiple_listeners")
-                    || (!cold_forward
+                    || (!cold_runtime
                         && code
                             == Some(
                                 "runtime_multiplicity_convergence_window_multiplicity_exceeded",
@@ -6893,7 +6899,7 @@ fn install_doctor_reports_expected_upgrade_ready(
 
 const COLD_FORWARD_HOST: &str = "coldForwardHost";
 
-fn cold_forward_host_proof(
+fn cold_runtime_host_proof(
     data: &Value,
     transaction: &crate::runtime_adoption::UpgradeTransaction,
 ) -> bool {
@@ -6912,6 +6918,7 @@ fn cold_forward_host_proof(
         || transaction
             .successor_fields
             .get(COLD_FORWARD_HOST)
+            .or_else(|| transaction.successor_fields.get(PRIOR_BOOT_TRANSFER))
             .and_then(|receipt| receipt.get("candidate"))
             .cloned()
             .and_then(|value| {
@@ -6976,8 +6983,10 @@ fn expected_upgrade_runtime_host_transition_ready_with(
     expected: &crate::runtime_adoption::UpgradeTransaction,
     recorded_candidate_absent: bool,
 ) -> bool {
-    if expected.successor_fields.contains_key(COLD_FORWARD_HOST) {
-        return cold_forward_host_proof(data, expected);
+    if expected.successor_fields.contains_key(COLD_FORWARD_HOST)
+        || expected.successor_fields.contains_key(PRIOR_BOOT_TRANSFER)
+    {
+        return cold_runtime_host_proof(data, expected);
     }
     let Some(convergence) = expected.runtime_host_convergence.as_ref() else {
         return false;
@@ -8580,7 +8589,10 @@ fn activate_prepared_payload_transaction(
         crate::runtime_replacement::plan_from_upgrade_transaction(&prepared.transaction)?.is_some();
     let pre_drain_quiescence_required =
         pre_drain_quiescence_required(&prepared.transaction, isolated_root, full_shutdown);
-    if pre_drain_quiescence_required {
+    if pre_drain_quiescence_required
+        && !load_selected_ingress(&runtime_host_ingress_repository())?
+            .is_some_and(|registry| registry.boot_epoch_status() == BootEpochStatus::Prior)
+    {
         with_candidate_install_custody(paths, prepared, |_| Ok(()))?;
         quiesce_browserless_shared_runtime_lanes_before_admission_drain(
             &prepared.transaction,
@@ -8645,7 +8657,15 @@ fn complete_runtime_transfer_phase(
 ) -> Result<(), String> {
     if candidate_runtime_host_stage_required(isolated_root, 0) {
         with_candidate_install_custody(paths, prepared, |_| Ok(()))?;
-        capture_selected_runtime_host_before_transfer(&mut prepared.transaction)?;
+        if complete_selected_runtime_host_before_transfer(
+            paths,
+            prepared,
+            &runtime_host_ingress_repository(),
+            candidate_runtime_host_socket_dir,
+            bootstrap_cold_runtime_host,
+        )? {
+            return Ok(());
+        }
         if let Some(plan) =
             crate::runtime_replacement::plan_from_upgrade_transaction(&prepared.transaction)?
         {
@@ -8736,6 +8756,225 @@ fn complete_runtime_transfer_phase(
         )?;
     }
     Ok(())
+}
+
+const PRIOR_BOOT_TRANSFER: &str = "priorBootRuntimeTransfer";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PriorBootRuntimeTransfer {
+    selected_host: String,
+    rollback: String,
+    previous_ingress: RuntimeHostIngressRegistry,
+    candidate: RuntimeHostIdentityEvidence,
+}
+
+type CapturedRuntimeHost = (RuntimeHostIdentityEvidence, RuntimeHostBackend);
+
+fn load_selected_ingress(
+    repository: &RuntimeHostIngressRepository,
+) -> Result<Option<RuntimeHostIngressRegistry>, String> {
+    match repository.load() {
+        Ok(registry) => Ok(Some(registry)),
+        Err(error) if error.contains("Unable to read runtime host ingress state") => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn runtime_host_ingress_repository() -> RuntimeHostIngressRepository {
+    RuntimeHostIngressRepository::new(RuntimeHostIngressRepository::default_path())
+}
+
+fn prior_boot_transfer(
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
+) -> Result<Option<PriorBootRuntimeTransfer>, String> {
+    transaction
+        .successor_fields
+        .get(PRIOR_BOOT_TRANSFER)
+        .map(|value| {
+            serde_json::from_value(value.clone())
+                .map_err(|error| format!("prior_boot_runtime_transfer_evidence_invalid:{error}"))
+        })
+        .transpose()
+}
+
+fn bootstrap_cold_runtime_host(
+    binary: &Path,
+    generation: &str,
+    sha256: &str,
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
+    socket_dir: &Path,
+) -> Result<CapturedRuntimeHost, String> {
+    let bootstrap_session = candidate_runtime_host_bootstrap_session(&transaction.transaction_id);
+    run_candidate_agent_json_in_socket_dir_with(
+        binary,
+        &bootstrap_session,
+        &transaction.transaction_id,
+        transaction.revision,
+        socket_dir,
+        &["stream", "status"],
+        |command| {
+            // Even when the generations use identical executables, startup
+            // must leave ordinary same-binary ingress recovery to the parent CAS.
+            command.env(
+                "AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE",
+                socket_dir.join("bootstrap-ingress.json"),
+            );
+        },
+    )?;
+    let captured = capture_runtime_host_identity(socket_dir, generation, sha256, true)?;
+    if recorded_runtime_host_is_absent(&captured.0)? {
+        return Err("cold_runtime_host_process_not_running".to_string());
+    }
+    Ok(captured)
+}
+
+fn complete_selected_runtime_host_before_transfer(
+    paths: &InstallPaths,
+    prepared: &mut PreparedPayloadTransaction,
+    repository: &RuntimeHostIngressRepository,
+    cold_socket_dir: impl FnOnce(&str) -> Result<PathBuf, String>,
+    bootstrap: impl FnOnce(
+        &Path,
+        &str,
+        &str,
+        &crate::runtime_adoption::UpgradeTransaction,
+        &Path,
+    ) -> Result<CapturedRuntimeHost, String>,
+) -> Result<bool, String> {
+    let recorded = prepared
+        .transaction
+        .successor_fields
+        .contains_key(PRIOR_BOOT_TRANSFER);
+    let Some(registry) = load_selected_ingress(repository)? else {
+        if recorded {
+            return Err("prior_boot_runtime_host_ingress_missing".to_string());
+        }
+        return Ok(false);
+    };
+    if !recorded && registry.boot_epoch_status() != BootEpochStatus::Prior {
+        capture_selected_runtime_host_before_transfer(
+            repository,
+            registry,
+            &mut prepared.transaction,
+        )?;
+        return Ok(false);
+    }
+    let socket_dir = cold_socket_dir(&prepared.transaction.transaction_id)?;
+    with_candidate_install_custody(paths, prepared, |prepared| {
+        persist_admission_drain(&prepared.admission_drain_path, &prepared.transaction)?;
+        complete_prior_boot_runtime_transfer(
+            paths,
+            prepared,
+            repository,
+            registry,
+            &socket_dir,
+            bootstrap,
+        )?;
+        Ok(true)
+    })
+}
+
+fn complete_prior_boot_runtime_transfer(
+    paths: &InstallPaths,
+    prepared: &mut PreparedPayloadTransaction,
+    repository: &RuntimeHostIngressRepository,
+    registry: RuntimeHostIngressRegistry,
+    socket_dir: &Path,
+    bootstrap: impl FnOnce(
+        &Path,
+        &str,
+        &str,
+        &crate::runtime_adoption::UpgradeTransaction,
+        &Path,
+    ) -> Result<CapturedRuntimeHost, String>,
+) -> Result<(), String> {
+    use crate::runtime_adoption::{RuntimeClassification, RuntimeDisposition};
+
+    let transaction = &mut prepared.transaction;
+    let recorded = prior_boot_transfer(transaction)?;
+    if let Some(recorded) = &recorded {
+        if prior_boot_candidate_is_selected(transaction, recorded, &registry, socket_dir) {
+            return Ok(());
+        }
+        if registry != recorded.previous_ingress {
+            return Err("prior_boot_runtime_host_ingress_changed".to_string());
+        }
+    } else if !runtime_transfer_phase_is_effect_free(transaction)
+        || !prepared.runtime_handoffs.is_empty()
+        || source_runtime_host_retirement_is_recorded(transaction)
+    {
+        return Err("prior_boot_runtime_transfer_has_existing_effects".to_string());
+    }
+    if registry.boot_epoch_status() != BootEpochStatus::Prior
+        || Some(registry.selected_backend().generation_id.as_str())
+            != transaction.old_generation_id.as_deref()
+        || registry.active_transaction_id.is_some()
+        || registry.candidate_backend().is_some()
+    {
+        return Err("prior_boot_runtime_host_selection_changed".to_string());
+    }
+    validate_install_transaction_candidate(&paths.root, transaction)?;
+    let binary = prepared.staged.generation_path.join("bin/agent-browser");
+    let (identity, backend) = bootstrap(
+        &binary,
+        &transaction.candidate_generation_id,
+        &transaction.candidate_binary_sha256,
+        transaction,
+        socket_dir,
+    )?;
+    if !cold_forward::matches_backend(&identity, &backend)
+        || backend.socket_dir != socket_dir
+        || recorded
+            .as_ref()
+            .is_some_and(|receipt| receipt.candidate != identity)
+    {
+        return Err("prior_boot_candidate_runtime_host_identity_changed".to_string());
+    }
+    crate::runtime_adoption::record_runtime_host_identity(transaction, true, identity.clone())?;
+    transaction
+        .runtime_host_convergence
+        .as_mut()
+        .ok_or("runtime_host_convergence_missing")?
+        .lanes
+        .clear();
+    for migration in &mut transaction.runtime_migrations {
+        if matches!(
+            migration.disposition,
+            RuntimeDisposition::CooperativeTransfer | RuntimeDisposition::OrphanAdoption
+        ) {
+            migration.classification = RuntimeClassification::ManualPreserveOnly;
+            migration.disposition = RuntimeDisposition::ManualPreservation;
+            migration.reason_codes.push("absent_prior_boot".to_string());
+        }
+    }
+    transaction.successor_fields.insert(
+        PRIOR_BOOT_TRANSFER.to_string(),
+        serde_json::to_value(PriorBootRuntimeTransfer {
+            selected_host: "absent_prior_boot".to_string(),
+            rollback: "cold_reselect_previous_generation".to_string(),
+            previous_ingress: registry.clone(),
+            candidate: identity,
+        })
+        .map_err(|error| format!("prior_boot_runtime_transfer_serialize_failed:{error}"))?,
+    );
+    write_private_json_atomic(&prepared.transaction_path, transaction)?;
+    repository.commit_cold_replacement(&registry, &transaction.transaction_id, backend)?;
+    Ok(())
+}
+
+fn prior_boot_candidate_is_selected(
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
+    recorded: &PriorBootRuntimeTransfer,
+    registry: &RuntimeHostIngressRegistry,
+    socket_dir: &Path,
+) -> bool {
+    registry.boot_epoch_status() == BootEpochStatus::Current
+        && registry.active_transaction_id.is_none()
+        && registry.selected_transaction_id() == Some(transaction.transaction_id.as_str())
+        && cold_forward::matches_backend(&recorded.candidate, registry.selected_backend())
+        && registry.selected_backend().socket_dir == socket_dir
+        && registry.fallback_backend().is_none()
 }
 
 fn refresh_full_shutdown_service_state_with_custody(
@@ -8875,7 +9114,13 @@ fn complete_presentation_rebind_phase_unfenced(
         ));
     }
     prepared.transaction.presentation_validation_summary = Some(
-        if crate::runtime_replacement::plan_from_upgrade_transaction(&prepared.transaction)?
+        if prepared
+            .transaction
+            .successor_fields
+            .contains_key(PRIOR_BOOT_TRANSFER)
+        {
+            "no_live_presentations".to_string()
+        } else if crate::runtime_replacement::plan_from_upgrade_transaction(&prepared.transaction)?
             .is_some()
         {
             "runtime_presentations_terminated_by_reviewed_full_shutdown".to_string()
@@ -8913,6 +9158,10 @@ fn resume_activation_from_durable_phase(
     {
         if crate::runtime_replacement::plan_from_upgrade_transaction(&prepared.transaction)?
             .is_some()
+            || prepared
+                .transaction
+                .successor_fields
+                .contains_key(PRIOR_BOOT_TRANSFER)
             || runtime_transfer_phase_is_effect_free(&prepared.transaction)
         {
             complete_runtime_transfer_phase(prepared, paths, isolated_root)?;
@@ -11469,6 +11718,9 @@ fn stage_candidate_runtime_host_ingress(
         }
         Err(error) => return Err(error),
     };
+    if registry.boot_epoch_status() == BootEpochStatus::Prior {
+        return Err("runtime_host_boot_epoch_prior:rediscover_current_evidence".to_string());
+    }
     let old_generation = transaction
         .old_generation_id
         .as_deref()
@@ -11541,39 +11793,29 @@ fn selected_runtime_host_capture_action(
     old_host_present: bool,
     boot_epoch_status: crate::process_identity::BootEpochStatus,
 ) -> SelectedRuntimeHostCaptureAction {
-    if old_host_present || topology != crate::runtime_host_ingress::RuntimeHostTopology::SingleHost
+    if old_host_present
+        || topology != crate::runtime_host_ingress::RuntimeHostTopology::SingleHost
+        || boot_epoch_status == BootEpochStatus::Prior
     {
         SelectedRuntimeHostCaptureAction::Skip
-    } else if selected_host_absent
-        || matches!(
-            boot_epoch_status,
-            crate::process_identity::BootEpochStatus::Missing
-                | crate::process_identity::BootEpochStatus::Prior
-        )
-    {
+    } else if selected_host_absent || boot_epoch_status == BootEpochStatus::Missing {
         SelectedRuntimeHostCaptureAction::RefreshIdentity
     } else {
         SelectedRuntimeHostCaptureAction::CaptureExact
     }
 }
 
-/// Re-observe a live selected host when its persisted boot epoch is missing or
-/// prior, then CAS-refresh only the same generation, socket, and binary scope.
-/// When the selected process is positively absent, an exact candidate binary
-/// already serving that socket may be used as the transfer source without
-/// changing selected ingress authority. The transaction-specific candidate
-/// remains the only backend eligible for the later ingress commit.
+/// Re-observe a live selected host with a missing boot epoch, then CAS-refresh
+/// only the same generation, socket, and binary scope.
 fn capture_selected_runtime_host_before_transfer(
+    repository: &RuntimeHostIngressRepository,
+    registry: RuntimeHostIngressRegistry,
     transaction: &mut crate::runtime_adoption::UpgradeTransaction,
 ) -> Result<(), String> {
-    let repository = crate::runtime_host_ingress::RuntimeHostIngressRepository::new(
-        crate::runtime_host_ingress::RuntimeHostIngressRepository::default_path(),
-    );
-    let registry = match repository.load() {
-        Ok(registry) => registry,
-        Err(error) if error.contains("Unable to read runtime host ingress state") => return Ok(()),
-        Err(error) => return Err(error),
-    };
+    let boot_epoch_status = registry.boot_epoch_status();
+    if boot_epoch_status == BootEpochStatus::Prior {
+        return Err("runtime_host_boot_epoch_prior:rediscover_current_evidence".to_string());
+    }
     let selected = registry.selected_backend();
     let old_host_present = transaction
         .runtime_host_convergence
@@ -11592,7 +11834,7 @@ fn capture_selected_runtime_host_before_transfer(
         selected.topology,
         selected_host_absent,
         old_host_present,
-        registry.boot_epoch_status(),
+        boot_epoch_status,
     );
     if capture_action == SelectedRuntimeHostCaptureAction::Skip {
         return Ok(());
@@ -11715,7 +11957,34 @@ fn run_candidate_agent_json_in_socket_dir(
     socket_dir: &Path,
     command_args: &[&str],
 ) -> Result<Value, String> {
-    fs::create_dir_all(socket_dir).map_err(display_io(
+    run_candidate_agent_json_in_socket_dir_with(
+        binary,
+        session,
+        transaction_id,
+        transaction_revision,
+        socket_dir,
+        command_args,
+        |_| {},
+    )
+}
+
+fn run_candidate_agent_json_in_socket_dir_with(
+    binary: &Path,
+    session: &str,
+    transaction_id: &str,
+    transaction_revision: u64,
+    socket_dir: &Path,
+    command_args: &[&str],
+    configure: impl FnOnce(&mut Command),
+) -> Result<Value, String> {
+    let mut directory = fs::DirBuilder::new();
+    directory.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(socket_dir).map_err(display_io(
         "create candidate runtime host socket directory",
         socket_dir,
     ))?;
@@ -11736,6 +12005,7 @@ fn run_candidate_agent_json_in_socket_dir(
             if let Some(settings) = &settings {
                 command.envs(settings.environment());
             }
+            configure(command);
         },
     )
     .map_err(|error| error.message)
@@ -11965,7 +12235,7 @@ fn commit_prepared_payload_transaction_unfenced(
     if let Err(error) =
         commit_staged_payload_generation(paths, args, &prepared.staged, &prepared.transaction)
     {
-        let rollback = rollback_runtime_host_ingress(&prepared.transaction);
+        let rollback = rollback_runtime_host_ingress(paths, &prepared.transaction);
         return Err(rollback.err().map_or(error.clone(), |rollback| {
             format!("{error}; runtime host ingress rollback failed: {rollback}")
         }));
@@ -11975,7 +12245,7 @@ fn commit_prepared_payload_transaction_unfenced(
         let adoptions =
             unit_adoption::StablePathAdoptions::new(paths, &prepared.transaction.transaction_id)
                 .and_then(|adoptions| adoptions.restore(paths));
-        let ingress = rollback_runtime_host_ingress(&prepared.transaction);
+        let ingress = rollback_runtime_host_ingress(paths, &prepared.transaction);
         return Err(format!(
             "{error}; generation selector rollback={}; stable path adoption rollback={}; runtime host ingress rollback={}",
             selector.err().unwrap_or_else(|| "restored".to_string()),
@@ -12007,6 +12277,13 @@ fn commit_candidate_runtime_host_ingress(
         crate::runtime_host_ingress::RuntimeHostIngressRepository::default_path(),
     );
     let mut registry = repository.load()?;
+    if let Some(recorded) = prior_boot_transfer(transaction)? {
+        let socket_dir = candidate_runtime_host_socket_dir(&transaction.transaction_id)?;
+        if !prior_boot_candidate_is_selected(transaction, &recorded, &registry, &socket_dir) {
+            return Err("prior_boot_candidate_runtime_host_selection_changed".to_string());
+        }
+        return Ok(());
+    }
     if registry.selected_backend().generation_id == transaction.candidate_generation_id {
         return Ok(());
     }
@@ -12045,6 +12322,7 @@ fn commit_candidate_runtime_host_ingress(
 }
 
 fn rollback_runtime_host_ingress(
+    paths: &InstallPaths,
     transaction: &crate::runtime_adoption::UpgradeTransaction,
 ) -> Result<(), String> {
     if transaction
@@ -12061,6 +12339,28 @@ fn rollback_runtime_host_ingress(
     }
     let repository = crate::runtime_host_ingress::RuntimeHostIngressRepository::new(path);
     let registry = repository.load()?;
+    if let Some(recorded) = prior_boot_transfer(transaction)? {
+        let candidate_socket = candidate_runtime_host_socket_dir(&transaction.transaction_id)?;
+        let rollback_socket =
+            candidate_runtime_host_socket_dir(&format!("{}-rollback", transaction.transaction_id))?;
+        return cold_reselect_previous_runtime_host(
+            paths,
+            transaction,
+            &recorded,
+            &repository,
+            registry,
+            (&candidate_socket, &rollback_socket),
+            |binary, generation, sha256, transaction, socket| {
+                stop_candidate_runtime_host_in(
+                    paths,
+                    transaction,
+                    Some(&recorded.candidate),
+                    &candidate_socket,
+                )?;
+                bootstrap_cold_runtime_host(binary, generation, sha256, transaction, socket)
+            },
+        );
+    }
     if registry.selected_backend().generation_id == transaction.candidate_generation_id
         && registry.fallback_backend().is_none()
     {
@@ -12075,6 +12375,71 @@ fn rollback_runtime_host_ingress(
             &transaction.candidate_generation_id,
         )?;
     }
+    Ok(())
+}
+
+fn cold_reselect_previous_runtime_host(
+    paths: &InstallPaths,
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
+    recorded: &PriorBootRuntimeTransfer,
+    repository: &RuntimeHostIngressRepository,
+    registry: RuntimeHostIngressRegistry,
+    sockets: (&Path, &Path),
+    bootstrap: impl FnOnce(
+        &Path,
+        &str,
+        &str,
+        &crate::runtime_adoption::UpgradeTransaction,
+        &Path,
+    ) -> Result<CapturedRuntimeHost, String>,
+) -> Result<(), String> {
+    let (candidate_socket, rollback_socket) = sockets;
+    let previous = recorded.previous_ingress.selected_backend();
+    let selected = registry.selected_backend();
+    if registry == recorded.previous_ingress
+        || (registry.boot_epoch_status() == BootEpochStatus::Current
+            && registry.selected_transaction_id() == Some(transaction.transaction_id.as_str())
+            && selected.generation_id == previous.generation_id
+            && selected.binary_sha256 == previous.binary_sha256
+            && selected.socket_dir == rollback_socket)
+    {
+        return Ok(());
+    }
+    if !prior_boot_candidate_is_selected(transaction, recorded, &registry, candidate_socket)
+        || Some(previous.generation_id.as_str()) != transaction.old_generation_id.as_deref()
+        || Path::new(&previous.generation_id)
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some(previous.generation_id.as_str())
+    {
+        return Err("cold_rollback_runtime_host_selection_changed".to_string());
+    }
+
+    let generation = paths.generations_dir.join(&previous.generation_id);
+    validate_sealed_generation_tree(&generation)?;
+    let binary = generation.join("bin/agent-browser");
+    if !fs::symlink_metadata(&binary)
+        .map_err(display_io("inspect cold rollback binary", &binary))?
+        .is_file()
+        || workstation_file_sha256(&binary)? != previous.binary_sha256
+    {
+        return Err("cold_rollback_previous_generation_binary_changed".to_string());
+    }
+    let (identity, backend) = bootstrap(
+        &binary,
+        &previous.generation_id,
+        &previous.binary_sha256,
+        transaction,
+        rollback_socket,
+    )?;
+    if !cold_forward::matches_backend(&identity, &backend)
+        || backend.generation_id != previous.generation_id
+        || backend.binary_sha256 != previous.binary_sha256
+        || backend.socket_dir != rollback_socket
+    {
+        return Err("cold_rollback_runtime_host_identity_changed".to_string());
+    }
+    repository.commit_cold_replacement(&registry, &transaction.transaction_id, backend)?;
     Ok(())
 }
 
@@ -13174,7 +13539,7 @@ fn rollback_prepared_payload_transaction(
     } else {
         Err("candidate runtime host retained because handoff rollback failed".to_string())
     };
-    let runtime_host_ingress_result = rollback_runtime_host_ingress(&prepared.transaction);
+    let runtime_host_ingress_result = rollback_runtime_host_ingress(paths, &prepared.transaction);
     let dashboard_ingress_result = if after_generation_commit
         && selector_result.is_ok()
         && unit_adoption_result.is_ok()
@@ -17265,8 +17630,213 @@ mod tests {
                 false,
                 crate::process_identity::BootEpochStatus::Prior,
             ),
-            SelectedRuntimeHostCaptureAction::RefreshIdentity,
+            SelectedRuntimeHostCaptureAction::Skip,
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prior_boot_runtime_transfer_cold_selects_and_reselects_previous_generation() {
+        let root = env::temp_dir().join(format!("ab-cold-transfer-{}", uuid::Uuid::new_v4()));
+        let paths = install_paths(&root);
+        let prepare_binary = |generation: &str, bytes: &[u8]| {
+            let generation_path = paths.generations_dir.join(generation);
+            let binary = generation_path.join("bin/agent-browser");
+            fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            fs::write(&binary, bytes).unwrap();
+            fs::create_dir_all(generation_path.join("support")).unwrap();
+            fs::write(generation_path.join("support/manifest.json"), b"{}").unwrap();
+            seal_generation_tree(&generation_path).unwrap();
+            workstation_file_sha256(&binary).unwrap()
+        };
+        let old_hash = prepare_binary("fixture-old", b"old generation fixture");
+        let candidate_hash = prepare_binary("fixture-candidate", b"candidate generation fixture");
+        let support_hash = workstation_bytes_sha256(b"{}");
+        let mut transaction = new_upgrade_transaction(
+            &paths,
+            "fixture-candidate".to_string(),
+            candidate_hash.clone(),
+            support_hash.clone(),
+        );
+        transaction.old_generation_id = Some("fixture-old".to_string());
+        transaction.state = crate::runtime_adoption::UpgradeTransactionState::RuntimesTransferring;
+        let mut prepared = PreparedPayloadTransaction {
+            staged: StagedWorkstationGeneration {
+                generation_id: transaction.candidate_generation_id.clone(),
+                generation_path: paths
+                    .generations_dir
+                    .join(&transaction.candidate_generation_id),
+                binary_sha256: candidate_hash.clone(),
+                support_manifest_sha256: support_hash,
+                rendered_units: vec![],
+            },
+            transaction_path: root.join("transaction.json"),
+            transaction,
+            previous_selector: None,
+            admission_drain_path: root.join("admission-drain.json"),
+            runtime_handoffs: vec![],
+            dashboard_candidate: None,
+        };
+        let runtime_hosts = root.join("runtime-hosts");
+        let candidate_socket = runtime_hosts.join("candidate");
+        let rollback_socket = runtime_hosts.join("rollback");
+        let ingress_path = root.join("ingress.json");
+        let repository = RuntimeHostIngressRepository::new(&ingress_path);
+        let old = RuntimeHostBackend {
+            topology: crate::runtime_host_ingress::RuntimeHostTopology::SingleHost,
+            generation_id: "fixture-old".to_string(),
+            socket_dir: runtime_hosts.join("missing-prior-boot"),
+            binary_sha256: old_hash.clone(),
+            host_id: "fixture-prior".to_string(),
+            pid: std::process::id(),
+            socket_identity: "fixture-prior-socket".to_string(),
+        };
+        let mut prior = repository.initialize(old.clone()).unwrap();
+        prior.boot_epoch = Some("fixture:prior-boot".to_string());
+        write_private_json_atomic(&ingress_path, &prior).unwrap();
+
+        let fake_host = |pid, generation: &str, hash: &str, socket: &Path| {
+            let socket_identity = format!("fixture-socket-{pid}");
+            (
+                RuntimeHostIdentityEvidence {
+                    endpoint_key: crate::runtime_host::RUNTIME_HOST_ENDPOINT_KEY.to_string(),
+                    generation_id: generation.to_string(),
+                    binary_sha256: hash.to_string(),
+                    pid,
+                    process_start_token: format!("fixture-token-{pid}"),
+                    socket_identity: socket_identity.clone(),
+                    observation_only: true,
+                },
+                RuntimeHostBackend {
+                    topology: old.topology,
+                    generation_id: generation.to_string(),
+                    socket_dir: socket.to_path_buf(),
+                    binary_sha256: hash.to_string(),
+                    host_id: format!("fixture-host-{pid}"),
+                    pid,
+                    socket_identity,
+                },
+            )
+        };
+        let candidate = fake_host(101, "fixture-candidate", &candidate_hash, &candidate_socket);
+        assert!(complete_selected_runtime_host_before_transfer(
+            &paths,
+            &mut prepared,
+            &repository,
+            |_| Ok(candidate_socket.clone()),
+            |binary, generation, digest, _, socket| {
+                assert_eq!(
+                    binary,
+                    paths
+                        .generations_dir
+                        .join("fixture-candidate/bin/agent-browser")
+                );
+                assert_eq!(generation, "fixture-candidate");
+                assert_eq!(digest, candidate_hash);
+                assert_eq!(socket, candidate_socket);
+                Ok(candidate.clone())
+            },
+        )
+        .unwrap());
+
+        let selected = repository.load().unwrap();
+        assert_eq!(selected.selected_backend(), &candidate.1);
+        assert!(selected.fallback_backend().is_none());
+        let saved: crate::runtime_adoption::UpgradeTransaction =
+            serde_json::from_slice(&fs::read(&prepared.transaction_path).unwrap()).unwrap();
+        let receipt = prior_boot_transfer(&saved).unwrap().unwrap();
+        assert_eq!(receipt.previous_ingress, prior);
+        assert_eq!(receipt.selected_host, "absent_prior_boot");
+        assert_eq!(receipt.rollback, "cold_reselect_previous_generation");
+        let convergence = saved.runtime_host_convergence.as_ref().unwrap();
+        assert!(convergence.lanes.is_empty());
+        assert!(convergence.old_host.is_none());
+        assert!(saved.runtime_handoffs.is_empty());
+        assert!(!old.socket_dir.exists());
+
+        assert!(complete_selected_runtime_host_before_transfer(
+            &paths,
+            &mut prepared,
+            &repository,
+            |_| Ok(candidate_socket.clone()),
+            |_, _, _, _, _| panic!("durably selected candidate must not restart"),
+        )
+        .unwrap());
+        assert_eq!(repository.load().unwrap(), selected);
+
+        let restarted = fake_host(102, "fixture-old", &old_hash, &rollback_socket);
+        cold_reselect_previous_runtime_host(
+            &paths,
+            &saved,
+            &receipt,
+            &repository,
+            selected,
+            (&candidate_socket, &rollback_socket),
+            |binary, generation, digest, _, socket| {
+                assert_eq!(
+                    binary,
+                    paths.generations_dir.join("fixture-old/bin/agent-browser")
+                );
+                assert_eq!(generation, "fixture-old");
+                assert_eq!(digest, old_hash);
+                assert_eq!(socket, rollback_socket);
+                Ok(restarted.clone())
+            },
+        )
+        .unwrap();
+        let rolled_back = repository.load().unwrap();
+        assert_eq!(rolled_back.selected_backend(), &restarted.1);
+        assert!(rolled_back.fallback_backend().is_none());
+        cold_reselect_previous_runtime_host(
+            &paths,
+            &saved,
+            &receipt,
+            &repository,
+            rolled_back.clone(),
+            (&candidate_socket, &rollback_socket),
+            |_, _, _, _, _| panic!("a completed cold rollback must not restart"),
+        )
+        .unwrap();
+        assert_eq!(repository.load().unwrap(), rolled_back);
+        remove_generation_tree(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn current_boot_selected_runtime_host_with_unreadable_identity_still_refuses() {
+        let root = env::temp_dir().join(format!("ab-current-transfer-{}", uuid::Uuid::new_v4()));
+        let paths = install_paths(&root);
+        let repository = RuntimeHostIngressRepository::new(root.join("ingress.json"));
+        let current = repository
+            .initialize(RuntimeHostBackend {
+                topology: crate::runtime_host_ingress::RuntimeHostTopology::SingleHost,
+                generation_id: "fixture-current".to_string(),
+                socket_dir: root.join("no-sidecars"),
+                binary_sha256: "a".repeat(64),
+                host_id: "fixture-current".to_string(),
+                pid: std::process::id(),
+                socket_identity: "fixture-current-socket".to_string(),
+            })
+            .unwrap();
+        let mut transaction = new_upgrade_transaction(
+            &paths,
+            "fixture-candidate".to_string(),
+            "b".repeat(64),
+            "c".repeat(64),
+        );
+        transaction.old_generation_id = Some("fixture-current".to_string());
+
+        let error = capture_selected_runtime_host_before_transfer(
+            &repository,
+            current.clone(),
+            &mut transaction,
+        )
+        .unwrap_err();
+
+        assert!(error.starts_with("runtime_host_executable_identity_not_ready:"));
+        assert!(prior_boot_transfer(&transaction).unwrap().is_none());
+        assert_eq!(repository.load().unwrap(), current);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -17363,7 +17933,8 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-        let socket_dir = root.join("socket");
+        let runtime_hosts = root.join("runtime-hosts");
+        let socket_dir = runtime_hosts.join("socket");
 
         start_candidate_runtime_host_after_source_prepares(
             &binary,
@@ -17384,6 +17955,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&claim_path).unwrap(),
             "upgrade-test\n9\n"
+        );
+        assert_eq!(
+            fs::metadata(&runtime_hosts).unwrap().permissions().mode() & 0o777,
+            0o700
         );
         assert!(socket_dir.is_dir());
         fs::remove_dir_all(root).unwrap();
