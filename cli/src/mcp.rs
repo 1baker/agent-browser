@@ -1284,6 +1284,21 @@ fn service_mcp_tools() -> Vec<Value> {
                         "type": "boolean",
                         "description": "Access-plan marker indicating whether the current request may use CDP-backed execution."
                     },
+                    "taskAuthority": {
+                        "type": "object",
+                        "description": "Broker-issued task envelope, command-only and at most 65536 serialized UTF-8 bytes. Requires taskStepId and taskEvidenceBytes; the native issuer independently authenticates and consumes it before effects. Never trace metadata or routing authority."
+                    },
+                    "taskStepId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Exact consumed plan step. Nonblank, no NUL; requires the other native task context members."
+                    },
+                    "taskEvidenceBytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Positive evidence reservation consumed by the genuine native task authority, never a permission grant."
+                    },
                     "serviceTabHandle": {
                         "type": "object",
                         "additionalProperties": true,
