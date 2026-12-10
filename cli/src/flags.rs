@@ -1627,7 +1627,8 @@ pub fn parse_flags(args: &[String]) -> Flags {
     let configured_service_state = config.service_state_snapshot();
     let mut service_state = if is_explicit_service_state_validation(args) {
         ServiceState::default()
-    } else if is_native_remote_view_open_dry_run(args) {
+    } else if clean_args_with_no_launch(args).1 || is_native_remote_view_open_dry_run(args) {
+        // Existing-only tab inspection has no need to lock the service store.
         configured_service_state.clone()
     } else {
         service_state_from_store(configured_service_state.clone())
@@ -2388,11 +2389,17 @@ pub fn parse_flags(args: &[String]) -> Flags {
 }
 
 pub fn clean_args(args: &[String]) -> Vec<String> {
+    clean_args_with_no_launch(args).0
+}
+
+pub(crate) fn clean_args_with_no_launch(args: &[String]) -> (Vec<String>, bool) {
+    let mut no_launch = false;
     let mut result = Vec::new();
     let mut skip_next = false;
 
     // Boolean flags that optionally take true/false
     const GLOBAL_BOOL_FLAGS: &[&str] = &[
+        "--no-launch",
         "--json",
         "--headed",
         "--leave-open",
@@ -2468,18 +2475,17 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
             continue;
         }
         if GLOBAL_BOOL_FLAGS.contains(&arg.as_str()) {
-            if let Some(v) = args.get(i + 1) {
-                if matches!(v.as_str(), "true" | "false") {
-                    i += 1;
-                }
+            let (value, consumed) = parse_bool_arg(args, i);
+            if arg == "--no-launch" {
+                no_launch = value;
             }
-            i += 1;
+            i += 1 + usize::from(consumed);
             continue;
         }
         result.push(arg.clone());
         i += 1;
     }
-    result
+    (result, no_launch)
 }
 
 #[cfg(test)]

@@ -495,6 +495,7 @@ fn reachable_daemon_result(session: &str) -> DaemonResult {
 /// UX concern (prompting the user on stdin) and not a daemon configuration.
 /// The daemon only needs `confirm_actions` to gate action categories.
 pub struct DaemonOptions<'a> {
+    pub no_launch: bool,
     pub headed: bool,
     pub debug: bool,
     pub leave_open: bool,
@@ -547,6 +548,7 @@ impl<'a> DaemonOptions<'a> {
     /// and parsed credentials separately so transport setup does not invent them.
     pub(crate) fn from_flags(flags: &'a crate::flags::Flags) -> Self {
         Self {
+            no_launch: false,
             headed: flags.headed,
             debug: flags.debug,
             leave_open: flags.leave_open,
@@ -1035,7 +1037,25 @@ fn wait_for_runtime_host_publication(session: &str, timeout: Duration) {
     }
 }
 
+pub(crate) const NO_LAUNCH_SESSION_ABSENT: &str = "no_launch_session_absent";
+
 pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult, String> {
+    ensure_daemon_with_start(session, opts, start_daemon)
+}
+
+fn ensure_daemon_with_start(
+    session: &str,
+    opts: &DaemonOptions,
+    start: impl FnOnce(&str, &DaemonOptions) -> Result<DaemonResult, String>,
+) -> Result<DaemonResult, String> {
+    if opts.no_launch {
+        if !daemon_ready(session) {
+            return Err(NO_LAUNCH_SESSION_ABSENT.into());
+        }
+        return Ok(DaemonResult {
+            already_running: true,
+        });
+    }
     cache_runtime_lane_config(session, opts);
     wait_for_runtime_host_publication(session, Duration::from_secs(5));
     let _startup_lock = acquire_runtime_host_startup_lock(session)?;
@@ -1092,6 +1112,10 @@ pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult
         }
     }
 
+    start(session, opts)
+}
+
+fn start_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult, String> {
     require_runtime_host_admission_for_launch()?;
 
     // Remove only identity-proven stale host metadata. A temporarily
@@ -1286,6 +1310,24 @@ fn connect(session: &str) -> Result<Connection, String> {
             .map(Connection::Tcp)
             .map_err(|e| format!("Failed to connect: {}", e))
     }
+}
+
+/// The peer must understand the request guard before it receives a command.
+pub(crate) fn send_existing_no_launch(mut cmd: Value, session: &str) -> Result<Response, String> {
+    cmd["noLaunch"] = Value::Bool(true);
+    crate::native::actions::validate_no_launch_command(&cmd)?;
+    let stream = connect(session).map_err(|_| NO_LAUNCH_SESSION_ABSENT)?;
+    let exact_build = running_daemon_uses_current_executable(session) == Some(true)
+        || fs::read_to_string(get_executable_sha_path(session)).is_ok_and(|published| {
+            current_executable_sha256().is_ok_and(|current| published.trim() == current)
+        });
+    if !daemon_version_matches(session) || !exact_build {
+        return Err("no_launch_daemon_build_unproven".into());
+    }
+    let token = load_daemon_auth_token(session)?;
+    let authenticated =
+        with_daemon_auth_token(crate::runtime_host::attach_lane(cmd, session), token)?;
+    send_authenticated_command(stream, &authenticated)
 }
 
 pub fn send_command(cmd: Value, session: &str) -> Result<Response, String> {
@@ -1664,6 +1706,38 @@ fn read_managed_preflight_metadata(path: &Path, uid: u32) -> Result<String, Stri
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
+
+    #[test]
+    fn no_launch_missing_endpoint_never_calls_spawner() {
+        let fixture = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            crate::runtime_host::RUNTIME_HOST_ENV,
+        ]);
+        let root = env::temp_dir().join(format!("ab-nl-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fixture.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
+        fixture.set(crate::runtime_host::RUNTIME_HOST_ENV, "1");
+        let flags = crate::flags::parse_flags(&[]);
+        let mut options = DaemonOptions::from_flags(&flags);
+        let starts = std::cell::Cell::new(0);
+        let fake_start = |_: &str, _: &DaemonOptions| {
+            starts.set(starts.get() + 1);
+            Err("fixture spawner selected".into())
+        };
+
+        options.no_launch = true;
+        let guarded = ensure_daemon_with_start("dots-cli", &options, fake_start);
+        assert_eq!(guarded.err().as_deref(), Some(NO_LAUNCH_SESSION_ABSENT));
+        assert_eq!(starts.get(), 0);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+        options.no_launch = false;
+        let ordinary = ensure_daemon_with_start("dots-cli", &options, fake_start);
+        assert_eq!(ordinary.err().as_deref(), Some("fixture spawner selected"));
+        assert_eq!(starts.get(), 1);
+        runtime_lane_configs().lock().unwrap().remove("dots-cli");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2543,6 +2617,7 @@ mod tests {
         remote_env_guard.set("AGENT_BROWSER_REMOTE_HEADED_DISPLAY", ":10");
         let mut cmd = Command::new("env");
         let opts = DaemonOptions {
+            no_launch: false,
             headed: false,
             debug: false,
             leave_open: false,

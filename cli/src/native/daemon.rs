@@ -1045,6 +1045,9 @@ impl OrdinaryDispatchFence {
         {
             return Err("ordinary_host_lane_mismatch");
         }
+        if super::actions::no_launch_requested(command) {
+            super::actions::validate_no_launch_command(command)?;
+        }
         if !super::actions::ordinary_host_allows_action(command) {
             return Err("ordinary_host_shared_session_out_of_scope");
         }
@@ -2406,6 +2409,29 @@ async fn handle_connection<S>(
                         continue;
                     }
                 };
+                // A guarded request may only enter an already registered lane.
+                // Ordinary routing can construct a lane or recover its browser.
+                if super::actions::no_launch_requested(&cmd) {
+                    let refusal = super::actions::validate_no_launch_command(&cmd);
+                    let response = match (refusal, router.lanes.get(&lane_session)) {
+                        (Ok(()), Some(lane)) => {
+                            lane.control_plane
+                                .submit_from_connection(cmd, &connection_instance_id)
+                                .await
+                        }
+                        (result, _) => serde_json::json!({
+                            "id": cmd["id"],
+                            "success": false,
+                            "error": result.err().unwrap_or(crate::connection::NO_LAUNCH_SESSION_ABSENT),
+                        }),
+                    };
+                    let mut serialized = serialize_daemon_response(response).await;
+                    serialized.push('\n');
+                    if writer.write_all(serialized.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let lane_config = match crate::runtime_host::take_lane_config(&mut cmd) {
                     Ok(config) => config,
                     Err(error) => {
@@ -5148,6 +5174,64 @@ mod tests {
                 .starts_with("operator_focus_"),
             "the direct owner must still refuse an invalid signed focus: {response}"
         );
+    }
+
+    #[tokio::test]
+    async fn no_launch_dispatch_does_not_create_a_missing_runtime_lane() {
+        let fixture = crate::test_utils::EnvGuard::new(&[
+            "HOME",
+            "AGENT_BROWSER_HOME",
+            "AGENT_BROWSER_RUNTIME_HOST",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+        ]);
+        let home = std::env::temp_dir().join(format!("ab-no-launch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&home).unwrap();
+        fixture.set("HOME", home.to_str().unwrap());
+        fixture.set("AGENT_BROWSER_SOCKET_DIR", home.to_str().unwrap());
+        fixture.set("AGENT_BROWSER_HOME", home.join("state").to_str().unwrap());
+        fixture.set(
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            home.join("supervisor").to_str().unwrap(),
+        );
+        fixture.set("AGENT_BROWSER_RUNTIME_HOST", "1");
+        let router = owner_prepare_router(&home, "fixture");
+        let (client, server) = tokio::io::duplex(8192);
+        let server_task = tokio::spawn(handle_connection(
+            server,
+            router.clone(),
+            "fixture",
+            None,
+            None,
+            Arc::new(Notify::new()),
+            Arc::new("fixture-auth".into()),
+        ));
+        let mut client = BufReader::new(client);
+        let command = crate::runtime_host::attach_lane(
+            serde_json::json!({
+                "id": "no-launch-absent", "action": "tab_list", "noLaunch": true,
+                "_agentBrowserAuthToken": "fixture-auth",
+            }),
+            "absent",
+        );
+        client
+            .get_mut()
+            .write_all(format!("{command}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["error"], "no_launch_session_absent", "{response}");
+        assert!(router.lanes.get("absent").is_none());
+        assert!(!home.join("absent.stream").exists());
+        drop(client);
+        server_task.await.unwrap();
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[tokio::test]

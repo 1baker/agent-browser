@@ -150,3 +150,72 @@ async fn dependent_batch_bails_before_a_step_after_rejected_lifecycle_action() {
         .unwrap()
         .contains("cannot run"));
 }
+
+#[tokio::test]
+async fn no_launch_batch_lists_existing_tabs_and_refuses_a_stale_browser() {
+    use agent_browser_cdp::client::CdpClient;
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let (observed_tx, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let mut healthy = true;
+        while let Some(Ok(Message::Text(text))) = socket.next().await {
+            let command: Value = serde_json::from_str(&text).unwrap();
+            observed_tx.send(command["method"].clone()).unwrap();
+            let response = if healthy {
+                json!({"id": command["id"], "result": {}})
+            } else {
+                json!({"id": command["id"], "error": {"code": -32000, "message": "fixture stale"}})
+            };
+            healthy = false;
+            socket
+                .send(Message::Text(response.to_string()))
+                .await
+                .unwrap();
+        }
+    });
+    let client = Arc::new(CdpClient::connect(&endpoint).await.unwrap());
+    let mut state = DaemonState::new();
+    state.browser = Some(BrowserManager::recording_fixture(client.clone()));
+    let batch = json!({
+        "action": "dependent_batch", "noLaunch": true, "bail": true,
+        "commands": [{"action": "tab_list", "verbose": true, "noLaunch": false}],
+    });
+    let listed = execute_command(&batch, &mut state).await;
+    assert_eq!(
+        listed["data"]["results"][0]["result"]["tabs"][0]["targetId"], "synthetic-target",
+        "{listed}"
+    );
+    let stale = execute_command(&batch, &mut state).await;
+    assert_eq!(
+        stale["data"]["results"][0]["error"], "no_launch_browser_stale",
+        "{stale}"
+    );
+    assert_eq!(stale["data"]["hadError"], true);
+    assert!(Arc::ptr_eq(
+        &state.browser.as_ref().unwrap().client,
+        &client
+    ));
+    assert_eq!(observed.try_recv().unwrap(), "Browser.getVersion");
+    assert_eq!(observed.try_recv().unwrap(), "Browser.getVersion");
+    assert!(
+        observed.try_recv().is_err(),
+        "guard must refuse before recovery probes"
+    );
+
+    let effectful = json!({
+        "action": "dependent_batch", "noLaunch": true,
+        "commands": [{"action": "click", "selector": "@e1", "noLaunch": false}],
+    });
+    let refused = execute_command(&effectful, &mut state).await;
+    assert_eq!(refused["error"], "no_launch_action_refused", "{refused}");
+    assert!(observed.try_recv().is_err());
+    peer.abort();
+}

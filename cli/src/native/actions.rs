@@ -214,6 +214,29 @@ macro_rules! race_renderer_crash {
     };
 }
 
+pub(crate) fn no_launch_requested(cmd: &Value) -> bool {
+    !matches!(cmd.get("noLaunch"), None | Some(Value::Bool(false)))
+}
+
+pub(crate) fn validate_no_launch_command(cmd: &Value) -> Result<(), &'static str> {
+    if cmd["noLaunch"] != true {
+        return Err("no_launch_flag_invalid");
+    }
+    match cmd["action"].as_str() {
+        Some("tab_list") => Ok(()),
+        Some("dependent_batch")
+            if cmd["commands"].as_array().is_some_and(|commands| {
+                commands
+                    .iter()
+                    .all(|command| command["action"] == "tab_list")
+            }) =>
+        {
+            Ok(())
+        }
+        _ => Err("no_launch_action_refused"),
+    }
+}
+
 pub(crate) fn action_skips_browser_launch(action: &str) -> bool {
     if action.starts_with("browser_session_") {
         return true;
@@ -482,6 +505,14 @@ pub(crate) async fn handle_dependent_batch(cmd: &Value, state: &mut DaemonState)
             continue;
         }
         let step_started = std::time::Instant::now();
+        let mut guarded_step;
+        let command = if cmd["noLaunch"] == true {
+            guarded_step = command.clone();
+            guarded_step["noLaunch"] = json!(true);
+            &guarded_step
+        } else {
+            command
+        };
         let response = Box::pin(execute_command(command, state)).await;
         let action_execution_ms =
             u64::try_from(step_started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -580,6 +611,12 @@ async fn execute_command_with_target_custody(
     managed_target: bool,
 ) -> Value {
     let id = cmd.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let no_launch = no_launch_requested(cmd);
+    if no_launch {
+        if let Err(error) = validate_no_launch_command(cmd) {
+            return error_response(id, error);
+        }
+    }
     if state
         .stream_server
         .as_ref()
@@ -597,6 +634,9 @@ async fn execute_command_with_target_custody(
         Ok(guard) => guard,
         Err(error) => return error_response(id, &error),
     };
+    if no_launch {
+        return execute_no_launch_command(cmd, state).await;
+    }
     let _service_state_lock_timeout_override =
         crate::native::service_store::service_state_lock_timeout_override(
             cmd.get("serviceStateLockTimeoutMs").and_then(Value::as_u64),
@@ -619,6 +659,50 @@ async fn execute_command_with_target_custody(
     .await;
     attach_navigation_challenge_admission(&mut response, navigation_admission.as_ref());
     response
+}
+
+/// Observe only the browser already held by this lane. In particular, do not
+/// drain target events, select a managed route, or enter stale-browser recovery.
+async fn execute_no_launch_command(cmd: &Value, state: &mut DaemonState) -> Value {
+    let id = cmd["id"].as_str().unwrap_or("");
+    let action = cmd["action"].as_str().unwrap_or("");
+    if let Some(policy) = state.policy.as_mut() {
+        let _ = policy.reload();
+        match policy.check(action) {
+            PolicyResult::Allow => {}
+            PolicyResult::Deny(reason) => {
+                return error_response(
+                    id,
+                    &format!("Action '{action}' denied by policy: {reason}"),
+                );
+            }
+            PolicyResult::RequiresConfirmation => {
+                return error_response(id, "no_launch_confirmation_required");
+            }
+        }
+    }
+    if state
+        .confirm_actions
+        .as_ref()
+        .is_some_and(|policy| policy.requires_confirmation(action))
+    {
+        return error_response(id, "no_launch_confirmation_required");
+    }
+    let result = if action == "dependent_batch" {
+        Box::pin(handle_dependent_batch(cmd, state)).await
+    } else {
+        let Some(browser) = state.browser.as_ref() else {
+            return error_response(id, "no_launch_browser_unavailable");
+        };
+        if !browser.is_connection_alive().await {
+            return error_response(id, "no_launch_browser_stale");
+        }
+        handle_tab_list(cmd, state).await
+    };
+    match result {
+        Ok(data) => success_response(id, data),
+        Err(error) => error_response(id, &error),
+    }
 }
 
 fn attach_navigation_challenge_admission(response: &mut Value, admission: Option<&Value>) {

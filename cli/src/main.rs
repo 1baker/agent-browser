@@ -55,7 +55,9 @@ use connection::{
     cleanup_stale_files, daemon_ready, ensure_daemon, get_socket_dir, load_daemon_process_identity,
     send_command, DaemonOptions,
 };
-use flags::{clean_args, parse_flags, upsert_runtime_profile_in_user_config, Flags};
+#[cfg(test)]
+use flags::clean_args;
+use flags::{parse_flags, upsert_runtime_profile_in_user_config, Flags};
 use install::{run_install, run_install_doctor, run_install_stealthcdp_chromium};
 use native::cdp::chrome::{launch_chrome_detached, LaunchOptions};
 use native::service_config::record_persisted_profile_seeding_handoff_launch;
@@ -1293,6 +1295,7 @@ fn run_runtime_command(clean: &[String], flags: &Flags) {
                 !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "")
             }) || keychain_password.is_some();
             let daemon_opts = DaemonOptions {
+                no_launch: false,
                 headed: flags.headed,
                 debug: flags.debug,
                 leave_open: flags.leave_open,
@@ -2084,6 +2087,38 @@ fn main() {
         exit(1);
     }
 
+    let args: Vec<String> = env::args().skip(1).collect();
+    let (clean, no_launch) = flags::clean_args_with_no_launch(&args);
+    if no_launch {
+        if let Err(error) = agent_env::load_env_file() {
+            eprintln!("{} {}", color::warning_indicator(), error);
+        }
+        let flags = parse_flags(&args);
+        let command = parse_cli_command_or_exit(&clean, &flags, true);
+        if command["action"] == "batch" {
+            run_cli_batch(&command, &flags, true);
+        } else {
+            let action = command["action"].as_str().map(str::to_owned);
+            let response = match send_cli_command(command, &flags, true) {
+                Ok(response) => response,
+                Err(error) => connection::Response {
+                    success: false,
+                    error: Some(error),
+                    ..Default::default()
+                },
+            };
+            print_response_with_opts(
+                &response,
+                action.as_deref(),
+                &OutputOptions::from_flags(&flags),
+            );
+            if !response.success {
+                exit(1);
+            }
+        }
+        return;
+    }
+
     #[cfg(target_os = "linux")]
     {
         use native::guarded_broker::private_receiver::massive_handoff;
@@ -2268,8 +2303,6 @@ fn main() {
         return;
     }
 
-    let args: Vec<String> = env::args().skip(1).collect();
-    let clean = clean_args(&args);
     // Parsing and read-only commands must not persist lifecycle observations.
     // Explicit Service reconciliation owns detached seeding-handoff refresh.
     let mut flags = parse_flags(&args);
@@ -2572,24 +2605,7 @@ fn main() {
         return;
     }
 
-    let mut cmd = match parse_command(&clean, &flags) {
-        Ok(c) => c,
-        Err(e) => {
-            if flags.json {
-                let error_type = match &e {
-                    ParseError::UnknownCommand { .. } => "unknown_command",
-                    ParseError::UnknownSubcommand { .. } => "unknown_subcommand",
-                    ParseError::MissingArguments { .. } => "missing_arguments",
-                    ParseError::InvalidValue { .. } => "invalid_value",
-                    ParseError::InvalidSessionName { .. } => "invalid_session_name",
-                };
-                print_json_error_with_type(e.format(), error_type);
-            } else {
-                eprintln!("{}", color::red(&e.format()));
-            }
-            exit(1);
-        }
-    };
+    let mut cmd = parse_cli_command_or_exit(&clean, &flags, false);
     if cmd["action"] == "remote_view_open"
         && native::remote_view::open::remote_view_open_dry_run(&cmd)
         && (native::browser_session_remote_view::remote_view_settings_present()
@@ -3683,20 +3699,8 @@ fn main() {
         }
     }
 
-    // Handle batch command: from args or stdin
-    if cmd.get("action").and_then(|v| v.as_str()) == Some("batch") {
-        let bail = cmd.get("bail").and_then(|v| v.as_bool()).unwrap_or(false);
-        let dependent = cmd
-            .get("dependent")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let arg_commands = cmd.get("commands").and_then(|v| v.as_array()).map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str())
-                .map(commands::shell_words_split)
-                .collect::<Vec<Vec<String>>>()
-        });
-        run_batch(&flags, bail, dependent, arg_commands);
+    if cmd["action"] == "batch" {
+        run_cli_batch(&cmd, &flags, false);
         return;
     }
 
@@ -3839,7 +3843,107 @@ fn apply_runtime_admission_claim_from_sources(
     });
 }
 
-fn run_batch(flags: &Flags, bail: bool, dependent: bool, arg_commands: Option<Vec<Vec<String>>>) {
+fn parse_cli_command_or_exit(args: &[String], flags: &Flags, no_launch: bool) -> serde_json::Value {
+    match parse_cli_command(args, flags, no_launch) {
+        Ok(c) => c,
+        Err(e) => {
+            if flags.json {
+                let error_type = match &e {
+                    ParseError::UnknownCommand { .. } => "unknown_command",
+                    ParseError::UnknownSubcommand { .. } => "unknown_subcommand",
+                    ParseError::MissingArguments { .. } => "missing_arguments",
+                    ParseError::InvalidValue { .. } => "invalid_value",
+                    ParseError::InvalidSessionName { .. } => "invalid_session_name",
+                };
+                print_json_error_with_type(e.format(), error_type);
+            } else {
+                eprintln!("{}", color::red(&e.format()));
+            }
+            exit(1);
+        }
+    }
+}
+
+fn parse_cli_command(
+    args: &[String],
+    flags: &Flags,
+    no_launch: bool,
+) -> Result<serde_json::Value, ParseError> {
+    if no_launch {
+        match args.split_first() {
+            Some((verb, rest)) if verb == "tab" || verb == "batch" => {
+                for option in rest.iter().filter(|arg| arg.starts_with('-')) {
+                    let allowed = match verb.as_str() {
+                        "tab" => option == "--verbose",
+                        _ => matches!(option.as_str(), "--dependent" | "--bail"),
+                    };
+                    if !allowed {
+                        return Err(ParseError::UnknownCommand {
+                            command: option.clone(),
+                        });
+                    }
+                }
+                if verb == "tab"
+                    && !matches!(
+                        rest.first().map(String::as_str),
+                        None | Some("list" | "--verbose")
+                    )
+                {
+                    return Err(ParseError::InvalidValue {
+                        message: "no_launch_action_refused".into(),
+                        usage: "tab list [--verbose]",
+                    });
+                }
+            }
+            Some((verb, _)) if !verb.starts_with('-') => {
+                return Err(ParseError::InvalidValue {
+                    message: "no_launch_action_refused".into(),
+                    usage: "tab list [--verbose] or batch",
+                });
+            }
+            _ => {}
+        }
+    }
+    parse_command(args, flags)
+}
+
+fn send_cli_command(
+    command: serde_json::Value,
+    flags: &Flags,
+    no_launch: bool,
+) -> Result<connection::Response, String> {
+    if no_launch {
+        let options = DaemonOptions {
+            no_launch: true,
+            ..DaemonOptions::from_flags(flags)
+        };
+        ensure_daemon(&flags.session, &options)?;
+        connection::send_existing_no_launch(command, &flags.session)
+    } else {
+        send_command(command, &flags.session)
+    }
+}
+
+fn run_cli_batch(command: &serde_json::Value, flags: &Flags, no_launch: bool) {
+    let bail = command["bail"].as_bool().unwrap_or(false);
+    let dependent = command["dependent"].as_bool().unwrap_or(false);
+    let arg_commands = command["commands"].as_array().map(|items| {
+        items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(commands::shell_words_split)
+            .collect()
+    });
+    run_batch(flags, bail, dependent, arg_commands, no_launch);
+}
+
+fn run_batch(
+    flags: &Flags,
+    bail: bool,
+    dependent: bool,
+    arg_commands: Option<Vec<Vec<String>>>,
+    no_launch: bool,
+) {
     let commands: Vec<Vec<String>> = if let Some(cmds) = arg_commands {
         cmds
     } else {
@@ -3883,7 +3987,7 @@ fn run_batch(flags: &Flags, bail: bool, dependent: bool, arg_commands: Option<Ve
     }
 
     if dependent {
-        run_dependent_batch(flags, bail, &commands);
+        run_dependent_batch(flags, bail, &commands, no_launch);
         return;
     }
 
@@ -3897,7 +4001,7 @@ fn run_batch(flags: &Flags, bail: bool, dependent: bool, arg_commands: Option<Ve
             continue;
         }
 
-        let mut parsed = match parse_command(cmd_args, flags) {
+        let mut parsed = match parse_cli_command(cmd_args, flags, no_launch) {
             Ok(c) => c,
             Err(e) => {
                 had_error = true;
@@ -3925,14 +4029,16 @@ fn run_batch(flags: &Flags, bail: bool, dependent: bool, arg_commands: Option<Ve
             }
         };
 
-        apply_browser_session_manager_route(&mut parsed, flags);
+        if !no_launch {
+            apply_browser_session_manager_route(&mut parsed, flags);
+        }
 
         let action = parsed
             .get("action")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        match send_command(parsed, &flags.session) {
+        match send_cli_command(parsed, flags, no_launch) {
             Ok(resp) => {
                 if flags.json {
                     results.push(json!({
@@ -3990,10 +4096,10 @@ fn run_batch(flags: &Flags, bail: bool, dependent: bool, arg_commands: Option<Ve
     }
 }
 
-fn run_dependent_batch(flags: &Flags, bail: bool, commands: &[Vec<String>]) {
+fn run_dependent_batch(flags: &Flags, bail: bool, commands: &[Vec<String>], no_launch: bool) {
     let parsed_commands = commands
         .iter()
-        .map(|command| parse_command(command, flags))
+        .map(|command| parse_cli_command(command, flags, no_launch))
         .collect::<Result<Vec<_>, _>>();
     let mut parsed_commands = match parsed_commands {
         Ok(commands) => commands,
@@ -4016,7 +4122,7 @@ fn run_dependent_batch(flags: &Flags, bail: bool, commands: &[Vec<String>]) {
         "bail": bail,
         "includeTimings": true,
     });
-    let response = match send_command(command, &flags.session) {
+    let response = match send_cli_command(command, flags, no_launch) {
         Ok(response) => response,
         Err(error) => {
             if flags.json {

@@ -1996,14 +1996,20 @@ async fn run_worker(
                             let _ = request.response_tx.send(response);
                             continue;
                         }
-                        let managed_selection = if let Some(host) = state.managed_session_host.clone() {
-                            let name = super::browser_session_host::managed_command_session_name(&state.session_id, &request.command);
-                            super::browser_session_host::shared_managed_request_selected(host, name, request.command.clone()).await
-                        } else { Ok(false) };
-                        let lease_decision = match managed_selection {
-                            Ok(true) => SchedulerLeaseDecision::Ready,
-                            Ok(false) => scheduler_profile_lease_gate(&mut request, &state.session_id),
-                            Err(error) => SchedulerLeaseDecision::Reject(error),
+                        let no_launch = super::actions::no_launch_requested(&request.command);
+                        let lease_decision = if no_launch {
+                            // Guarded listing observes the existing lane without acquiring a lease.
+                            SchedulerLeaseDecision::Ready
+                        } else {
+                            let managed_selection = if let Some(host) = state.managed_session_host.clone() {
+                                let name = super::browser_session_host::managed_command_session_name(&state.session_id, &request.command);
+                                super::browser_session_host::shared_managed_request_selected(host, name, request.command.clone()).await
+                            } else { Ok(false) };
+                            match managed_selection {
+                                Ok(true) => SchedulerLeaseDecision::Ready,
+                                Ok(false) => scheduler_profile_lease_gate(&mut request, &state.session_id),
+                                Err(error) => SchedulerLeaseDecision::Reject(error),
+                            }
                         };
                         match lease_decision {
                             SchedulerLeaseDecision::Ready => {
@@ -2157,7 +2163,7 @@ async fn run_worker(
                             }
                             }
                         };
-                        if dispatch_entered && ordinary_command_ends_lane(&request.action) {
+                        if dispatch_entered && !no_launch && ordinary_command_ends_lane(&request.action) {
                             if let (Some(server), Some(connection)) =
                                 (&server, request.provenance.connection_instance_id.as_deref())
                             {
@@ -2211,12 +2217,16 @@ async fn run_worker(
                                 ServiceTerminalPhase::Execution
                             },
                         );
-                        send_response_before_follow_up(
-                            request.response_tx,
-                            response,
-                            refresh_browser_health(&mut state, &status),
-                        )
-                        .await;
+                        if no_launch {
+                            let _ = request.response_tx.send(response);
+                        } else {
+                            send_response_before_follow_up(
+                                request.response_tx,
+                                response,
+                                refresh_browser_health(&mut state, &status),
+                            )
+                            .await;
+                        }
                         status.set_state(WorkerState::Ready);
                     }
                     WorkerMessage::Shutdown(done_tx) => {
