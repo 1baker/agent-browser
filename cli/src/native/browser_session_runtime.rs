@@ -4351,13 +4351,22 @@ mod tests {
         use crate::native::cdp::chrome::{
             inspect_cold_launch_binding, resolve_launch_profile, InspectedLaunchBinding,
         };
-        use std::os::unix::fs::MetadataExt;
+        use crate::test_utils::EnvGuard;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
         let fixture = TempDirectory::new();
+        let mut private_dirs = fs::DirBuilder::new();
+        private_dirs.recursive(true).mode(0o700);
+        private_dirs.create(&fixture.0).unwrap();
+        let home = fixture.0.canonicalize().unwrap();
+        let env = EnvGuard::new(&["HOME", "AGENT_BROWSER_CONFIG", "AGENT_BROWSER_PROFILE"]);
+        env.set("HOME", home.to_str().unwrap());
+        env.remove("AGENT_BROWSER_CONFIG");
+        env.remove("AGENT_BROWSER_PROFILE");
         let name = format!("ab1951-{}", uuid::Uuid::new_v4());
         let requested = crate::runtime_profile::runtime_profile_user_data_dir(&name).unwrap();
         let parent = requested.parent().unwrap();
-        fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        private_dirs.create(parent.parent().unwrap()).unwrap();
         assert!(!parent.exists());
         assert!(matches!(
             inspect_cold_launch_binding(&name, &fixture.0).unwrap(),

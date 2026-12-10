@@ -2094,16 +2094,17 @@ mod tests {
 
     #[test]
     fn test_get_socket_dir_home_fallback() {
-        let _guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR"]);
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            crate::runtime_host::RUNTIME_HOST_ENV,
+        ]);
+        guard.remove("AGENT_BROWSER_SOCKET_DIR");
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove(crate::runtime_host::RUNTIME_HOST_ENV);
 
-        _guard.remove("AGENT_BROWSER_SOCKET_DIR");
-        _guard.remove("XDG_RUNTIME_DIR");
-
-        let result = get_socket_dir();
-        assert!(result.to_string_lossy().ends_with(".agent-browser"));
-        assert!(
-            result.to_string_lossy().contains("home") || result.to_string_lossy().contains("Users")
-        );
+        let home = dirs::home_dir().expect("home directory for socket fallback");
+        assert_eq!(get_socket_dir(), home.join(".agent-browser"));
     }
 
     #[test]

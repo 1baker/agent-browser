@@ -647,7 +647,7 @@ exit 19
         fs::write(&state_path, state.to_string()).unwrap();
 
         let (first, second) = std::thread::scope(|scope| {
-            let peer = scope.spawn(&call);
+            let peer = scope.spawn(call);
             (call(), peer.join().unwrap())
         });
         assert_eq!(first.status.code(), Some(3), "{first:?}");
