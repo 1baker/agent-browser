@@ -150,6 +150,30 @@ impl BrowserSessionSqliteStore {
         Ok(Self { connection })
     }
 
+    /// Open a standalone SQLite snapshot without locking or creating sidecars.
+    pub(super) fn open_standalone_copy(path: &Path) -> Result<Self, String> {
+        let invalid = || "chromiumq_preflight_invalid_store".to_owned();
+        if !fs::symlink_metadata(path).map_err(|_| invalid())?.is_file() {
+            return Err(invalid());
+        }
+        let path = path.canonicalize().map_err(|_| invalid())?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            match fs::symlink_metadata(sqlite_sidecar_path(&path, suffix)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(invalid()),
+            }
+        }
+        let mut uri = url::Url::from_file_path(path).map_err(|_| invalid())?;
+        uri.query_pairs_mut().append_pair("immutable", "1");
+        let connection = Connection::open_with_flags(
+            uri.as_str(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|_| invalid())?;
+        validate_runtime_schema(&connection).map_err(|_| invalid())?;
+        Ok(Self { connection })
+    }
+
     /// Check the active WAL projection without initializing its sidecars.
     pub(super) fn open_for_chromiumq_check(path: &Path) -> Result<Self, String> {
         let unavailable = || "chromiumq_runtime_inventory_unavailable".to_string();

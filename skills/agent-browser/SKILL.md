@@ -390,6 +390,13 @@ the check cannot establish worker readiness. It is `not_applicable` for
 other actions. `legacy_unbound` means the existing process has no verified
 Remote View desktop binding.
 
+For offline attachment preflight, run
+`agent-browser chromiumq check --store copy.sqlite --targets page-targets.json`
+with a standalone SQLite backup and a JSON array of page target IDs for the
+recorded browser. The command reads only those files and reports the attachment
+decision, session IDs, and eligibility reasons. It exits 2 if attachment is
+refused or the inputs are invalid.
+
 Exit codes are 0 for opened, 3 for attached, and 2 for refused.
 If `close` reports `close_incomplete`, the reported browser PID may still be
 running.

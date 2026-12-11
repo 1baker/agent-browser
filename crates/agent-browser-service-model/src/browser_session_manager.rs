@@ -988,7 +988,8 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
         self.open_with_relaunch(request, false)
     }
 
-    /// Open a fresh native task without restoring work from an absent process.
+    /// Open a fresh native task and end prior logical sessions on its browser.
+    /// A reusable process may stay up; its old sessions and tabs enter history.
     pub fn open_fresh(
         &mut self,
         request: OpenBrowserSession,
@@ -1011,7 +1012,8 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
             .sessions
             .values()
             .filter(|session| {
-                session.name == request.session_name
+                !fresh
+                    && session.name == request.session_name
                     && session.profile_id == profile.id
                     && session.expires_at_ms <= request.activity_at_ms
                     && !self.protected_session_ids.contains(&session.id)
@@ -1050,7 +1052,8 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
             .sessions
             .values()
             .find(|session| {
-                session.name == request.session_name
+                !fresh
+                    && session.name == request.session_name
                     && session.profile_id == profile.id
                     && (request.activity_at_ms < session.expires_at_ms
                         || self.protected_session_ids.contains(&session.id))
@@ -1064,7 +1067,7 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
                 .cloned()
                 .ok_or_else(|| "browser_session_browser_missing".to_string())?;
             if self.effects.browser_is_live(&browser)?
-                || self.reconcile_existing_browser(&browser, &profile)?
+                || self.reconcile_existing_browser(&browser, &profile, true)?
             {
                 let stored = self
                     .state
@@ -1118,22 +1121,31 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
             .find(|browser| browser.profile_id == profile.id)
             .cloned();
         let (browser_id, disposition, launched) = if let Some(browser) = reusable_browser {
-            if self.effects.browser_is_live(&browser)?
-                || self.reconcile_existing_browser(&browser, &profile)?
-            {
-                (browser.id, SessionBrowserDisposition::Reused, None)
-            } else if fresh {
-                let recovered = self.effects.recover_browser(&browser, &profile, &[], &[])?;
-                let mut replacement = browser.clone();
-                replacement.active_session_ids.clear();
-                self.publish_recovery(replacement, Vec::new(), recovered, false)?;
+            let live = self.effects.browser_is_live(&browser)?
+                || self.reconcile_existing_browser(&browser, &profile, !fresh)?;
+            if fresh {
+                let disposition = if live {
+                    SessionBrowserDisposition::Reused
+                } else {
+                    let recovered = self.effects.recover_browser(&browser, &profile, &[], &[])?;
+                    self.publish_recovery(browser.clone(), Vec::new(), recovered, false)?;
+                    self.state.shared_browser_ids.remove(&browser.id);
+                    SessionBrowserDisposition::Launched
+                };
                 self.archive_browser_sessions(
                     &browser,
                     SessionEndReason::BrowserUnresponsive,
                     request.activity_at_ms,
                 )?;
-                self.state.shared_browser_ids.remove(&browser.id);
-                (browser.id, SessionBrowserDisposition::Launched, None)
+                self.state
+                    .browsers
+                    .get_mut(&browser.id)
+                    .ok_or("browser_session_browser_missing_after_open")?
+                    .active_session_ids
+                    .clear();
+                (browser.id, disposition, None)
+            } else if live {
+                (browser.id, SessionBrowserDisposition::Reused, None)
             } else if browser
                 .active_session_ids
                 .iter()
@@ -1239,7 +1251,7 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
             })
             .ok_or("browser_session_recovery_profile_missing")?
             .clone();
-        if self.reconcile_existing_browser(&browser, &profile)? {
+        if self.reconcile_existing_browser(&browser, &profile, true)? {
             return Ok(());
         }
         if !browser
@@ -1276,19 +1288,24 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
         &mut self,
         browser: &ManagedBrowserInstance,
         profile: &BrowserProfileCatalogEntry,
+        restore_tabs: bool,
     ) -> Result<bool, String> {
         let tabs = self
             .state
             .tabs
             .values()
-            .filter(|tab| tab.browser_id == browser.id)
+            .filter(|tab| restore_tabs && tab.browser_id == browser.id)
             .cloned()
             .collect::<Vec<_>>();
         let Some(recovered) = self.effects.reconcile_profile_browser(
             profile,
             Some(browser),
             &tabs,
-            &self.state.navigation_history,
+            if restore_tabs {
+                &self.state.navigation_history
+            } else {
+                &[]
+            },
         )?
         else {
             return Ok(false);

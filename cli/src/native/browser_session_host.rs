@@ -608,18 +608,7 @@ pub(crate) async fn execute_shared_remote_view_open(
         }
 
         let mut response = host.with_managed_runtime_profile(managed_runtime_profile, |host| {
-            // Recover retained owners before navigation uses their targets.
-            if let Some(profile) = optional_string(&command, "runtimeProfile") {
-                let retained: Vec<String> = host.state.browsers.values()
-                    .filter(|browser| browser.profile_id == profile)
-                    .map(|browser| browser.id.clone())
-                    .collect();
-                for browser_id in retained {
-                    host.manager()?.recover_retained_browser(&browser_id)?;
-                    host.commit_state()?;
-                }
-            }
-            host.execute_managed_command(&name, &command)
+            host.execute_remote_view_managed_launch(&name, &command, open_or_attach)
         })?;
         if let Some(response) = response
             .as_mut()
@@ -762,7 +751,7 @@ impl DefaultBrowserSessionHost {
             crate::install::sha256_bytes(name.as_bytes())
         );
         let previous = self.effects.begin_exact_chromiumq_open(path.clone(), key)?;
-        let response = self.execute_managed_command_inner(name, command, Some(&path));
+        let response = self.execute_managed_command_inner(name, command, Some(&path), true);
         self.effects.end_exact_chromiumq_open(previous)?;
         let mut response = response?.ok_or("browser_session_managed_open_not_selected")?;
         if response["success"] != true {
@@ -1328,13 +1317,14 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         &mut self,
         request: OpenBrowserSession,
     ) -> Result<OpenBrowserSessionResult, String> {
-        self.open_with_build(request, None)
+        self.open_with_build(request, None, false)
     }
 
     fn open_with_build(
         &mut self,
         request: OpenBrowserSession,
         exact_executable: Option<&str>,
+        fresh: bool,
     ) -> Result<OpenBrowserSessionResult, String> {
         let existing_task = self
             .state
@@ -1362,7 +1352,7 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
             self.reap(request.activity_at_ms)?;
         }
         let open = |manager: &mut BrowserSessionManager<'_, E>, request| {
-            if exact_executable.is_some() {
+            if fresh {
                 manager.open_fresh(request)
             } else {
                 manager.open(request)
@@ -2766,6 +2756,30 @@ where
     P: BrowserSessionPersistence,
     E: BrowserSessionEffects + ManagedBrowserCommandEffects,
 {
+    fn execute_remote_view_managed_launch(
+        &mut self,
+        name: &str,
+        command: &serde_json::Value,
+        fresh: bool,
+    ) -> Result<Option<serde_json::Value>, String> {
+        // Ordinary navigation resumes retained targets. The chromiumQ open
+        // decision starts a new owner through the fresh manager path.
+        if let Some(profile) = optional_string(command, "runtimeProfile").filter(|_| !fresh) {
+            let retained: Vec<String> = self
+                .state
+                .browsers
+                .values()
+                .filter(|browser| browser.profile_id == profile)
+                .map(|browser| browser.id.clone())
+                .collect();
+            for browser_id in retained {
+                self.manager()?.recover_retained_browser(&browser_id)?;
+                self.commit_state()?;
+            }
+        }
+        self.execute_managed_command_inner(name, command, None, fresh)
+    }
+
     /// Recreate only an automatically expired addressed task. Freeze the request
     /// before effects and use the ordinary no-replay tab creation protocol.
     fn recreate_expired_handoff(
@@ -3106,7 +3120,7 @@ where
         session_name: &str,
         command: &serde_json::Value,
     ) -> Result<Option<serde_json::Value>, String> {
-        self.execute_managed_command_inner(session_name, command, None)
+        self.execute_managed_command_inner(session_name, command, None, false)
     }
 
     fn execute_managed_command_inner(
@@ -3114,6 +3128,7 @@ where
         session_name: &str,
         command: &serde_json::Value,
         exact_executable: Option<&str>,
+        fresh: bool,
     ) -> Result<Option<serde_json::Value>, String> {
         self.refresh_before_ordinary_command()?;
         if exact_executable.is_some()
@@ -3190,7 +3205,8 @@ where
             .sessions
             .values()
             .filter(|session| {
-                session.name == session_name
+                !fresh
+                    && session.name == session_name
                     && profile_id.is_none_or(|profile_id| session.profile_id == profile_id)
             })
             .map(|session| session.id.clone())
@@ -3220,7 +3236,8 @@ where
                         now_ms,
                     ),
                 };
-                self.open_with_build(request, exact_executable)?.session_id
+                self.open_with_build(request, exact_executable, fresh)?
+                    .session_id
             }
             [] => return Ok(None),
             [session_id] => session_id.clone(),
@@ -3902,13 +3919,16 @@ mod tests {
                     publish_chromiumq_fixture(pid, endpoint, &target, HANDOFF);
                     Ok(json!({"published":true}))
                 }
-                "managed-open" | "managed-reopen" => {
+                "managed-open"
+                | "managed-reopen"
+                | "managed-retained-recovery"
+                | "managed-reconciled-recovery" => {
                     let pid = std::env::var("AB_CHROMIUMQ_FIXTURE_PID")
                         .unwrap()
                         .parse()
                         .unwrap();
                     let endpoint = std::env::var("AB_CHROMIUMQ_FIXTURE_CDP").unwrap();
-                    managed_chromiumq_fixture(pid, endpoint, mode == "managed-reopen")
+                    managed_chromiumq_fixture(pid, endpoint, &mode)
                 }
                 "tab-new-three" => {
                     let store = BrowserSessionSqliteStore::default_sqlite().unwrap();
@@ -4022,6 +4042,8 @@ mod tests {
         let server_target_present = target_present.clone();
         let new_targets = Arc::new(AtomicUsize::new(0));
         let server_new_targets = new_targets.clone();
+        let use_recovery_census = Arc::new(AtomicBool::new(false));
+        let server_use_recovery_census = use_recovery_census.clone();
         let network = std::thread::spawn(move || {
             use futures_util::{SinkExt, StreamExt};
             use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -4030,7 +4052,13 @@ mod tests {
             };
             use tokio_tungstenite::WebSocketStream;
 
+            let relationships: Value =
+                serde_json::from_str(include_str!("chromiumq-retained-recovery.fixture.json"))
+                    .unwrap();
             let target_ids = || {
+                if server_use_recovery_census.load(Ordering::Relaxed) {
+                    return serde_json::from_value(relationships["targets"].clone()).unwrap();
+                }
                 let mut targets = (1..=server_new_targets.load(Ordering::Relaxed))
                     .map(|index| format!("target-{index}"))
                     .collect::<Vec<_>>();
@@ -4214,6 +4242,28 @@ mod tests {
             json!(["session:old-task:baker-personal:1"])
         );
         assert_eq!(relaunched["tabHistory"], json!(["old-target"]));
+        use_recovery_census.store(true, Ordering::Relaxed);
+        for mode in ["managed-retained-recovery", "managed-reconciled-recovery"] {
+            let recovery_home = TempDirectory::new();
+            let recovery = call_in(mode, &recovery_home.0);
+            let _recovery_store =
+                BrowserSessionSqliteStore::open(&recovery_home.0.join(".agent-browser/service"))
+                    .unwrap();
+            let check = call_in("check", &recovery_home.0);
+            assert_eq!(check["action"], "attach", "launch={recovery} check={check}");
+            assert_eq!(check["session"], recovery["browserSession"]["sessionId"]);
+            assert_eq!(check["handoffId"], recovery["browserSession"]["handoffId"]);
+            assert_eq!(recovery["activeSessionIds"], json!([check["session"]]));
+            assert_eq!(
+                recovery["sessionHistory"],
+                json!([
+                    "session:chromiumq-3:baker-personal:3",
+                    "session:chromiumq-4:baker-personal:4"
+                ])
+            );
+            assert_eq!(recovery["tabHistory"].as_array().unwrap().len(), 6);
+        }
+        use_recovery_census.store(false, Ordering::Relaxed);
         new_targets.store(0, Ordering::Relaxed);
 
         // The publisher exits after recording an exact managed launch while
@@ -4285,7 +4335,7 @@ mod tests {
     fn managed_chromiumq_fixture(
         pid: u32,
         endpoint: String,
-        relaunch: bool,
+        mode: &str,
     ) -> Result<serde_json::Value, String> {
         use agent_browser_service_model::{
             BrowserProfileKind, BrowserRecovery, BrowserTabSource, LaunchCustodyAdmission,
@@ -4299,7 +4349,9 @@ mod tests {
             intent: BrowserLaunchIntent,
             pending: bool,
             launch: BrowserLaunch,
-            target: &'static str,
+            target: String,
+            recovery_targets: std::collections::BTreeMap<String, String>,
+            reconcile: bool,
         }
 
         impl LaunchEffects {
@@ -4371,6 +4423,28 @@ mod tests {
                 self.observe(None)
             }
 
+            fn reconcile_profile_browser(
+                &mut self,
+                profile: &BrowserProfileCatalogEntry,
+                browser: Option<&ManagedBrowserInstance>,
+                tabs: &[ManagedBrowserTab],
+                navigation: &[agent_browser_service_model::BrowserNavigationRecord],
+            ) -> Result<Option<BrowserRecovery>, String> {
+                if self.reconcile {
+                    assert!(tabs.is_empty());
+                    assert!(navigation.is_empty());
+                    return self
+                        .recover_browser(
+                            browser.expect("fixture retained row"),
+                            profile,
+                            tabs,
+                            navigation,
+                        )
+                        .map(Some);
+                }
+                Ok(None)
+            }
+
             fn recover_browser(
                 &mut self,
                 browser: &ManagedBrowserInstance,
@@ -4383,7 +4457,7 @@ mod tests {
                     launch,
                     target_ids: tabs
                         .iter()
-                        .map(|tab| (tab.id.clone(), "target-1".into()))
+                        .map(|tab| (tab.id.clone(), self.recovery_targets[&tab.id].clone()))
                         .collect(),
                 })
             }
@@ -4398,8 +4472,8 @@ mod tests {
                 _: &[String],
             ) -> Result<BrowserTabAcquisition, String> {
                 Ok(BrowserTabAcquisition {
-                    tab_id: self.target.into(),
-                    target_id: self.target.into(),
+                    tab_id: self.target.clone(),
+                    target_id: self.target.clone(),
                     source: BrowserTabSource::SessionInitial,
                 })
             }
@@ -4468,7 +4542,7 @@ mod tests {
 
         let profile_id = super::super::remote_view::open::chromiumq::PROFILE;
         let profile = super::super::remote_view::open::chromiumq::configured_profile_path(None)?;
-        let store = BrowserSessionSqliteStore::default_sqlite()?;
+        let mut store = BrowserSessionSqliteStore::default_sqlite()?;
         let catalog = BrowserProfileCatalog {
             profiles: std::collections::BTreeMap::from([(
                 profile_id.into(),
@@ -4482,7 +4556,7 @@ mod tests {
             ..Default::default()
         };
         store.save_profile_catalog(&catalog)?;
-        let state = store.load_session_state()?;
+        let mut state = store.load_session_state()?;
         let fixture: Value = serde_json::from_str(include_str!(
             "../../../docs/dev/contracts/remote-view-application-r3.v1.fixture.json"
         ))
@@ -4492,9 +4566,19 @@ mod tests {
             profile_id: profile_id.into(),
             assignment: serde_json::from_value(fixture["assignment"].clone()).unwrap(),
         };
+        let relationships: Value =
+            serde_json::from_str(include_str!("chromiumq-retained-recovery.fixture.json")).unwrap();
+        let reconcile = mode == "managed-reconciled-recovery";
+        let replay = reconcile || mode == "managed-retained-recovery";
+        let field = |row: &Value, key: &str| row[key].as_str().unwrap().to_owned();
+        let browser_id = if replay {
+            field(&relationships["launch"], "browserId")
+        } else {
+            "managed-fixture-browser".into()
+        };
         let launch = BrowserLaunch {
             process_identity: crate::process_identity::capture_process_identity(pid, None, None),
-            browser_id: "managed-fixture-browser".into(),
+            browser_id: browser_id.clone(),
             pid,
             cdp_endpoint: endpoint,
             desktop: Some(RemoteViewFixedDesktop {
@@ -4503,6 +4587,76 @@ mod tests {
                 friendly_route_label: "fixture".into(),
             }),
         };
+        let mut recovery_targets = std::collections::BTreeMap::new();
+        if replay {
+            let initial = state.clone();
+            let launch_session = field(&relationships["launch"], "sessionId");
+            let activity = current_unix_ms();
+            state.next_session_sequence = 7;
+            let mut active_session_ids = Vec::new();
+            for (id, session) in relationships["sessions"].as_object().unwrap() {
+                if *id == launch_session {
+                    continue;
+                }
+                active_session_ids.push(id.clone());
+                state.sessions.insert(
+                    id.clone(),
+                    serde_json::from_value(json!({
+                        "id":id,"name":id.split(':').nth(1).unwrap(),"profileId":profile_id,
+                        "browserId":browser_id,"createdAtMs":activity,"lastActivityAtMs":activity,
+                        "expiresAtMs":u64::MAX,"currentTabId":session["currentTabId"]
+                    }))
+                    .unwrap(),
+                );
+            }
+            for row in relationships["tabs"].as_array().unwrap() {
+                if row["sessionId"] == launch_session {
+                    continue;
+                }
+                let id = field(row, "id");
+                recovery_targets.insert(id.clone(), field(row, "targetId"));
+                let mut old = row.clone();
+                old["targetId"] = json!(format!("prior-{id}"));
+                old["createdAtMs"] = json!(activity);
+                old["lastActivityAtMs"] = json!(activity);
+                state.tabs.insert(id, serde_json::from_value(old).unwrap());
+            }
+            for row in relationships["handoffs"].as_array().unwrap() {
+                if row["sessionId"] == launch_session {
+                    continue;
+                }
+                let mut old = row.clone();
+                old.as_object_mut().unwrap().remove("key");
+                old["createdAtMs"] = json!(activity);
+                state
+                    .remote_view_tab_handoffs
+                    .insert(field(row, "id"), serde_json::from_value(old).unwrap());
+            }
+            state.browsers.insert(
+                browser_id.clone(),
+                ManagedBrowserInstance {
+                    id: browser_id,
+                    profile_id: profile_id.into(),
+                    pid: u32::MAX,
+                    cdp_endpoint: launch.cdp_endpoint.clone(),
+                    desktop: launch.desktop.clone(),
+                    active_session_ids,
+                },
+            );
+            let mut prior = intent.clone();
+            prior.intent_id = uuid::Uuid::new_v4().to_string();
+            let mut old_launch = launch.clone();
+            old_launch.pid = u32::MAX;
+            old_launch.process_identity = None;
+            assert_eq!(
+                store.admit_launch_intent(&prior, &initial).unwrap(),
+                LaunchCustodyAdmission::New
+            );
+            store.observe_launch_intent(&prior, &old_launch).unwrap();
+            store
+                .publish_launch_intent(&prior, &initial, &state)
+                .unwrap();
+        }
         let executable = launch
             .process_identity
             .as_ref()
@@ -4518,7 +4672,9 @@ mod tests {
                 intent,
                 pending: false,
                 launch: launch.clone(),
-                target: "fixture-target",
+                target: "fixture-target".into(),
+                recovery_targets,
+                reconcile,
             },
             catalog,
             state: state.clone(),
@@ -4530,21 +4686,33 @@ mod tests {
             retained_broker_runtime: None,
         };
         let command = json!({"action":"navigate", "profileId":profile_id, "url":"about:blank"});
-        if relaunch {
+        if mode == "managed-reopen" {
             host.effects.launch.pid = u32::MAX;
             host.effects.launch.process_identity = None;
-            host.effects.target = "old-target";
+            host.effects.target = "old-target".into();
             assert_eq!(
-                host.execute_managed_command_inner("old-task", &command, Some(&executable))?
+                host.execute_managed_command_inner("old-task", &command, Some(&executable), true)?
                     .unwrap()["success"],
                 true
             );
             host.effects.launch = launch;
-            host.effects.target = "fixture-target";
+            host.effects.target = "fixture-target".into();
         }
-        let mut result = host
-            .execute_managed_command_inner("new-task", &command, Some(&executable))?
-            .unwrap();
+        let mut result = if replay {
+            use super::super::remote_view::open::chromiumq;
+            let command = json!({
+                "action":"navigate","chromiumqOpenOrAttach":true,"runtimeProfile":profile_id,
+                "profile":profile,"sessionName":chromiumq::SESSION,
+                "browserBuild":CHROMIUMQ_BUILD,"humanHandoff":true,"url":"about:blank"
+            });
+            assert!(!requests_native_chromiumq(&command));
+            host.effects.target = field(&relationships["launch"], "targetId");
+            host.execute_remote_view_managed_launch(chromiumq::SESSION, &command, true)?
+                .unwrap()
+        } else {
+            host.execute_managed_command_inner("new-task", &command, Some(&executable), true)?
+                .unwrap()
+        };
         let (state, _) = host.persistence.load_workspace_snapshot()?;
         let browser = &state.browsers[result["browserSession"]["browserId"].as_str().unwrap()];
         result["activeSessionIds"] = json!(browser.active_session_ids);

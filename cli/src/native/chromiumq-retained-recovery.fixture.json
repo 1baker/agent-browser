@@ -1,0 +1,107 @@
+{
+  "launch": {
+    "browserId": "browser:baker-personal:a343efb9-1d20-4898-a031-9a56df674781",
+    "sessionId": "session:chromiumq-baker-personal:baker-personal:8",
+    "handoffId": "c7ca6764-75ba-4d58-9926-7f494d242cea",
+    "tabId": "365590E6D2AAE1C37BC8E016C383DEDB",
+    "targetId": "365590E6D2AAE1C37BC8E016C383DEDB"
+  },
+  "browsers": [
+    {
+      "id": "browser:baker-personal:a343efb9-1d20-4898-a031-9a56df674781",
+      "activeSessionIds": [
+        "session:chromiumq-3:baker-personal:3",
+        "session:chromiumq-4:baker-personal:4",
+        "session:chromiumq-baker-personal:baker-personal:8"
+      ]
+    }
+  ],
+  "sessions": {
+    "session:chromiumq-3:baker-personal:3": {
+      "browserId": "browser:baker-personal:a343efb9-1d20-4898-a031-9a56df674781",
+      "currentTabId": "11396A185C8EA04CB6A7B737C6173B0B"
+    },
+    "session:chromiumq-4:baker-personal:4": {
+      "browserId": "browser:baker-personal:a343efb9-1d20-4898-a031-9a56df674781",
+      "currentTabId": "1150BA07F4F708D38094333BCD2439CE"
+    },
+    "session:chromiumq-baker-personal:baker-personal:8": {
+      "browserId": "browser:baker-personal:a343efb9-1d20-4898-a031-9a56df674781",
+      "currentTabId": "365590E6D2AAE1C37BC8E016C383DEDB"
+    }
+  },
+  "tabs": [
+    {
+      "id": "11396A185C8EA04CB6A7B737C6173B0B",
+      "sessionId": "session:chromiumq-3:baker-personal:3",
+      "browserId": "browser:baker-personal:a343efb9-1d20-4898-a031-9a56df674781",
+      "targetId": "D351CB147ACEF408B0E003C852EFC036"
+    },
+    {
+      "id": "1150BA07F4F708D38094333BCD2439CE",
+      "sessionId": "session:chromiumq-4:baker-personal:4",
+      "browserId": "browser:baker-personal:a343efb9-1d20-4898-a031-9a56df674781",
+      "targetId": "EA8B0D7583B3E635C9A09819C48EF286"
+    },
+    {
+      "id": "19FD6E441A7A3DD8F6744742EE3C6964",
+      "sessionId": "session:chromiumq-4:baker-personal:4",
+      "browserId": "browser:baker-personal:a343efb9-1d20-4898-a031-9a56df674781",
+      "targetId": "5546DFCCB032156C864B4766039A9D11"
+    },
+    {
+      "id": "365590E6D2AAE1C37BC8E016C383DEDB",
+      "sessionId": "session:chromiumq-baker-personal:baker-personal:8",
+      "browserId": "browser:baker-personal:a343efb9-1d20-4898-a031-9a56df674781",
+      "targetId": "365590E6D2AAE1C37BC8E016C383DEDB"
+    },
+    {
+      "id": "3B1F334AC14C4998D557535647C44F40",
+      "sessionId": "session:chromiumq-4:baker-personal:4",
+      "browserId": "browser:baker-personal:a343efb9-1d20-4898-a031-9a56df674781",
+      "targetId": "0F50F20F9262899827221C2376470A4A"
+    },
+    {
+      "id": "C4BD5EAF44DE64DF55F4A19F0CCDB73C",
+      "sessionId": "session:chromiumq-3:baker-personal:3",
+      "browserId": "browser:baker-personal:a343efb9-1d20-4898-a031-9a56df674781",
+      "targetId": "CFA6306ED38EE4CA0A194379C8E7809A"
+    },
+    {
+      "id": "D3E1621472971E18AFA65FE4DE40E8AA",
+      "sessionId": "session:chromiumq-4:baker-personal:4",
+      "browserId": "browser:baker-personal:a343efb9-1d20-4898-a031-9a56df674781",
+      "targetId": "B3225526580AB58F1A7B79B2A95A8B3B"
+    }
+  ],
+  "handoffs": [
+    {
+      "key": "c2205171-7345-4fb4-b2d1-8f7fc5502c09",
+      "id": "c2205171-7345-4fb4-b2d1-8f7fc5502c09",
+      "sessionId": "session:chromiumq-3:baker-personal:3",
+      "tabId": "C4BD5EAF44DE64DF55F4A19F0CCDB73C"
+    },
+    {
+      "key": "c7ca6764-75ba-4d58-9926-7f494d242cea",
+      "id": "c7ca6764-75ba-4d58-9926-7f494d242cea",
+      "sessionId": "session:chromiumq-baker-personal:baker-personal:8",
+      "tabId": "365590E6D2AAE1C37BC8E016C383DEDB"
+    },
+    {
+      "key": "d20514a6-9996-453f-a19b-f93616862f5e",
+      "id": "d20514a6-9996-453f-a19b-f93616862f5e",
+      "sessionId": "session:chromiumq-4:baker-personal:4",
+      "tabId": "19FD6E441A7A3DD8F6744742EE3C6964"
+    }
+  ],
+  "targets": [
+    "365590E6D2AAE1C37BC8E016C383DEDB",
+    "B3225526580AB58F1A7B79B2A95A8B3B",
+    "CFA6306ED38EE4CA0A194379C8E7809A",
+    "0F50F20F9262899827221C2376470A4A",
+    "5546DFCCB032156C864B4766039A9D11",
+    "EA8B0D7583B3E635C9A09819C48EF286",
+    "D351CB147ACEF408B0E003C852EFC036",
+    "FF17C38A81153A82C40BA1F830C7FA61"
+  ]
+}

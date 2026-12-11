@@ -2095,6 +2095,35 @@ fn main() {
             print_command_help("chromiumq");
             return;
         }
+        if args.get(1).is_some_and(|arg| arg == "check") {
+            let result = match args.as_slice() {
+                [_, _, store_flag, store, targets_flag, targets]
+                    if store_flag == "--store" && targets_flag == "--targets" =>
+                {
+                    chromiumq::check_store_copy(
+                        std::path::Path::new(store),
+                        std::path::Path::new(targets),
+                    )
+                }
+                _ => Err(
+                    "usage: agent-browser chromiumq check --store <copy.sqlite> --targets <file>"
+                        .into(),
+                ),
+            };
+            match result {
+                Ok((trace, attachable)) => {
+                    println!("{trace}");
+                    if !attachable {
+                        exit(2);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    exit(2);
+                }
+            }
+            return;
+        }
         if args.len() == 2 && args[1] == "--check" {
             match agent_env::load_env_file()
                 .map_err(|error| error.to_string())

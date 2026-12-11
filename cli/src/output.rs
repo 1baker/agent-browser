@@ -6425,12 +6425,16 @@ Examples:
         "chromiumq" => {
             r#"
 Usage: agent-browser chromiumq [--json | --check]
+       agent-browser chromiumq check --store <copy.sqlite> --targets <file>
 
 Open or attach the configured baker-personal browser through Remote View.
 Set runtimeProfiles.baker-personal.userDataDir or use the profile catalog.
 Print the verified viewer URL. --json includes the existing session and PID on attach.
 --check prints a read-only decision from persisted inventory and current CDP targets.
 It reports the profile, PID, CDP port, selected session, handoff and stale links when available.
+Offline check takes a standalone SQLite backup and a JSON array of page target IDs.
+It reports session IDs and eligibility reasons without contacting the browser or writing to the copy.
+Exit code 2 indicates refusal or invalid input.
 A reachable older shared host reports both build generations and its PID.
 Have the operator stop that host, then retry. The new host recreates the
 browserless entry lane and can reuse the identity-verified managed browser.

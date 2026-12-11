@@ -143,9 +143,19 @@ pub(crate) fn select_attachment<'a>(
     browser: &ManagedBrowserInstance,
     is_live: impl Fn(&str) -> bool,
 ) -> Result<Attachment<'a>, String> {
+    select_attachment_with_trace(state, browser, is_live, |_, _| {})
+}
+
+fn select_attachment_with_trace<'a>(
+    state: &'a BrowserSessionState,
+    browser: &ManagedBrowserInstance,
+    is_live: impl Fn(&str) -> bool,
+    mut trace: impl FnMut(&str, &'static str),
+) -> Result<Attachment<'a>, String> {
     const REFUSED: &str = "chromiumq_managed_session_missing_or_ambiguous";
 
     let mut eligible = None;
+    let mut ambiguous = false;
     let mut stale_sessions = Vec::new();
     let mut seen_sessions = HashSet::new();
     for id in &browser.active_session_ids {
@@ -153,6 +163,7 @@ pub(crate) fn select_attachment<'a>(
             continue;
         }
         let Some((session, current_tab)) = registered_current_tab(state, browser, id) else {
+            trace(id, "invalid_session_or_current_tab");
             continue;
         };
 
@@ -167,11 +178,15 @@ pub(crate) fn select_attachment<'a>(
         let handoff = if let Some(handoff) = current.next() {
             if !is_live(&current_tab.target_id) {
                 stale_sessions.push(session.id.as_str());
+                trace(id, "current_handoff_target_missing");
                 continue;
             }
             if current.next().is_some() {
-                return Err(REFUSED.into());
+                trace(id, "ambiguous_current_handoff");
+                ambiguous = true;
+                continue;
             }
+            trace(id, "eligible_current_handoff");
             handoff
         } else {
             let mut fallback = handoffs
@@ -197,17 +212,31 @@ pub(crate) fn select_attachment<'a>(
                 if has_handoff || !is_live(&current_tab.target_id) {
                     stale_sessions.push(session.id.as_str());
                 }
+                trace(
+                    id,
+                    if has_handoff {
+                        "fallback_handoff_target_missing"
+                    } else {
+                        "no_handoff"
+                    },
+                );
                 continue;
             };
             if live.next().is_some() {
-                return Err(REFUSED.into());
+                trace(id, "ambiguous_fallback_handoff");
+                ambiguous = true;
+                continue;
             }
+            trace(id, "eligible_fallback_handoff");
             handoff
         };
 
         if eligible.replace((session, handoff)).is_some() {
-            return Err(REFUSED.into());
+            ambiguous = true;
         }
+    }
+    if ambiguous {
+        return Err(REFUSED.into());
     }
     let (session, handoff) = eligible.ok_or(REFUSED)?;
     Ok(Attachment {
@@ -284,6 +313,50 @@ pub(crate) fn live_targets(endpoint: &str) -> Result<HashSet<String>, String> {
 }
 
 /// Run the open-or-attach decision against persisted inventory without a daemon.
+/// Evaluate attachment eligibility using an offline snapshot and supplied page target IDs.
+pub(crate) fn check_store_copy(
+    path: &std::path::Path,
+    target_file: &std::path::Path,
+) -> Result<(Value, bool), String> {
+    use crate::native::browser_session_store::BrowserSessionSqliteStore;
+
+    let invalid_targets = || "chromiumq_preflight_invalid_targets".to_owned();
+    let targets: HashSet<String> =
+        serde_json::from_reader(std::fs::File::open(target_file).map_err(|_| invalid_targets())?)
+            .map_err(|_| invalid_targets())?;
+    if targets.contains("") {
+        return Err(invalid_targets());
+    }
+    let state = BrowserSessionSqliteStore::open_standalone_copy(path)?
+        .load_session_state()
+        .map_err(|_| "chromiumq_preflight_invalid_store")?;
+    let mut browsers = state
+        .browsers
+        .values()
+        .filter(|row| row.profile_id == PROFILE);
+    let (Some(browser), None) = (browsers.next(), browsers.next()) else {
+        return Err("chromiumq_preflight_expected_one_profile_browser".into());
+    };
+
+    let mut eligibility = Vec::new();
+    let selection = select_attachment_with_trace(
+        &state,
+        browser,
+        |id| targets.contains(id),
+        |id, reason| eligibility.push(json!({"sessionId":id,"reason":reason})),
+    );
+    let (action, session, reason) = match &selection {
+        Ok(attachment) => ("attach", Some(attachment.session.id.as_str()), None),
+        Err(reason) => ("refuse", None, Some(reason.as_str())),
+    };
+    Ok((
+        json!({
+            "action":action,"session":session,"reason":reason,"eligibility":eligibility,
+        }),
+        selection.is_ok(),
+    ))
+}
+
 pub(crate) fn check() -> Result<Value, String> {
     use crate::native::browser_session_store::BrowserSessionSqliteStore;
     use crate::process_identity::{observe_process, ProcessObservation};
@@ -592,6 +665,90 @@ pub(crate) fn require_no_legacy_owner(profile: &std::path::Path) -> Result<(), S
 mod tests {
     use super::*;
     use agent_browser_service_model::ManagedBrowserTab;
+
+    #[test]
+    fn chromiumq_copy_preflight_reports_all_candidates_without_mutating_store() {
+        use crate::native::browser_session_store::BrowserSessionSqliteStore;
+
+        struct TempDirectory(std::path::PathBuf);
+        impl Drop for TempDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = TempDirectory(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        std::fs::create_dir(&root.0).unwrap();
+        let (mut state, browser) = chromiumq_attachment_fixture(true);
+        state.browsers.insert(browser.id.clone(), browser);
+        state.remote_view_tab_handoffs.insert(
+            "old-handoff".into(),
+            serde_json::from_value(json!({
+                "id":"old-handoff", "sessionId":"stale", "tabId":"stale-tab"
+            }))
+            .unwrap(),
+        );
+        let (store, _) =
+            BrowserSessionSqliteStore::open_or_migrate(&root.0, &root.0.join("legacy.json"))
+                .unwrap();
+        store.save_session_state(&state).unwrap();
+        store.create_verified_backup().unwrap();
+        let copy = root
+            .0
+            .join("browser-runtime-backups/runtime.current.sqlite3");
+        let targets = root.0.join("page-targets.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        let before = std::fs::read(&copy).unwrap();
+        let copy_dir = copy.parent().unwrap();
+        let directory_entries = || {
+            std::fs::read_dir(copy_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<HashSet<_>>()
+        };
+        let entries = directory_entries();
+
+        std::fs::write(&targets, r#"["live-target","stale-target"]"#).unwrap();
+        let (ambiguous, attachable) = check_store_copy(&copy, &targets).unwrap();
+        assert!(!attachable);
+        assert_eq!(
+            ambiguous,
+            json!({
+                "action":"refuse","session":null,"reason":"chromiumq_managed_session_missing_or_ambiguous",
+                "eligibility":[
+                    {"sessionId":"session","reason":"eligible_current_handoff"},
+                    {"sessionId":"stale","reason":"eligible_current_handoff"}
+                ],
+            })
+        );
+
+        std::fs::write(&targets, r#"["live-target"]"#).unwrap();
+        let (single, attachable) = check_store_copy(&copy, &targets).unwrap();
+        assert!(attachable);
+        assert_eq!(
+            single,
+            json!({
+                "action":"attach","session":"session","reason":null,
+                "eligibility":[
+                    {"sessionId":"session","reason":"eligible_current_handoff"},
+                    {"sessionId":"stale","reason":"current_handoff_target_missing"}
+                ],
+            })
+        );
+        assert_eq!(before, std::fs::read(&copy).unwrap());
+        assert_eq!(entries, directory_entries());
+
+        let wal = copy.with_extension("sqlite3-wal");
+        std::fs::write(&wal, b"unmerged fixture sidecar").unwrap();
+        assert_eq!(
+            check_store_copy(&copy, &targets).unwrap_err(),
+            "chromiumq_preflight_invalid_store"
+        );
+        assert_eq!(std::fs::read(&wal).unwrap(), b"unmerged fixture sidecar");
+    }
 
     #[test]
     fn chromiumq_open_or_attach_reuses_exact_session_and_viewer() {
