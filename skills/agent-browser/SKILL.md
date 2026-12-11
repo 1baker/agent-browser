@@ -125,10 +125,15 @@ values. Source or fixture success grants no authority to run this procedure.
 For a native Remote View workstation pass `--remote-view-settings <file>` when
 staging the reviewed candidate or applying a workstation install. Use the native
 loopback control origin and pool with the optional application, desktop count,
-and absolute control token file path. Staging binds the settings to the
-generation. For forward recovery adopt the returned new generation, and resume
-using the sealed settings after an interruption. A conflicting ambient value
-blocks convergence with `remote_view_settings_conflict`.
+absolute control token file path, and `AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN`
+for the reviewed external HTTPS viewer. Staging binds the settings to the
+generation. Unit start, cold bootstrap, and replacement resolve the viewer
+origin from the executing generation. An explicit process value takes
+precedence. With no origin configured, the runtime returns
+`remote_view_public_origin_missing`. For forward recovery adopt the returned new
+generation, and resume using the sealed settings after an interruption. A
+conflicting native control value blocks convergence with
+`remote_view_settings_conflict`.
 
 
 

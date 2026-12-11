@@ -832,9 +832,9 @@ Core workflow:
 Use `--remote-view-settings <file>` on `install workstation --apply` or
 `install candidate stage` to bind native Remote View to a generation. The input
 accepts literal `KEY=VALUE` lines for the native control origin, pool,
-application, token file path, and desktop count. The origin and pool are
-required. The origin must be an HTTP loopback address. The application defaults
-to `agent-browser` and the desktop count defaults to one. The token file path is
+application, token file path, desktop count, and public viewer origin. The
+control origin must be an HTTP loopback address. The control origin and pool
+are required. The application defaults to `agent-browser` and the desktop count defaults to one. The token file path is
 optional and must be absolute when supplied. Keep the token value in that
 separate private file.
 
@@ -843,23 +843,29 @@ AGENT_BROWSER_REMOTE_VIEW_APPLICATION=agent-browser
 AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE=/run/user/1000/example-remote-view/control.token
 AGENT_BROWSER_REMOTE_VIEW_ORIGIN=http://127.0.0.1:9443
 AGENT_BROWSER_REMOTE_VIEW_POOL=example
+AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN=https://view.example.test
 ```
 
 In plain English: this example selects the `example` pool through a local
-provider and points to a separate token file. Use the operator-reviewed origin,
-pool and token file path for the target workstation.
+provider, supplies the external viewer origin, and points to a separate token
+file. Use the operator-reviewed values for the target workstation.
 
 Staging saves the canonical settings as `support/remote-view.env` with mode
 `0400` and binds the file and unit definitions to the generation. Workstation
 reconciliation and doctors load the selected generation's settings. A
-conflicting process variable fails with `remote_view_settings_conflict`.
+conflicting native control variable fails with `remote_view_settings_conflict`.
 With neither a settings file nor native process configuration, reconciliation
 uses the legacy Guacamole route pool. The native path verifies the loopback
 provider inventory, the configured pool, protected lease authority, and user
-services. Repair missing lease authority separately. Set the public viewer
-origin through `AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN` in the normal runtime
-environment. Live-browser upgrades still prepare retained source owners and
-verify source-writer stability before starting the candidate.
+services. Repair missing lease authority separately. Store the reviewed external
+HTTPS viewer origin as `AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN` in the settings
+file. Unit start, cold bootstrap, and replacement resolve the origin from the
+executing generation. An explicit process value overrides the persisted setting.
+Development publication stores the origin in the generation's
+`remoteView.publicOrigin` manifest field. With neither value configured, public
+viewer resolution returns `remote_view_public_origin_missing`. Live-browser
+upgrades still prepare retained source owners and verify source-writer stability
+before starting the candidate.
 
 For an interrupted transaction switching to native Remote View, first stage a
 new reviewed candidate with the settings flag. Use its returned generation ID

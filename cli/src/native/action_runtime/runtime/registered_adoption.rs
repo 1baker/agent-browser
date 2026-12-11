@@ -196,9 +196,7 @@ pub(crate) fn repair_chromiumq_session(
         .ok_or("chromiumq_endpoint_mismatch")?;
     verify_identity(profile_path, process, &recorded.process_identity, endpoint)?;
 
-    let configured = env::var("AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN")
-        .map_err(|_| "remote_view_public_origin_missing")?;
-    let origin = crate::native::browser_session_remote_view::public_origin(&configured)?;
+    let origin = crate::native::browser_session_remote_view::configured_public_origin()?;
     let routes = browser
         .view_streams
         .iter()

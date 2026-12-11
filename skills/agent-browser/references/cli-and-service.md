@@ -3768,10 +3768,11 @@ Missing or stale proof keeps open pending with an actionable reason. This route
 qualification does not prove connected viewer pixels or input; those require
 live acceptance after opening the authenticated handoff.
 
-Configure the runtime host and dashboard processes with the same reviewed
-`AGENT_BROWSER_REMOTE_VIEW_ORIGIN`, `AGENT_BROWSER_REMOTE_VIEW_POOL`, and
-`AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN`. The public origin must be Remote View's
-external HTTPS origin. Opening the durable handoff authenticates the operator,
+Configure the runtime host and dashboard with the same reviewed Remote View
+control origin and pool. Store the external HTTPS viewer origin in the generation
+settings at publication. `AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN` in the process
+environment overrides the executing generation's value. Opening the durable
+handoff authenticates the operator,
 checks the desktop's current Agent Browser assignment and lifecycle generation,
 and navigates directly to Remote View's native desktop route in the same tab.
 It does not activate the original browser tab, issue or renew an Agent Browser

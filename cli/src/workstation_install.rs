@@ -52,7 +52,9 @@ use crate::runtime_replacement::{
 };
 
 mod remote_view_settings;
-pub(crate) use remote_view_settings::RemoteViewSettings;
+pub(crate) use remote_view_settings::{
+    RemoteViewSettings, PUBLIC_ORIGIN as REMOTE_VIEW_PUBLIC_ORIGIN_ENV,
+};
 mod cold_forward;
 mod current_selection;
 mod progress;
@@ -5429,6 +5431,18 @@ fn workstation_command_env(paths: &InstallPaths) -> Vec<(String, String)> {
             String::new(),
         ),
     ]
+}
+
+pub(crate) fn generation_remote_view_public_origin(
+    generation: &Path,
+) -> Result<Option<String>, String> {
+    Ok(
+        remote_view_settings::read_generation(&generation.join("support"))?.and_then(|settings| {
+            settings
+                .get(remote_view_settings::PUBLIC_ORIGIN)
+                .map(str::to_owned)
+        }),
+    )
 }
 
 pub(crate) fn selected_remote_view_settings() -> Result<Option<RemoteViewSettings>, String> {
@@ -17512,6 +17526,167 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_bootstrap_public_origin() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Scratch(env::temp_dir().join(format!("ab-origin-{}", uuid::Uuid::new_v4())));
+        fs::create_dir(&root.0).unwrap();
+        let source = env::current_exe().unwrap();
+        let binary_sha256 = workstation_file_sha256(&source).unwrap();
+
+        for (case, development, persisted, explicit, expected) in [
+            (
+                "cold",
+                true,
+                Some("https://cold.example.test"),
+                None,
+                "https://cold.example.test",
+            ),
+            (
+                "replacement",
+                true,
+                Some("https://replacement.example.test"),
+                None,
+                "https://replacement.example.test",
+            ),
+            (
+                "sealed",
+                false,
+                Some("https://sealed.example.test"),
+                None,
+                "https://sealed.example.test",
+            ),
+            (
+                "override",
+                false,
+                Some("https://sealed.example.test"),
+                Some("https://override.example.test"),
+                "https://override.example.test",
+            ),
+            (
+                "legacy",
+                true,
+                None,
+                Some("https://legacy.example.test"),
+                "https://legacy.example.test",
+            ),
+            (
+                "missing",
+                true,
+                None,
+                None,
+                "remote_view_public_origin_missing",
+            ),
+            (
+                "invalid",
+                true,
+                Some("https://cold.example.test"),
+                Some("http://invalid.example.test"),
+                "remote_view_public_origin_invalid",
+            ),
+        ] {
+            let fixture = root.0.join(case);
+            let mut generation_id = case.to_string();
+            let manifest = if development {
+                serde_json::json!({
+                    "schemaVersion": "agent-browser.development-runtime.v1",
+                    "environment": "development",
+                    "generationId": generation_id,
+                    "sha256": binary_sha256,
+                    "remoteView": persisted.map(|origin| serde_json::json!({"publicOrigin": origin})),
+                })
+            } else {
+                let settings = format!(
+                    "AGENT_BROWSER_REMOTE_VIEW_ORIGIN=http://127.0.0.1:9443\nAGENT_BROWSER_REMOTE_VIEW_POOL=fixture\n{REMOTE_VIEW_PUBLIC_ORIGIN_ENV}={}\n",
+                    persisted.unwrap()
+                );
+                let support_manifest = serde_json::json!({
+                    remote_view_settings::MANIFEST_KEY: workstation_bytes_sha256(settings.as_bytes()),
+                }).to_string();
+                let support_sha256 = workstation_bytes_sha256(support_manifest.as_bytes());
+                generation_id.push_str(&format!("-{}", &support_sha256[..12]));
+                let support = fixture.join(&generation_id).join("support");
+                fs::create_dir_all(&support).unwrap();
+                let settings_path = support.join(remote_view_settings::FILE_NAME);
+                fs::write(&settings_path, settings).unwrap();
+                fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o400)).unwrap();
+                fs::write(support.join("manifest.json"), support_manifest).unwrap();
+                serde_json::json!({
+                    "schemaVersion": "agent-browser.runtime-generation.v1",
+                    "environment": "production",
+                    "generationId": generation_id,
+                    "binarySha256": binary_sha256,
+                    "supportManifestSha256": support_sha256,
+                })
+            };
+            let generation = fixture.join(&generation_id);
+            fs::create_dir_all(generation.join("bin")).unwrap();
+            let binary = generation.join("bin/agent-browser");
+            if fs::hard_link(&source, &binary).is_err() {
+                fs::copy(&source, &binary).unwrap();
+            }
+            fs::write(generation.join("generation.json"), manifest.to_string()).unwrap();
+
+            let home = fixture.join("home");
+            let sockets = fixture.join("sockets");
+            fs::create_dir(&home).unwrap();
+            let mut command = Command::new(&binary);
+            command
+                .env_clear()
+                .env("HOME", home)
+                .env("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1")
+                .env(crate::runtime_host::RUNTIME_HOST_ENV, "1")
+                .env("AGENT_BROWSER_SOCKET_DIR", &sockets)
+                .env("AB2030_FIXTURE_EXPECTED_ORIGIN", expected)
+                .args([
+                    "--exact",
+                    "native::stream::remote_view_presentation::tests::cold_bootstrap_public_origin_child",
+                    "--ignored",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(origin) = explicit {
+                command.env(REMOTE_VIEW_PUBLIC_ORIGIN_ENV, origin);
+            }
+            let mut child = None;
+            let captured =
+                bootstrap_cold_runtime_host_with(&generation_id, &binary_sha256, &sockets, || {
+                    let process = command.spawn().unwrap();
+                    let pid = process.id();
+                    child = Some(process);
+                    let identity =
+                        crate::process_identity::capture_process_identity(pid, Some(&binary), None)
+                            .ok_or("fixture_runtime_host_identity_missing")?;
+                    write_runtime_host_sidecars(&sockets, &binary_sha256, &identity);
+                    Ok(())
+                });
+            let mut child = child.expect("synthetic runtime host spawned");
+            let signal = child.stdin.take().unwrap().write_all(b"resolve\n");
+            let output = child.wait_with_output().unwrap();
+            signal.unwrap();
+            assert_eq!(
+                captured.unwrap().0.executable_path.as_deref(),
+                Some(binary.to_str().unwrap())
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{case}: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
     #[test]
     fn dead_selected_socket_discovers_one_exact_live_same_generation_replacement() {
         let fixture = env::temp_dir().join(format!(
@@ -22441,7 +22616,16 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         let root = env::temp_dir().join(format!("remote-view-settings-{}", uuid::Uuid::new_v4()));
         let fixture = ForwardAdoptionFixture::new(root);
         let input = fixture.root.join("operator.env");
-        fs::write(&input, "AGENT_BROWSER_REMOTE_VIEW_APPLICATION=agent-browser\nAGENT_BROWSER_REMOTE_VIEW_ORIGIN=http://127.0.0.1:19443\nAGENT_BROWSER_REMOTE_VIEW_POOL=fixture\n").unwrap();
+        fs::write(
+            &input,
+            concat!(
+                "AGENT_BROWSER_REMOTE_VIEW_APPLICATION=agent-browser\n",
+                "AGENT_BROWSER_REMOTE_VIEW_ORIGIN=http://127.0.0.1:19443\n",
+                "AGENT_BROWSER_REMOTE_VIEW_POOL=fixture\n",
+                "AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN=https://viewer.example.test\n",
+            ),
+        )
+        .unwrap();
         let mut args = fixture.args.clone();
         args.remote_view_settings = Some(RemoteViewSettings::read_input(&input).unwrap());
         let staged =
@@ -22475,6 +22659,15 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         assert!(command_env
             .iter()
             .any(|(key, value)| { key == "AGENT_BROWSER_REMOTE_VIEW_POOL" && value == "fixture" }));
+        assert_eq!(
+            generation_remote_view_public_origin(&staged.generation_path)
+                .unwrap()
+                .as_deref(),
+            Some("https://viewer.example.test")
+        );
+        assert!(command_env
+            .iter()
+            .all(|(key, _)| key != REMOTE_VIEW_PUBLIC_ORIGIN_ENV));
         assert_eq!(
             fs::read(&input).unwrap(),
             fs::read(&paths.remote_view_settings).unwrap()

@@ -8242,7 +8242,7 @@ Environment:
                                  Remote View retains browserSession.handoffId and a durable dashboard-relative handoffUrl for the exact tab.
                                  Resolving that ID retains provider view issuance; status stays converging until tab visibility is proved.
   AGENT_BROWSER_PUBLIC_ORIGIN    Authenticated public HTTPS origin of this Agent Browser service, used by MCP browser_handoff.
-  AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN Reviewed external HTTPS origin for click-driven top-level viewing.
+  AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN External HTTPS viewer origin. Overrides the executing generation's configured origin.
                                  The authenticated handoff page opens an already-published grant; browser lifecycle needs no public origin.
                                  Managed open readiness joins addressed-tab owned-window proof with current installed Remote View transport and matching public HTTPS origin. Viewer pixels/input require live acceptance.
   AGENT_BROWSER_NATIVE_HANDOFF_TOKEN_FILE Dedicated private bearer file for Remote View's loopback native-resume callback.

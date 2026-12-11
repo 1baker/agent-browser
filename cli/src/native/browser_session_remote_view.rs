@@ -1313,6 +1313,53 @@ fn current_view_time_ms() -> u64 {
         .unwrap_or_default()
 }
 
+/// Resolve the native viewer origin for any start path of this executable.
+pub(crate) fn configured_public_origin() -> Result<url::Url, String> {
+    match std::env::var(crate::workstation_install::REMOTE_VIEW_PUBLIC_ORIGIN_ENV) {
+        Ok(origin) => return public_origin(&origin),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("remote_view_public_origin_invalid".into());
+        }
+        Err(std::env::VarError::NotPresent) => {}
+    }
+
+    let missing = "remote_view_public_origin_missing";
+    let executable = std::env::current_exe().map_err(|_| missing)?;
+    let generation = executable
+        .parent()
+        .filter(|path| path.file_name().is_some_and(|name| name == "bin"))
+        .and_then(std::path::Path::parent)
+        .ok_or(missing)?;
+    let invalid = "remote_view_public_origin_generation_invalid";
+    let manifest = match std::fs::read(generation.join("generation.json")) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|_| invalid)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(missing.into()),
+        Err(_) => return Err(invalid.into()),
+    };
+    if manifest["generationId"].as_str() != generation.file_name().and_then(|name| name.to_str()) {
+        return Err(invalid.into());
+    }
+    match (
+        manifest["schemaVersion"].as_str(),
+        manifest["environment"].as_str(),
+    ) {
+        (Some("agent-browser.development-runtime.v1"), Some("development")) => {
+            match &manifest["remoteView"]["publicOrigin"] {
+                serde_json::Value::Null => Err(missing.into()),
+                serde_json::Value::String(origin) => public_origin(origin),
+                _ => Err(invalid.into()),
+            }
+        }
+        (Some("agent-browser.runtime-generation.v1"), Some("production")) => {
+            let origin =
+                crate::workstation_install::generation_remote_view_public_origin(generation)?
+                    .ok_or(missing)?;
+            public_origin(&origin)
+        }
+        _ => Err(invalid.into()),
+    }
+}
+
 pub(crate) fn public_origin(value: &str) -> Result<url::Url, String> {
     let origin = url::Url::parse(value).map_err(|_| "remote_view_public_origin_invalid")?;
     if origin.scheme() != "https"

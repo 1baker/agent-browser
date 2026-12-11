@@ -5,11 +5,12 @@ pub(super) const FILE_NAME: &str = "remote-view.env";
 pub(super) const MANIFEST_KEY: &str = "remoteViewSettingsSha256";
 
 pub(crate) const ORIGIN: &str = "AGENT_BROWSER_REMOTE_VIEW_ORIGIN";
+pub(crate) const PUBLIC_ORIGIN: &str = "AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN";
 pub(crate) const POOL: &str = "AGENT_BROWSER_REMOTE_VIEW_POOL";
 pub(crate) const APPLICATION: &str = "AGENT_BROWSER_REMOTE_VIEW_APPLICATION";
 pub(crate) const TOKEN_FILE: &str = "AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE";
 pub(crate) const DESKTOP_COUNT: &str = "AGENT_BROWSER_REMOTE_VIEW_DESKTOP_COUNT";
-const KEYS: [&str; 5] = [ORIGIN, POOL, APPLICATION, TOKEN_FILE, DESKTOP_COUNT];
+const CONTROL_KEYS: [&str; 5] = [ORIGIN, POOL, APPLICATION, TOKEN_FILE, DESKTOP_COUNT];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RemoteViewSettings(BTreeMap<String, String>);
@@ -31,7 +32,7 @@ impl RemoteViewSettings {
             }
             let (key, value) = line.split_once('=').ok_or("remote_view_settings_invalid")?;
             // Use the same literal values in Rust and systemd's EnvironmentFile parser.
-            if !KEYS.contains(&key)
+            if (!CONTROL_KEYS.contains(&key) && key != PUBLIC_ORIGIN)
                 || value.is_empty()
                 || value.trim() != value
                 || value
@@ -57,6 +58,9 @@ impl RemoteViewSettings {
             get(APPLICATION),
             get(DESKTOP_COUNT),
         )?;
+        if let Some(origin) = settings.get(PUBLIC_ORIGIN) {
+            crate::native::browser_session_remote_view::public_origin(origin)?;
+        }
         Ok(Self(settings))
     }
 
@@ -65,7 +69,11 @@ impl RemoteViewSettings {
     }
 
     pub(super) fn environment(&self) -> impl Iterator<Item = (&String, &String)> {
-        self.0.iter()
+        // The child resolves the public origin from its generation. Leave an
+        // explicit inherited override in place.
+        self.0
+            .iter()
+            .filter(|(key, _)| key.as_str() != PUBLIC_ORIGIN)
     }
 
     pub(super) fn canonical(&self) -> String {
@@ -80,7 +88,7 @@ impl RemoteViewSettings {
     }
 
     fn check_ambient(&self) -> Result<(), String> {
-        for key in KEYS {
+        for key in CONTROL_KEYS {
             if let Some(ambient) = env::var_os(key) {
                 if self.get(key).map(std::ffi::OsStr::new) != Some(ambient.as_os_str()) {
                     return Err("remote_view_settings_conflict".into());

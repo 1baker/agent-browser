@@ -483,9 +483,7 @@ pub(crate) fn verify_identity(
 }
 
 pub(crate) fn managed_viewer(handoff: &str) -> Result<String, String> {
-    let configured = std::env::var("AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN")
-        .map_err(|_| "remote_view_public_origin_missing")?;
-    let origin = super::super::super::browser_session_remote_view::public_origin(&configured)?;
+    let origin = super::super::super::browser_session_remote_view::configured_public_origin()?;
     let route =
         super::super::super::browser_session_remote_view::resolve_handoff_desktop_route(handoff)?;
     if route

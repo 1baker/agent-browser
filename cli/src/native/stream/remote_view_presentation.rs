@@ -1,6 +1,8 @@
 //! Authenticated deep links to Remote View's current owned desktop route.
 
-use crate::native::browser_session_remote_view::{public_origin, resolve_handoff_desktop_route};
+use crate::native::browser_session_remote_view::{
+    configured_public_origin, resolve_handoff_desktop_route,
+};
 
 /// Return actionable terminal link failures without exposing internal identities
 /// or presenting a closed task as a transient provider outage.
@@ -179,9 +181,7 @@ fn native_continuation_location(origin: &url::Url, id: &str) -> Result<String, S
 /// Resolve without effects. Embedded callers use Remote View's existing
 /// same-origin workspace mode; this never grants access or weakens its CSP.
 pub(super) async fn resolve_public_location(id: &str, workspace: bool) -> Result<String, String> {
-    let configured = std::env::var("AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN")
-        .map_err(|_| "remote_view_public_origin_missing")?;
-    let origin = public_origin(&configured)?;
+    let origin = configured_public_origin()?;
     let id = id.to_string();
     if !workspace {
         // A live browser may show a different tab, or exit while native login
@@ -295,9 +295,7 @@ pub(super) async fn resolve_location(
     operator: Option<&str>,
     headers: &[(String, String)],
 ) -> Result<String, String> {
-    let configured = std::env::var("AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN")
-        .map_err(|_| "remote_view_public_origin_missing")?;
-    let origin = public_origin(&configured)?;
+    let origin = configured_public_origin()?;
     let handoff = id.to_string();
     let session = tokio::task::spawn_blocking(move || {
         let state =
@@ -430,6 +428,42 @@ fn poll_native_handoff_use(session: String, id: String, correlation: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::browser_session_remote_view::public_origin;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "subprocess entry point for the cold-bootstrap fixture"]
+    async fn cold_bootstrap_public_origin_child() {
+        use crate::native::browser_session_store::BrowserSessionSqliteStore;
+        let expected = std::env::var("AB2030_FIXTURE_EXPECTED_ORIGIN").unwrap();
+        // Keep the synthetic host alive until the parent captures its identity.
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).unwrap();
+        assert_eq!(input, "resolve\n");
+        let id = "fixture-handoff";
+        let mut store = BrowserSessionSqliteStore::default_sqlite().unwrap();
+        let original = store.load_session_state().unwrap();
+        let mut state = original.clone();
+        state.remote_view_tab_handoffs.insert(
+            id.into(),
+            serde_json::from_value(serde_json::json!({
+                "id": id, "sessionId": "fixture-session", "tabId": "fixture-tab",
+                "createdAtMs": 100, "targetExpired": true,
+                "resume": {"sessionName": "fixture", "profileId": "fixture-profile",
+                           "url": "https://fixture.example.test/task"}
+            }))
+            .unwrap(),
+        );
+        store
+            .compare_and_save_session_state(&original, &state)
+            .unwrap();
+        let result = resolve_public_location(id, false).await;
+        if expected.starts_with("https://") {
+            assert_eq!(result, Ok(format!("{expected}/handoff/agent-browser/{id}")));
+        } else {
+            assert_eq!(result, Err(expected));
+        }
+    }
 
     #[test]
     fn authenticated_user_navigation_registers_exact_target_without_acknowledging_use() {

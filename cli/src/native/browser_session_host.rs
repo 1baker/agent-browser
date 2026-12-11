@@ -1943,9 +1943,7 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         issuance: &agent_browser_service_model::RemoteViewApplicationViewIssuance,
         now_ms: u64,
     ) -> Result<(), String> {
-        let configured = std::env::var("AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN")
-            .map_err(|_| "remote_view_public_origin_missing")?;
-        let origin = super::browser_session_remote_view::public_origin(&configured)?;
+        let origin = super::browser_session_remote_view::configured_public_origin()?;
         let target =
             agent_browser_service_model::resolve_remote_view_tab_handoff(&self.state, handoff_id)?;
         self.focus_browser(&target.browser.id, Some(&target.tab.target_id), now_ms)?;

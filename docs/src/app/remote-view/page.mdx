@@ -740,10 +740,11 @@ Managed handoffs navigate directly through the authenticated presentation
 endpoint to the Remote View desktop. No dashboard workspace selection or
 additional operator click is required.
 
-Configure the runtime host and dashboard processes with the same reviewed
-`AGENT_BROWSER_REMOTE_VIEW_ORIGIN`, `AGENT_BROWSER_REMOTE_VIEW_POOL`, and
-`AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN`. The public origin must be Remote View's
-external HTTPS origin. Opening the durable handoff authenticates the operator,
+Configure the runtime host and dashboard with the same reviewed Remote View
+control origin and pool. Store the external HTTPS viewer origin in the generation
+settings at publication. `AGENT_BROWSER_REMOTE_VIEW_PUBLIC_ORIGIN` in the process
+environment overrides the executing generation's value. Opening the durable
+handoff authenticates the operator,
 checks the desktop's current Agent Browser assignment and lifecycle generation,
 and enters Remote View's existing authenticated continuation in the same tab.
 The public locator remains read-only. After native authentication the browser
