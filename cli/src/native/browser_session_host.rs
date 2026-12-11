@@ -1361,7 +1361,14 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
             // Existing task/profile continuation is never reclaimed here.
             self.reap(request.activity_at_ms)?;
         }
-        let result = match self.manager()?.open(request.clone()) {
+        let open = |manager: &mut BrowserSessionManager<'_, E>, request| {
+            if exact_executable.is_some() {
+                manager.open_fresh(request)
+            } else {
+                manager.open(request)
+            }
+        };
+        let result = match open(&mut self.manager()?, request.clone()) {
             Err(error)
                 if error.starts_with("browser_session_retirement_publication_required:")
                     && !self.effects.pending_idle_retirement_ids().is_empty() =>
@@ -1390,7 +1397,7 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
                 // This is a declared pre-launch phase boundary, not a retry of
                 // any unknown effect. Completion failure stops before replacement.
                 self.commit_state()?;
-                self.manager()?.open(continuation)?
+                open(&mut self.manager()?, continuation)?
             }
             result => result?,
         };
@@ -3895,6 +3902,14 @@ mod tests {
                     publish_chromiumq_fixture(pid, endpoint, &target, HANDOFF);
                     Ok(json!({"published":true}))
                 }
+                "managed-open" | "managed-reopen" => {
+                    let pid = std::env::var("AB_CHROMIUMQ_FIXTURE_PID")
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let endpoint = std::env::var("AB_CHROMIUMQ_FIXTURE_CDP").unwrap();
+                    managed_chromiumq_fixture(pid, endpoint, mode == "managed-reopen")
+                }
                 "tab-new-three" => {
                     let store = BrowserSessionSqliteStore::default_sqlite().unwrap();
                     let state = store.load_session_state().unwrap();
@@ -4122,11 +4137,11 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-        let call = |mode: &str| {
+        let call_in = |mode: &str, home: &Path| {
             let child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--nocapture"])
                 .env_clear()
-                .env("HOME", &root.0)
+                .env("HOME", home)
                 .env("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1")
                 .env(CHILD_MODE, mode)
                 .env("AB_CHROMIUMQ_FIXTURE_PID", pid.to_string())
@@ -4161,6 +4176,46 @@ mod tests {
             )
             .unwrap()
         };
+        let call = |mode| call_in(mode, &root.0);
+        let managed_home = TempDirectory::new();
+        let launched = call_in("managed-open", &managed_home.0);
+        let _managed_store =
+            BrowserSessionSqliteStore::open(&managed_home.0.join(".agent-browser/service"))
+                .unwrap();
+        let check = call_in("check", &managed_home.0);
+        assert_eq!(check["action"], "attach", "launch={launched} check={check}");
+        assert_eq!(check["session"], launched["browserSession"]["sessionId"]);
+        assert_eq!(check["handoffId"], launched["browserSession"]["handoffId"]);
+
+        let relaunch_home = TempDirectory::new();
+        new_targets.store(1, Ordering::Relaxed);
+        let relaunched = call_in("managed-reopen", &relaunch_home.0);
+        let _relaunch_store =
+            BrowserSessionSqliteStore::open(&relaunch_home.0.join(".agent-browser/service"))
+                .unwrap();
+        let check = call_in("check", &relaunch_home.0);
+        assert_eq!(
+            check["action"], "attach",
+            "launch={relaunched} check={check}"
+        );
+        assert_eq!(check["session"], relaunched["browserSession"]["sessionId"]);
+        assert_eq!(
+            check["handoffId"],
+            relaunched["browserSession"]["handoffId"]
+        );
+        assert_eq!(relaunched["activeSessionIds"], json!([check["session"]]));
+        assert_eq!(relaunched["persistedPid"], pid);
+        assert_eq!(
+            relaunched["browserSession"]["browserId"],
+            launched["browserSession"]["browserId"]
+        );
+        assert_eq!(
+            relaunched["sessionHistory"],
+            json!(["session:old-task:baker-personal:1"])
+        );
+        assert_eq!(relaunched["tabHistory"], json!(["old-target"]));
+        new_targets.store(0, Ordering::Relaxed);
+
         // The publisher exits after recording an exact managed launch while
         // the synthetic browser and its target remain available.
         assert_eq!(call("publish"), json!({"published":true}));
@@ -4224,6 +4279,304 @@ mod tests {
         // An empty request stops the fixture listener.
         drop(std::net::TcpStream::connect(address).unwrap());
         network.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn managed_chromiumq_fixture(
+        pid: u32,
+        endpoint: String,
+        relaunch: bool,
+    ) -> Result<serde_json::Value, String> {
+        use agent_browser_service_model::{
+            BrowserProfileKind, BrowserRecovery, BrowserTabSource, LaunchCustodyAdmission,
+            RemoteViewFixedDesktop,
+        };
+        use serde_json::{json, Value};
+
+        struct LaunchEffects {
+            store: BrowserSessionSqliteStore,
+            expected: BrowserSessionState,
+            intent: BrowserLaunchIntent,
+            pending: bool,
+            launch: BrowserLaunch,
+            target: &'static str,
+        }
+
+        impl LaunchEffects {
+            fn observe(
+                &mut self,
+                prior: Option<&ManagedBrowserInstance>,
+            ) -> Result<BrowserLaunch, String> {
+                self.intent.intent_id = uuid::Uuid::new_v4().to_string();
+                let admission = match prior {
+                    Some(browser) => self.store.admit_recovery_launch_intent(
+                        &self.intent,
+                        &self.expected,
+                        browser,
+                    ),
+                    None => self.store.admit_launch_intent(&self.intent, &self.expected),
+                };
+                assert_eq!(admission.unwrap(), LaunchCustodyAdmission::New);
+                self.store
+                    .observe_launch_intent(&self.intent, &self.launch)
+                    .unwrap();
+                self.pending = true;
+                Ok(self.launch.clone())
+            }
+        }
+
+        impl BrowserSessionEffects for LaunchEffects {
+            fn admits_ordinary_sessions(&self) -> bool {
+                true
+            }
+
+            fn begin_operation(&mut self, expected: &BrowserSessionState) -> Result<(), String> {
+                self.expected = expected.clone();
+                Ok(())
+            }
+
+            fn pending_launch_intent(&self) -> Option<BrowserLaunchIntent> {
+                self.pending.then(|| self.intent.clone())
+            }
+
+            fn acknowledge_launch_publication(&mut self) {
+                self.pending = false;
+            }
+
+            fn remote_view_desktop_candidates(
+                &mut self,
+            ) -> Result<Option<Vec<RemoteViewDesktopCandidate>>, String> {
+                Ok(Some(vec![RemoteViewDesktopCandidate {
+                    desktop: self.launch.desktop.clone().unwrap(),
+                    ready: true,
+                }]))
+            }
+
+            fn select_browser_executable(&mut self, _: String) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn browser_is_live(
+                &mut self,
+                browser: &ManagedBrowserInstance,
+            ) -> Result<bool, String> {
+                Ok(browser.pid == self.launch.pid)
+            }
+
+            fn launch_browser(
+                &mut self,
+                _: &BrowserProfileCatalogEntry,
+                _: Option<&RemoteViewFixedDesktop>,
+            ) -> Result<BrowserLaunch, String> {
+                self.observe(None)
+            }
+
+            fn recover_browser(
+                &mut self,
+                browser: &ManagedBrowserInstance,
+                _: &BrowserProfileCatalogEntry,
+                tabs: &[ManagedBrowserTab],
+                _: &[agent_browser_service_model::BrowserNavigationRecord],
+            ) -> Result<BrowserRecovery, String> {
+                let launch = self.observe(Some(browser))?;
+                Ok(BrowserRecovery {
+                    launch,
+                    target_ids: tabs
+                        .iter()
+                        .map(|tab| (tab.id.clone(), "target-1".into()))
+                        .collect(),
+                })
+            }
+
+            fn close_browser(&mut self, _: &ManagedBrowserInstance) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn acquire_initial_tab(
+                &mut self,
+                _: &ManagedBrowserInstance,
+                _: &[String],
+            ) -> Result<BrowserTabAcquisition, String> {
+                Ok(BrowserTabAcquisition {
+                    tab_id: self.target.into(),
+                    target_id: self.target.into(),
+                    source: BrowserTabSource::SessionInitial,
+                })
+            }
+
+            fn create_tab(
+                &mut self,
+                _: &ManagedBrowserInstance,
+            ) -> Result<BrowserTabAcquisition, String> {
+                panic!("unexpected explicit tab creation")
+            }
+
+            fn close_tab(
+                &mut self,
+                _: &ManagedBrowserInstance,
+                _: &ManagedBrowserTab,
+            ) -> Result<(), String> {
+                panic!("unexpected tab close")
+            }
+
+            fn navigate(
+                &mut self,
+                _: &ManagedBrowserInstance,
+                _: &ManagedBrowserTab,
+                _: &str,
+            ) -> Result<(), String> {
+                panic!("unexpected navigation")
+            }
+
+            fn focus_browser(
+                &mut self,
+                _: &ManagedBrowserInstance,
+                _: Option<&ManagedBrowserTab>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn allocate_disposable_profile(
+                &mut self,
+                _: &BrowserDisposableProfilePolicy,
+                _: &str,
+                _: &str,
+            ) -> Result<BrowserProfileCatalogEntry, String> {
+                panic!("unexpected disposable profile")
+            }
+
+            fn delete_disposable_profile(
+                &mut self,
+                _: &agent_browser_service_model::ManagedDisposableProfile,
+            ) -> Result<(), String> {
+                panic!("unexpected profile deletion")
+            }
+        }
+
+        impl ManagedBrowserCommandEffects for LaunchEffects {
+            fn execute_command(
+                &mut self,
+                _: &ManagedBrowserInstance,
+                _: &ManagedBrowserTab,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<Value, String> {
+                Ok(json!({"success": true}))
+            }
+        }
+
+        let profile_id = super::super::remote_view::open::chromiumq::PROFILE;
+        let profile = super::super::remote_view::open::chromiumq::configured_profile_path(None)?;
+        let store = BrowserSessionSqliteStore::default_sqlite()?;
+        let catalog = BrowserProfileCatalog {
+            profiles: std::collections::BTreeMap::from([(
+                profile_id.into(),
+                BrowserProfileCatalogEntry {
+                    id: profile_id.into(),
+                    name: profile_id.into(),
+                    user_data_dir: profile.to_string_lossy().into_owned(),
+                    kind: BrowserProfileKind::Named,
+                },
+            )]),
+            ..Default::default()
+        };
+        store.save_profile_catalog(&catalog)?;
+        let state = store.load_session_state()?;
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../docs/dev/contracts/remote-view-application-r3.v1.fixture.json"
+        ))
+        .unwrap();
+        let intent = BrowserLaunchIntent {
+            intent_id: String::new(),
+            profile_id: profile_id.into(),
+            assignment: serde_json::from_value(fixture["assignment"].clone()).unwrap(),
+        };
+        let launch = BrowserLaunch {
+            process_identity: crate::process_identity::capture_process_identity(pid, None, None),
+            browser_id: "managed-fixture-browser".into(),
+            pid,
+            cdp_endpoint: endpoint,
+            desktop: Some(RemoteViewFixedDesktop {
+                desktop_id: intent.assignment.desktop_id.clone(),
+                generation: intent.assignment.generation,
+                friendly_route_label: "fixture".into(),
+            }),
+        };
+        let executable = launch
+            .process_identity
+            .as_ref()
+            .unwrap()
+            .executable_path
+            .clone()
+            .unwrap();
+        let mut host = BrowserSessionHost {
+            persistence: store,
+            effects: LaunchEffects {
+                store: BrowserSessionSqliteStore::default_sqlite()?,
+                expected: state.clone(),
+                intent,
+                pending: false,
+                launch: launch.clone(),
+                target: "fixture-target",
+            },
+            catalog,
+            state: state.clone(),
+            persisted_state: state,
+            manager_config: BrowserSessionManagerConfig::default(),
+            instance_generation: uuid::Uuid::new_v4().to_string(),
+            exact_url_history_maximum_bytes: 1024,
+            native_use_cursor: 0,
+            retained_broker_runtime: None,
+        };
+        let command = json!({"action":"navigate", "profileId":profile_id, "url":"about:blank"});
+        if relaunch {
+            host.effects.launch.pid = u32::MAX;
+            host.effects.launch.process_identity = None;
+            host.effects.target = "old-target";
+            assert_eq!(
+                host.execute_managed_command_inner("old-task", &command, Some(&executable))?
+                    .unwrap()["success"],
+                true
+            );
+            host.effects.launch = launch;
+            host.effects.target = "fixture-target";
+        }
+        let mut result = host
+            .execute_managed_command_inner("new-task", &command, Some(&executable))?
+            .unwrap();
+        let (state, _) = host.persistence.load_workspace_snapshot()?;
+        let browser = &state.browsers[result["browserSession"]["browserId"].as_str().unwrap()];
+        result["activeSessionIds"] = json!(browser.active_session_ids);
+        result["persistedPid"] = json!(browser.pid);
+        result["sessionHistory"] = json!(state
+            .session_history
+            .iter()
+            .filter(|session| session.reason == SessionEndReason::BrowserUnresponsive)
+            .map(|session| &session.id)
+            .collect::<Vec<_>>());
+        result["tabHistory"] = json!(state
+            .tab_history
+            .iter()
+            .filter(|tab| tab.session_end_reason == Some(SessionEndReason::BrowserUnresponsive))
+            .map(|tab| &tab.target_id)
+            .collect::<Vec<_>>());
+        result["persistedBindings"] = json!(browser
+            .active_session_ids
+            .iter()
+            .map(|id| {
+                let session = &state.sessions[id];
+                let tab = session
+                    .current_tab_id
+                    .as_ref()
+                    .and_then(|id| state.tabs.get(id));
+                let handoffs = state.remote_view_tab_handoffs.values().filter(|handoff| handoff.session_id == *id)
+                    .map(|handoff| json!({"id":handoff.id,"tabId":handoff.tab_id}))
+                    .collect::<Vec<_>>();
+                json!({"session":id,"tabId":session.current_tab_id,"targetId":tab.map(|tab| &tab.target_id),"handoffs":handoffs})
+            })
+            .collect::<Vec<_>>());
+        Ok(result)
     }
 
     #[cfg(target_os = "linux")]

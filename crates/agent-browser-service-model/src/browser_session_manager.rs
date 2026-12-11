@@ -985,6 +985,22 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
         &mut self,
         request: OpenBrowserSession,
     ) -> Result<OpenBrowserSessionResult, String> {
+        self.open_with_relaunch(request, false)
+    }
+
+    /// Open a fresh native task without restoring work from an absent process.
+    pub fn open_fresh(
+        &mut self,
+        request: OpenBrowserSession,
+    ) -> Result<OpenBrowserSessionResult, String> {
+        self.open_with_relaunch(request, true)
+    }
+
+    fn open_with_relaunch(
+        &mut self,
+        request: OpenBrowserSession,
+        fresh: bool,
+    ) -> Result<OpenBrowserSessionResult, String> {
         let expires_at_ms = request
             .activity_at_ms
             .checked_add(self.config.session_idle_timeout_ms)
@@ -1106,6 +1122,18 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
                 || self.reconcile_existing_browser(&browser, &profile)?
             {
                 (browser.id, SessionBrowserDisposition::Reused, None)
+            } else if fresh {
+                let recovered = self.effects.recover_browser(&browser, &profile, &[], &[])?;
+                let mut replacement = browser.clone();
+                replacement.active_session_ids.clear();
+                self.publish_recovery(replacement, Vec::new(), recovered, false)?;
+                self.archive_browser_sessions(
+                    &browser,
+                    SessionEndReason::BrowserUnresponsive,
+                    request.activity_at_ms,
+                )?;
+                self.state.shared_browser_ids.remove(&browser.id);
+                (browser.id, SessionBrowserDisposition::Launched, None)
             } else if browser
                 .active_session_ids
                 .iter()
@@ -2826,10 +2854,21 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
             }
         }
         self.state.shared_browser_ids.remove(&browser.id);
-        let session_ids = browser.active_session_ids.clone();
-        for session_id in session_ids {
-            self.state.leave_open_session_ids.remove(&session_id);
-            if let Some(session) = self.state.sessions.remove(&session_id) {
+        self.archive_browser_sessions(browser, reason, ended_at_ms)?;
+        self.state.browsers.remove(&browser.id);
+        self.state.idle_closed_browsers.remove(&browser.id);
+        Ok(())
+    }
+
+    fn archive_browser_sessions(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+        reason: SessionEndReason,
+        ended_at_ms: u64,
+    ) -> Result<(), String> {
+        for session_id in &browser.active_session_ids {
+            self.state.leave_open_session_ids.remove(session_id);
+            if let Some(session) = self.state.sessions.remove(session_id) {
                 let tabs = self
                     .state
                     .tabs
@@ -2868,8 +2907,6 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
                 self.mark_disposable_cleanup_eligible(&session.profile_id, ended_at_ms)?;
             }
         }
-        self.state.browsers.remove(&browser.id);
-        self.state.idle_closed_browsers.remove(&browser.id);
         Ok(())
     }
 }
