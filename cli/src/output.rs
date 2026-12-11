@@ -8099,6 +8099,11 @@ Configuration:
   Use --config <path> to load a specific config file instead of the defaults.
   If --config points to a missing or invalid file, agent-browser exits with an error.
 
+  Browser observation exports use ~/.agent-browser/sanitizer.json when present.
+  Local Tesseract checks uncertain near-matches to protected text at confidence 80.
+  Images with no recognized words pass the OCR check.
+  A blocked screenshot returns sanitize_failed or sanitize_inconclusive.
+
   Boolean flags accept an optional true/false value to override config:
     --headed           (same as --headed true)
     --headed false     (disables "headed": true from config)

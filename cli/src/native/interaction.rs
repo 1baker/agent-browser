@@ -1858,7 +1858,9 @@ pub(crate) mod action_commands {
         )
         .await?;
         let url = mgr.get_url().await.unwrap_or_default();
-        Ok(json!({ "text" : text, "origin" : url }))
+        crate::native::observation_sanitizer::sanitize_json(
+            json!({ "text" : text, "origin" : url }),
+        )
     }
     pub(crate) async fn handle_getattribute(
         cmd: &Value,
@@ -1884,7 +1886,9 @@ pub(crate) mod action_commands {
         )
         .await?;
         let url = mgr.get_url().await.unwrap_or_default();
-        Ok(json!({ "value" : value, "origin" : url }))
+        crate::native::observation_sanitizer::sanitize_json(
+            json!({ "value" : value, "origin" : url }),
+        )
     }
     pub(crate) async fn handle_isvisible(
         cmd: &Value,

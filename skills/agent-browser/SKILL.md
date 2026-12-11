@@ -28,6 +28,19 @@ refocuses the public Guacamole viewers for ready routes. Report
 `needs_human_signin: authelia` to the operator and leave the sign-in form
 untouched. Use the returned tab IDs to identify the viewers.
 
+## Observation exports
+
+Browser screenshots and DOM text exports use the observation sanitizer. Agent Browser
+loads the shipped rule table by default. To customize the patterns or OCR confidence
+threshold, copy the shipped `sanitizer.json` to `~/.agent-browser/sanitizer.json`
+(or to the directory set by `AGENT_BROWSER_HOME`). The screenshot check uses local
+Tesseract and English language data. The default confidence threshold is 80.
+The threshold applies to OCR words that closely resemble a protected original.
+An image with no recognized words passes the OCR check.
+A screenshot that cannot be sanitized or verified returns `sanitize_failed` or
+`sanitize_inconclusive` without publishing an image.
+
+
 ## Handoff creator context
 
 For native chromiumQ on pool `ab01-dev`, use `remote-view open` with

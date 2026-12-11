@@ -1062,11 +1062,13 @@ async fn execute_no_launch_action(cmd: &Value, state: &mut DaemonState) -> Resul
         "innerhtml" => handle_innerhtml(cmd, state).await,
         "inputvalue" => handle_inputvalue(cmd, state).await,
         "getattribute" => handle_getattribute(cmd, state).await,
-        "url" => browser.get_url().await.map(|url| json!({ "url": url })),
-        "title" => browser
-            .get_title()
+        "url" => browser
+            .get_url()
             .await
-            .map(|title| json!({ "title": title })),
+            .and_then(|url| super::observation_sanitizer::sanitize_json(json!({ "url": url }))),
+        "title" => browser.get_title().await.and_then(|title| {
+            super::observation_sanitizer::sanitize_json(json!({ "title": title }))
+        }),
         "count" => handle_count(cmd, state).await,
         "boundingbox" => handle_boundingbox(cmd, state).await,
         "styles" => handle_styles(cmd, state).await,

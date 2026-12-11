@@ -35,7 +35,11 @@ pub(crate) mod action_commands {
                             .to_string(),
                     );
                 }
-                let base64_data = cancellable(wb.screenshot(), cancellation.clone()).await?;
+                let base64_data = crate::native::observation_sanitizer::capture_with_dom(
+                    |expression| async move { wb.evaluate(&format!("return {expression};")).await },
+                    cancellable(wb.screenshot(), cancellation.clone()),
+                )
+                .await?;
                 let path = cmd.get("path").and_then(|v| v.as_str());
                 if let Some(p) = path {
                     let bytes = base64::Engine::decode(

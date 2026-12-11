@@ -3219,6 +3219,16 @@ The Chat tab is always visible in the dashboard. When `AI_GATEWAY_API_KEY` is se
 
 ## Configuration
 
+Browser screenshots and DOM text exports use the observation sanitizer. Agent Browser
+loads the shipped rule table by default. To customize the patterns or OCR confidence
+threshold, copy the shipped `sanitizer.json` to `~/.agent-browser/sanitizer.json`
+(or to the directory set by `AGENT_BROWSER_HOME`). The screenshot check uses local
+Tesseract and English language data. The default confidence threshold is 80.
+The threshold applies to OCR words that closely resemble a protected original.
+An image with no recognized words passes the OCR check.
+A screenshot that cannot be sanitized or verified returns `sanitize_failed` or
+`sanitize_inconclusive` without publishing an image.
+
 Create an `agent-browser.json` file to set persistent defaults instead of repeating flags on every command.
 
 **Locations (lowest to highest priority):**

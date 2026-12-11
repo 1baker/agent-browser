@@ -335,6 +335,26 @@ async fn no_launch_page_actions_rebind_only_an_existing_disconnected_child() {
                     "Runtime.evaluate" if command["params"]["expression"] == "1+1" => {
                         json!({"result": {"type": "number", "value": 2}})
                     }
+                    "Runtime.evaluate"
+                        if command["params"]["expression"]
+                            .as_str()
+                            .is_some_and(|expression| {
+                                expression.contains("const changes = []")
+                            }) =>
+                    {
+                        json!({"result": {"type": "object", "value": {
+                            "ok": true, "expected": [], "originals": [], "text": "Synthetic page"
+                        }}})
+                    }
+                    "Runtime.evaluate"
+                        if command["params"]["expression"]
+                            .as_str()
+                            .is_some_and(|expression| {
+                                expression.contains("const restore = globalThis")
+                            }) =>
+                    {
+                        json!({"result": {"type": "boolean", "value": true}})
+                    }
                     "Runtime.evaluate" => {
                         json!({"result": {"type": "object", "objectId": "fixture-element"}})
                     }
