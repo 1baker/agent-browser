@@ -38,7 +38,7 @@ function makePage(fixture) {
     const nodes = rendersText
         ? textNodes.flatMap(text => [text.parentElement, text])
         : [element];
-    const rendered = () => rendersText ? textNodes.map(node => node.data).join("") : "";
+    const rendered = () => rendersText ? textNodes.map(node => node.data).join(fixture.separator ?? "") : "";
     if (tag === "iframe") {
         element.contentDocument = {
             nodeType: 9,

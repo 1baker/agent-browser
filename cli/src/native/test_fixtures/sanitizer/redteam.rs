@@ -2,7 +2,7 @@ use super::{take_screenshot, ScreenshotOptions};
 use crate::native::{element::RefMap, snapshot::take_snapshot};
 use agent_browser_cdp::client::CdpClient;
 use base64::Engine;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -20,6 +20,7 @@ const NODE_FIXTURE: &str = concat!(
     "/../crates/agent-browser-sanitizer/tests/dom-fixture.cjs"
 );
 const TOKEN_PNG: &[u8] = include_bytes!("redteam-token.png");
+const FIXTURE_ORIGIN: &str = "file:///sanitizer-redteam/fixture.html";
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -27,11 +28,13 @@ struct Fixture {
     text: String,
     ax: Option<String>,
     parts: Option<Vec<String>>,
+    separator: Option<String>,
     replacement: Option<String>,
     dom: String,
     pixels: String,
     #[serde(default)]
     repeat: Option<usize>,
+    html: String,
 }
 
 impl Fixture {
@@ -42,6 +45,8 @@ impl Fixture {
             "email" => include_bytes!("redteam-placeholder.png"),
             "near" => include_bytes!("redteam-near.png"),
             "token" => TOKEN_PNG,
+            "token-placeholder" => include_bytes!("redteam-token-placeholder.png"),
+            "split-lines" => include_bytes!("redteam-split-lines.png"),
             unexpected => panic!("invalid pixel fixture: {unexpected}"),
         }
     }
@@ -97,6 +102,7 @@ async fn fixture_peer(
     let (record, methods) = tokio::sync::mpsc::unbounded_channel();
     let id = fixture.id.clone();
     let split = fixture.parts.clone();
+    let blocks = fixture.separator.is_some();
     let ax_name = fixture.ax.as_deref().unwrap_or("Public reference");
     let ax_name = ax_name.repeat(fixture.repeat.unwrap_or(1));
     let peer = tokio::spawn(async move {
@@ -131,7 +137,22 @@ async fn fixture_peer(
                     json!({"nodes": [frame]})
                 }
                 "Accessibility.getFullAXTree" => {
-                    let nodes = if let Some(parts) = &split {
+                    let nodes = if let (Some(parts), true) = (&split, blocks) {
+                        // A value split across block elements: one paragraph per line.
+                        let mut root = ax_node("root", "RootWebArea", "");
+                        root["childIds"] = json!(["line1", "line2"]);
+                        let mut line1 = ax_node("line1", "paragraph", "");
+                        line1["childIds"] = json!(["part1"]);
+                        let mut line2 = ax_node("line2", "paragraph", "");
+                        line2["childIds"] = json!(["part2"]);
+                        vec![
+                            root,
+                            line1,
+                            ax_node("part1", "StaticText", &parts[0]),
+                            line2,
+                            ax_node("part2", "StaticText", &parts[1]),
+                        ]
+                    } else if let Some(parts) = &split {
                         let mut root = ax_node("root", "RootWebArea", "");
                         root["childIds"] = json!(["part1", "part2"]);
                         vec![
@@ -196,9 +217,45 @@ fn compact(text: &str) -> String {
         .collect()
 }
 
+/// Remove markup so text split across elements is concatenated.
+fn strip_tags(html: &str) -> String {
+    let mut text = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            ch if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+    text
+}
+
+/// Concatenate the text of snapshot lines, dropping the `- role "..."` syntax
+/// between sibling nodes so a value split across nodes is reconstructed.
+fn snapshot_text(snapshot: &str) -> String {
+    snapshot
+        .lines()
+        .map(|line| {
+            let line = line.trim_start().trim_start_matches("- ");
+            match (line.find('"'), line.rfind('"')) {
+                (Some(start), Some(end)) if end > start => line[start + 1..end].to_owned(),
+                _ => line
+                    .split_once(": ")
+                    .map(|(_, text)| text.to_owned())
+                    .unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
 fn assert_absent(id: &str, output: &str, secret: &str) {
+    let secret = compact(secret);
     assert!(
-        !output.contains(secret) && !compact(output).contains(&compact(secret)),
+        !compact(output).contains(&secret)
+            && !compact(&strip_tags(output)).contains(&secret)
+            && !compact(&snapshot_text(output)).contains(&secret),
         "{id}: LEAK in export"
     );
 }
@@ -216,20 +273,22 @@ fn independent_ocr(path: &Path) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn ocr_available() -> bool {
-    if std::env::var_os("SANITIZER_REDTEAM_NON_OCR").is_some() {
-        eprintln!("SKIP screenshot OCR: non-OCR CI lane");
-        return false;
-    }
-    match Command::new("tesseract").arg("--version").output() {
-        Ok(result) => assert!(result.status.success(), "Tesseract version check failed"),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            eprintln!("SKIP screenshot OCR: Tesseract executable is absent");
-            return false;
+/// `Err` carries the explicit reason the OCR-verified cells are skipped.
+fn ocr_available() -> Result<(), &'static str> {
+    let reason = if std::env::var_os("SANITIZER_REDTEAM_NON_OCR").is_some() {
+        "non-OCR CI lane"
+    } else {
+        match Command::new("tesseract").arg("--version").output() {
+            Ok(result) => {
+                assert!(result.status.success(), "Tesseract version check failed");
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => "Tesseract executable is absent",
+            Err(err) => panic!("could not check Tesseract: {err}"),
         }
-        Err(err) => panic!("could not check Tesseract: {err}"),
-    }
-    true
+    };
+    eprintln!("SKIP screenshot OCR: {reason}");
+    Err(reason)
 }
 
 async fn screenshot(client: &CdpClient, path: &Path) -> Result<super::ScreenshotResult, String> {
@@ -251,117 +310,229 @@ fn assert_refused(id: &str, result: Result<super::ScreenshotResult, String>, pat
     assert!(!path.exists(), "{id}: refusal left an output file");
 }
 
-#[tokio::test]
-async fn sanitizer_redteam_export_matrix() {
-    let run_ocr = ocr_available();
-    let scratch = Scratch::new();
-    println!("| fixture | screenshot | snapshot | PDF |");
-    println!("| --- | --- | --- | --- |");
-    for fixture in fixtures() {
-        let id = &fixture.id;
-        let (client, mut methods, _peer) = fixture_peer(&fixture, fixture.pixels()).await;
-        let snapshot = take_snapshot(
-            &client,
-            "page",
-            &Default::default(),
-            &mut RefMap::new(),
-            None,
-            &Default::default(),
-        )
-        .await
-        .unwrap();
-        let control = fixture.dom == "clean";
-        let snapshot_outcome = if control {
-            assert!(
-                snapshot.contains(&fixture.text.repeat(fixture.repeat.unwrap_or(1))),
-                "{id}"
+fn expected_text(fixture: &Fixture) -> String {
+    fixture.text.repeat(fixture.repeat.unwrap_or(1))
+}
+
+async fn snapshot_cell(fixture: &Fixture) -> &'static str {
+    let id = &fixture.id;
+    let (client, _methods, _peer) = fixture_peer(fixture, fixture.pixels()).await;
+    let snapshot = take_snapshot(
+        &client,
+        "page",
+        &Default::default(),
+        &mut RefMap::new(),
+        None,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    if fixture.dom == "clean" {
+        assert!(snapshot.contains(&expected_text(fixture)), "{id}");
+        assert!(
+            !snapshot.contains("[email]") && !snapshot.contains("[token]"),
+            "{id}: false positive"
+        );
+        return "clean";
+    }
+    assert_absent(id, &snapshot, &fixture.text);
+    if fixture.ax.is_some() {
+        let expected = fixture.replacement.as_deref().unwrap();
+        assert!(snapshot.contains(expected), "{id}: expected {expected}");
+        "redacted"
+    } else if fixture.parts.is_some() {
+        "omitted"
+    } else {
+        assert!(
+            snapshot.contains("Public reference"),
+            "{id}: empty snapshot does not prove omission"
+        );
+        "omitted"
+    }
+}
+
+async fn screenshot_cell(
+    fixture: &Fixture,
+    scratch: &Path,
+    ocr: Result<(), &'static str>,
+) -> &'static str {
+    let id = &fixture.id;
+    let control = fixture.dom == "clean";
+    if fixture.dom != "blocked" {
+        match ocr {
+            Err("non-OCR CI lane") => return "skipped (non-OCR CI lane)",
+            Err(_) => return "skipped (Tesseract absent)",
+            Ok(()) => {}
+        }
+    }
+    let (client, mut methods, _peer) = fixture_peer(fixture, fixture.pixels()).await;
+    let path = scratch.join(format!("{id}.png"));
+    let result = screenshot(&client, &path).await;
+    if fixture.dom == "blocked" {
+        assert_refused(id, result, &path);
+        while let Ok(method) = methods.try_recv() {
+            assert_ne!(
+                method, "Page.captureScreenshot",
+                "{id}: captured after DOM refusal"
             );
+        }
+        return "blocked";
+    }
+    if result.is_err() {
+        assert!(!control, "{id}: control export failed");
+        assert_refused(id, result, &path);
+        return "blocked";
+    }
+    let output = independent_ocr(&path);
+    if control {
+        let public_marker = if id == "clean" {
+            "Quarterly public"
+        } else {
+            "Public reports"
+        };
+        assert!(
+            output.contains(public_marker),
+            "{id}: clean pixels were lost"
+        );
+        assert!(
+            !output.contains("[email]") && !output.contains("[token]"),
+            "{id}: false positive"
+        );
+        return "clean";
+    }
+    assert!(!output.trim().is_empty(), "{id}: OCR oracle read no text");
+    assert_absent(id, &output, &fixture.text);
+    if id == "ocr-near-match" {
+        assert_absent(id, &output, "fixture @ examp1e.org");
+    }
+    if output.contains(fixture.replacement.as_deref().unwrap_or("[email]")) {
+        "redacted"
+    } else {
+        "omitted"
+    }
+}
+
+/// The DOM export (`get html`) returns `sanitize_json({html, origin})`.
+fn dom_cell(fixture: &Fixture) -> &'static str {
+    let id = &fixture.id;
+    let html = fixture.html.repeat(fixture.repeat.unwrap_or(1));
+    let exported = match crate::native::observation_sanitizer::sanitize_json(json!({
+        "html": html,
+        "origin": FIXTURE_ORIGIN,
+    })) {
+        Ok(value) => value,
+        Err(code) => {
             assert!(
-                !snapshot.contains("[email]") && !snapshot.contains("[token]"),
-                "{id}: false positive"
+                matches!(code.as_str(), "sanitize_failed" | "sanitize_inconclusive"),
+                "{id}: {code}"
             );
-            "clean"
-        } else {
-            assert_absent(id, &snapshot, &fixture.text);
-            if fixture.ax.is_some() {
-                let expected = fixture.replacement.as_deref().unwrap();
-                assert!(snapshot.contains(expected), "{id}: expected {expected}");
-                "redacted"
+            assert!(fixture.dom != "clean", "{id}: control export failed");
+            return "blocked";
+        }
+    };
+    let output = exported["html"].as_str().unwrap();
+    if fixture.dom == "clean" {
+        assert_eq!(output, html, "{id}: control export changed");
+        return "clean";
+    }
+    assert_absent(id, output, &fixture.text);
+    if output.contains(fixture.replacement.as_deref().unwrap_or("[email]")) {
+        "redacted"
+    } else {
+        "omitted"
+    }
+}
+
+async fn pdf_cell(fixture: &Fixture, scratch: &Path) -> &'static str {
+    let id = &fixture.id;
+    let path = scratch.join(format!("{id}.pdf"));
+    let pdf = crate::native::page_capture::handle_pdf(
+        &json!({"action": "pdf", "path": path}),
+        &crate::native::action_runtime::runtime::DaemonState::new(),
+    )
+    .await;
+    assert_eq!(pdf, Err("sanitize_unsupported".into()), "{id}");
+    assert!(!path.exists(), "{id}: PDF refusal left a file");
+    "blocked"
+}
+
+/// Run one cell, turning a failed assertion into a reported outcome so a
+/// single LEAK does not hide the rest of the matrix.
+async fn cell(
+    label: String,
+    failures: &mut Vec<String>,
+    run: impl std::future::Future<Output = &'static str>,
+) -> String {
+    match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+        Ok(outcome) => outcome.to_owned(),
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_default();
+            let outcome = if message.contains("LEAK") {
+                "LEAK"
             } else {
-                assert!(
-                    snapshot.contains("Public reference"),
-                    "{id}: empty snapshot does not prove omission"
-                );
-                "omitted"
-            }
-        };
-        let needs_ocr = fixture.dom != "blocked";
-        let screenshot_path = scratch.0.join(format!("{id}.png"));
-        let screenshot_outcome = if needs_ocr && !run_ocr {
-            "skipped (OCR)"
-        } else {
-            let result = screenshot(&client, &screenshot_path).await;
-            if fixture.dom == "blocked" {
-                assert_refused(id, result, &screenshot_path);
-                while let Ok(method) = methods.try_recv() {
-                    assert_ne!(
-                        method, "Page.captureScreenshot",
-                        "{id}: captured after DOM refusal"
-                    );
-                }
-                "blocked"
-            } else if result.is_err() {
-                assert!(!control, "{id}: control export failed");
-                assert_refused(id, result, &screenshot_path);
-                "blocked"
-            } else {
-                let output = independent_ocr(&screenshot_path);
-                if control {
-                    let public_marker = if id == "clean" {
-                        "Quarterly public"
-                    } else {
-                        "Public reports"
-                    };
-                    assert!(
-                        output.contains(public_marker),
-                        "{id}: clean pixels were lost"
-                    );
-                    assert!(
-                        !output.contains("[email]") && !output.contains("[token]"),
-                        "{id}: false positive"
-                    );
-                    "clean"
-                } else {
-                    assert!(!output.trim().is_empty(), "{id}: OCR oracle read no text");
-                    assert_absent(id, &output, &fixture.text);
-                    if id == "ocr-near-match" {
-                        assert_absent(id, &output, "fixture @ examp1e.org");
-                    }
-                    if output.contains(fixture.replacement.as_deref().unwrap_or("[email]")) {
-                        "redacted"
-                    } else {
-                        "omitted"
-                    }
-                }
-            }
-        };
-        let pdf_path = scratch.0.join(format!("{id}.pdf"));
-        let pdf = crate::native::page_capture::handle_pdf(
-            &json!({"action": "pdf", "path": pdf_path}),
-            &crate::native::action_runtime::runtime::DaemonState::new(),
-        )
-        .await;
-        assert_eq!(pdf, Err("sanitize_unsupported".into()), "{id}");
-        assert!(!pdf_path.exists(), "{id}: PDF refusal left a file");
-        println!("| {id} | {screenshot_outcome} | {snapshot_outcome} | blocked |");
+                "FAIL"
+            };
+            failures.push(format!("{label}: {message}"));
+            outcome.to_owned()
+        }
     }
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn sanitizer_redteam_export_matrix() {
+    // Hold the shared env lock so tests that override AGENT_BROWSER_HOME
+    // cannot swap the shipped Sanitizer config out from under this matrix.
+    let _env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_HOME"]);
+    let ocr = ocr_available();
+    let scratch = Scratch::new();
+    let mut failures = Vec::new();
+    println!("| fixture | screenshot | snapshot | DOM (get html) | PDF |");
+    println!("| --- | --- | --- | --- | --- |");
+    for fixture in fixtures() {
+        let id = &fixture.id;
+        let screenshot = cell(
+            format!("{id} screenshot"),
+            &mut failures,
+            screenshot_cell(&fixture, &scratch.0, ocr),
+        )
+        .await;
+        let snapshot = cell(
+            format!("{id} snapshot"),
+            &mut failures,
+            snapshot_cell(&fixture),
+        )
+        .await;
+        let dom = cell(format!("{id} DOM"), &mut failures, async {
+            dom_cell(&fixture)
+        })
+        .await;
+        let pdf = cell(
+            format!("{id} PDF"),
+            &mut failures,
+            pdf_cell(&fixture, &scratch.0),
+        )
+        .await;
+        println!("| {id} | {screenshot} | {snapshot} | {dom} | {pdf} |");
+    }
+    assert!(
+        failures.is_empty(),
+        "matrix failures:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn sanitizer_redteam_pixel_oracle_rejects_token_without_dom_signal() {
-    if !ocr_available() {
+    if ocr_available().is_err() {
         return;
     }
+    let _env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_HOME"]);
     let scratch = Scratch::new();
     let original = scratch.0.join("original.png");
     std::fs::write(&original, TOKEN_PNG).unwrap();
