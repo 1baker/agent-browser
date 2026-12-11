@@ -6852,6 +6852,7 @@ and new presentation effects are refused with `inventory_admission`. Restore
 the configured inventory and its ownership evidence to requalify capacity.
 Ordinary browser diagnostics remain available during the outage.
 
+[Browser stack runbook](docs/runbooks/browser-stack.md)
 
 ## Remote View application runtime
 
