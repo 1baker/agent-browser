@@ -207,6 +207,12 @@
                     },
                     "additionalProperties": false
                   },
+                  "cdpPort": {
+                    "description": "Display-only port from the owner-recorded loopback endpoint.",
+                    "type": ["integer", "null"],
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
                   "activeSessionIds": {
                     "type": "array",
                     "items": {

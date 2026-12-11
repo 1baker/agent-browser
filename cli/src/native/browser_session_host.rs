@@ -4286,6 +4286,9 @@ mod tests {
         );
         assert_eq!(relaunched["activeSessionIds"], json!([check["session"]]));
         assert_eq!(relaunched["persistedPid"], pid);
+        assert_ne!(relaunched["priorCdpPort"], json!(address.port()));
+        assert_eq!(relaunched["workspaceCdpPort"], json!(address.port()));
+        assert_eq!(check["cdpPort"], json!(address.port()));
         assert_eq!(
             relaunched["browserSession"]["browserId"],
             launched["browserSession"]["browserId"]
@@ -4739,7 +4742,14 @@ mod tests {
             retained_broker_runtime: None,
         };
         let command = json!({"action":"navigate", "profileId":profile_id, "url":"about:blank"});
+        let mut prior_cdp_port = None;
         if mode == "managed-reopen" {
+            use super::super::cdp::chrome::read_devtools_active_port;
+
+            let (port, path) = read_devtools_active_port(&profile).unwrap();
+            // The first launch belonged to a retired identity and a different port.
+            let old_port = if port == 1 { 2 } else { port - 1 };
+            host.effects.launch.cdp_endpoint = format!("ws://127.0.0.1:{old_port}{path}");
             host.effects.launch.pid = u32::MAX;
             host.effects.launch.process_identity = None;
             host.effects.target = "old-target".into();
@@ -4748,7 +4758,12 @@ mod tests {
                     .unwrap()["success"],
                 true
             );
-            host.effects.launch = launch;
+            prior_cdp_port = Some(old_port);
+            let (port, path) = read_devtools_active_port(&profile).unwrap();
+            host.effects.launch = BrowserLaunch {
+                cdp_endpoint: format!("ws://127.0.0.1:{port}{path}"),
+                ..launch
+            };
             host.effects.target = "fixture-target".into();
         }
         let mut result = if replay {
@@ -4770,6 +4785,17 @@ mod tests {
         let browser = &state.browsers[result["browserSession"]["browserId"].as_str().unwrap()];
         result["activeSessionIds"] = json!(browser.active_session_ids);
         result["persistedPid"] = json!(browser.pid);
+        if let Some(prior_port) = prior_cdp_port {
+            let status = BrowserSessionSqliteStore::default_operational_status_read_only();
+            let workspace_browser = &status["workspace"]["browsers"][&browser.id];
+            assert!(workspace_browser.get("cdpEndpoint").is_none());
+            assert_eq!(
+                workspace_browser["activeSessionIds"],
+                json!(browser.active_session_ids)
+            );
+            result["priorCdpPort"] = json!(prior_port);
+            result["workspaceCdpPort"] = workspace_browser["cdpPort"].clone();
+        }
         result["sessionHistory"] = json!(state
             .session_history
             .iter()

@@ -8,9 +8,11 @@ import {
 import {
   deriveWorkspaceNodes,
   deriveWorkspaceViewAuthorityLedger,
+  formatWorkspaceCdpPort,
   projectServiceWorkspaceViews,
 } from '../packages/dashboard/src/lib/service-workspaces.ts';
 import { buildSelectedWorkspaceContext } from '../packages/dashboard/src/lib/selected-workspace-context.ts';
+import { managedWorkspaceSources } from '../packages/dashboard/src/lib/managed-workspace.ts';
 import { deriveWorkspaceViewportReadiness } from '../packages/dashboard/src/lib/workspace-viewport-state.ts';
 
 const selection = (values = {}) => ({
@@ -417,6 +419,31 @@ assert.deepEqual(inspectorView.authority, crossedReadyLedger['browser:crossed-br
 assert.equal(inspectorView.stream?.id, crossedReadyNode.viewStream?.provider === 'cdp_screencast' ? 'crossed-stream' : null);
 assert.equal(inspectorView.canView, crossedReadyNode.actions.find((item) => item.id === 'view')?.enabled);
 assert.equal(inspectorView.canControl, crossedReadyNode.actions.find((item) => item.id === 'control')?.enabled);
+
+// An adopted owner can report a port without publishing a usable endpoint.
+for (const cdpPort of [45123, 45124]) {
+  const managed = managedWorkspaceSources({
+    schemaVersion: 'agent-browser.managed-workspace.v1',
+    source: 'managed-owner',
+    browsers: {
+      retained: { id: 'retained', profileId: 'registered', pid: 123, activeSessionIds: ['adopted'], state: 'reported', cdpPort },
+    },
+    sessions: { adopted: { id: 'adopted', profileId: 'registered', browserId: 'retained' } },
+    tabs: {},
+  });
+  const snapshot = { serviceBrowsers: managed.browsers, serviceSessions: managed.sessions };
+  const nodes = deriveWorkspaceNodes(snapshot);
+  const context = buildSelectedWorkspaceContext({ ...snapshot, nodes, selection: selection({ browserId: 'retained' }) });
+  assert.equal(context.runtime.cdpPort, cdpPort, 'the selected managed browser reports its current port');
+  const node = nodes.find((node) => node.id === 'browser:retained');
+  assert.equal(node?.process?.reportedCdpPort, cdpPort);
+  assert.equal(node?.process?.cdpPort, null, 'display data is not operational CDP evidence');
+  assert.equal(node?.viewStream ?? null, null);
+  assert.equal(formatWorkspaceCdpPort(context.runtime.cdpPort), String(cdpPort));
+  assert.equal(managed.browsers[0].cdpEndpoint, undefined);
+}
+
+assert.equal(formatWorkspaceCdpPort(null), 'Not recorded: no loopback CDP port reported');
 
 const contextSnapshot = {
   serviceBrowsers: [{

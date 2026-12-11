@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import {
   deriveLiveWorkspaceNodes,
+  formatWorkspaceCdpPort,
   workspaceInventoryGroupForNode,
   type WorkspaceNode,
   type WorkspaceNodeActionId,
@@ -634,7 +635,7 @@ function processIndicatorItems(node: WorkspaceNode): Array<{ label: string; valu
   if (memory) items.push({ label: "Memory", value: memory, icon: <MemoryStick className="size-3" /> });
   const cpu = formatCpuSeconds(process.cpuSeconds);
   if (cpu) items.push({ label: "CPU", value: cpu, icon: <Cpu className="size-3" /> });
-  if (process.cdpPort) items.push({ label: "CDP", value: String(process.cdpPort), icon: <MonitorDot className="size-3" /> });
+  items.push({ label: "CDP", value: formatWorkspaceCdpPort(process.reportedCdpPort ?? process.cdpPort), icon: <MonitorDot className="size-3" /> });
   if (process.streamPort) items.push({ label: "Stream", value: String(process.streamPort), icon: <Eye className="size-3" /> });
   return items;
 }

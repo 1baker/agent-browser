@@ -989,6 +989,19 @@ impl BrowserSessionSqliteStore {
     }
 }
 
+fn recorded_loopback_cdp_port(endpoint: &str) -> Option<u16> {
+    let endpoint = url::Url::parse(endpoint).ok()?;
+    let loopback = match endpoint.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if !loopback || !matches!(endpoint.scheme(), "ws" | "http") {
+        return None;
+    }
+    endpoint.port().filter(|port| *port != 0)
+}
+
 /// Display fields only. Private resume capsules, CDP endpoints and provider
 /// correlation tokens never enter the native workspace response.
 fn workspace_projection(
@@ -1000,13 +1013,38 @@ fn workspace_projection(
         .values()
         .map(|browser| browser.profile_id.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    let browsers: std::collections::BTreeMap<_, _> = managed.browsers.iter().map(|(id, browser)| {
-                (id.clone(), serde_json::json!({
-                    "id":id,"profileId":browser.profile_id,"pid":browser.pid,
-                    "desktop":browser.desktop,"activeSessionIds":browser.active_session_ids,
-                    "state":if managed.idle_closed_browsers.contains_key(id) { "sleeping" } else { "reported" }
-                }))
-            }).collect();
+    let browsers: std::collections::BTreeMap<_, _> = managed
+        .browsers
+        .iter()
+        .map(|(id, browser)| {
+            let sleeping = managed.idle_closed_browsers.contains_key(id);
+            let cdp_port = if sleeping {
+                None
+            } else {
+                recorded_loopback_cdp_port(&browser.cdp_endpoint)
+            };
+            let active_sessions = browser
+                .active_session_ids
+                .iter()
+                .filter(|session_id| {
+                    managed.sessions.get(*session_id).is_some_and(|session| {
+                        session.id == **session_id
+                            && session.browser_id == *id
+                            && session.profile_id == browser.profile_id
+                    })
+                })
+                .collect::<Vec<_>>();
+            (
+                id.clone(),
+                serde_json::json!({
+                    "id": id, "profileId": browser.profile_id, "pid": browser.pid,
+                    "desktop": browser.desktop, "activeSessionIds": active_sessions,
+                    "cdpPort": cdp_port,
+                    "state": if sleeping { "sleeping" } else { "reported" }
+                }),
+            )
+        })
+        .collect();
     let tabs: std::collections::BTreeMap<_, _> = managed.tabs.iter().map(|(id, tab)| {
                 let destination = managed.navigation_history.iter().filter(|entry| entry.tab_id == *id)
                     .max_by_key(|entry| entry.visited_at_ms).map(|entry| entry.url.as_str());
@@ -1700,6 +1738,54 @@ mod tests {
         assert_eq!(
             store.load_profile_catalog().unwrap().catalog.profiles["legacy-profile"].name,
             "New label"
+        );
+    }
+
+    #[test]
+    fn workspace_reports_loopback_cdp_port_and_reciprocal_sessions() {
+        let browser = ManagedBrowserInstance {
+            id: "retained".into(),
+            profile_id: "registered".into(),
+            pid: 42,
+            cdp_endpoint: "ws://127.0.0.1:45123/devtools/browser/private".into(),
+            desktop: None,
+            active_session_ids: vec!["bound".into(), "stale".into(), "peer".into()],
+        };
+        let session = |id: &str, browser_id: &str| ManagedBrowserSession {
+            id: id.into(),
+            name: id.into(),
+            profile_id: "registered".into(),
+            browser_id: browser_id.into(),
+            created_at_ms: 1,
+            last_activity_at_ms: 1,
+            expires_at_ms: 99_999,
+            current_tab_id: None,
+        };
+        let mut state = BrowserSessionState {
+            browsers: BTreeMap::from([(browser.id.clone(), browser)]),
+            sessions: BTreeMap::from([
+                ("bound".into(), session("bound", "retained")),
+                ("peer".into(), session("peer", "another-browser")),
+            ]),
+            ..Default::default()
+        };
+        let catalog = BrowserProfileCatalog::default();
+        let projected = workspace_projection(&state, &catalog).unwrap();
+        assert_workspace_projection_declared(&projected);
+        let projected_browser = &projected["browsers"]["retained"];
+        assert_eq!(projected_browser["cdpPort"], serde_json::json!(45123));
+        assert_eq!(
+            projected_browser["activeSessionIds"],
+            serde_json::json!(["bound"])
+        );
+        assert!(projected_browser.get("cdpEndpoint").is_none());
+        assert!(!projected_browser.to_string().contains("/devtools/browser/"));
+
+        state.browsers.get_mut("retained").unwrap().cdp_endpoint =
+            "ws://192.0.2.1:45123/devtools/browser/private".into();
+        assert!(
+            workspace_projection(&state, &catalog).unwrap()["browsers"]["retained"]["cdpPort"]
+                .is_null()
         );
     }
 

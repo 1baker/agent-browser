@@ -42,6 +42,8 @@ A screenshot that cannot be sanitized or verified returns `sanitize_failed` or
 Page PDFs are unavailable while sanitizing until the Sanitizer can verify them.
 
 
+The managed browser’s CDP indicator reports the recorded loopback port when available. Treat it as display information, not permission or readiness to connect.
+
 ## Handoff creator context
 
 For native chromiumQ on pool `ab01-dev`, use `remote-view open` with

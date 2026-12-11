@@ -375,7 +375,11 @@ function selectedRuntime(
   daemonSession: SessionInfo | null,
   lastFrameAtByStreamPort: Record<number, number> | undefined,
 ): SelectedWorkspaceRuntime {
-  const runtime = { ...EMPTY_RUNTIME, ...(process ?? {}) };
+  const runtime = {
+    ...EMPTY_RUNTIME,
+    ...(process ?? {}),
+    cdpPort: process?.reportedCdpPort ?? process?.cdpPort ?? null,
+  };
   const daemonPort = daemonSession?.port ?? null;
   if (!runtime.streamPort && daemonPort != null && daemonPort > 0) {
     runtime.streamPort = daemonPort;

@@ -4301,6 +4301,8 @@ poisoning. Use it to distinguish current contention from a completed timeout.
 It is diagnostic only, contains no profile paths or request payloads, and is
 never persisted into Service State.
 
+The dashboard reports a managed browser’s recorded loopback CDP port when available and gives a reason when the port is missing. The numeric port is display-only and the raw endpoint stays private.
+
 Use `service status` to inspect the service-mode control plane and configured service entities without launching a browser. `service runtime-backup status` verifies the current Browser Runtime SQLite backup without changing it. `service runtime-backup create` performs one online backup, validates its SQLite integrity and digest, and retains at most one previous backup. These backup commands never restore data and do not modify the separate Service State store.
 
 Browser Runtime reads database schemas 1 through 4. The first native idle-retirement

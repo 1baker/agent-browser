@@ -1085,6 +1085,8 @@ export interface ServiceManagedWorkspace {
     id: string; profileId: string; pid: number;
     desktop: { desktop_id: string; generation: number; friendly_route_label: string } | null;
     activeSessionIds: string[]; state: 'reported' | 'sleeping';
+    /** Display-only port from the owner-recorded loopback endpoint. */
+    cdpPort?: number | null;
     presence?: ServiceManagedPresence;
   }>;
   sessions: Record<string, {

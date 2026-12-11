@@ -60,7 +60,7 @@ export function managedWorkspaceSources(workspace?: ServiceManagedWorkspace, cur
       id: browser.id, profileId: browser.profileId, pid: browser.pid,
       displayAllocationId: browser.desktop?.desktop_id ?? null,
       displayName: workspace.profiles?.[browser.profileId]?.name ?? browser.profileId,
-      activeSessionIds: browser.activeSessionIds,
+      activeSessionIds: browser.activeSessionIds, reportedCdpPort: browser.cdpPort,
       health: browser.state === 'sleeping' || browser.presence?.state === 'absent' ? 'not_started' : current && browser.presence?.state === 'live' ? 'reported' : 'unknown',
       // No operatorVisibleProof or controllable stream follows from inventory.
     })),

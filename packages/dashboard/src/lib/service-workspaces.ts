@@ -245,6 +245,7 @@ export type WorkspaceNodeProcess = {
   rssBytes?: number | null;
   cpuSeconds?: number | null;
   cdpPort?: number | null;
+  reportedCdpPort?: number | null;
   streamPort?: number | null;
 };
 
@@ -264,6 +265,7 @@ export type WorkspaceServiceBrowser = {
   displayName?: string | null;
   pid?: number | null;
   cdpEndpoint?: string | null;
+  reportedCdpPort?: number | null;
   displayAllocationId?: string | null;
   processStats?: {
     pid?: number | null;
@@ -2482,15 +2484,21 @@ function browserProcessIndicators(
   const cdpPort = portFromUrl(browser.cdpEndpoint);
   const streamPort = portFromUrl(viewStream?.url);
   const stats = browser.processStats ?? null;
-  if (!browser.pid && !stats && !cdpPort && !streamPort) return null;
+  const reportedCdpPort = browser.reportedCdpPort;
+  if (!browser.pid && !stats && !cdpPort && !reportedCdpPort && !streamPort) return null;
   return {
     pid: browser.pid ?? stats?.pid ?? null,
     running: stats?.running ?? null,
     rssBytes: stats?.rssBytes ?? null,
     cpuSeconds: stats?.cpuSeconds ?? null,
     cdpPort,
+    ...(reportedCdpPort != null ? { reportedCdpPort } : {}),
     streamPort,
   };
+}
+
+export function formatWorkspaceCdpPort(port?: number | null): string {
+  return port == null ? "Not recorded: no loopback CDP port reported" : String(port);
 }
 
 function portFromUrl(value?: string | null): number | null {
