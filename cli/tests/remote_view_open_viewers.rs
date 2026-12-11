@@ -58,7 +58,7 @@ fn open_viewers_opens_two_routes_then_reuses_tabs_through_authelia() {
                         let mut return_url = url::Url::parse(ROUTE_B).unwrap();
                         let fragment = return_url.fragment().unwrap().to_owned();
                         return_url.set_fragment(None);
-                        let mut sign_in = url::Url::parse("https://auth.private-domain.example/").unwrap();
+                        let mut sign_in = url::Url::parse("https://example.org/").unwrap();
                         sign_in
                             .query_pairs_mut()
                             .append_pair("rd", return_url.as_str());
@@ -122,7 +122,10 @@ fn open_viewers_opens_two_routes_then_reuses_tabs_through_authelia() {
 
     let run = |use_environment| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-browser"));
-        command.env_clear().env("HOME", &home);
+        command
+            .env_clear()
+            .env("HOME", &home)
+            .env("AGENT_BROWSER_AUTHELIA_HOST", "example.org");
         if use_environment {
             command.env("AGENT_BROWSER_RDP_ROUTE_POOL_JSON", inventory.to_string());
         }
@@ -186,6 +189,36 @@ fn open_viewers_rejects_a_secret_bearing_url_before_contacting_cdp() {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert_eq!(output.stderr, b"invalid Remote View public operator URL\n");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn open_viewers_requires_authelia_host_before_contacting_cdp() {
+    let inventory = json!([{
+        "id": "a",
+        "routeId": "a",
+        "readiness": {"state": "ready"},
+        "routeDescriptor": {"publicOperatorUrl": ROUTE_A}
+    }]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-browser"))
+        .env_clear()
+        .env("HOME", std::env::var_os("HOME").unwrap())
+        .env("AGENT_BROWSER_RDP_ROUTE_POOL_JSON", inventory.to_string())
+        .args(["remote-view", "open-viewers", "--cdp", &endpoint])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"open-viewers requires AGENT_BROWSER_AUTHELIA_HOST\n"
+    );
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock

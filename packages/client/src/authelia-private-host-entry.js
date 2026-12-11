@@ -36,12 +36,12 @@ function passwordStatus(raw) {
 /** The pinned caller supplies the admitted host factory and its private inputs. */
 export function createAutheliaPrivateHostEntry(raw) {
   try {
-    const {original: proposed, native, hostOptions, createHost} = snapshot(raw, [
-      'original', 'native', 'hostOptions', 'createHost',
+    const {original: proposed, native, hostOptions, createHost, allowedOrigin} = snapshot(raw, [
+      'original', 'native', 'hostOptions', 'createHost', 'allowedOrigin',
     ]);
     if (!isPort(createHost)) throw held();
-    const original = snapshotAutheliaOriginal(proposed);
-    const adapter = createAutheliaPrivateReceiver(original, native);
+    const original = snapshotAutheliaOriginal(proposed, allowedOrigin);
+    const adapter = createAutheliaPrivateReceiver(original, native, allowedOrigin);
     const options = snapshot(hostOptions, hostKeys);
     const host = snapshot(createHost(Object.freeze({
       ...options,

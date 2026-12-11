@@ -15,8 +15,7 @@
       "patterns": ["[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+"]
     },
     {
-      "replacement": "[host]",
-      "domains": ["bastion", "previews.private-domain.example", "tailnet.example", "tailnet-example"]
+      "replacement": "[host]"
     },
     {
       "replacement": "[publication site]",

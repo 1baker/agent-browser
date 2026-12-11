@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { watchBakerSession, type BakerSessionUpdate } from "@/lib/baker-session";
+import { isBakerSessionAvailable, watchBakerSession, type BakerSessionUpdate } from "@/lib/baker-session";
 
 const messages = {
   creating: "Starting Baker session…",
@@ -19,7 +19,10 @@ export function BakerSession({ children }: { children: ReactNode }) {
   const active = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    setAvailable(window.location.origin === "https://agent-browser.private-domain.example");
+    setAvailable(isBakerSessionAvailable(
+      window.location.origin,
+      process.env.NEXT_PUBLIC_AGENT_BROWSER_AUTHELIA_ORIGIN,
+    ));
     return () => active.current?.abort();
   }, []);
 

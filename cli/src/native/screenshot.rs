@@ -829,10 +829,16 @@ mod tests {
 
     #[tokio::test]
     async fn sanitizer_export_verifies_local_ocr_and_serialized_text() {
-        let sanitizer = super::super::observation_sanitizer::load().unwrap();
+        let mut config: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../crates/agent-browser-sanitizer/sanitizer.json"
+        ))
+        .unwrap();
+        config["rules"][2]["domains"] = serde_json::json!(["example.internal"]);
+        let sanitizer =
+            agent_browser_sanitizer::Sanitizer::from_config(&config.to_string()).unwrap();
         let expected = ["[email]", "[token]", "[host]", "[publication site]"].map(str::to_owned);
         let image = include_bytes!("test_fixtures/sanitizer/redacted.png");
-        let original = "fixture@example.test api_key=synthetic-only cdn.PREVIEWS.private-domain.example Sci-Hub ACS Wiley Elsevier RSC Springer core.ac.uk";
+        let original = "fixture@example.org api_key=synthetic-only cdn.EXAMPLE.INTERNAL Sci-Hub ACS Wiley Elsevier RSC Springer core.ac.uk";
         let sanitized = sanitizer.sanitize_text(original);
         assert_eq!(
             sanitized,

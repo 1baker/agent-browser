@@ -75,7 +75,8 @@ impl Sanitizer {
         let mut original_tokens = HashSet::new();
         for (rule, placeholder) in config.rules.into_iter().zip(PLACEHOLDERS) {
             if rule.replacement != placeholder
-                || (rule.patterns.is_empty() && rule.domains.is_empty())
+                // Host rules are deployment-specific and opt in through the local config.
+                || (placeholder != "[host]" && rule.patterns.is_empty() && rule.domains.is_empty())
             {
                 return Err(FAILED);
             }
@@ -375,13 +376,7 @@ mod tests {
         let (text, originals) = sanitizer.sanitize_text_with_originals("fixture@example.test");
         assert_eq!(text, "[email]");
         assert_eq!(originals, ["fixture@example.test"]);
-        for word in [
-            "sc1-hub",
-            "F1xtureExample.test",
-            "basti0n",
-            "z-l1brary",
-            "prev1ews.private-domain.example",
-        ] {
+        for word in ["sc1-hub", "F1xtureExample.test", "z-l1brary"] {
             let recognized = tsv(&[("[email]", 95.0), (word, 79.9)]);
             assert_eq!(
                 sanitizer.verify_ocr(&recognized, &["[email]".into()], &originals),
@@ -424,12 +419,33 @@ mod tests {
     }
 
     #[test]
-    fn handles_domain_boundaries_and_token_urls() {
-        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
-        let input = "BASTION,cdn.previews.private-domain.example;previews.private-domain.example.example https://login.example/redirect?code=Synthetic123 LibGen";
+    fn local_host_rules_redact_only_matching_domains() {
+        let config_dir =
+            std::env::temp_dir().join(format!("sanitizer-override-{}", std::process::id()));
+        std::fs::create_dir(&config_dir).unwrap();
+        let fallback = Sanitizer::load(&config_dir).unwrap();
+        let mut config: Value = serde_json::from_str(DEFAULT_CONFIG).unwrap();
+        config["rules"][2]["domains"] = serde_json::json!(["example.internal"]);
+        std::fs::write(config_dir.join("sanitizer.json"), config.to_string()).unwrap();
+        let configured = Sanitizer::load(&config_dir).unwrap();
+        std::fs::remove_dir_all(config_dir).unwrap();
+
+        let input = "EXAMPLE.INTERNAL,cdn.example.internal;example.internal.example.org https://example.org/redirect?code=Synthetic123 LibGen";
         assert_eq!(
-            sanitizer.sanitize_text(input),
-            "[host],[host];previews.private-domain.example.example [token] [publication site]"
+            fallback.sanitize_text(input),
+            "EXAMPLE.INTERNAL,cdn.example.internal;example.internal.example.org [token] [publication site]"
+        );
+        assert_eq!(
+            configured.sanitize_text(input),
+            "[host],[host];example.internal.example.org [token] [publication site]"
+        );
+        assert_eq!(
+            configured.verify_text("cdn.example.internal", &[]),
+            Err(FAILED)
+        );
+        assert_eq!(
+            configured.verify_ocr(&tsv(&[("examp1e.internal", 79.9)]), &[], &[]),
+            Err(INCONCLUSIVE)
         );
     }
 }

@@ -124,6 +124,11 @@ installed or live readiness.
 
 ## Public golden and checks
 
+The trusted host supplies `allowedOrigin` from deployment configuration when
+creating the host entry. Use an exact HTTPS origin such as `https://example.org`.
+The receiver rejects attempts when the origin is absent, malformed, or differs
+from the original password request.
+
 The retained fixture is `scripts/fixtures/authelia-private-pipe-v1.json`.
 Its frame was emitted by the actual JS serializer under the guarded harness,
 then matched byte-for-byte to the independent Python worked encoding. All
@@ -142,7 +147,7 @@ In plain English: this checks the pure frame format with made-up data and writes
 public test receipts to the named directory. It does not contact a browser or
 LastPass, read credentials, or install anything.
 
-The runner verifies pinned Node24.22.1 SHA
+The runner resolves Node 24.22.1 on PATH and verifies SHA
 `e32e2d16081cf644f88392934288086e7662529d0d43277c34f7aad2207cfafb`,
 sets a minimal environment, denies new Internet sockets with seccomp and checks
 Source/test hashes before and after each invocation. Node permissions deny

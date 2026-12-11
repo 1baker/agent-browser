@@ -42,6 +42,9 @@ public Guacamole URL. The route list comes from the existing
 `AGENT_BROWSER_RDP_ROUTE_POOL_JSON` when exported, or the persisted Service route
 pool otherwise. Each eligible route provides `routeDescriptor.publicOperatorUrl`.
 
+Set `AGENT_BROWSER_AUTHELIA_HOST` to the HTTPS sign-in hostname, such as
+`example.org`. With no configured hostname, `open-viewers` exits with an error.
+
 The JSON verdict includes each route ID and tab ID. When it identifies an
 Authelia sign-in page, it includes `needs_human_signin: authelia`. Complete
 sign-in yourself in chromiumQ, then continue in the same tab.
