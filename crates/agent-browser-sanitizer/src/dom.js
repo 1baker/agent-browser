@@ -87,6 +87,15 @@
         setTimeout(restore, 45000);
         for (const { node, property, next } of changes) node[property] = next;
         const rendered = roots.filter(root => root.nodeType === 9).map(root => root.body.innerText);
+        // Per-node edits miss values split across adjacent elements. Re-check
+        // the rendered, concatenated text and fail closed if any rule still matches.
+        if (rendered.some(value => expressions.some(([, pattern]) => {
+            pattern.lastIndex = 0;
+            return pattern.test(value);
+        }))) {
+            restore();
+            return { ok: false };
+        }
         const text = rendered.concat(visibleText.map(node => node.data)).join("\n");
         return { ok: true, expected: [...expected], originals: [...originals], text };
     } catch (_) {
