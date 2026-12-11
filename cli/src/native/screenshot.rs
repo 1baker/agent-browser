@@ -834,15 +834,16 @@ mod tests {
         ))
         .unwrap();
         config["rules"][2]["domains"] = serde_json::json!(["example.internal"]);
+        config["rules"][3]["domains"] = serde_json::json!(["example-library.test"]);
         let sanitizer =
             agent_browser_sanitizer::Sanitizer::from_config(&config.to_string()).unwrap();
         let expected = ["[email]", "[token]", "[host]", "[publication site]"].map(str::to_owned);
         let image = include_bytes!("test_fixtures/sanitizer/redacted.png");
-        let original = "fixture@example.org api_key=synthetic-only cdn.EXAMPLE.INTERNAL Sci-Hub ACS Wiley Elsevier RSC Springer core.ac.uk";
+        let original = "fixture@example.org api_key=synthetic-only cdn.EXAMPLE.INTERNAL example-library.test Example Reference";
         let sanitized = sanitizer.sanitize_text(original);
         assert_eq!(
             sanitized,
-            "[email] [token] [host] [publication site] ACS Wiley Elsevier RSC Springer core.ac.uk"
+            "[email] [token] [host] [publication site] Example Reference"
         );
         assert_eq!(sanitizer.verify(image, &sanitized, &expected).await, Ok(()));
         assert_eq!(

@@ -18,9 +18,7 @@
       "replacement": "[host]"
     },
     {
-      "replacement": "[publication site]",
-      "domains": ["sci-hub.se", "sci-hub.st", "sci-hub.ru", "libgen.is", "libgen.rs", "z-lib.org", "annas-archive.org", "annas-archive.li"],
-      "patterns": ["\\b(?:sci[- ]hub|libgen|library genesis|z[- ]library|anna['’]?s archive)\\b"]
+      "replacement": "[publication site]"
     }
   ]
 }

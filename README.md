@@ -973,8 +973,8 @@ Set `AGENT_BROWSER_AUTHELIA_HOST` to the HTTPS sign-in hostname (for example,
 
 Set `NEXT_PUBLIC_AGENT_BROWSER_AUTHELIA_ORIGIN` when building the dashboard to
 enable the session controls on that exact HTTPS origin, such as
-`https://example.org`. To redact deployment-specific hostnames, add the host
-rules to the local `~/.agent-browser/sanitizer.json` override.
+`https://example.org`. To redact deployment-specific hosts and publication sites, add both rule sets to
+the local `~/.agent-browser/sanitizer.json` override.
 
 The checkout's `scripts/chromiumq --remote-view` can start chromiumQ if its
 loopback CDP endpoint is unavailable, then open the viewers. Set `CHROMIUMQ_BIN`
