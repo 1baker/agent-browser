@@ -5785,6 +5785,16 @@ Examples:
         }
 
         // === Install ===
+        "desktops" => {
+            r#"
+agent-browser desktops - Inspect Linux desktop and Chrome processes
+
+Usage: agent-browser desktops [--json]
+
+Report process ownership, display and RSS. External displays and unowned
+browser processes are observation only.
+"#
+        }
         "install" => {
             r##"
 agent-browser install - Install browser binaries
@@ -7884,6 +7894,7 @@ Service:
   service status             Show service worker health, profile lease waits, and configured service state
   service watch              Poll service worker health and reconciliation state
   service reconcile          Probe persisted records and optionally refresh authoritative route definitions
+  desktops                   Show Linux desktop and Chrome process ownership and RSS
   service resources          Inspect boot-scoped processes, runtime lanes, and cleanup obligations
                              Kinds follow executable names; classification does not authorize cleanup
                              Verified retained-browser descendants are protected by exact owner and ancestry evidence
@@ -8234,7 +8245,9 @@ Environment:
   AGENT_BROWSER_REMOTE_VIEW_DESKTOP_COUNT Warm desktop minimum (default: 1; demand grows to pool limit)
   AGENT_BROWSER_DURABLE_HANDOFF_TTL_MS Durable handoff TTL; 0 means unlimited (default: 0)
   AGENT_BROWSER_DISPOSABLE_HANDOFF_TTL_MS Disposable link TTL; 0 is perpetual (default: 0)
-  AGENT_BROWSER_DISPOSABLE_INACTIVITY_MS Positive disposable inactivity retention (default: 86400000)
+  AGENT_BROWSER_DISPOSABLE_INACTIVITY_MS Positive disposable inactivity retention (default: 1800000)
+  AGENT_BROWSER_RAM_BROWSER_RSS_BYTES Browser RSS warning threshold (default: 8000000000)
+  AGENT_BROWSER_RAM_AVAILABLE_PERCENT Available RAM warning threshold (default: 15)
   Explicit retention settings persist in SQLite; omission preserves configured values.
                                  Configured Remote View admits ordinary open requests as managed sessions.
                                  Socket and queued commands share the managed owner; queued policy and confirmation still apply.

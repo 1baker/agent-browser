@@ -1167,6 +1167,7 @@ fn run_runtime_command(clean: &[String], flags: &Flags) {
                 profile: flags.profile.clone(),
                 runtime_profile: flags.runtime_profile.clone(),
                 session_managed_runtime_profile: None,
+                session_managed_disposable: false,
                 expected_browser_family: flags.runtime_profile.as_ref().and_then(|name| {
                     flags
                         .configured_runtime_profile_browser_families
@@ -2089,6 +2090,32 @@ fn main() {
     }
 
     let args: Vec<String> = env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if let Some(desktop_args) = match args.as_slice() {
+        [command, rest @ ..] if command == "desktops" => Some(rest),
+        [json, command, rest @ ..] if json == "--json" && command == "desktops" => Some(rest),
+        _ => None,
+    } {
+        match desktop_args {
+            [flag] if flag == "-h" || flag == "--help" => {
+                print_command_help("desktops");
+            }
+            [] | [_] if desktop_args.first().is_none_or(|flag| flag == "--json") => {
+                match native::desktop_inventory::status() {
+                    Ok(report) => println!("{report:#}"),
+                    Err(error) => {
+                        eprintln!("{error}");
+                        exit(1);
+                    }
+                }
+            }
+            _ => {
+                eprintln!("Usage: agent-browser desktops [--json]");
+                exit(2);
+            }
+        }
+        return;
+    }
     if args.first().is_some_and(|arg| arg == "chromiumq") {
         use native::remote_view::open::chromiumq;
         if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) && args.len() == 2 {

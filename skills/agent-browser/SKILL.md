@@ -400,3 +400,7 @@ refused or the inputs are invalid.
 Exit codes are 0 for opened, 3 for attached, and 2 for refused.
 If `close` reports `close_incomplete`, the reported browser PID may still be
 running.
+
+On Linux, use `agent-browser desktops` for a read-only desktop and Chrome RSS
+inventory. Treat external displays and unowned browsers as observation only.
+The default disposable session inactivity limit is 30 minutes.

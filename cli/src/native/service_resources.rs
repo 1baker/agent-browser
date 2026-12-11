@@ -3240,7 +3240,7 @@ fn same_pathish(a: &str, b: &str) -> bool {
     a == b || a.ends_with(b) || b.ends_with(a)
 }
 
-fn collect_process_samples() -> (Vec<ProcessSample>, Vec<String>) {
+pub(super) fn collect_process_samples() -> (Vec<ProcessSample>, Vec<String>) {
     #[cfg(target_os = "linux")]
     {
         linux_collect_process_samples()

@@ -48,6 +48,7 @@ fn session_launch_options(
         executable_path: config.executable_path.clone(),
         profile: Some(profile.user_data_dir.clone()),
         session_managed_runtime_profile: managed_runtime_profile,
+        session_managed_disposable: profile.kind == BrowserProfileKind::Disposable,
         display,
         remote_headed: config.remote_headed || remote_desktop,
         private_launch_environment: environment,
@@ -459,10 +460,13 @@ impl<D: BrowserRuntimeDriver> BrowserSessionEffects for BrowserSessionEffectAdap
             return Err("browser_disposable_cleanup_path_invalid".to_string());
         }
         match fs::remove_dir_all(target) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!("browser_disposable_cleanup_failed:{error}")),
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("browser_disposable_cleanup_failed:{error}")),
         }
+        #[cfg(target_os = "linux")]
+        super::desktop_inventory::stop_private_desktops_after_profile_removal(target)?;
+        Ok(())
     }
 
     fn disposable_profile_size_bytes(
@@ -1333,6 +1337,20 @@ impl BrowserRuntimeDriver for BrowserManagerRuntime {
             .is_some_and(|state| allocations.iter().all(|allocation| state.disposable_profiles.get(&allocation.profile.id) == Some(allocation))) {
             return Ok(None);
         }
+        #[cfg(target_os = "linux")]
+        for browser in browsers
+            .iter()
+            .filter(|browser| browser.active_session_ids.is_empty())
+        {
+            let allocation = allocations
+                .iter()
+                .find(|row| row.profile.id == browser.profile_id)
+                .ok_or("browser_disposable_group_profile_missing")?;
+            let observation = crate::process_identity::observe_process(browser.pid);
+            if !disposable_orphan_is_owned(browser, allocation, &observation)? {
+                return Ok(None);
+            }
+        }
         if !super::service_resources::permits_disposable_retirement_group(
             &guarded.state,
             allocations,
@@ -2059,10 +2077,22 @@ fn run_browser_worker(
                             close_reattached_browser(manager, browser.pid).await
                         }
                     }),
-                    None => runtime.block_on(close_unattached_browser(
-                        &browser,
-                        crate::process_identity::observe_process(browser.pid),
-                    )),
+                    None => runtime.block_on(async {
+                        let observation = crate::process_identity::observe_process(browser.pid);
+                        #[cfg(target_os = "linux")]
+                        if browser.active_session_ids.is_empty()
+                            && !matches!(observation, crate::process_identity::ProcessObservation::Missing)
+                        {
+                            let state = super::browser_session_store::BrowserSessionSqliteStore::default_session_state_read_only()?
+                                .ok_or("browser_disposable_orphan_state_unavailable")?;
+                            let allocation = state.disposable_profiles.get(&browser.profile_id)
+                                .ok_or("browser_disposable_orphan_profile_missing")?;
+                            if !disposable_orphan_is_owned(&browser, allocation, &observation)? {
+                                return Err("browser_disposable_orphan_identity_unavailable".into());
+                            }
+                        }
+                        close_unattached_browser(&browser, observation).await
+                    }),
                 };
                 let _ = reply.send(result);
             }
@@ -3088,14 +3118,59 @@ async fn original_retirement_effect(
     Ok(true)
 }
 
+#[cfg(target_os = "linux")]
+fn disposable_orphan_is_owned(
+    browser: &ManagedBrowserInstance,
+    allocation: &ManagedDisposableProfile,
+    observation: &crate::process_identity::ProcessObservation,
+) -> Result<bool, String> {
+    use crate::process_identity::{
+        observe_process, recorded_process_is_running, ProcessObservation,
+    };
+    let process = match observation {
+        ProcessObservation::Missing => return Ok(true),
+        ProcessObservation::Observed(process) => process,
+        ProcessObservation::Failed { .. } => return Ok(false),
+    };
+    if super::desktop_inventory::qualifies_disposable_launch(process, allocation) {
+        return Ok(observe_process(browser.pid) == *observation);
+    }
+    let db = super::browser_session_store::BrowserSessionSqliteStore::default_sqlite_path()?;
+    let store = super::browser_session_store::BrowserSessionSqliteStore::open_read_only(&db)?;
+    let identity = super::browser_launch_custody_store::published_process_identity(
+        store.remote_view_read_connection(),
+        browser,
+    )
+    .ok()
+    .flatten();
+    Ok(identity.is_some_and(|identity| {
+        process.start_token.as_deref() == Some(&identity.start_token)
+            && recorded_process_is_running(&identity).unwrap_or(false)
+    }))
+}
+
 async fn close_unattached_browser(
     browser: &ManagedBrowserInstance,
     observation: crate::process_identity::ProcessObservation,
 ) -> Result<(), String> {
-    if !observed_process_presence(observation)? {
-        return Ok(());
+    let process = match observation {
+        crate::process_identity::ProcessObservation::Observed(process)
+            if process.executable_path.is_some() && process.start_token.is_some() =>
+        {
+            process
+        }
+        crate::process_identity::ProcessObservation::Missing => return Ok(()),
+        crate::process_identity::ProcessObservation::Failed { .. } => {
+            return Err("browser_session_process_observation_unavailable".into())
+        }
+        _ => return Err("browser_session_recorded_process_missing".into()),
+    };
+    let manager = attach_verified_browser_endpoint(&browser.cdp_endpoint, browser.pid, process)
+        .await
+        .map_err(|error| format!("browser_session_reattach_failed:{error}"))?;
+    if !manager.is_connection_alive().await {
+        return Err("browser_session_reattach_unresponsive".into());
     }
-    let manager = attach_recorded_browser(browser).await?;
     close_reattached_browser(&manager, browser.pid).await
 }
 

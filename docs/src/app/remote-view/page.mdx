@@ -944,9 +944,18 @@ remain pending.
 no time expiry); `AGENT_BROWSER_DISPOSABLE_HANDOFF_TTL_MS` selects disposable
 link retention (0 means no time expiry). Both link defaults are 0.
 `AGENT_BROWSER_DISPOSABLE_INACTIVITY_MS` selects a positive disposable
-inactivity lifetime, defaulting to 86400000 ms. Existing persisted finite policy
+inactivity lifetime, defaulting to 1800000 ms. Existing persisted finite policy
 values remain configured until explicitly changed; set the matching link setting
 to 0 to make newly issued links perpetual.
+On Linux, run `agent-browser desktops` to see desktop and Chrome PIDs,
+ownership, and RSS. Private display admission allows at most three
+non-retained displays and refuses incomplete observations. Managed session
+admission allows two disposable browsers. The service checks memory every
+minute. Configure its thresholds with `AGENT_BROWSER_RAM_BROWSER_RSS_BYTES`
+(default 8000000000) and `AGENT_BROWSER_RAM_AVAILABLE_PERCENT` (default 15).
+Under pressure it attempts to retire eligible idle disposables and writes
+`$XDG_RUNTIME_DIR/agent-browser/ram-alert.json` with a journal warning.
+
 Policy changes apply to newly issued links. Existing finite links keep their
 expiry, including already-expired links. Legacy links with no creation marker
 receive creation metadata once without adding or changing their expiry. Extending an unlimited

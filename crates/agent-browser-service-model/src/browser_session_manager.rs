@@ -11,6 +11,7 @@ use crate::{
 
 pub const BROWSER_SESSION_STATE_SCHEMA_V1: &str = "agent-browser.browser-session-state.v1";
 const MAX_HISTORY_COMPACTION_EVENTS: usize = 512;
+pub const MAX_DISPOSABLE_BROWSERS: usize = 2;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BrowserSessionManagerConfig {
@@ -1015,7 +1016,7 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
                 !fresh
                     && session.name == request.session_name
                     && session.profile_id == profile.id
-                    && session.expires_at_ms <= request.activity_at_ms
+                    && self.session_inactivity_expired(session, request.activity_at_ms)
                     && !self.protected_session_ids.contains(&session.id)
             })
             .map(|session| session.id.clone())
@@ -1055,7 +1056,7 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
                 !fresh
                     && session.name == request.session_name
                     && session.profile_id == profile.id
-                    && (request.activity_at_ms < session.expires_at_ms
+                    && (!self.session_inactivity_expired(session, request.activity_at_ms)
                         || self.protected_session_ids.contains(&session.id))
             })
             .cloned();
@@ -1383,6 +1384,9 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
         &mut self,
         profile: &BrowserProfileCatalogEntry,
     ) -> Result<BrowserLaunch, String> {
+        if profile.kind == BrowserProfileKind::Disposable {
+            self.require_disposable_capacity(Some(&profile.id))?;
+        }
         if let Some(path) = self.state.profile_executables.get(&profile.id) {
             self.effects.select_browser_executable(path.clone())?;
         }
@@ -1459,6 +1463,28 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
         Ok(launch)
     }
 
+    fn require_disposable_capacity(
+        &self,
+        replacing_profile_id: Option<&str>,
+    ) -> Result<(), String> {
+        let occupied = self
+            .state
+            .browsers
+            .values()
+            .filter(|browser| {
+                Some(browser.profile_id.as_str()) != replacing_profile_id
+                    && self
+                        .state
+                        .disposable_profiles
+                        .contains_key(&browser.profile_id)
+            })
+            .count();
+        if occupied >= MAX_DISPOSABLE_BROWSERS {
+            return Err("disposable_browser_cap_reached: maximum 2 disposable browsers".into());
+        }
+        Ok(())
+    }
+
     fn resolve_profile_for_open(
         &mut self,
         request: &OpenBrowserSession,
@@ -1506,6 +1532,7 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
                     0,
                     request.activity_at_ms,
                 )?;
+                self.require_disposable_capacity(None)?;
                 self.state.next_disposable_sequence = self
                     .state
                     .next_disposable_sequence
@@ -2273,6 +2300,18 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
         })
     }
 
+    fn session_inactivity_expired(&self, session: &ManagedBrowserSession, now_ms: u64) -> bool {
+        if self
+            .state
+            .disposable_profiles
+            .contains_key(&session.profile_id)
+        {
+            return now_ms.saturating_sub(session.last_activity_at_ms)
+                >= self.state.retention_policy.disposable_inactivity_ms;
+        }
+        session.expires_at_ms <= now_ms
+    }
+
     pub fn reap(&mut self, now_ms: u64) -> Result<ReapBrowserSessionsResult, String> {
         self.reap_with_protected_sessions(now_ms, &BTreeSet::new())
     }
@@ -2330,16 +2369,7 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
                     && browser.active_session_ids.iter().any(|id| {
                         self.state.sessions.get(id).is_some_and(|session| {
                             (!self.state.shared_browser_ids.contains(&browser.id)
-                                && (session.expires_at_ms <= now_ms
-                                    || (self
-                                        .state
-                                        .disposable_profiles
-                                        .contains_key(&session.profile_id)
-                                        && now_ms.saturating_sub(session.last_activity_at_ms)
-                                            >= self
-                                                .state
-                                                .retention_policy
-                                                .disposable_inactivity_ms)))
+                                && self.session_inactivity_expired(session, now_ms))
                                 || self.state.tabs.values().any(|tab| {
                                     tab.session_id == session.id
                                         && self.tab_lifetime_expired(tab, now_ms)
@@ -2476,17 +2506,8 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
             .sessions
             .values()
             .filter(|session| {
-                let expired = if self
-                    .state
-                    .disposable_profiles
-                    .contains_key(&session.profile_id)
-                {
-                    now_ms.saturating_sub(session.last_activity_at_ms)
-                        >= self.state.retention_policy.disposable_inactivity_ms
-                } else {
-                    session.expires_at_ms <= now_ms
-                };
-                expired && !protected_session_ids.contains(&session.id)
+                self.session_inactivity_expired(session, now_ms)
+                    && !protected_session_ids.contains(&session.id)
             })
             .map(|session| session.id.clone())
             .collect::<Vec<_>>();
@@ -2520,6 +2541,10 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
             .filter(|browser| {
                 !self.state.idle_closed_browsers.contains_key(&browser.id)
                     && !self.state.shared_browser_ids.contains(&browser.id)
+                    && !self
+                        .state
+                        .disposable_profiles
+                        .contains_key(&browser.profile_id)
                     && !browser.active_session_ids.is_empty()
                     && browser.active_session_ids.iter().all(|id| {
                         self.state
@@ -2767,6 +2792,88 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
             return Err("browser_disposable_profile_bytes_quota_protected".to_string());
         }
 
+        self.retire_disposable_profiles(selected, now_ms, SessionEndReason::QuotaEvicted)
+    }
+
+    /// Retire only recorded disposable profiles. Pressure requires all of a
+    /// profile's sessions to be idle. Startup acts only on session-free rows.
+    pub fn reap_disposable_profiles(
+        &mut self,
+        now_ms: u64,
+        startup: bool,
+    ) -> Result<ReapBrowserSessionsResult, String> {
+        let mut eligible = Vec::new();
+        for allocation in self.state.disposable_profiles.values() {
+            let profile_id = &allocation.profile.id;
+            let mut last_activity = allocation.created_at_ms;
+            let mut eligible_sessions = true;
+            for session in self
+                .state
+                .sessions
+                .values()
+                .filter(|s| &s.profile_id == profile_id)
+            {
+                if startup
+                    || self.externally_protected_session_ids.contains(&session.id)
+                    || self.session_has_retained_tab_lifetime(&session.id, now_ms)
+                    || !self.session_inactivity_expired(session, now_ms)
+                {
+                    eligible_sessions = false;
+                    break;
+                }
+                last_activity = last_activity.max(session.last_activity_at_ms);
+            }
+            if !eligible_sessions {
+                continue;
+            }
+            let mut has_browser = false;
+            let mut eligible_browsers = true;
+            for browser in self
+                .state
+                .browsers
+                .values()
+                .filter(|b| &b.profile_id == profile_id)
+            {
+                has_browser = true;
+                if self.state.shared_browser_ids.contains(&browser.id)
+                    || !self.effects.permits_idle_browser_close(browser)?
+                {
+                    eligible_browsers = false;
+                    break;
+                }
+            }
+            if eligible_browsers && (startup || has_browser) {
+                eligible.push((last_activity, profile_id.clone()));
+            }
+        }
+        eligible.sort();
+        let mut result = ReapBrowserSessionsResult::default();
+        for (_, profile_id) in eligible {
+            let retired = self.retire_disposable_profiles(
+                vec![profile_id],
+                now_ms,
+                SessionEndReason::HeartbeatExpired,
+            )?;
+            result.closed_browser_ids.extend(retired.closed_browser_ids);
+            result
+                .expired_session_ids
+                .extend(retired.expired_session_ids);
+            result
+                .deleted_disposable_profile_ids
+                .extend(retired.deleted_disposable_profile_ids);
+        }
+        Ok(result)
+    }
+
+    fn retire_disposable_profiles(
+        &mut self,
+        selected: Vec<String>,
+        now_ms: u64,
+        reason: SessionEndReason,
+    ) -> Result<ReapBrowserSessionsResult, String> {
+        if selected.is_empty() {
+            return Ok(ReapBrowserSessionsResult::default());
+        }
         // Qualify the complete pressure effect group before retiring any candidate.
         // One guard also avoids re-entering an adapter's retained authority lock.
         let browsers = self
@@ -2786,10 +2893,15 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
                     .ok_or("browser_disposable_profile_missing_during_quota")
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let retirement_guard = self
+        let Some(retirement_guard) = self
             .effects
             .acquire_disposable_retirement_guard(&allocations, &browsers)?
-            .ok_or("browser_disposable_profile_activity_changed")?;
+        else {
+            if reason == SessionEndReason::QuotaEvicted {
+                return Err("browser_disposable_profile_activity_changed".into());
+            }
+            return Ok(ReapBrowserSessionsResult::default());
+        };
         let mut result = ReapBrowserSessionsResult::default();
         for profile_id in selected {
             let session_ids = self
@@ -2800,11 +2912,25 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
                 .map(|session| session.id.clone())
                 .collect::<Vec<_>>();
             for session_id in session_ids {
-                let closed =
-                    self.close_session(&session_id, SessionEndReason::QuotaEvicted, now_ms)?;
-                result.quota_evicted_session_ids.push(session_id);
+                let closed = self.close_session(&session_id, reason, now_ms)?;
+                if reason == SessionEndReason::QuotaEvicted {
+                    result.quota_evicted_session_ids.push(session_id);
+                } else {
+                    result.expired_session_ids.push(session_id);
+                }
                 if closed.disposition == SessionCloseDisposition::BrowserClosed {
                     result.closed_browser_ids.push(closed.browser_id);
+                }
+            }
+            if reason != SessionEndReason::QuotaEvicted {
+                for browser in browsers
+                    .iter()
+                    .filter(|browser| browser.profile_id == profile_id)
+                {
+                    if self.state.browsers.contains_key(&browser.id) {
+                        self.retire_browser(browser, reason, now_ms)?;
+                        result.closed_browser_ids.push(browser.id.clone());
+                    }
                 }
             }
             if self

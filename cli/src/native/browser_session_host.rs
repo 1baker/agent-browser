@@ -976,6 +976,26 @@ pub(crate) fn reap_shared_browser_sessions(shared: SharedBrowserSessionHost) -> 
     })
 }
 
+/// Use the shared owner for startup and pressure retirement.
+#[cfg(target_os = "linux")]
+pub(super) fn reap_shared_disposables(
+    shared: SharedBrowserSessionHost,
+    startup: bool,
+) -> Result<ReapBrowserSessionsResult, String> {
+    let mut host = shared
+        .lock()
+        .map_err(|_| "browser_session_host_lock_poisoned")?;
+    if host.is_none() {
+        let stored = BrowserSessionSqliteStore::default_session_state_read_only()?;
+        if stored.is_none_or(|state| state.disposable_profiles.is_empty()) {
+            return Ok(ReapBrowserSessionsResult::default());
+        }
+        *host = Some(load_default_browser_session_host()?);
+    }
+    let host = host.as_mut().expect("browser session host initialized");
+    host.reap_owned_disposables(current_unix_ms(), startup)
+}
+
 fn reap_browser_session_host<P: BrowserSessionPersistence, E: BrowserSessionEffects>(
     host: &mut Option<BrowserSessionHost<P, E>>,
     load: impl FnOnce() -> Result<Option<BrowserSessionHost<P, E>>, String>,
@@ -1056,8 +1076,10 @@ pub(crate) fn load_default_browser_session_host() -> Result<DefaultBrowserSessio
         policy.disposable_handoff_ttl_ms = (ttl != 0).then_some(ttl);
     }
     if std::env::var_os("AGENT_BROWSER_DISPOSABLE_INACTIVITY_MS").is_some() {
-        policy.disposable_inactivity_ms =
-            configured_u64("AGENT_BROWSER_DISPOSABLE_INACTIVITY_MS", 86_400_000)?;
+        policy.disposable_inactivity_ms = configured_u64(
+            "AGENT_BROWSER_DISPOSABLE_INACTIVITY_MS",
+            policy.disposable_inactivity_ms,
+        )?;
     }
     policy.validate()?;
     if host.state.retention_policy != policy {
@@ -1388,6 +1410,15 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
                 // any unknown effect. Completion failure stops before replacement.
                 self.commit_state()?;
                 open(&mut self.manager()?, continuation)?
+            }
+            Err(error)
+                if error.starts_with("disposable_browser_cap_reached:")
+                    && self.state != self.persisted_state =>
+            {
+                // A completed profile-quota cleanup can leave the separate
+                // browser cap saturated. Publish that cleanup before refusing.
+                self.commit_state()?;
+                return Err(error);
             }
             result => result?,
         };
@@ -1848,7 +1879,17 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
                 Err(reason) => observation_error = Some(reason),
             }
         }
-        let result = self.manager()?.reap(now_ms)?;
+        let retained_control_sessions = self
+            .state
+            .sessions
+            .values()
+            .filter(|session| session.profile_id == super::remote_view::open::chromiumq::PROFILE)
+            .map(|session| session.id.clone())
+            .collect();
+        let result = self
+            .manager()?
+            .with_protected_sessions(retained_control_sessions)
+            .reap(now_ms)?;
         self.commit_state()?;
         // A provider observation failure must remain visible, but cannot
         // starve unrelated eligible expiry. Existing manager/publication fences
@@ -1988,6 +2029,18 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
 
     pub(crate) fn state(&self) -> &BrowserSessionState {
         &self.state
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reap_owned_disposables(
+        &mut self,
+        now_ms: u64,
+        startup: bool,
+    ) -> Result<ReapBrowserSessionsResult, String> {
+        self.refresh_before_ordinary_command()?;
+        let result = self.manager()?.reap_disposable_profiles(now_ms, startup)?;
+        self.commit_state()?;
+        Ok(result)
     }
 
     pub(crate) fn reap_current(&mut self) -> Result<ReapBrowserSessionsResult, String> {

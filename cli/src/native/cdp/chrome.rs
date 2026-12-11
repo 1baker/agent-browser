@@ -78,6 +78,8 @@ fn create_profile_dir(path: &Path, label: &str) -> Result<(), String> {
 pub struct ChromeProcess {
     child: Child,
     aux_processes: Vec<Child>,
+    defer_private_desktop_shutdown: bool,
+    launch_record: Option<PathBuf>,
     pub ws_url: String,
     owns_process: bool,
     lifecycle_managed: bool,
@@ -258,7 +260,7 @@ impl ChromeProcess {
         };
         outcome.exact_process_exited = wait_ok;
         outcome.force_kill_succeeded = child_kill_ok && process_group_kill_ok && wait_ok;
-        let aux_ok = kill_aux_processes(&mut self.aux_processes, &mut outcome);
+        let aux_ok = self.shutdown_auxiliary(&mut outcome);
         outcome.force_kill_succeeded = outcome.force_kill_succeeded && aux_ok;
         if std::env::var_os("AGENT_BROWSER_TEST_FORCE_KILL_FAILURE").is_some() {
             outcome.force_kill_succeeded = false;
@@ -301,10 +303,24 @@ impl ChromeProcess {
             outcome.errors.push(reason);
         }
         if outcome.exact_process_exited {
-            let aux_ok = kill_aux_processes(&mut self.aux_processes, &mut outcome);
+            let aux_ok = self.shutdown_auxiliary(&mut outcome);
             outcome.force_kill_succeeded &= aux_ok;
         }
         outcome
+    }
+
+    fn shutdown_auxiliary(&mut self, outcome: &mut ProcessShutdownOutcome) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.defer_private_desktop_shutdown {
+            if !outcome.exact_process_exited {
+                return false;
+            }
+            crate::native::desktop_inventory::defer_private_desktop_shutdown(
+                &mut self.aux_processes,
+            );
+            return true;
+        }
+        kill_aux_processes(&mut self.aux_processes, outcome)
     }
 
     fn join_stderr_drainer(&mut self) {
@@ -381,8 +397,7 @@ impl ChromeProcess {
                         exact_process_exited: true,
                         ..ProcessShutdownOutcome::default()
                     };
-                    let auxiliary_cleanup_succeeded =
-                        kill_aux_processes(&mut self.aux_processes, &mut outcome);
+                    let auxiliary_cleanup_succeeded = self.shutdown_auxiliary(&mut outcome);
                     if outcome.force_kill_attempted {
                         outcome.force_kill_succeeded = auxiliary_cleanup_succeeded;
                     }
@@ -567,6 +582,8 @@ fn kill_aux_processes(
 ) -> bool {
     let mut all_ok = true;
     for aux in aux_processes.iter_mut() {
+        #[cfg(target_os = "linux")]
+        let registry_row = crate::native::desktop_inventory::record_path_for_process(aux.id());
         outcome.force_kill_attempted = true;
         match aux.kill() {
             Ok(()) => {}
@@ -579,12 +596,21 @@ fn kill_aux_processes(
                 ));
             }
         }
-        if let Err(err) = aux.wait() {
-            all_ok = false;
-            outcome.errors.push(format!(
-                "Failed to wait for auxiliary browser process: {}",
-                err
-            ));
+        match aux.wait() {
+            Ok(_) =>
+            {
+                #[cfg(target_os = "linux")]
+                if let Some(path) = registry_row {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            Err(err) => {
+                all_ok = false;
+                outcome.errors.push(format!(
+                    "Failed to wait for auxiliary browser process: {}",
+                    err
+                ));
+            }
         }
     }
     aux_processes.clear();
@@ -600,7 +626,12 @@ impl Drop for ChromeProcess {
             self.temp_user_data_dir = None;
             return;
         }
-        self.kill();
+        let outcome = self.kill_with_outcome();
+        if outcome.exact_process_exited {
+            if let Some(path) = self.launch_record.take() {
+                let _ = fs::remove_file(path);
+            }
+        }
         self.join_stderr_drainer();
         if let Some(ref dir) = self.temp_user_data_dir {
             for attempt in 0..3 {
@@ -638,6 +669,7 @@ pub struct LaunchOptions {
     /// A session-owned runtime name used only to qualify managed binding.
     /// Browser session persistence remains the owner of the launched process.
     pub(crate) session_managed_runtime_profile: Option<String>,
+    pub(crate) session_managed_disposable: bool,
     pub expected_browser_family: Option<String>,
     pub args: Vec<String>,
     pub allow_file_access: bool,
@@ -688,6 +720,7 @@ impl Default for LaunchOptions {
             profile: None,
             runtime_profile: None,
             session_managed_runtime_profile: None,
+            session_managed_disposable: false,
             expected_browser_family: None,
             args: Vec::new(),
             allow_file_access: false,
@@ -1956,6 +1989,11 @@ fn try_launch_chrome(
     } = launch_args;
     translate_wsl_mounted_paths_for_windows_chrome(chrome_path, &mut args);
 
+    #[cfg(target_os = "linux")]
+    let _disposable_capacity = options
+        .session_managed_disposable
+        .then(crate::native::desktop_inventory::lock_disposable_browser_admission)
+        .transpose()?;
     binding.verify()?;
     // Mitigate stale DevToolsActivePort risk (e.g., previous crash left it behind).
     // Puppeteer does similar cleanup before spawning.
@@ -2159,7 +2197,8 @@ fn try_launch_chrome(
         }
     }
 
-    Ok(ChromeProcess {
+    #[allow(unused_mut)]
+    let mut process = ChromeProcess {
         child,
         ws_url,
         owns_process: true,
@@ -2175,9 +2214,36 @@ fn try_launch_chrome(
         stderr_log_path,
         stderr_drainer: Some(stderr_drainer),
         aux_processes,
+        defer_private_desktop_shutdown: false,
+        launch_record: None,
         #[cfg(unix)]
         pgid,
-    })
+    };
+    #[cfg(target_os = "linux")]
+    {
+        process.launch_record = Some(crate::native::desktop_inventory::record_browser_launch(
+            process.child.id(),
+            process.display_name.as_deref(),
+            &process.user_data_dir,
+            options.session_managed_disposable,
+        )?);
+    }
+    #[cfg(target_os = "linux")]
+    if let (Some(display), Some(desktop)) = (
+        remote_headed_display.as_deref(),
+        process.aux_processes.first(),
+    ) {
+        crate::native::desktop_inventory::record_private_display(
+            desktop.id(),
+            process.child.id(),
+            display,
+            options
+                .session_managed_disposable
+                .then_some(process.user_data_dir.as_path()),
+        )?;
+        process.defer_private_desktop_shutdown = options.session_managed_disposable;
+    }
+    Ok(process)
 }
 
 #[cfg(target_os = "linux")]
@@ -3249,6 +3315,8 @@ fn start_remote_headed_virtual_display(
     let xvfb = find_path_executable("Xvfb").ok_or_else(|| {
         "remote_headed private_virtual_display launch requires Xvfb; install Xvfb or explicitly select shared_display with AGENT_BROWSER_REMOTE_HEADED_DISPLAY".to_string()
     })?;
+    let _admission = crate::native::desktop_inventory::lock_private_display_admission()?;
+    crate::native::desktop_inventory::require_private_display_capacity()?;
     let display = available_x_display().ok_or_else(remote_headed_display_exhausted_message)?;
     let (width, height) = viewport_size.unwrap_or((1280, 720));
     let display_arg = format!(":{}", display);
@@ -4794,6 +4862,8 @@ int main(void) {
         let mut process = ChromeProcess {
             child,
             aux_processes: Vec::new(),
+            defer_private_desktop_shutdown: false,
+            launch_record: None,
             ws_url: String::new(),
             owns_process: true,
             lifecycle_managed: false,
@@ -4871,6 +4941,8 @@ int main(void) {
         let mut process = ChromeProcess {
             child,
             aux_processes: Vec::new(),
+            defer_private_desktop_shutdown: false,
+            launch_record: None,
             ws_url: String::new(),
             owns_process: true,
             lifecycle_managed: false,
@@ -4914,6 +4986,8 @@ int main(void) {
         let mut process = ChromeProcess {
             child,
             aux_processes: vec![auxiliary],
+            defer_private_desktop_shutdown: false,
+            launch_record: None,
             ws_url: String::new(),
             owns_process: true,
             lifecycle_managed: false,
@@ -5511,6 +5585,8 @@ int main(void) {
             let _process = ChromeProcess {
                 child,
                 aux_processes: Vec::new(),
+                defer_private_desktop_shutdown: false,
+                launch_record: None,
                 ws_url: String::new(),
                 owns_process: true,
                 lifecycle_managed: false,
@@ -5544,6 +5620,8 @@ int main(void) {
         let mut process = ChromeProcess {
             child,
             aux_processes: Vec::new(),
+            defer_private_desktop_shutdown: false,
+            launch_record: None,
             ws_url: String::new(),
             owns_process: true,
             lifecycle_managed: false,
@@ -5580,6 +5658,8 @@ int main(void) {
         let mut process = ChromeProcess {
             child,
             aux_processes: Vec::new(),
+            defer_private_desktop_shutdown: false,
+            launch_record: None,
             ws_url: "ws://127.0.0.1:9222/devtools/browser/handoff".to_string(),
             owns_process: true,
             lifecycle_managed: false,

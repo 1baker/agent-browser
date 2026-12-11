@@ -2044,6 +2044,28 @@ fn spawn_browser_session_reaper(router: RuntimeHostRouter) -> Option<tokio::task
         return None;
     }
     Some(tokio::spawn(async move {
+        #[cfg(target_os = "linux")]
+        {
+            let owner = router.browser_sessions.clone();
+            let startup = tokio::task::spawn_blocking(move || {
+                super::browser_session_host::reap_shared_disposables(owner, true)
+            })
+            .await;
+            match startup {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => eprintln!("Browser session startup sweep: {error}"),
+                Err(error) => eprintln!("Browser session startup sweep task: {error}"),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        let mut ram_interval = tokio::time::interval(Duration::from_secs(60));
+        #[cfg(target_os = "linux")]
+        {
+            ram_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ram_interval.tick().await;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let mut ram_interval = std::future::pending::<()>();
         let mut interval = tokio::time::interval(Duration::from_millis(
             router.browser_session_reap_interval_ms,
         ));
@@ -2053,6 +2075,26 @@ fn spawn_browser_session_reaper(router: RuntimeHostRouter) -> Option<tokio::task
             tokio::select! {
                 _ = interval.tick() => {},
                 _ = super::browser_session_remote_view::pool_maintenance_requested() => {},
+                _ = async {
+                    #[cfg(target_os = "linux")]
+                    ram_interval.tick().await;
+                    #[cfg(not(target_os = "linux"))]
+                    (&mut ram_interval).await;
+                } => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let owner = router.browser_sessions.clone();
+                        let checked = tokio::task::spawn_blocking(move || {
+                            super::desktop_inventory::check_ram_pressure(owner)
+                        }).await;
+                        match checked {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => eprintln!("Browser RAM guard: {error}"),
+                            Err(error) => eprintln!("Browser RAM guard task: {error}"),
+                        }
+                    }
+                    continue;
+                }
             }
             if let Err(error) = router.reap_browser_sessions().await {
                 let _ = writeln!(std::io::stderr(), "Browser session reaper error: {error}");

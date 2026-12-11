@@ -4353,6 +4353,201 @@ fn configured_tab_lifetime_expires_only_its_target_and_keeps_the_link() {
 }
 
 #[test]
+fn default_disposable_ttl_expires_at_thirty_minutes_without_reaping_retained_session() {
+    let fixture = Fixture::new();
+    let mut consumer = host(
+        &fixture,
+        Rc::new(RefCell::new(Provider::default())),
+        Rc::new(Cell::new(0)),
+    );
+    let disposable = consumer
+        .execute_managed_command(
+            "Alice",
+            &serde_json::json!({
+                "action": "navigate",
+                "url": "https://synthetic.example/",
+                "activityAtMs": 100,
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    let retained = consumer
+        .execute_managed_command(
+            "Bob",
+            &serde_json::json!({
+                "action": "get_url",
+                "runtimeProfile": "profile-a",
+                "activityAtMs": 1_700_100,
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    let disposable_id = disposable["browserSession"]["sessionId"].as_str().unwrap();
+    let retained_id = retained["browserSession"]["sessionId"].as_str().unwrap();
+
+    let before_deadline = consumer.reap(1_800_099).unwrap();
+    assert!(before_deadline.expired_session_ids.is_empty());
+    assert!(before_deadline.closed_browser_ids.is_empty());
+    assert_eq!(
+        consumer.reap(1_800_100).unwrap().expired_session_ids,
+        vec![disposable_id],
+    );
+    assert!(consumer.state().sessions.contains_key(retained_id));
+}
+
+#[test]
+fn retained_chromiumq_control_survives_past_its_session_deadline() {
+    use crate::native::remote_view::open::chromiumq::PROFILE;
+    let fixture = Fixture::new();
+    let store = fixture.store(false);
+    let mut catalog = store.load_profile_catalog().unwrap().catalog;
+    let mut profile = catalog.profiles["profile-a"].clone();
+    profile.id = PROFILE.into();
+    profile.name = PROFILE.into();
+    profile.user_data_dir = fixture.root.join(PROFILE).to_string_lossy().into_owned();
+    catalog.profiles.insert(PROFILE.into(), profile);
+    store.save_profile_catalog(&catalog).unwrap();
+
+    let mut consumer = host(
+        &fixture,
+        Rc::new(RefCell::new(Provider::default())),
+        Rc::new(Cell::new(0)),
+    );
+    let retained = consumer
+        .execute_managed_command(
+            "Alice",
+            &serde_json::json!({"action":"get_url", "runtimeProfile":PROFILE, "activityAtMs":100}),
+        )
+        .unwrap()
+        .unwrap();
+    let id = retained["browserSession"]["sessionId"].as_str().unwrap();
+    let result = consumer.reap(30 * 24 * 60 * 60 * 1_000 + 101).unwrap();
+    assert!(result.expired_session_ids.is_empty());
+    assert!(result.closed_browser_ids.is_empty());
+    assert!(consumer.state().sessions.contains_key(id));
+}
+
+#[test]
+fn disposable_browser_cap_refuses_third_before_allocating_a_profile() {
+    let fixture = Fixture::new();
+    let launches = Rc::new(Cell::new(0));
+    let mut consumer = host(
+        &fixture,
+        Rc::new(RefCell::new(Provider::default())),
+        launches.clone(),
+    );
+    let command = serde_json::json!({
+        "action": "navigate",
+        "url": "https://synthetic.example/",
+        "activityAtMs": 100,
+    });
+    consumer
+        .execute_managed_command("Alice", &command)
+        .unwrap()
+        .unwrap();
+    consumer
+        .execute_managed_command("Bob", &command)
+        .unwrap()
+        .unwrap();
+    assert_eq!(launches.get(), 2);
+    let profiles = consumer.state().disposable_profiles.clone();
+    let error = consumer
+        .execute_managed_command("Carol", &command)
+        .unwrap_err();
+    assert!(
+        error.starts_with("disposable_browser_cap_reached:"),
+        "{error}"
+    );
+    assert_eq!(launches.get(), 2);
+    assert_eq!(consumer.state().disposable_profiles, profiles);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pressure_retires_idle_disposables_in_activity_order() {
+    let fixture = Fixture::new();
+    let mut consumer = host(
+        &fixture,
+        Rc::new(RefCell::new(Provider::default())),
+        Rc::new(Cell::new(0)),
+    );
+    let mut open = |name, time| {
+        consumer
+            .execute_managed_command(
+                name,
+                &serde_json::json!({
+                    "action":"navigate", "url":"https://synthetic.example/", "activityAtMs":time
+                }),
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let later = open("Alice", 101);
+    let earlier = open("Bob", 100);
+    let get_profile = |row: &Value| {
+        row["browserSession"]["profileId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    assert!(consumer
+        .reap_owned_disposables(1_800_099, false)
+        .unwrap()
+        .closed_browser_ids
+        .is_empty());
+    let reaped = consumer.reap_owned_disposables(1_800_101, false).unwrap();
+    assert_eq!(
+        reaped.deleted_disposable_profile_ids,
+        vec![get_profile(&earlier), get_profile(&later)]
+    );
+    assert_eq!(reaped.closed_browser_ids.len(), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn startup_sweep_removes_only_session_free_disposable_profiles() {
+    let fixture = Fixture::new();
+    let provider = Rc::new(RefCell::new(Provider::default()));
+    let launches = Rc::new(Cell::new(0));
+    let mut consumer = host(&fixture, provider.clone(), launches.clone());
+    let command = serde_json::json!({
+        "action": "navigate",
+        "url": "https://synthetic.example/",
+        "activityAtMs": 100,
+    });
+    let orphan = consumer
+        .execute_managed_command("Alice", &command)
+        .unwrap()
+        .unwrap();
+    let intact = consumer
+        .execute_managed_command("Bob", &command)
+        .unwrap()
+        .unwrap();
+    let orphan_session = orphan["browserSession"]["sessionId"].as_str().unwrap();
+    let orphan_profile = orphan["browserSession"]["profileId"].as_str().unwrap();
+    let intact_profile = intact["browserSession"]["profileId"].as_str().unwrap();
+    let deletion_marker = fixture.root.join("deleted-disposable-profile");
+    consumer
+        .close_session(orphan_session, SessionEndReason::ExplicitClose, 101)
+        .unwrap();
+    assert!(!deletion_marker.exists());
+    drop(consumer);
+
+    let mut restarted = host(&fixture, provider, launches);
+    let swept = restarted.reap_owned_disposables(102, true).unwrap();
+    assert_eq!(swept.deleted_disposable_profile_ids, vec![orphan_profile]);
+    assert_eq!(
+        std::fs::read_to_string(deletion_marker).unwrap(),
+        orphan_profile
+    );
+    assert!(restarted
+        .state()
+        .disposable_profiles
+        .contains_key(intact_profile));
+}
+
+#[test]
 fn disposable_inactivity_expires_work_and_reaps_only_unreferenced_profile_data() {
     let fixture = Fixture::new();
     let provider = Rc::new(RefCell::new(Provider::default()));

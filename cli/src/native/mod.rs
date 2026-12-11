@@ -74,6 +74,8 @@ pub(crate) mod desktop_evidence;
 pub(crate) mod desktop_evidence_action;
 #[allow(dead_code)]
 pub(crate) mod desktop_evidence_cdp;
+#[cfg(target_os = "linux")]
+pub(crate) mod desktop_inventory;
 pub(crate) mod manager_effect_policy;
 pub(crate) mod remote_view_application_http;
 mod remote_view_application_store;

@@ -20,7 +20,7 @@ impl Default for BrowserRetentionPolicy {
         Self {
             durable_handoff_ttl_ms: None,
             disposable_handoff_ttl_ms: None,
-            disposable_inactivity_ms: 24 * 60 * 60 * 1_000,
+            disposable_inactivity_ms: 30 * 60 * 1_000,
         }
     }
 }
