@@ -77,14 +77,21 @@ test("refuses an inaccessible frame", () => {
     assert.equal(text.data, original);
 });
 
-test("redacts a rendered email split across adjacent elements", () => {
-    const { report, rendered, original, restore } = fixture(undefined, ["split@", "example.org"]);
-    assert.equal(report.ok, true);
-    assert.ok(!rendered().includes(original), "LEAK: split email survives in rendered DOM");
-    assert.match(rendered(), /\[email\]/);
-    assert.ok(!report.text.includes(original), "LEAK: split email survives in DOM observation");
-    restore();
-    assert.equal(rendered(), original);
+// Approved disposition (PM, #2057): a split value is blocked, not redacted.
+// The original red version of this test is preserved in c3d4d81e.
+test("refuses a rendered email split across adjacent elements", () => {
+    const { report, rendered, original } = fixture(undefined, ["split@", "example.org"]);
+    assert.deepEqual(Object.keys(report), ["ok"], "LEAK: split email reached the DOM observation");
+    assert.equal(report.ok, false);
+    assert.equal(rendered(), original, "page left unchanged after refusal");
+});
+
+test("rolls back node edits when a split email remains after redaction", () => {
+    const parts = ["whole@example.org and ", "split@", "example.org"];
+    const { report, rendered, original } = fixture(undefined, parts);
+    assert.deepEqual(Object.keys(report), ["ok"], "LEAK: split email reached the DOM observation");
+    assert.equal(report.ok, false);
+    assert.equal(rendered(), original, "per-node redaction rolled back");
 });
 
 const { evaluate, fixtures } = require("./dom-fixture.cjs");
