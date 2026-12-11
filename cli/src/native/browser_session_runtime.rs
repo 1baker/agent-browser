@@ -1270,6 +1270,10 @@ impl BrowserRuntimeDriver for BrowserManagerRuntime {
         &mut self,
         browser: &ManagedBrowserInstance,
     ) -> Result<bool, String> {
+        #[cfg(target_os = "linux")]
+        if super::desktop_inventory::ServiceProfiles::current().matches_process(browser.pid) {
+            return Ok(false);
+        }
         let state = super::service_store::load_default_service_state_snapshot()?;
         let permitted = super::service_resources::permits_managed_browser_idle_retirement(
             &state,
@@ -1290,6 +1294,12 @@ impl BrowserRuntimeDriver for BrowserManagerRuntime {
         allocation: &ManagedDisposableProfile,
     ) -> Result<Option<Box<dyn agent_browser_service_model::BrowserIdleRetirementGuard>>, String>
     {
+        #[cfg(target_os = "linux")]
+        if super::desktop_inventory::ServiceProfiles::current()
+            .contains(&allocation.profile.user_data_dir)
+        {
+            return Ok(None);
+        }
         let repository = super::service_store::LockedServiceStateRepository::default_json()?;
         let guarded = repository.hold_snapshot_for_effect()?;
         if !super::browser_session_store::BrowserSessionSqliteStore::default_session_state_read_only()?
@@ -1312,6 +1322,16 @@ impl BrowserRuntimeDriver for BrowserManagerRuntime {
     {
         let repository = super::service_store::LockedServiceStateRepository::default_json()?;
         let guarded = repository.hold_snapshot_for_effect()?;
+        #[cfg(target_os = "linux")]
+        {
+            let services = super::desktop_inventory::ServiceProfiles::current();
+            if browsers
+                .iter()
+                .any(|browser| services.matches_process(browser.pid))
+            {
+                return Ok(None);
+            }
+        }
         let now = chrono::Utc::now().to_rfc3339();
         for browser in browsers {
             if !super::service_resources::permits_managed_browser_idle_retirement(
@@ -1331,6 +1351,19 @@ impl BrowserRuntimeDriver for BrowserManagerRuntime {
         browsers: &[ManagedBrowserInstance],
     ) -> Result<Option<Box<dyn agent_browser_service_model::BrowserIdleRetirementGuard>>, String>
     {
+        #[cfg(target_os = "linux")]
+        {
+            let services = super::desktop_inventory::ServiceProfiles::current();
+            if allocations
+                .iter()
+                .any(|allocation| services.contains(&allocation.profile.user_data_dir))
+                || browsers
+                    .iter()
+                    .any(|browser| services.matches_process(browser.pid))
+            {
+                return Ok(None);
+            }
+        }
         let repository = super::service_store::LockedServiceStateRepository::default_json()?;
         let guarded = repository.hold_snapshot_for_effect()?;
         if !super::browser_session_store::BrowserSessionSqliteStore::default_session_state_read_only()?

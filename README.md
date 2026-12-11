@@ -7191,10 +7191,17 @@ inactivity lifetime, defaulting to 1800000 ms. Existing persisted finite policy
 values remain configured until explicitly changed; set the matching link setting
 to 0 to make newly issued links perpetual.
 On Linux, run `agent-browser desktops` to see desktop and Chrome PIDs,
-ownership, and RSS. Private display admission allows at most three
-non-retained displays and refuses incomplete observations. Managed session
-admission allows two disposable browsers. The service checks memory every
-minute. Configure its thresholds with `AGENT_BROWSER_RAM_BROWSER_RSS_BYTES`
+ownership, and RSS. Operators can label service browsers with the optional
+private `~/.agent-browser/services.json` file, a JSON array of entries such as
+`{"owner":"example-service","profileDir":"/absolute/service/profile"}`. A browser
+whose `--user-data-dir` matches the listed path and its observed display get
+`kind: "service"`. The browser reports the configured `ownerSession`. An invalid
+file adds one inventory warning and the usual ownership labels apply.
+Private display admission allows at most three displays apart from the retained
+display and identified service displays, and refuses incomplete observations.
+Service browsers stay outside disposable caps and cleanup, and their RSS is
+included in the RAM total. Managed session admission allows two disposable
+browsers. The service checks memory every minute. Configure its thresholds with `AGENT_BROWSER_RAM_BROWSER_RSS_BYTES`
 (default 8000000000) and `AGENT_BROWSER_RAM_AVAILABLE_PERCENT` (default 15).
 Under pressure it attempts to retire eligible idle disposables and writes
 `$XDG_RUNTIME_DIR/agent-browser/ram-alert.json` with a journal warning.

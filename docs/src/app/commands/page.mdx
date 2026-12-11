@@ -177,6 +177,16 @@ monitor for the same target identity. Software clients can call
 `upsertServiceProfileReadinessMonitor()` or persist the monitor through
 `POST /api/service/monitors/<id>`.
 
+## Inspect desktop inventory
+
+On Linux, `agent-browser desktops` reports desktop and Chrome process ownership
+and RSS. The optional private `~/.agent-browser/services.json` accepts a JSON
+array of entries with an `owner` and an absolute `profileDir`. An exact
+`--user-data-dir` match labels the browser and its observed display
+`service` and populates the browser's `ownerSession`. An invalid file adds a
+warning. Service browsers are excluded from disposable caps and retirement
+while their RSS remains in the RAM total.
+
 ## Recover a registered chromiumQ session
 
 On Linux, use `agent-browser --session <name> adopt` to recover a registered

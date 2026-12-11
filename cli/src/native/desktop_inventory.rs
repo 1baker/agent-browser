@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::Mutex;
 
@@ -18,6 +18,105 @@ use super::service_resources::{collect_process_samples, ProcessSample};
 use agent_browser_service_model::{BrowserSessionState, RecordedProcessIdentity};
 
 const DESKTOP_LIMIT: usize = 3;
+
+/// Local inventory labels also veto disposable actions if a managed record
+/// happens to overlap a configured profile. They never grant custody.
+#[derive(Default)]
+pub(super) struct ServiceProfiles(BTreeMap<String, String>);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServiceProfile {
+    owner: String,
+    profile_dir: String,
+}
+
+fn service_profiles_path() -> Option<PathBuf> {
+    Some(
+        crate::flags::user_config_path()
+            .ok()?
+            .with_file_name("services.json"),
+    )
+}
+
+impl ServiceProfiles {
+    pub(super) fn current() -> Self {
+        Self::load(service_profiles_path().as_deref()).unwrap_or_default()
+    }
+
+    fn load(path: Option<&Path>) -> Result<Self, &'static str> {
+        let Some(path) = path else {
+            return Ok(Self::default());
+        };
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(_) => return Err("service_profiles_unreadable"),
+        };
+        let entries: Vec<ServiceProfile> =
+            serde_json::from_slice(&bytes).map_err(|_| "service_profiles_invalid")?;
+        let mut profiles = BTreeMap::new();
+        for entry in entries {
+            if !Path::new(&entry.profile_dir).is_absolute()
+                || entry.owner.trim().is_empty()
+                || profiles.insert(entry.profile_dir, entry.owner).is_some()
+            {
+                return Err("service_profiles_invalid");
+            }
+        }
+        Ok(Self(profiles))
+    }
+
+    pub(super) fn contains(&self, profile: &str) -> bool {
+        self.0.contains_key(profile)
+    }
+
+    fn contains_path(&self, profile: &Path) -> bool {
+        profile
+            .to_str()
+            .is_some_and(|profile| self.contains(profile))
+    }
+
+    fn owner(&self, command: &[String]) -> Option<&str> {
+        let mut args = command
+            .iter()
+            .skip(1)
+            .take_while(|arg| arg.as_str() != "--");
+        let mut profile = None;
+        while let Some(arg) = args.next() {
+            if let Some(path) = arg.strip_prefix("--user-data-dir=") {
+                profile = Some(path);
+            } else if arg == "--user-data-dir" {
+                profile = args.next().map(String::as_str);
+            }
+        }
+        self.0.get(profile?).map(String::as_str)
+    }
+
+    pub(super) fn matches_process(&self, pid: u32) -> bool {
+        use crate::process_identity::{observe_process, ProcessObservation};
+        if self.0.is_empty() {
+            return false;
+        }
+        matches!(
+            observe_process(pid),
+            ProcessObservation::Observed(process)
+                if process.command_line.as_deref().and_then(|args| self.owner(args)).is_some()
+        )
+    }
+
+    fn observed<'a>(
+        &'a self,
+        processes: &'a [ProcessSample],
+    ) -> impl Iterator<Item = (&'a ProcessSample, &'a str)> {
+        processes.iter().filter_map(|sample| {
+            if !chrome_process(sample) {
+                return None;
+            }
+            Some((sample, self.owner(&sample.command)?))
+        })
+    }
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,13 +175,18 @@ pub(super) fn lock_disposable_browser_admission() -> Result<fs::File, String> {
 }
 
 fn disposable_process_occupancy(stored: Option<&BrowserSessionState>) -> Result<usize, String> {
+    let services = ServiceProfiles::current();
     let mut occupied = BTreeSet::new();
     if let Some(state) = stored {
-        for browser in state
-            .browsers
-            .values()
-            .filter(|row| state.disposable_profiles.contains_key(&row.profile_id))
-        {
+        for browser in state.browsers.values().filter(|row| {
+            state
+                .disposable_profiles
+                .get(&row.profile_id)
+                .is_some_and(|allocation| !services.contains(&allocation.profile.user_data_dir))
+        }) {
+            if services.matches_process(browser.pid) {
+                continue;
+            }
             match crate::process_identity::observe_process(browser.pid) {
                 crate::process_identity::ProcessObservation::Missing => {}
                 crate::process_identity::ProcessObservation::Observed(_) => {
@@ -112,7 +216,11 @@ fn disposable_process_occupancy(stored: Option<&BrowserSessionState>) -> Result<
             };
             let launch: BrowserLaunchProjection = serde_json::from_slice(&raw)
                 .map_err(|error| format!("disposable_browser_inventory_unavailable: {error}"))?;
-            if !launch.disposable || occupied.contains(&launch.identity.pid) {
+            if !launch.disposable
+                || occupied.contains(&launch.identity.pid)
+                || services.contains_path(&launch.profile_directory)
+                || services.matches_process(launch.identity.pid)
+            {
                 continue;
             }
             match crate::process_identity::observe_process(launch.identity.pid) {
@@ -260,6 +368,9 @@ pub(super) fn stop_private_desktops_after_profile_removal(profile: &Path) -> Res
     };
     use agent_browser_service_model::RecordedProcessIdentity;
 
+    if ServiceProfiles::current().contains_path(profile) {
+        return Ok(());
+    }
     match fs::symlink_metadata(profile) {
         Ok(_) => return Err("desktop_retirement_profile_still_present".into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -389,6 +500,19 @@ fn display_number(value: &str) -> Option<u16> {
     number.parse().ok()
 }
 
+fn effective_uid(process_dir: &Path) -> io::Result<u32> {
+    fs::read_to_string(process_dir.join("status"))?
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Uid:")?
+                .split_whitespace()
+                .nth(1)?
+                .parse()
+                .ok()
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "process UID unknown"))
+}
+
 fn observed_displays(proc_root: &Path, uid: u32) -> io::Result<Vec<DisplayProcess>> {
     let mut displays = Vec::new();
     for entry in fs::read_dir(proc_root)? {
@@ -400,21 +524,11 @@ fn observed_displays(proc_root: &Path, uid: u32) -> io::Result<Vec<DisplayProces
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        let status = match fs::read_to_string(entry.path().join("status")) {
-            Ok(status) => status,
+        let effective_uid = match effective_uid(&entry.path()) {
+            Ok(uid) => uid,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let effective_uid = status
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("Uid:")?
-                    .split_whitespace()
-                    .nth(1)?
-                    .parse::<u32>()
-                    .ok()
-            })
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "process UID unknown"))?;
         if effective_uid != uid {
             continue;
         }
@@ -447,13 +561,14 @@ fn require_capacity(
     proc_root: &Path,
     uid: u32,
     retained_display: Option<u16>,
+    service_displays: &BTreeSet<u16>,
 ) -> Result<(), String> {
     let current = observed_displays(proc_root, uid)
         .map_err(|error| format!("desktop_inventory_unavailable: {error}"))?;
     let occupied: BTreeSet<_> = current
         .iter()
         .map(|process| process.display)
-        .filter(|display| Some(*display) != retained_display)
+        .filter(|display| Some(*display) != retained_display && !service_displays.contains(display))
         .collect();
     if occupied.len() >= DESKTOP_LIMIT {
         return Err(format!(
@@ -475,7 +590,22 @@ pub(super) fn require_private_display_capacity() -> Result<(), String> {
         managed_inventory().map_err(|error| format!("desktop_inventory_unavailable: {error}"))?;
     let retained = retained_display(&state, &managed, &identities)
         .map_err(|error| format!("desktop_inventory_unavailable: {error}"))?;
-    require_capacity(Path::new("/proc"), unsafe { libc::geteuid() }, retained)
+    let services = ServiceProfiles::current();
+    let mut service_displays = BTreeSet::new();
+    if !services.0.is_empty() {
+        let (processes, _) = collect_process_samples();
+        service_displays.extend(
+            services
+                .observed(&processes)
+                .filter_map(|(sample, _)| service_display_from_process(sample)),
+        );
+    }
+    require_capacity(
+        Path::new("/proc"),
+        unsafe { libc::geteuid() },
+        retained,
+        &service_displays,
+    )
 }
 
 fn managed_inventory(
@@ -601,10 +731,105 @@ pub(crate) fn status() -> Result<Value, String> {
         warnings.push(format!("retained_display_unavailable: {error}"));
         None
     });
+    let services_path = service_profiles_path();
+    Ok(ownership_inventory(
+        &processes,
+        &displays,
+        (&state, &managed, &identities),
+        retained,
+        warnings,
+        services_path.as_deref(),
+        service_display_from_process,
+    ))
+}
+
+/// Only called for a matched profile. Tie the DISPLAY read to a current-UID
+/// process with the sampled birth token, executable and argument vector.
+fn service_display_from_process(sample: &ProcessSample) -> Option<u16> {
+    use crate::process_identity::{observe_process, ProcessObservation};
+
+    let directory = PathBuf::from(format!("/proc/{}", sample.pid));
+    let uid = unsafe { libc::geteuid() };
+    if effective_uid(&directory).ok()? != uid {
+        return None;
+    }
+    let before = observe_process(sample.pid);
+    let ProcessObservation::Observed(process) = &before else {
+        return None;
+    };
+    if process.start_token.as_deref()? != sample.start_token.as_deref()?
+        || process.executable_path.as_deref()? != sample.executable.as_deref()?
+        || process.command_line.as_deref()? != sample.command
+    {
+        return None;
+    }
+    if let Some(display) = display_from_command(&sample.command) {
+        return Some(display);
+    }
+    if effective_uid(&directory).ok()? != uid {
+        return None;
+    }
+    const ENV_LIMIT: u64 = 1_048_576;
+    let mut environment = Vec::new();
+    fs::File::open(directory.join("environ"))
+        .ok()?
+        .take(ENV_LIMIT + 1)
+        .read_to_end(&mut environment)
+        .ok()?;
+    if environment.len() as u64 > ENV_LIMIT
+        || observe_process(sample.pid) != before
+        || effective_uid(&directory).ok()? != uid
+    {
+        return None;
+    }
+    display_from_environment(&environment)
+}
+
+fn display_from_command(command: &[String]) -> Option<u16> {
+    command
+        .iter()
+        .find_map(|arg| display_number(arg.strip_prefix("--display=")?))
+}
+
+fn ownership_inventory(
+    processes: &[ProcessSample],
+    displays: &[DisplayProcess],
+    (state, managed, identities): (
+        &super::service_model::ServiceState,
+        &BrowserSessionState,
+        &BTreeMap<u32, RecordedProcessIdentity>,
+    ),
+    retained: Option<u16>,
+    mut warnings: Vec<String>,
+    services_path: Option<&Path>,
+    process_display: impl Fn(&ProcessSample) -> Option<u16>,
+) -> Value {
+    let services = ServiceProfiles::load(services_path).unwrap_or_else(|warning| {
+        warnings.push(warning.to_string());
+        ServiceProfiles::default()
+    });
+    let service_browsers: BTreeMap<_, _> = services
+        .observed(processes)
+        .map(|(sample, owner)| (sample.pid, (owner, process_display(sample))))
+        .collect();
+    let mut service_displays = BTreeMap::new();
+    for &(owner, display) in service_browsers.values() {
+        if let Some(display) = display {
+            service_displays
+                .entry(display)
+                .and_modify(|current| {
+                    if *current != Some(owner) {
+                        *current = None;
+                    }
+                })
+                .or_insert(Some(owner));
+        }
+    }
     let desktop_rows: Vec<_> = displays
         .iter()
         .map(|display| {
             let sample = processes.iter().find(|sample| sample.pid == display.pid);
+            let service_owner = service_displays.get(&display.display);
             let display_name = format!(":{}", display.display);
             let launch = private_launch(display, sample);
             let retained = retained == Some(display.display);
@@ -630,10 +855,10 @@ pub(crate) fn status() -> Result<Value, String> {
                 "pid": display.pid,
                 "display": display_name,
                 "purpose": purpose,
-                "kind": if retained { "retained" }
+                "kind": if service_owner.is_some() { "service" } else if retained { "retained" }
                     else if browser.is_some_and(|row| managed.disposable_profiles.contains_key(&row.profile_id)) { "disposable" }
                     else if launch.is_some() { "service" } else { "external" },
-                "ownerSession": session.map(|row| row.id.as_str()),
+                "ownerSession": service_owner.copied().unwrap_or_else(|| session.map(|row| row.id.as_str())),
                 "createdAt": launch.as_ref().map(|row| row.created_at.as_str()),
                 "lastActivityAtMs": session.map(|row| row.last_activity_at_ms),
                 "ageSeconds": sample.and_then(|row| row.age_seconds),
@@ -650,40 +875,89 @@ pub(crate) fn status() -> Result<Value, String> {
                     && sample.start_token.as_deref() == Some(identity.start_token.as_str())
                     && sample.executable == identity.executable_path
             };
-            let launch = sample.start_token.as_deref().and_then(|token| {
-                browser_launch(sample.pid, token, sample.executable.as_deref())
-            });
+            let launch = sample
+                .start_token
+                .as_deref()
+                .and_then(|token| browser_launch(sample.pid, token, sample.executable.as_deref()));
             let browser = (launch.is_some() || identities.get(&sample.pid).is_some_and(matches))
-                .then(|| managed.browsers.values().find(|browser| browser.pid == sample.pid))
+                .then(|| {
+                    managed
+                        .browsers
+                        .values()
+                        .find(|browser| browser.pid == sample.pid)
+                })
                 .flatten();
             let projected = state.browsers.values().find(|browser| {
-                state.browser_process_identities.get(&browser.id)
+                state
+                    .browser_process_identities
+                    .get(&browser.id)
                     .is_some_and(|identity| matches(&identity.process_identity))
             });
-            let session = browser.and_then(|browser| browser.active_session_ids.iter()
-                .filter_map(|id| managed.sessions.get(id))
-                .max_by_key(|session| session.last_activity_at_ms));
-            let service_session = projected.and_then(|browser| browser.active_session_ids.iter()
-                .find_map(|id| state.sessions.get(id)));
-            let disposable = browser.is_some_and(|row| managed.disposable_profiles.contains_key(&row.profile_id))
+            let session = browser.and_then(|browser| {
+                browser
+                    .active_session_ids
+                    .iter()
+                    .filter_map(|id| managed.sessions.get(id))
+                    .max_by_key(|session| session.last_activity_at_ms)
+            });
+            let service_session = projected.and_then(|browser| {
+                browser
+                    .active_session_ids
+                    .iter()
+                    .find_map(|id| state.sessions.get(id))
+            });
+            let disposable = browser
+                .is_some_and(|row| managed.disposable_profiles.contains_key(&row.profile_id))
                 || launch.as_ref().is_some_and(|row| row.disposable);
-            let retained_browser = browser.is_some_and(|row| row.profile_id == super::remote_view::open::chromiumq::PROFILE)
-                || projected.is_some_and(|row| row.profile_id.as_deref() == Some(super::remote_view::open::chromiumq::PROFILE));
-            let kind = if disposable { "disposable" } else if retained_browser { "retained" }
-                else if launch.is_some() || browser.is_some() || projected.is_some() { "service" } else { "unowned" };
-            let projected_display = projected.and_then(|row| row.display_name.as_deref()).and_then(display_number);
-            let display = if retained_browser { retained } else { projected_display }
+            let retained_browser = browser
+                .is_some_and(|row| row.profile_id == super::remote_view::open::chromiumq::PROFILE)
+                || projected.is_some_and(|row| {
+                    row.profile_id.as_deref() == Some(super::remote_view::open::chromiumq::PROFILE)
+                });
+            let service = service_browsers.get(&sample.pid);
+            let kind = if service.is_some() {
+                "service"
+            } else if disposable {
+                "disposable"
+            } else if retained_browser {
+                "retained"
+            } else if launch.is_some() || browser.is_some() || projected.is_some() {
+                "service"
+            } else {
+                "unowned"
+            };
+            let projected_display = projected
+                .and_then(|row| row.display_name.as_deref())
+                .and_then(display_number);
+            let display = service
+                .and_then(|&(_, display)| display)
+                .or(if retained_browser {
+                    retained
+                } else {
+                    projected_display
+                })
                 .or_else(|| launch.as_ref().and_then(|row| row.display))
-                .or_else(|| sample.command.iter().find_map(|arg| display_number(arg.strip_prefix("--display=")?)));
-            let viewer_activity = projected.and_then(|browser| state.viewer_leases.values()
-                .filter(|lease| lease.browser_id.as_deref() == Some(browser.id.as_str()))
-                .filter_map(|lease| lease.last_heartbeat_at.as_deref().or(lease.created_at.as_deref()))
-                .max());
+                .or_else(|| display_from_command(&sample.command));
+            let viewer_activity = projected.and_then(|browser| {
+                state
+                    .viewer_leases
+                    .values()
+                    .filter(|lease| lease.browser_id.as_deref() == Some(browser.id.as_str()))
+                    .filter_map(|lease| {
+                        lease
+                            .last_heartbeat_at
+                            .as_deref()
+                            .or(lease.created_at.as_deref())
+                    })
+                    .max()
+            });
             json!({
                 "pid": sample.pid,
                 "kind": kind,
-                "ownerSession": session.map(|row| row.id.as_str()).or_else(|| service_session.map(|row| row.id.as_str())),
-                "orphan": disposable && session.is_none(),
+                "ownerSession": service.map(|&(owner, _)| owner)
+                    .or_else(|| session.map(|row| row.id.as_str()))
+                    .or_else(|| service_session.map(|row| row.id.as_str())),
+                "orphan": service.is_none() && disposable && session.is_none(),
                 "display": display.map(|display| format!(":{display}")),
                 "createdAt": launch.as_ref().map(|row| row.created_at.as_str())
                     .or_else(|| service_session.and_then(|row| row.created_at.as_deref())),
@@ -695,7 +969,7 @@ pub(crate) fn status() -> Result<Value, String> {
             })
         })
         .collect();
-    Ok(json!({"desktops": desktop_rows, "browsers": browser_rows, "warnings": warnings}))
+    json!({"desktops": desktop_rows, "browsers": browser_rows, "warnings": warnings})
 }
 
 fn chrome_process(sample: &ProcessSample) -> bool {
@@ -883,6 +1157,202 @@ mod tests {
         }
     }
 
+    #[test]
+    fn registered_service_owns_its_browser_and_display() {
+        let fixture = Fixture::new();
+        let config = fixture.0.join("services.json");
+        fs::write(
+            &config,
+            r#"[{"owner":"scrapaper-isu","profileDir":"/fixture/service"}]"#,
+        )
+        .unwrap();
+        let browser = |pid, profile, rss_bytes| ProcessSample {
+            pid,
+            rss_bytes: Some(rss_bytes),
+            command: vec![
+                "/usr/bin/chrome".into(),
+                format!("--user-data-dir={profile}"),
+            ],
+            ..ProcessSample::default()
+        };
+        let processes = [
+            browser(40, "/fixture/service", 900),
+            browser(41, "/fixture/other", 100),
+        ];
+        let displays = [DisplayProcess {
+            pid: 42,
+            display: 293,
+        }];
+        let snapshot = (&Default::default(), &Default::default(), &BTreeMap::new());
+        let inventory = |path| {
+            ownership_inventory(
+                &processes,
+                &displays,
+                snapshot,
+                None,
+                vec![],
+                path,
+                |sample| {
+                    assert_eq!(sample.pid, 40);
+                    Some(293)
+                },
+            )
+        };
+        let listed = inventory(Some(&config));
+        assert_eq!(listed["browsers"][0]["kind"], "service");
+        assert_eq!(listed["browsers"][0]["ownerSession"], "scrapaper-isu");
+        assert_eq!(listed["browsers"][0]["display"], ":293");
+        assert_eq!(listed["browsers"][1]["kind"], "unowned");
+        assert_eq!(listed["desktops"][0]["kind"], "service");
+        assert_eq!(listed["desktops"][0]["ownerSession"], "scrapaper-isu");
+        assert_eq!(
+            ram_pressure(
+                &processes,
+                "MemAvailable: 1500 kB\nMemTotal: 10000 kB\n",
+                999,
+                15,
+            )
+            .unwrap(),
+            (1000, 15.0, true),
+        );
+
+        let missing = fixture.0.join("missing.json");
+        let absent = inventory(Some(&missing));
+        assert_eq!(absent, inventory(None));
+        assert_eq!(absent["browsers"][0]["kind"], "unowned");
+        assert_eq!(absent["desktops"][0]["kind"], "external");
+        fs::write(&config, "{").unwrap();
+        let malformed = inventory(Some(&config));
+        assert_eq!(malformed["browsers"], absent["browsers"]);
+        assert_eq!(malformed["desktops"], absent["desktops"]);
+        assert_eq!(malformed["warnings"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn registered_service_survives_regular_startup_and_pressure_reaping() {
+        use super::super::browser_session_host::{
+            reap_shared_browser_sessions, reap_shared_disposables, SharedBrowserSessionHost,
+        };
+        use agent_browser_service_model::{
+            BrowserProfileCatalogEntry, BrowserProfileKind, ManagedBrowserInstance,
+            ManagedDisposableProfile,
+        };
+        use std::sync::Arc;
+
+        const CHILD: &str = "AGENT_BROWSER_TEST_SERVICE_REAPER_CHILD";
+        let fixture = Fixture::new();
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native::desktop_inventory::tests::registered_service_survives_regular_startup_and_pressure_reaping",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("HOME", &fixture.0)
+                .env("XDG_CONFIG_HOME", fixture.0.join("config"))
+                .env("XDG_DATA_HOME", fixture.0.join("data"))
+                .env("XDG_STATE_HOME", fixture.0.join("state"))
+                .env("XDG_RUNTIME_DIR", fixture.0.join("run"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let config = service_profiles_path().unwrap();
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        assert!(!config.exists(), "test requires a throwaway HOME");
+        let service_profile = fixture.0.join("service");
+        fs::create_dir(&service_profile).unwrap();
+        fs::write(
+            &config,
+            json!([{
+                "owner": "synthetic-service",
+                "profileDir": service_profile,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        struct RemoveConfig(PathBuf);
+        impl Drop for RemoveConfig {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _config = RemoveConfig(config);
+
+        let service_process = TestChild::spawn();
+        let disposable = TestChild::spawn();
+        record_browser_launch(service_process.0.id(), None, &service_profile, true).unwrap();
+        record_browser_launch(disposable.0.id(), None, &fixture.0, true).unwrap();
+        assert_eq!(disposable_process_occupancy(None).unwrap(), 1);
+
+        // Deliberately overlap a stale disposable allocation. The external
+        // service registration must not delegate teardown to that allocation.
+        let mut store = BrowserSessionSqliteStore::default_sqlite().unwrap();
+        let before = store.load_session_state().unwrap();
+        let mut seeded = before.clone();
+        let profile_id = "service-overlap";
+        let browser_id = "service-overlap-browser";
+        seeded.disposable_profiles.insert(
+            profile_id.into(),
+            ManagedDisposableProfile {
+                profile: BrowserProfileCatalogEntry {
+                    id: profile_id.into(),
+                    name: "Fixture".into(),
+                    user_data_dir: service_profile.to_str().unwrap().into(),
+                    kind: BrowserProfileKind::Disposable,
+                },
+                policy_id: "default".into(),
+                session_name: "fixture".into(),
+                user_data_root: fixture.0.to_str().unwrap().into(),
+                created_at_ms: 0,
+                cleanup_delay_ms: 0,
+                cleanup_eligible_at_ms: Some(0),
+            },
+        );
+        seeded.browsers.insert(
+            browser_id.into(),
+            ManagedBrowserInstance {
+                id: browser_id.into(),
+                profile_id: profile_id.into(),
+                pid: 2_000_000_000,
+                cdp_endpoint: "synthetic-no-endpoint".into(),
+                desktop: None,
+                active_session_ids: vec![],
+            },
+        );
+        store
+            .compare_and_save_session_state(&before, &seeded)
+            .unwrap();
+        let host: SharedBrowserSessionHost = Arc::new(Mutex::new(None));
+        // RAM pressure calls this exact entry point with startup=false.
+        for startup in [false, true] {
+            let result = reap_shared_disposables(Arc::clone(&host), startup).unwrap();
+            assert!(result.closed_browser_ids.is_empty());
+            assert!(result.deleted_disposable_profile_ids.is_empty());
+        }
+        reap_shared_browser_sessions(host).unwrap();
+        let after = store.load_session_state().unwrap();
+        assert_eq!(
+            after.browsers.get(browser_id),
+            seeded.browsers.get(browser_id)
+        );
+        assert_eq!(
+            after.disposable_profiles.get(profile_id),
+            seeded.disposable_profiles.get(profile_id)
+        );
+        assert!(service_profile.is_dir());
+        store
+            .compare_and_save_session_state(&after, &before)
+            .unwrap();
+    }
+
     struct TestChild(Child);
 
     impl TestChild {
@@ -901,6 +1371,33 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    #[test]
+    fn service_display_environment_rejects_a_stale_process_sample() {
+        use crate::process_identity::{observe_process, ProcessObservation};
+
+        let child = TestChild(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .env("DISPLAY", ":293")
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id();
+        let ProcessObservation::Observed(identity) = observe_process(pid) else {
+            panic!("fixture child identity unavailable");
+        };
+        let mut sample = ProcessSample {
+            pid,
+            start_token: identity.start_token,
+            executable: identity.executable_path,
+            command: identity.command_line.unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(service_display_from_process(&sample), Some(293));
+        sample.start_token = Some("stale fixture identity".into());
+        assert_eq!(service_display_from_process(&sample), None);
     }
 
     #[test]
@@ -1007,7 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn private_display_cap_excludes_only_the_recorded_retained_display() {
+    fn private_display_cap_excludes_retained_and_service_displays() {
         let proc_root = Fixture::new();
         let proc_root = &proc_root.0;
         let uid = fs::metadata(proc_root).unwrap().uid();
@@ -1026,14 +1523,17 @@ mod tests {
             .unwrap();
             fs::write(process.join("cmdline"), command).unwrap();
         }
-        assert!(require_capacity(proc_root, uid, Some(190)).is_ok());
+        assert!(require_capacity(proc_root, uid, Some(190), &BTreeSet::new()).is_ok());
         assert_eq!(
-            require_capacity(proc_root, uid, None).unwrap_err(),
+            require_capacity(proc_root, uid, None, &BTreeSet::new()).unwrap_err(),
             "desktop_cap_reached: active displays :99, :181, :190",
         );
+        assert!(require_capacity(proc_root, uid, None, &BTreeSet::from([99])).is_ok());
         fs::write(proc_root.join("102/cmdline"), "Xorg\0-displayfd\0").unwrap();
-        assert!(require_capacity(proc_root, uid, Some(190))
-            .unwrap_err()
-            .starts_with("desktop_inventory_unavailable:"));
+        assert!(
+            require_capacity(proc_root, uid, Some(190), &BTreeSet::new())
+                .unwrap_err()
+                .starts_with("desktop_inventory_unavailable:")
+        );
     }
 }

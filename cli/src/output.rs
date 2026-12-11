@@ -5791,8 +5791,9 @@ agent-browser desktops - Inspect Linux desktop and Chrome processes
 
 Usage: agent-browser desktops [--json]
 
-Report process ownership, display and RSS. External displays and unowned
-browser processes are observation only.
+Report process ownership, display and RSS. Optional ~/.agent-browser/services.json
+labels configured service browsers and their displays as service. A service
+browser reports the configured owner in ownerSession.
 "#
         }
         "install" => {

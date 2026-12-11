@@ -415,5 +415,7 @@ If `close` reports `close_incomplete`, the reported browser PID may still be
 running.
 
 On Linux, use `agent-browser desktops` for a read-only desktop and Chrome RSS
-inventory. Treat external displays and unowned browsers as observation only.
+inventory. Treat external displays, unowned browsers, and browsers labeled
+`service` by the operator's private `services.json` as observation only. A
+configured service browser reports its owner in `ownerSession`.
 The default disposable session inactivity limit is 30 minutes.
