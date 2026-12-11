@@ -17,6 +17,20 @@ mod literals;
 mod ocr;
 
 pub const FAILED: &str = "sanitize_failed";
+
+/// Remove whitespace runs that contain a line break and sit directly next to
+/// '@' or '.'. Spaces alone are kept: "Price @ 5.00" must not become an email.
+fn join_split_lines(text: &str) -> String {
+    static JOINS: OnceLock<[Regex; 2]> = OnceLock::new();
+    let [before, after] = JOINS.get_or_init(|| {
+        [
+            Regex::new(r"\s*\n\s*([@.])").unwrap(),
+            Regex::new(r"([@.])\s*\n\s*").unwrap(),
+        ]
+    });
+    let text = before.replace_all(text, "$1");
+    after.replace_all(&text, "$1").into_owned()
+}
 pub const INCONCLUSIVE: &str = "sanitize_inconclusive";
 const DEFAULT_CONFIG: &str = include_str!("../sanitizer.json");
 static DEFAULT_SANITIZER: OnceLock<Result<Arc<Sanitizer>, &'static str>> = OnceLock::new();
@@ -200,6 +214,35 @@ impl Sanitizer {
         output
     }
 
+    /// Fail closed when a value split across lines next to '@' or '.' forms a
+    /// rule match once the line break is removed. Never redacts.
+    pub fn verify_joined(&self, text: &str) -> Result<(), &'static str> {
+        let joined = join_split_lines(&self.sanitize_text(text));
+        if self.sanitize_text(&joined) != joined {
+            return Err(FAILED);
+        }
+        Ok(())
+    }
+
+    /// Fail closed when HTML text split across elements or lines matches a
+    /// rule once the markup is stripped. Expects already-redacted HTML.
+    pub fn verify_markup(&self, html: &str) -> Result<(), &'static str> {
+        let mut text = String::with_capacity(html.len());
+        let mut in_tag = false;
+        for character in html.chars() {
+            match character {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                character if !in_tag => text.push(character),
+                _ => {}
+            }
+        }
+        if self.sanitize_text(&text) != text {
+            return Err(FAILED);
+        }
+        self.verify_joined(&text)
+    }
+
     pub fn verify_text(&self, text: &str, expected: &[String]) -> Result<(), &'static str> {
         if self.sanitize_text(text) != text {
             return Err(FAILED);
@@ -310,6 +353,18 @@ impl Sanitizer {
             .collect::<Vec<_>>()
             .join(" ");
         self.verify_text(&recognized, &[])?;
+        let mut lines = String::new();
+        for (index, word) in words.iter().enumerate() {
+            if index > 0 {
+                lines.push(if words[index - 1].line == word.line {
+                    ' '
+                } else {
+                    '\n'
+                });
+            }
+            lines.push_str(word.text);
+        }
+        self.verify_joined(&lines)?;
         Self::verify_originals_absent(&recognized, originals)?;
         Self::verify_expected(&recognized, expected)?;
 
@@ -367,6 +422,54 @@ mod tests {
             ));
         }
         result
+    }
+
+    #[test]
+    fn ocr_refuses_an_email_split_across_lines_but_not_spaced_controls() {
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let line = |number: u32, word: &str| {
+            format!("5\t1\t1\t1\t{number}\t1\t0\t0\t10\t10\t95\t{word}\n")
+        };
+        let split = format!(
+            "{}\n{}{}",
+            ocr::HEADER,
+            line(1, "lines@"),
+            line(2, "example.org")
+        );
+        assert_eq!(sanitizer.verify_ocr(&split, &[], &[]), Err(FAILED));
+        for control in [
+            &["Price", "@", "5.00"][..],
+            &["see", "section", "3", ".", "Next"],
+            &["meet", "@", "the", "office"],
+        ] {
+            let words: Vec<_> = control.iter().map(|word| (*word, 95.0)).collect();
+            assert_eq!(
+                sanitizer.verify_ocr(&tsv(&words), &[], &[]),
+                Ok(()),
+                "{control:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn markup_and_line_checks_refuse_split_values_only() {
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        assert_eq!(
+            sanitizer.verify_markup("<p><span>split@</span><span>example.org</span></p>"),
+            Err(FAILED)
+        );
+        assert_eq!(
+            sanitizer.verify_markup("<p>lines@</p>\n<p>example.org</p>"),
+            Err(FAILED)
+        );
+        assert_eq!(sanitizer.verify_joined("lines@\nexample.org"), Err(FAILED));
+        for control in ["Price @ 5.00", "see section 3 . Next", "meet @ the office"] {
+            assert_eq!(
+                sanitizer.verify_markup(&format!("<p>{control}</p>")),
+                Ok(())
+            );
+            assert_eq!(sanitizer.verify_joined(control), Ok(()));
+        }
     }
 
     #[test]

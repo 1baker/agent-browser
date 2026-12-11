@@ -22,6 +22,19 @@ pub(crate) fn sanitize_json(value: Value) -> Result<Value, String> {
     load()?.sanitize_json(value).map_err(str::to_owned)
 }
 
+/// The `get html` export: redact the raw HTML, then refuse when a value
+/// split across elements or lines still matches once the markup is stripped.
+pub(crate) fn sanitize_html(html: String, origin: String) -> Result<Value, String> {
+    let sanitizer = load()?;
+    let value = sanitizer
+        .sanitize_json(serde_json::json!({ "html": html, "origin": origin }))
+        .map_err(str::to_owned)?;
+    sanitizer
+        .verify_markup(value["html"].as_str().unwrap_or_default())
+        .map_err(str::to_owned)?;
+    Ok(value)
+}
+
 #[derive(Deserialize)]
 struct DomObservation {
     ok: bool,
