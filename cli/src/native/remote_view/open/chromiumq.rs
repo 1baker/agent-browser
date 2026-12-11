@@ -117,7 +117,7 @@ pub(crate) struct Attachment<'a> {
 }
 
 /// Find the reciprocal session and current-tab records for a registered browser.
-pub(crate) fn registered_current_tab<'a>(
+fn registered_current_tab<'a>(
     state: &'a BrowserSessionState,
     browser: &ManagedBrowserInstance,
     session_id: &str,
@@ -137,12 +137,14 @@ pub(crate) fn registered_current_tab<'a>(
     Some((session, tab))
 }
 
-/// Classify only reciprocal records against a successfully observed target inventory.
+/// Prefer the current tab's handoff, then consider live handoffs in the same session.
 pub(crate) fn select_attachment<'a>(
     state: &'a BrowserSessionState,
     browser: &ManagedBrowserInstance,
-    targets: &HashSet<String>,
+    is_live: impl Fn(&str) -> bool,
 ) -> Result<Attachment<'a>, String> {
+    const REFUSED: &str = "chromiumq_managed_session_missing_or_ambiguous";
+
     let mut eligible = None;
     let mut stale_sessions = Vec::new();
     let mut seen_sessions = HashSet::new();
@@ -150,32 +152,64 @@ pub(crate) fn select_attachment<'a>(
         if !seen_sessions.insert(id) {
             continue;
         }
-        let Some((session, tab)) = registered_current_tab(state, browser, id) else {
+        let Some((session, current_tab)) = registered_current_tab(state, browser, id) else {
             continue;
         };
-        if !targets.contains(&tab.target_id) {
-            stale_sessions.push(session.id.as_str());
-            continue;
-        }
-        let mut handoffs = state
+
+        let handoffs = state
             .remote_view_tab_handoffs
             .iter()
-            .filter(|(id, handoff)| {
-                handoff.id.as_str() == id.as_str()
-                    && handoff.session_id == session.id
-                    && handoff.tab_id == tab.id
-            });
-        let Some((_, handoff)) = handoffs.next() else {
-            continue;
+            .filter(|(id, handoff)| &handoff.id == *id && handoff.session_id == session.id)
+            .map(|(_, handoff)| handoff);
+        let mut current = handoffs
+            .clone()
+            .filter(|handoff| handoff.tab_id == current_tab.id);
+        let handoff = if let Some(handoff) = current.next() {
+            if !is_live(&current_tab.target_id) {
+                stale_sessions.push(session.id.as_str());
+                continue;
+            }
+            if current.next().is_some() {
+                return Err(REFUSED.into());
+            }
+            handoff
+        } else {
+            let mut fallback = handoffs
+                .filter_map(|handoff| {
+                    match state.tabs.get(&handoff.tab_id) {
+                        Some(tab)
+                            if tab.id == handoff.tab_id
+                                && tab.session_id == session.id
+                                && tab.browser_id == browser.id
+                                && !tab.target_id.is_empty() =>
+                        {
+                            Some((handoff, is_live(&tab.target_id)))
+                        }
+                        // Closing a tab can leave its durable handoff behind.
+                        None => Some((handoff, false)),
+                        _ => None,
+                    }
+                })
+                .peekable();
+            let has_handoff = fallback.peek().is_some();
+            let mut live = fallback.filter(|(_, live)| *live);
+            let Some((handoff, _)) = live.next() else {
+                if has_handoff || !is_live(&current_tab.target_id) {
+                    stale_sessions.push(session.id.as_str());
+                }
+                continue;
+            };
+            if live.next().is_some() {
+                return Err(REFUSED.into());
+            }
+            handoff
         };
-        if handoffs.next().is_some() {
-            continue;
-        }
+
         if eligible.replace((session, handoff)).is_some() {
-            return Err("chromiumq_managed_session_missing_or_ambiguous".into());
+            return Err(REFUSED.into());
         }
     }
-    let (session, handoff) = eligible.ok_or("chromiumq_managed_session_missing_or_ambiguous")?;
+    let (session, handoff) = eligible.ok_or(REFUSED)?;
     Ok(Attachment {
         session,
         handoff,
@@ -310,7 +344,7 @@ pub(crate) fn check() -> Result<Value, String> {
             verify_identity(&path, process, &recorded, &browser.cdp_endpoint)?;
             let targets = live_targets(&browser.cdp_endpoint)?;
             verify_identity(&path, process, &recorded, &browser.cdp_endpoint)?;
-            let attachment = select_attachment(&state, browser, &targets)?;
+            let attachment = select_attachment(&state, browser, |id| targets.contains(id))?;
             result["action"] = json!("attach");
             result["worker"] = json!(worker_status());
             result["browserRowSource"] = json!("persisted_sqlite");
@@ -569,7 +603,60 @@ mod tests {
         check_chromiumq_attachment(true);
     }
 
-    fn check_chromiumq_attachment(with_stale_session: bool) {
+    #[test]
+    fn chromiumq_refuses_two_live_fallback_handoffs_in_one_session() {
+        let (mut state, browser) = chromiumq_attachment_fixture(false);
+        let original = state.tabs["tab"].clone();
+        for (tab_id, target_id) in [("second", "second-target"), ("current", "current-target")] {
+            state.tabs.insert(
+                tab_id.into(),
+                ManagedBrowserTab {
+                    id: tab_id.into(),
+                    target_id: target_id.into(),
+                    ..original.clone()
+                },
+            );
+        }
+        state.remote_view_tab_handoffs.insert(
+            "second-handoff".into(),
+            serde_json::from_value(json!({
+                "id":"second-handoff", "sessionId":"session", "tabId":"second"
+            }))
+            .unwrap(),
+        );
+        let targets = HashSet::from([
+            "live-target".to_owned(),
+            "second-target".to_owned(),
+            "current-target".to_owned(),
+        ]);
+        assert_eq!(
+            select_attachment(&state, &browser, |id| targets.contains(id))
+                .unwrap()
+                .handoff
+                .id,
+            "handoff"
+        );
+        state.sessions.get_mut("session").unwrap().current_tab_id = Some("current".into());
+        assert_eq!(
+            select_attachment(&state, &browser, |id| targets.contains(id))
+                .err()
+                .as_deref(),
+            Some("chromiumq_managed_session_missing_or_ambiguous")
+        );
+        let mut targets = targets;
+        targets.remove("second-target");
+        assert_eq!(
+            select_attachment(&state, &browser, |id| targets.contains(id))
+                .unwrap()
+                .handoff
+                .id,
+            "handoff"
+        );
+    }
+
+    fn chromiumq_attachment_fixture(
+        with_stale_session: bool,
+    ) -> (BrowserSessionState, ManagedBrowserInstance) {
         let mut browser = ManagedBrowserInstance {
             id: "browser".into(),
             profile_id: PROFILE.into(),
@@ -625,9 +712,14 @@ mod tests {
             .remote_view_tab_handoffs
             .insert(handoff.id.clone(), handoff);
         state.tabs.insert(tab.id.clone(), tab);
+        (state, browser)
+    }
+
+    fn check_chromiumq_attachment(with_stale_session: bool) {
+        let (mut state, browser) = chromiumq_attachment_fixture(with_stale_session);
         let before = state.clone();
         let targets = HashSet::from(["live-target".to_owned()]);
-        let attachment = select_attachment(&state, &browser, &targets).unwrap();
+        let attachment = select_attachment(&state, &browser, |id| targets.contains(id)).unwrap();
         if with_stale_session {
             assert_eq!(attachment.stale_sessions, ["stale"]);
         } else {
@@ -648,7 +740,8 @@ mod tests {
         if with_stale_session {
             let mut both_live = targets;
             both_live.insert("stale-target".into());
-            let attachment = select_attachment(&state, &browser, &both_live).unwrap();
+            let attachment =
+                select_attachment(&state, &browser, |id| both_live.contains(id)).unwrap();
             assert!(attachment.stale_sessions.is_empty());
             assert_eq!(attachment.session.id, "session");
 
@@ -660,12 +753,30 @@ mod tests {
                 .unwrap(),
             );
             assert_eq!(
-                select_attachment(&state, &browser, &both_live)
+                select_attachment(&state, &browser, |id| both_live.contains(id))
                     .err()
                     .as_deref(),
                 Some("chromiumq_managed_session_missing_or_ambiguous"),
             );
         }
+    }
+
+    #[test]
+    fn chromiumq_marks_closed_handoff_tab_stale_when_its_session_has_a_live_current_tab() {
+        let (mut state, browser) = chromiumq_attachment_fixture(true);
+        state.remote_view_tab_handoffs.insert(
+            "closed-handoff".into(),
+            serde_json::from_value(json!({
+                "id":"closed-handoff", "sessionId":"stale", "tabId":"closed-tab"
+            }))
+            .unwrap(),
+        );
+        let attachment = select_attachment(&state, &browser, |id| {
+            matches!(id, "live-target" | "stale-target")
+        })
+        .unwrap();
+        assert_eq!(attachment.handoff.id, "handoff");
+        assert_eq!(attachment.stale_sessions, ["stale"]);
     }
 
     #[test]

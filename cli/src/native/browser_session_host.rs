@@ -721,7 +721,8 @@ impl DefaultBrowserSessionHost {
         .ok_or("chromiumq_managed_process_unregistered")?;
         chromiumq::verify_identity(path, process, &recorded, &browser.cdp_endpoint)?;
         let targets = chromiumq::live_targets(&browser.cdp_endpoint)?;
-        let attachment = chromiumq::select_attachment(&self.state, browser, &targets)?;
+        let attachment =
+            chromiumq::select_attachment(&self.state, browser, |id| targets.contains(id))?;
         let result = chromiumq::attach(browser, &attachment, chromiumq::managed_viewer)?;
         chromiumq::verify_identity(path, process, &recorded, &browser.cdp_endpoint)?;
         if !attachment.stale_sessions.is_empty() {
@@ -3874,7 +3875,7 @@ mod tests {
         use serde_json::{json, Value};
         use std::io::{BufRead, BufReader};
         use std::process::{Child, Command, Stdio};
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
         const CHILD_MODE: &str = "AB_CHROMIUMQ_FIXTURE_CHILD_MODE";
@@ -3893,6 +3894,40 @@ mod tests {
                         .unwrap_or_else(|_| "fixture-target".into());
                     publish_chromiumq_fixture(pid, endpoint, &target, HANDOFF);
                     Ok(json!({"published":true}))
+                }
+                "tab-new-three" => {
+                    let store = BrowserSessionSqliteStore::default_sqlite().unwrap();
+                    let state = store.load_session_state().unwrap();
+                    let catalog = store.load_profile_catalog().unwrap().catalog;
+                    let mut host = BrowserSessionHost {
+                        persistence: store,
+                        effects: BrowserSessionEffectAdapter::new(FixtureRuntime::default()),
+                        catalog,
+                        state: state.clone(),
+                        persisted_state: state,
+                        manager_config: BrowserSessionManagerConfig::default(),
+                        instance_generation: uuid::Uuid::new_v4().to_string(),
+                        exact_url_history_maximum_bytes: 1024,
+                        native_use_cursor: 0,
+                        retained_broker_runtime: None,
+                    };
+                    for index in 1..=3 {
+                        let tab = host.new_tab("fixture-session", current_unix_ms()).unwrap();
+                        assert_eq!(tab.target_id, format!("target-{index}"));
+                    }
+                    Ok(
+                        json!({"currentTabId":host.state.sessions["fixture-session"].current_tab_id}),
+                    )
+                }
+                "reattach" => {
+                    let store = BrowserSessionSqliteStore::default_sqlite().unwrap();
+                    let state = store.load_session_state().unwrap();
+                    let mut runtime =
+                        BrowserManagerRuntime::start(BrowserManagerRuntimeConfig::default())
+                            .unwrap();
+                    runtime
+                        .browser_is_live(&state.browsers["fixture-browser"])
+                        .map(|live| json!({"live":live}))
                 }
                 "check" => super::super::remote_view::open::chromiumq::check(),
                 "attach" => tokio::runtime::Builder::new_current_thread()
@@ -3970,8 +4005,26 @@ mod tests {
         let reported_endpoint = endpoint.clone();
         let target_present = Arc::new(AtomicBool::new(true));
         let server_target_present = target_present.clone();
+        let new_targets = Arc::new(AtomicUsize::new(0));
+        let server_new_targets = new_targets.clone();
         let network = std::thread::spawn(move || {
+            use futures_util::{SinkExt, StreamExt};
             use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+            use tokio_tungstenite::tungstenite::{
+                handshake::derive_accept_key, protocol::Role, Message,
+            };
+            use tokio_tungstenite::WebSocketStream;
+
+            let target_ids = || {
+                let mut targets = (1..=server_new_targets.load(Ordering::Relaxed))
+                    .map(|index| format!("target-{index}"))
+                    .collect::<Vec<_>>();
+                if server_target_present.load(Ordering::Relaxed) {
+                    targets.push("fixture-target".into());
+                }
+                targets
+            };
+
             runtime.block_on(async {
                 loop {
                     let (socket, _) = listener.accept().await.unwrap();
@@ -3980,17 +4033,9 @@ mod tests {
                     if reader.read_line(&mut request).await.unwrap() == 0 {
                         return;
                     }
-                    let body = match request.split_whitespace().nth(1) {
-                        Some("/json/version") => json!({"webSocketDebuggerUrl":reported_endpoint}),
-                        Some("/json/list") if server_target_present.load(Ordering::Relaxed) => {
-                            json!([{"id":"fixture-target"}])
-                        }
-                        Some("/json/list") => json!([]),
-                        Some("/v1/consumer") => inventory.clone(),
-                        _ => panic!("unexpected fixture request {request:?}"),
-                    }.to_string();
                     let mut header = String::new();
                     let mut content_length = 0;
+                    let mut websocket_key = None;
                     loop {
                         header.clear();
                         if reader.read_line(&mut header).await.unwrap() == 0 {
@@ -4003,8 +4048,47 @@ mod tests {
                             if name.eq_ignore_ascii_case("content-length") {
                                 content_length = value.trim().parse().unwrap();
                             }
+                            if name.eq_ignore_ascii_case("sec-websocket-key") {
+                                websocket_key = Some(value.trim().to_owned());
+                            }
                         }
                     }
+                    if request.starts_with("GET /devtools/browser/fixture ") {
+                        let accept_key = derive_accept_key(websocket_key.unwrap().as_bytes());
+                        reader.write_all(format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept_key}\r\n\r\n"
+                        ).as_bytes()).await.unwrap();
+                        let mut socket =
+                            WebSocketStream::from_raw_socket(reader, Role::Server, None).await;
+                        while let Some(Ok(Message::Text(command))) = socket.next().await {
+                            let command: Value = serde_json::from_str(&command).unwrap();
+                            let result = match command["method"].as_str().unwrap() {
+                                "SystemInfo.getProcessInfo" => {
+                                    json!({"processInfo":[{"type":"browser","id":pid}]})
+                                }
+                                "Target.getTargets" => json!({
+                                    "targetInfos": target_ids().into_iter().map(|id| json!({
+                                        "targetId":id, "type":"page", "title":"Fixture", "url":"about:blank"
+                                    })).collect::<Vec<_>>()
+                                }),
+                                "Target.attachToTarget" => json!({
+                                    "sessionId":format!("cdp-{}", command["params"]["targetId"].as_str().unwrap())
+                                }),
+                                _ => json!({}),
+                            };
+                            socket.send(Message::Text(json!({
+                                "id":command["id"], "result":result
+                            }).to_string())).await.unwrap();
+                        }
+                        continue;
+                    }
+                    let body = match request.split_whitespace().nth(1) {
+                        Some("/json/version") => json!({"webSocketDebuggerUrl":reported_endpoint}),
+                        Some("/json/list") => json!(target_ids().into_iter()
+                            .map(|id| json!({"id":id})).collect::<Vec<_>>()),
+                        Some("/v1/consumer") => inventory.clone(),
+                        _ => panic!("unexpected fixture request {request:?}"),
+                    }.to_string();
                     if request.starts_with("POST ") {
                         let mut payload = vec![0; content_length];
                         reader.read_exact(&mut payload).await.unwrap();
@@ -4082,7 +4166,6 @@ mod tests {
         assert_eq!(call("publish"), json!({"published":true}));
         let store =
             BrowserSessionSqliteStore::open(&root.0.join(".agent-browser/service")).unwrap();
-        let published = store.load_session_state().unwrap();
         let check = call("check");
         assert_eq!(check["action"], "attach", "{check}");
         assert_eq!(check["worker"], "unavailable");
@@ -4101,6 +4184,17 @@ mod tests {
         assert_eq!(first["sessionId"], "fixture-session");
         assert_eq!(first["handoffId"], HANDOFF);
         assert_eq!(first["viewerUrl"], "https://fixture.example.test/1");
+        assert_eq!(call("tab-new-three")["currentTabId"], "tab-3");
+        new_targets.store(3, Ordering::Relaxed);
+        let published = store.load_session_state().unwrap();
+        assert_eq!(published.remote_view_tab_handoffs.len(), 1);
+        let check = call("check");
+        assert_eq!(check["action"], "attach", "{check}");
+        assert_eq!(check["pid"], pid);
+        assert_eq!(check["session"], "fixture-session");
+        assert_eq!(check["handoffId"], HANDOFF);
+        assert_eq!(call("attach"), first);
+        assert_eq!(call("reattach"), json!({"live":true}));
         target_present.store(false, Ordering::Relaxed);
         assert_eq!(
             call("attach")["error"],
@@ -4108,6 +4202,10 @@ mod tests {
         );
         assert_eq!(
             call("check")["error"],
+            "chromiumq_managed_session_missing_or_ambiguous"
+        );
+        assert_eq!(
+            call("reattach")["error"],
             "chromiumq_managed_session_missing_or_ambiguous"
         );
         target_present.store(true, Ordering::Relaxed);

@@ -2871,14 +2871,10 @@ async fn reattach_registered_chromiumq(
         return Err("chromiumq_process_identity_mismatch".into());
     }
     let state = store.load_session_state()?;
-    if state.browsers.get(&browser.id) != Some(browser)
-        || !browser.active_session_ids.iter().any(|session_id| {
-            chromiumq::registered_current_tab(&state, browser, session_id)
-                .is_some_and(|(_, tab)| manager.page_session_for_target(&tab.target_id).is_some())
-        })
-    {
+    if state.browsers.get(&browser.id) != Some(browser) {
         return Err("chromiumq_managed_session_missing_or_ambiguous".into());
     }
+    chromiumq::select_attachment(&state, browser, |id| manager.has_target(id))?;
     Ok(manager)
 }
 
