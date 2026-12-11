@@ -39,6 +39,7 @@ The threshold applies to OCR words that closely resemble a protected original.
 An image with no recognized words passes the OCR check.
 A screenshot that cannot be sanitized or verified returns `sanitize_failed` or
 `sanitize_inconclusive` without publishing an image.
+Page PDFs are unavailable while sanitizing until the Sanitizer can verify them.
 
 
 ## Handoff creator context
