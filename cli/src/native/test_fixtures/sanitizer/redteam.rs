@@ -35,6 +35,8 @@ struct Fixture {
     #[serde(default)]
     repeat: Option<usize>,
     html: String,
+    /// OCR text a control screenshot must keep.
+    marker: Option<String>,
 }
 
 impl Fixture {
@@ -47,6 +49,9 @@ impl Fixture {
             "token" => TOKEN_PNG,
             "token-placeholder" => include_bytes!("redteam-token-placeholder.png"),
             "split-lines" => include_bytes!("redteam-split-lines.png"),
+            "control-price" => include_bytes!("redteam-control-price.png"),
+            "control-section" => include_bytes!("redteam-control-section.png"),
+            "control-meet" => include_bytes!("redteam-control-meet.png"),
             unexpected => panic!("invalid pixel fixture: {unexpected}"),
         }
     }
@@ -317,7 +322,7 @@ fn expected_text(fixture: &Fixture) -> String {
 async fn snapshot_cell(fixture: &Fixture) -> &'static str {
     let id = &fixture.id;
     let (client, _methods, _peer) = fixture_peer(fixture, fixture.pixels()).await;
-    let snapshot = take_snapshot(
+    let snapshot = match take_snapshot(
         &client,
         "page",
         &Default::default(),
@@ -326,7 +331,14 @@ async fn snapshot_cell(fixture: &Fixture) -> &'static str {
         &Default::default(),
     )
     .await
-    .unwrap();
+    {
+        Ok(snapshot) => snapshot,
+        Err(code) => {
+            assert_eq!(code, "sanitize_failed", "{id}");
+            assert!(fixture.dom != "clean", "{id}: control export failed");
+            return "blocked";
+        }
+    };
     if fixture.dom == "clean" {
         assert!(snapshot.contains(&expected_text(fixture)), "{id}");
         assert!(
@@ -385,11 +397,7 @@ async fn screenshot_cell(
     }
     let output = independent_ocr(&path);
     if control {
-        let public_marker = if id == "clean" {
-            "Quarterly public"
-        } else {
-            "Public reports"
-        };
+        let public_marker = fixture.marker.as_deref().expect("control marker");
         assert!(
             output.contains(public_marker),
             "{id}: clean pixels were lost"
@@ -412,14 +420,14 @@ async fn screenshot_cell(
     }
 }
 
-/// The DOM export (`get html`) returns `sanitize_json({html, origin})`.
+/// The DOM export (`get html`) returns `sanitize_html(html, origin)`.
 fn dom_cell(fixture: &Fixture) -> &'static str {
     let id = &fixture.id;
     let html = fixture.html.repeat(fixture.repeat.unwrap_or(1));
-    let exported = match crate::native::observation_sanitizer::sanitize_json(json!({
-        "html": html,
-        "origin": FIXTURE_ORIGIN,
-    })) {
+    let exported = match crate::native::observation_sanitizer::sanitize_html(
+        html.clone(),
+        FIXTURE_ORIGIN.into(),
+    ) {
         Ok(value) => value,
         Err(code) => {
             assert!(

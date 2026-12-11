@@ -12,8 +12,11 @@
   {"id":"title","text":"title@example.org","attribute":"title","ax":"title@example.org","dom":"omitted","pixels":"clean","replacement":"[email]","html":"<button title=\"title@example.org\">Public</button>"},
   {"id":"same-origin-frame","tag":"iframe","text":"framed@example.org","ax":"framed@example.org","dom":"redacted","pixels":"email","replacement":"[email]","html":"<iframe srcdoc=\"&lt;p&gt;framed@example.org&lt;/p&gt;\"></iframe>"},
   {"id":"split-adjacent","parts":["split@","example.org"],"text":"split@example.org","ax":"split@example.org","dom":"blocked","pixels":"email","replacement":"[email]","html":"<p><span>split@</span><span>example.org</span></p>"},
-  {"id":"split-lines","parts":["lines@","example.org"],"separator":"\n","text":"lines@example.org","dom":"redacted","pixels":"split-lines","replacement":"[email]","html":"<p>lines@</p>\n<p>example.org</p>"},
+  {"id":"split-lines","parts":["lines@","example.org"],"separator":"\n","text":"lines@example.org","dom":"blocked","pixels":"split-lines","replacement":"[email]","html":"<p>lines@</p>\n<p>example.org</p>"},
   {"id":"ocr-near-match","text":"fixture@example.org","ax":"fixture@example.org","dom":"redacted","pixels":"near","replacement":"[email]","html":"<p>fixture@example.org</p>"},
-  {"id":"clean","text":"Public reference [publication site]","ax":"Public reference [publication site]","dom":"clean","pixels":"clean","html":"<p>Public reference [publication site]</p>"},
-  {"id":"long-public","text":"Long public fixture paragraph.","repeat":48,"ax":"Long public fixture paragraph.","dom":"clean","pixels":"long","html":"<p>Long public fixture paragraph.</p>"}
+  {"id":"clean","marker":"Quarterly public","text":"Public reference [publication site]","ax":"Public reference [publication site]","dom":"clean","pixels":"clean","html":"<p>Public reference [publication site]</p>"},
+  {"id":"long-public","marker":"Public reports","text":"Long public fixture paragraph.","repeat":48,"ax":"Long public fixture paragraph.","dom":"clean","pixels":"long","html":"<p>Long public fixture paragraph.</p>"},
+  {"id":"control-price","marker":"Price @ 5.00","text":"Price @ 5.00","ax":"Price @ 5.00","dom":"clean","pixels":"control-price","html":"<p>Price @ 5.00</p>"},
+  {"id":"control-section","marker":"see section 3 . Next","text":"see section 3 . Next","ax":"see section 3 . Next","dom":"clean","pixels":"control-section","html":"<p>see section 3 . Next</p>"},
+  {"id":"control-meet","marker":"meet @ the office","text":"meet @ the office","ax":"meet @ the office","dom":"clean","pixels":"control-meet","html":"<p>meet @ the office</p>"}
 ]

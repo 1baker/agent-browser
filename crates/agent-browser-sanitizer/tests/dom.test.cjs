@@ -111,7 +111,10 @@ for (const fixture of fixtures) {
         if (fixture.dom === "blocked") {
             assert.deepEqual(Object.keys(report), ["ok"]);
             assert.equal(report.ok, false);
-            if (fixture.parts) assert.equal(rendered(), fixture.text, "rollback restores the page");
+            if (fixture.parts) {
+                const original = fixture.parts.join(fixture.separator ?? "");
+                assert.equal(rendered(), original, "rollback restores the page");
+            }
         } else {
             assert.equal(report.ok, true);
             if (fixture.dom === "clean") {
