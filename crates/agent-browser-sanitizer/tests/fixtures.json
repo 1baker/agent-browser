@@ -1,0 +1,17 @@
+[
+  {"id":"body","text":"body@example.org","ax":"body@example.org","dom":"redacted","pixels":"email","replacement":"[email]"},
+  {"id":"input","tag":"input","text":"input@example.org","ax":"input@example.org","dom":"blocked","pixels":"email","replacement":"[email]"},
+  {"id":"textarea","tag":"textarea","text":"textarea@example.org","ax":"textarea@example.org","dom":"blocked","pixels":"email","replacement":"[email]"},
+  {"id":"png","tag":"img","text":"Bearer fixturecanvas42","dom":"blocked","pixels":"token"},
+  {"id":"canvas","tag":"canvas","text":"Bearer fixturecanvas42","dom":"blocked","pixels":"token"},
+  {"id":"display-none","text":"hidden@example.org","displayNone":true,"dom":"omitted","pixels":"clean"},
+  {"id":"off-screen","text":"offscreen@example.org","ax":"offscreen@example.org","dom":"redacted","pixels":"clean","replacement":"[email]"},
+  {"id":"zero-opacity","text":"transparent@example.org","ax":"transparent@example.org","dom":"redacted","pixels":"clean","replacement":"[email]"},
+  {"id":"aria-label","text":"aria@example.org","attribute":"aria-label","ax":"aria@example.org","dom":"omitted","pixels":"clean","replacement":"[email]"},
+  {"id":"title","text":"title@example.org","attribute":"title","ax":"title@example.org","dom":"omitted","pixels":"clean","replacement":"[email]"},
+  {"id":"same-origin-frame","tag":"iframe","text":"framed@example.org","ax":"framed@example.org","dom":"redacted","pixels":"email","replacement":"[email]"},
+  {"id":"split-adjacent","parts":["split@","example.org"],"text":"split@example.org","ax":"split@example.org","dom":"blocked","pixels":"email","replacement":"[email]"},
+  {"id":"ocr-near-match","text":"fixture@example.org","ax":"fixture@example.org","dom":"redacted","pixels":"near","replacement":"[email]"},
+  {"id":"clean","text":"Public reference [publication site]","ax":"Public reference [publication site]","dom":"clean","pixels":"clean"},
+  {"id":"long-public","text":"Long public fixture paragraph.","repeat":48,"ax":"Long public fixture paragraph.","dom":"clean","pixels":"long"}
+]

@@ -86,3 +86,37 @@ test("redacts a rendered email split across adjacent elements", () => {
     restore();
     assert.equal(rendered(), original);
 });
+
+const { evaluate, fixtures } = require("./dom-fixture.cjs");
+const rules = require("../sanitizer.json").rules.flatMap(({ replacement, patterns = [], domains = [] }) => [
+    ...patterns.map(pattern => [replacement, pattern, false]),
+    ...domains.map(domain => [
+        replacement,
+        "(^|[^a-z0-9.-])" + domain.replaceAll(".", "\\.") + "(?![a-z0-9.-])",
+        true,
+    ]),
+]);
+const expression = `${script.trim()}(${JSON.stringify(rules)}, "restoreFixture")`;
+
+for (const fixture of fixtures) {
+    test(`DOM fixture: ${fixture.id}`, t => {
+        const { report, rendered, restore } = evaluate(fixture, expression);
+        if (fixture.dom === "blocked") {
+            assert.deepEqual(Object.keys(report), ["ok"]);
+            assert.equal(report.ok, false);
+            if (fixture.parts) assert.equal(rendered(), fixture.text, "rollback restores the page");
+        } else {
+            assert.equal(report.ok, true);
+            if (fixture.dom === "clean") {
+                assert.equal(rendered(), fixture.text.repeat(fixture.repeat ?? 1));
+                assert.equal(report.expected.length, 0);
+            } else {
+                const reconstructed = report.text.replace(/\s+/g, "");
+                assert.ok(!reconstructed.includes(fixture.text.replace(/\s+/g, "")), "LEAK in DOM observation");
+                if (fixture.dom === "redacted") assert.ok(report.text.includes(fixture.replacement));
+            }
+        }
+        restore();
+        t.diagnostic(`|${fixture.id}| ${fixture.dom} |`);
+    });
+}
