@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Local game hold fixture</title>
+<button id="charge" style="width:160px;height:85px">Charge</button>
+<script>
+  window.holdEvents = [];
+  window.clickCount = 0;
+  const charge = document.querySelector('#charge');
+  for (const type of ['pointerdown', 'pointerup']) {
+    charge.addEventListener(type, (event) => {
+      window.holdEvents.push({ type: event.type, at: event.timeStamp, buttons: event.buttons });
+    });
+  }
+  charge.addEventListener('click', () => { window.clickCount += 1; });
+</script>
+</html>

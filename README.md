@@ -1794,6 +1794,12 @@ does not capture `Clipboard.write`, legacy `execCommand`, or native browser UI.
 
 ### Mouse Control
 
+Use `agent-browser hold "#charge" --ms 1500 --json` for a timed game gesture.
+The target can be a selector, an element reference, or viewport coordinates
+such as `240,180`. The required `--ms` accepts 100 to 10000 milliseconds.
+The optional `--button left` makes the default button explicit. The response
+reports `pressed_at_ms`, `released_at_ms`, and `held_ms`.
+
 ```bash
 agent-browser mouse move <x> <y>      # Move mouse
 agent-browser mouse down [button]     # Press button (left/right/middle)
@@ -2865,6 +2871,8 @@ Guarded batches check every step before applying page actions.
 
 | Option | Description |
 |--------|-------------|
+| `--ms <100..10000>` | Required duration in milliseconds for `hold` |
+| `--button left` | Select the left mouse button for `hold` (default) |
 | `--session <name>` | Use isolated session (or `AGENT_BROWSER_SESSION` env) |
 | `--no-launch [true/false]` | Use only an existing healthy daemon, browser, and admitted tab |
 | `--tab <target-id>` | Select an already attached tab before a guarded page command |

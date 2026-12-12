@@ -58,7 +58,7 @@ use super::browser_frame::{
     handle_waitforurl,
 };
 use super::browser_input::{
-    handle_input_keyboard, handle_input_mouse, handle_input_touch, handle_inserttext,
+    handle_hold, handle_input_keyboard, handle_input_mouse, handle_input_touch, handle_inserttext,
     handle_keyboard, handle_keydown, handle_keyup, handle_mouse, handle_mousedown,
     handle_mousemove, handle_mouseup, handle_wheel,
 };
@@ -1503,9 +1503,11 @@ async fn execute_command_after_navigation_admission(
         );
     }
     let renderer_crash_context = state.renderer_crash_command_context(cmd);
+    // Hold observes renderer errors itself so the outer race cannot drop its release.
     let mut renderer_crash_rx = state
         .browser
         .as_ref()
+        .filter(|_| action != "hold")
         .map(|browser| browser.client.subscribe());
     let command_preparation_ms = u64::try_from(cmd_start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let action_started = std::time::Instant::now();
@@ -1850,6 +1852,7 @@ async fn execute_command_after_navigation_admission(
             "keydown" => handle_keydown(cmd, state).await,
             "keyup" => handle_keyup(cmd, state).await,
             "inserttext" => handle_inserttext(cmd, state).await,
+            "hold" => handle_hold(cmd, state).await,
             "mousemove" => handle_mousemove(cmd, state).await,
             "mousedown" => handle_mousedown(cmd, state).await,
             "mouseup" => handle_mouseup(cmd, state).await,

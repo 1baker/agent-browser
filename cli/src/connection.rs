@@ -1433,6 +1433,10 @@ pub(crate) fn send_existing_no_launch(mut cmd: Value, session: &str) -> Result<R
 }
 
 pub fn send_command(cmd: Value, session: &str) -> Result<Response, String> {
+    // A lost reply does not prove the browser received no press.
+    if cmd["action"] == "hold" {
+        return send_command_once(&cmd, session);
+    }
     // Retry logic for transient errors (EAGAIN/EWOULDBLOCK/connection issues)
     const MAX_RETRIES: u32 = 5;
     const RETRY_DELAY_MS: u64 = 200;

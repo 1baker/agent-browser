@@ -5312,6 +5312,7 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
         "find" => parse_find(&rest, &id),
 
         // === Mouse ===
+        "hold" => parse_hold(&rest, &id),
         "mouse" => parse_mouse(&rest, &id),
 
         // === Set (browser settings) ===
@@ -6485,6 +6486,60 @@ fn parse_find(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     }
 }
 
+/// Translate a timed hold into one daemon action so cleanup stays with the press.
+fn parse_hold(rest: &[&str], id: &str) -> Result<Value, ParseError> {
+    const USAGE: &str = "hold <selector|x,y> --ms <100..10000> [--button left]";
+    let invalid = |message: &str| ParseError::InvalidValue {
+        message: message.to_string(),
+        usage: USAGE,
+    };
+    let (target, options) = rest
+        .split_first()
+        .ok_or_else(|| ParseError::MissingArguments {
+            context: "hold".into(),
+            usage: USAGE,
+        })?;
+    if target.trim().is_empty() || target.starts_with("--") {
+        return Err(invalid("A selector or x,y point is required"));
+    }
+    let mut ms = None;
+    let mut button_seen = false;
+    for pair in options.chunks(2) {
+        match pair {
+            ["--ms", value] if ms.is_none() => {
+                ms = Some(
+                    value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|ms| (100..=10_000).contains(ms))
+                        .ok_or_else(|| invalid("--ms must be an integer from 100 to 10000"))?,
+                );
+            }
+            ["--button", "left"] if !button_seen => button_seen = true,
+            _ => {
+                return Err(invalid(
+                    "Expected --ms <100..10000> and optional --button left",
+                ))
+            }
+        }
+    }
+    let ms = ms.ok_or_else(|| invalid("--ms is required"))?;
+    let mut command = json!({ "id": id, "action": "hold", "ms": ms, "button": "left" });
+    let point = target
+        .split_once(',')
+        .and_then(|(x, y)| Some((x.trim().parse::<f64>().ok()?, y.trim().parse::<f64>().ok()?)));
+    if let Some((x, y)) = point {
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return Err(invalid("Coordinates must be finite and non-negative"));
+        }
+        command["x"] = json!(x);
+        command["y"] = json!(y);
+    } else {
+        command["selector"] = json!(target);
+    }
+    Ok(command)
+}
+
 fn parse_mouse(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     const VALID: &[&str] = &["move", "down", "up", "wheel"];
 
@@ -7521,6 +7576,40 @@ mod tests {
     }
 
     // === Core Actions ===
+
+    #[test]
+    fn test_hold_parses_selector_and_duration() {
+        let cmd = parse_command(&args("hold #button --ms 1500"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "hold");
+        assert_eq!(cmd["selector"], "#button");
+        assert_eq!(cmd["ms"], 1500);
+        assert_eq!(cmd["button"], "left");
+    }
+
+    #[test]
+    fn test_hold_validates_duration_and_coordinates() {
+        for input in [
+            "hold #button",
+            "hold #button --ms 99",
+            "hold #button --ms 10001",
+            "hold #button --ms 1.5",
+            "hold #button --ms -100",
+            "hold #button --ms 1500 --button right",
+            "hold NaN,40 --ms 1500",
+        ] {
+            assert!(
+                parse_command(&args(input), &default_flags()).is_err(),
+                "{input}"
+            );
+        }
+        for duration in [100, 10_000] {
+            let input = format!("hold 24.5,42 --ms {duration} --button left");
+            let cmd = parse_command(&args(&input), &default_flags()).unwrap();
+            assert_eq!(cmd["x"], 24.5);
+            assert_eq!(cmd["y"], 42.0);
+            assert_eq!(cmd["ms"], duration);
+        }
+    }
 
     #[test]
     fn test_click() {

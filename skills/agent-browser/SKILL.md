@@ -276,6 +276,14 @@ steps before page effects. The same subject may reconnect an already-disconnecte
 tab admission. A tab held by another live connection, a missing target, or any
 operation requiring launch, recovery, or profile lease changes is refused.
 
+### Press and hold
+
+On an owned game page or local fixture, use
+`agent-browser hold "#charge" --ms 1500 --json`. A selector, element reference,
+or viewport point such as `240,180` is accepted. Supply a duration from 100 to
+10000 milliseconds. The left mouse button is used by default and can be
+specified with `--button left`. Read `held_ms` in the result for actual timing.
+
 ## Private browser activity holds
 
 If a command returns `private_epoch_held` or a viewer withholds protected data,
