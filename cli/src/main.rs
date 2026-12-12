@@ -30,6 +30,7 @@ mod runtime_owner_transfer;
 mod runtime_profile;
 mod runtime_replacement;
 mod runtime_retention;
+mod sanitize_audit;
 mod session_supervisor;
 #[cfg(test)]
 mod test_utils;
@@ -2082,6 +2083,11 @@ fn exit_close_identity_failure(error: &str, json_mode: bool) -> ! {
 }
 
 fn main() {
+    let mut local_args = env::args_os().skip(1);
+    if local_args.next().as_deref() == Some(std::ffi::OsStr::new("sanitize")) {
+        exit(sanitize_audit::run(local_args));
+    }
+
     if let Err(error) = agent_browser_cdp::client::install_native_restriction_factory(
         native::guarded_broker::private_receiver::default_fence,
     ) {

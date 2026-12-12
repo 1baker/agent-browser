@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::{
     collections::HashSet,
     io,
+    ops::Range,
     path::Path,
     process::Stdio,
     sync::{Arc, OnceLock},
@@ -64,6 +65,90 @@ pub struct Sanitizer {
     rules: Vec<Rule>,
     original_tokens: HashSet<Vec<char>>,
     minimum_ocr_confidence: f64,
+}
+
+/// A replacement reported against the original text, with one-based line and
+/// column and a length measured in Unicode scalar values.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub line: usize,
+    pub column: usize,
+    pub rule: String,
+    pub length: usize,
+}
+
+struct TextAudit {
+    // One source character range per byte of the working text. Bytes inserted by
+    // a replacement inherit its source range, even if a later rule matches them.
+    origins: Vec<Range<usize>>,
+    next_origins: Vec<Range<usize>>,
+    copied_through: usize,
+    line_starts: Vec<usize>,
+    char_count: usize,
+    findings: Vec<Finding>,
+}
+
+impl TextAudit {
+    fn new(text: &str) -> Self {
+        let mut origins = Vec::with_capacity(text.len());
+        let mut line_starts = vec![0];
+        let mut char_count = 0;
+        for (index, ch) in text.chars().enumerate() {
+            char_count = index + 1;
+            origins.extend(std::iter::repeat_n(index..char_count, ch.len_utf8()));
+            if ch == '\n' {
+                line_starts.push(char_count);
+            }
+        }
+        Self {
+            origins,
+            next_origins: Vec::new(),
+            copied_through: 0,
+            line_starts,
+            char_count,
+            findings: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, range: Range<usize>, rule: &str) -> Range<usize> {
+        let start = self
+            .origins
+            .get(range.start)
+            .map_or(self.char_count, |origin| origin.start);
+        let end = if range.is_empty() {
+            start
+        } else {
+            self.origins[range.end - 1].end
+        };
+        let line = self.line_starts.partition_point(|offset| *offset <= start);
+        self.findings.push(Finding {
+            line,
+            column: start - self.line_starts[line - 1] + 1,
+            rule: rule.to_owned(),
+            length: end - start,
+        });
+        start..end
+    }
+
+    fn record_pattern(&mut self, range: Range<usize>, rule: &str) {
+        let origin = self.record(range.clone(), rule);
+        self.next_origins
+            .extend_from_slice(&self.origins[self.copied_through..range.start]);
+        self.next_origins
+            .extend(std::iter::repeat_n(origin, rule.len()));
+        self.copied_through = range.end;
+    }
+
+    fn finish_pattern(&mut self) {
+        if self.next_origins.is_empty() {
+            return;
+        }
+        self.next_origins
+            .extend_from_slice(&self.origins[self.copied_through..]);
+        std::mem::swap(&mut self.origins, &mut self.next_origins);
+        self.next_origins.clear();
+        self.copied_through = 0;
+    }
 }
 
 impl Sanitizer {
@@ -175,27 +260,49 @@ impl Sanitizer {
 
     /// Redact a single browser string, with token URLs handled before emails and hosts.
     pub fn sanitize_text(&self, text: &str) -> String {
-        self.redact_text(text, |_| {})
+        self.redact_text(text, |_| {}, None)
     }
 
     /// Retain matched originals locally when a caller will verify the same
     /// observation's pixels. These values must never be exported or logged.
     pub fn sanitize_text_with_originals(&self, text: &str) -> (String, Vec<String>) {
         let mut originals = Vec::new();
-        let redacted = self.redact_text(text, |original| originals.push(original.to_owned()));
+        let redacted = self.redact_text(text, |original| originals.push(original.to_owned()), None);
         (redacted, originals)
     }
 
-    fn redact_text(&self, text: &str, mut replaced: impl FnMut(&str)) -> String {
+    /// Report each replacement made by the text rules without returning the match.
+    pub fn audit_text(&self, text: &str) -> Vec<Finding> {
+        let mut audit = TextAudit::new(text);
+        self.redact_text(text, |_| {}, Some(&mut audit));
+        audit
+            .findings
+            .sort_by_key(|finding| (finding.line, finding.column));
+        audit.findings
+    }
+
+    fn redact_text(
+        &self,
+        text: &str,
+        mut replaced: impl FnMut(&str),
+        mut audit: Option<&mut TextAudit>,
+    ) -> String {
         let mut output = text.to_owned();
         for rule in &self.rules {
             for pattern in &rule.patterns {
                 output = pattern
                     .replace_all(&output, |captures: &regex::Captures<'_>| {
-                        replaced(&captures[0]);
+                        let found = captures.get(0).expect("whole regex match");
+                        replaced(found.as_str());
+                        if let Some(audit) = audit.as_deref_mut() {
+                            audit.record_pattern(found.range(), &rule.replacement);
+                        }
                         rule.replacement.as_str()
                     })
                     .into_owned();
+                if let Some(audit) = audit.as_deref_mut() {
+                    audit.finish_pattern();
+                }
             }
             for domain in &rule.domains {
                 // The whole match includes delimiters. Re-scan from immediately
@@ -207,8 +314,18 @@ impl Sanitizer {
                 {
                     let start = found.start();
                     replaced(found.as_str());
+                    if let Some(audit) = audit.as_deref_mut() {
+                        // Translate the current match back to the start of this
+                        // pass. Earlier replacements only shifted its offset.
+                        let source_start = audit.copied_through + (start - offset);
+                        let source_end = source_start + found.as_str().len();
+                        audit.record_pattern(source_start..source_end, &rule.replacement);
+                    }
                     output.replace_range(found.range(), &rule.replacement);
                     offset = start + rule.replacement.len();
+                }
+                if let Some(audit) = audit.as_deref_mut() {
+                    audit.finish_pattern();
                 }
             }
         }
@@ -471,6 +588,53 @@ mod tests {
             );
             assert_eq!(sanitizer.verify_joined(control), Ok(()));
         }
+    }
+
+    #[test]
+    fn audit_text_reports_the_replacements_redaction_makes() {
+        let mut config: Value = serde_json::from_str(DEFAULT_CONFIG).unwrap();
+        config["rules"][3]["domains"] = serde_json::json!(["publication.example.test"]);
+        let sanitizer = Sanitizer::from_config(&config.to_string()).unwrap();
+
+        for text in [
+            "ordinary text",
+            "é fixture@example.test and second@example.test",
+            "key ghp_SyntheticAuditOnly1234567890",
+            "publication.example.test,publication.example.test",
+            "https://example.test/?token=fixture@example.test",
+            "fixture@publication.example.test",
+            "fixture@example.test\n(α publication.example.test)",
+        ] {
+            let (redacted, originals) = sanitizer.sanitize_text_with_originals(text);
+            assert_eq!(sanitizer.audit_text(text).len(), originals.len());
+            assert_eq!(sanitizer.sanitize_text(text), redacted);
+        }
+
+        assert_eq!(
+            sanitizer.audit_text(
+                "é fixture@example.test publication.example.test,publication.example.test"
+            ),
+            [
+                Finding {
+                    line: 1,
+                    column: 3,
+                    rule: "[email]".into(),
+                    length: 20
+                },
+                Finding {
+                    line: 1,
+                    column: 24,
+                    rule: "[publication site]".into(),
+                    length: 24
+                },
+                Finding {
+                    line: 1,
+                    column: 49,
+                    rule: "[publication site]".into(),
+                    length: 24
+                },
+            ]
+        );
     }
 
     #[test]

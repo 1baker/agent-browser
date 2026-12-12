@@ -4213,6 +4213,19 @@ fn print_warning(resp: &Response) {
 /// Print command-specific help. Returns true if help was printed, false if command unknown.
 pub fn print_command_help(command: &str) -> bool {
     let help = match command {
+        "sanitize" => {
+            r#"
+agent-browser sanitize audit [--rules <file>] [--json] <path>...
+
+Report rule labels, one-based line and column, and character length for
+matches in UTF-8 files and directories. Inputs are read-only.
+Binary files, symbolic links, and files over 1 MiB are skipped and reported.
+Use --rules for a JSON rules file. The default uses the installed rules.
+Use --json for JSON Lines findings. Skips and the summary go to stderr.
+
+Exit codes: 0 clean, 1 findings, 2 error.
+"#
+        }
         // === Navigation ===
         "open" | "goto" | "navigate" => {
             r##"
@@ -7819,6 +7832,7 @@ Core Commands:
   scrollintoview <sel>       Scroll element into view
   wait <sel|ms>              Wait for element or time
   screenshot [path]          Take screenshot
+  sanitize audit <path>...   Report text matches without changing files
   pdf <path>                 Unavailable while sanitizing
   snapshot                   Accessibility tree with refs (for AI)
   eval <js>                  Run JavaScript

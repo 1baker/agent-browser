@@ -10,7 +10,7 @@ use tokio::{sync::Mutex, time::timeout};
 
 static DOM_CAPTURE: Mutex<()> = Mutex::const_new(());
 
-pub(super) fn load() -> Result<Arc<Sanitizer>, String> {
+pub(crate) fn load() -> Result<Arc<Sanitizer>, String> {
     let directory = std::env::var_os("AGENT_BROWSER_HOME")
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|home| home.join(".agent-browser")))

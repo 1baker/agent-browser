@@ -43,6 +43,13 @@ A screenshot that cannot be sanitized or verified returns `sanitize_failed` or
 `sanitize_inconclusive` without publishing an image.
 Page PDFs are unavailable while sanitizing until the Sanitizer can verify them.
 
+Use `agent-browser sanitize audit [--rules <file>] [--json] <path>...` to
+scan local UTF-8 files or directories without changing them. Findings contain
+a path, one-based line and column, rule label, and character length. JSON Lines
+findings go to stdout, with skipped inputs and per-rule counts on stderr.
+Exit status is 0 for clean inputs, 1 for findings, and 2 for an error. Use
+`--rules` to override the installed rule file for this run.
+
 
 The managed browser’s CDP indicator reports the recorded loopback port when available. Treat it as display information, not permission or readiness to connect.
 
