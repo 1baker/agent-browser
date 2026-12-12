@@ -609,6 +609,28 @@ pub(crate) fn start_runtime_host_supervisor_once() -> Result<(), String> {
     run_systemctl(&["--user", "start", SUPERVISOR_UNIT_NAME])
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn qualify_forward_recovery_lane(session: &str, stream_port: u16) -> Result<(), String> {
+    let paths = default_paths()?;
+    validate_install_request(&InstallRequest {
+        session: session.into(),
+        stream_port,
+        runtime_profile: None,
+        service_config_path: None,
+    })?;
+    if !supervised_manifests(&paths)?.is_empty() || legacy_supervisor_is_active(&paths, session)? {
+        return Err("forward_recovery_supervisor_lane_conflict".into());
+    }
+    let unit = observe_systemd_unit(session)?;
+    if unit.main_pid.is_some() || !matches!(unit.active_state.as_str(), "inactive" | "failed") {
+        return Err("forward_recovery_supervisor_active".into());
+    }
+    if loopback_port_reachable(stream_port) {
+        return Err("forward_recovery_stream_port_busy".into());
+    }
+    Ok(())
+}
+
 fn install_supervisor(
     paths: &SessionSupervisorPaths,
     request: &InstallRequest,
@@ -1505,8 +1527,15 @@ fn load_manifest(path: &Path) -> Result<SessionSupervisorManifest, String> {
 }
 
 fn verify_manifest_executable(manifest: &SessionSupervisorManifest) -> Result<(), String> {
-    let current = env::current_exe()
-        .map_err(|error| format!("executable_drift: {error}"))?
+    let current = env::current_exe().map_err(|error| format!("executable_drift: {error}"))?;
+    verify_manifest_for_executable(manifest, &current)
+}
+
+pub(crate) fn verify_manifest_for_executable(
+    manifest: &SessionSupervisorManifest,
+    executable: &Path,
+) -> Result<(), String> {
+    let current = executable
         .canonicalize()
         .map_err(|error| format!("executable_drift: {error}"))?;
     let intended = Path::new(&manifest.executable_path)

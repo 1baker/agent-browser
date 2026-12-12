@@ -705,6 +705,8 @@ agent-browser install transactions rollback --transaction-id upgrade-... --expec
 agent-browser install transactions close --transaction-id upgrade-... --expected-revision 9 --candidate-generation 0.28.0-... --census-digest <sha256> --json
 ```
 
+For a committed forward adoption with two qualified runtime hosts, the reviewed recovery controller may run `install transactions resume` with `--forward-host-recovery <absolute-reviewed-request.json>`. See the [production recovery packet](docs/dev/receipts/2074-production-runtime-host-install-packet.md) for the reviewed inputs and stop conditions.
+
 Every mismatch fails compare-and-swap without changing the selected generation
 or Service State. `close` is limited to a proven zero-effect terminal record.
 For mixed-version safety, the active ledger uses an older-reader-compatible

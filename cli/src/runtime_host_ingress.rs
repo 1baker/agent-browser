@@ -739,6 +739,29 @@ impl RuntimeHostIngressRepository {
         })
     }
 
+    /// Publish the two exact hosts together so recovery cannot leave staged
+    /// ingress behind between its compare-and-swap and commit.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn commit_forward_recovery(
+        &self,
+        expected: &RuntimeHostIngressRegistry,
+        transaction_id: &str,
+        candidate: RuntimeHostBackend,
+    ) -> Result<RuntimeHostIngressRegistry, String> {
+        self.mutate(expected.revision, |registry| {
+            if registry != expected
+                || registry.active_transaction_id.is_some()
+                || registry.candidate_backend().is_some()
+                || registry.fallback_backend().is_some()
+            {
+                return Err("forward_recovery_ingress_changed".into());
+            }
+            let generation = candidate.generation_id.clone();
+            registry.stage_candidate(transaction_id, candidate)?;
+            registry.commit_candidate(transaction_id, &generation)
+        })
+    }
+
     /// Stage and commit in one CAS after the workstation controller proves the
     /// exact selected host is dead. Publish only the final current-boot record.
     pub(crate) fn commit_cold_replacement(

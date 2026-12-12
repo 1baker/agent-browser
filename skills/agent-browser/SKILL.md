@@ -149,6 +149,8 @@ effects through reconciliation. Confirm acceptance and drain release using
 inspect. After an interruption use exact guarded resume from fresh inspect
 values. Source or fixture success grants no authority to run this procedure.
 
+For the exact two-host committed forward-adoption recovery, use a reviewed standalone controller with the guarded `install transactions resume --forward-host-recovery <absolute-reviewed-request.json>` path and the operator packet. Stop on a process, selector, unit or ingress mismatch, or an uncertain effect. Obtain operator approval for the exact live sequence.
+
 For a native Remote View workstation pass `--remote-view-settings <file>` when
 staging the reviewed candidate or applying a workstation install. Use the native
 loopback control origin and pool with the optional application, desktop count,

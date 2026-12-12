@@ -523,6 +523,8 @@ This is advisory presentation evidence. The candidate may reattach the browser
 and record a generation-bound durable handoff receipt after deployment.
 ### Forward adoption
 
+A reviewed standalone controller can resume an interrupted forward adoption with `--forward-host-recovery <absolute-reviewed-request.json>` when the selected source and the transaction-started probe are both proven. Keep the sealed candidate selected. Pass fresh transaction guards and a reviewed JSON request containing `ingressRevision`, `sourcePid`, `sourceStartToken`, `probePid`, `probeStartToken`, `lane` and `streamPort`. Stop for operator review on an identity mismatch or an uncertain effect.
+
 For an exact `operator_recovery_required / forward_completion_required`
 transaction with a `committed_no_change` migration, inspect the transaction
 and stage a reviewed, production-shaped candidate from its own absolute
