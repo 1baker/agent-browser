@@ -1466,6 +1466,18 @@ impl BrowserRuntimeDriver for BrowserManagerRuntime {
         scope: &agent_browser_service_model::BrowserIdleRetirementScope,
         tab: Option<&ManagedBrowserTab>,
     ) -> Result<bool, String> {
+        // A matching live kernel instance can only keep browser-level readback
+        // pending. Missing or ambiguous evidence still goes to the full worker.
+        #[cfg(target_os = "linux")]
+        if tab.is_none()
+            && validate_original_retirement_scope(scope).is_ok()
+            && scope
+                .process_identity
+                .as_ref()
+                .is_some_and(crate::process_identity::linux_same_live_process_birth)
+        {
+            return Ok(false);
+        }
         let (reply, receiver) = mpsc::channel();
         self.request(
             receiver,
@@ -2963,11 +2975,9 @@ async fn attach_recorded_browser(
     Ok(manager)
 }
 
-fn original_retirement_process(
+fn validate_original_retirement_scope(
     scope: &agent_browser_service_model::BrowserIdleRetirementScope,
-    observation: crate::process_identity::ProcessObservation,
-) -> Result<Option<crate::process_identity::ObservedProcessIdentity>, String> {
-    use crate::process_identity::ProcessObservation;
+) -> Result<(), String> {
     if scope.browser.pid == 0
         || scope.browser.cdp_endpoint.is_empty()
         || scope.process_identity.as_ref().is_some_and(|identity| {
@@ -2981,6 +2991,15 @@ fn original_retirement_process(
     {
         return Err("browser_session_idle_original_identity_conflict".into());
     }
+    Ok(())
+}
+
+fn original_retirement_process(
+    scope: &agent_browser_service_model::BrowserIdleRetirementScope,
+    observation: crate::process_identity::ProcessObservation,
+) -> Result<Option<crate::process_identity::ObservedProcessIdentity>, String> {
+    use crate::process_identity::ProcessObservation;
+    validate_original_retirement_scope(scope)?;
     let observed = match observation {
         ProcessObservation::Missing => return Ok(None),
         ProcessObservation::Failed { .. } => {
@@ -3983,6 +4002,46 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runtime_live_original_readback_does_not_dispatch_to_worker() {
+        let pid = std::process::id();
+        let identity = crate::process_identity::capture_process_identity(pid, None, None).unwrap();
+        let mut scope = agent_browser_service_model::BrowserIdleRetirementScope {
+            browser: ManagedBrowserInstance {
+                id: "synthetic-browser".into(),
+                profile_id: "synthetic-profile".into(),
+                pid,
+                cdp_endpoint: "ws://127.0.0.1:1/unreachable".into(),
+                desktop: None,
+                active_session_ids: vec![],
+            },
+            process_identity: Some(identity),
+            tabs: vec![],
+        };
+        let (commands, receiver) = mpsc::channel();
+        drop(receiver);
+        let mut driver = BrowserManagerRuntime {
+            commands,
+            worker: None,
+            managed_runtime_profile: None,
+            idle_retirement_after_check: None,
+        };
+        assert_eq!(
+            driver.observe_idle_retirement_effect(&scope, None),
+            Ok(false)
+        );
+        assert!(driver.apply_idle_retirement_effect(&scope, None).is_err());
+
+        scope
+            .process_identity
+            .as_mut()
+            .unwrap()
+            .start_token
+            .push_str(":prior-instance");
+        assert!(driver.observe_idle_retirement_effect(&scope, None).is_err());
+    }
+
     #[test]
     fn runtime_original_retirement_does_not_adopt_a_reused_pid_or_missing_identity() {
         let pid = std::process::id();
@@ -4034,6 +4093,15 @@ mod tests {
         )
         .is_err());
         scope.browser.pid = u32::MAX;
+        #[cfg(target_os = "linux")]
+        {
+            scope.process_identity.as_mut().unwrap().pid = u32::MAX;
+            assert_eq!(
+                driver.observe_idle_retirement_effect(&scope, None),
+                Ok(true)
+            );
+            scope.process_identity.as_mut().unwrap().pid = pid;
+        }
         assert!(original_retirement_process(
             &scope,
             crate::process_identity::ProcessObservation::Missing
