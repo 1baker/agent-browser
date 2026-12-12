@@ -80,6 +80,17 @@ begins only after an authenticated effectful request.
 Supervisor startup recreates a missing socket directory after reboot with
 private permissions before writing its authentication token.
 
+Use `session supervisor prepare <session> --stream-port <port>` to render and
+enable a stopped supervisor for the selected native Remote View generation
+without starting it. It pins the selected socket directory. The host reads
+sealed native settings from its executable generation on every start.
+Optional handoff token file paths, header identity and presentation limits can
+be supplied in `~/.agent-browser/runtime-host.env`. Keep token values in
+their separate private files.
+
+Use `recover-host --apply --term-only` with the reviewed plan digest to stop
+the takeover if TERM fails to retire the source host.
+
 After an accepted workstation convergence, repeat <code>supervisor install</code>
 with the lane&apos;s existing fixed port to rebind a stale manifest to the exact
 selected generation. A clean candidate rollback may rebind only while the

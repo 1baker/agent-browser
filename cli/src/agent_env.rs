@@ -20,6 +20,7 @@ const KNOWN_VARS: &[&str] = &[
     "AGENT_BROWSER_REMOTE_HEADED_DISPLAY",
     // Keep partial native bindings visible to fail-closed provider validation.
     "AGENT_BROWSER_REMOTE_VIEW_APPLICATION",
+    "AGENT_BROWSER_REMOTE_VIEW_DESKTOP_COUNT",
     "AGENT_BROWSER_REMOTE_VIEW_ORIGIN",
     "AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE",
     "AGENT_BROWSER_REMOTE_VIEW_POOL",
@@ -137,16 +138,31 @@ fn should_set_var(name: &str) -> bool {
     KNOWN_VARS.contains(&name)
 }
 
+pub(crate) fn load_supervised_runtime_env_file() -> Result<(), String> {
+    let Some(home) = dirs::home_dir() else {
+        return Ok(());
+    };
+    load_env_at(home.join(".agent-browser/runtime-host.env"), |key| {
+        (key == "AGENT_BROWSER_NATIVE_HANDOFF_TOKEN_FILE"
+            || key == "AGENT_BROWSER_GUACAMOLE_HEADER_USER"
+            || (key.starts_with("AGENT_BROWSER_PRESENTATION_") && KNOWN_VARS.contains(&key)))
+            && env::var_os(key).is_none()
+    })
+}
+
 pub fn load_env_file() -> Result<(), String> {
     let path = env::var("AGENT_BROWSER_ENV_FILE")
         .map(PathBuf::from)
         .ok()
         .or_else(resolve_default_env_file);
 
-    let Some(path) = path else {
-        return Ok(());
-    };
+    match path {
+        Some(path) => load_env_at(path, should_set_var),
+        None => Ok(()),
+    }
+}
 
+fn load_env_at(path: PathBuf, allow: impl Fn(&str) -> bool) -> Result<(), String> {
     if !path.exists() {
         return Ok(());
     }
@@ -156,7 +172,7 @@ pub fn load_env_file() -> Result<(), String> {
     let values = parse_dotenv(&contents);
 
     for (key, value) in values {
-        if should_set_var(&key) {
+        if allow(&key) {
             // SAFETY: This is deliberate runtime config bootstrapping for local agent
             // runs. Missing values are a non-fatal no-op.
             env::set_var(&key, value);

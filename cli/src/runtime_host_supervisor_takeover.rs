@@ -225,15 +225,17 @@ fn plan_supervisor_takeover_with_admission(
 
 pub(crate) fn apply_supervisor_takeover(
     expected_plan_digest: &str,
+    term_only: bool,
 ) -> Result<SupervisorTakeoverOutcome, String> {
     let initial = plan_supervisor_takeover()?;
-    apply_supervisor_takeover_from_plan(initial, expected_plan_digest, None)
+    apply_supervisor_takeover_from_plan(initial, expected_plan_digest, None, term_only)
 }
 
 fn apply_supervisor_takeover_from_plan(
     initial: SupervisorTakeoverPlan,
     expected_plan_digest: &str,
     parent_admission_transaction_id: Option<&str>,
+    term_only: bool,
 ) -> Result<SupervisorTakeoverOutcome, String> {
     require_plan_digest(&initial, expected_plan_digest)?;
     if initial.disposition == SupervisorTakeoverDisposition::AlreadySupervised {
@@ -267,7 +269,7 @@ fn apply_supervisor_takeover_from_plan(
     };
     write_transaction(&transaction)?;
 
-    let effect_result = execute_takeover(&plan, &source_identity, &mut transaction);
+    let effect_result = execute_takeover(&plan, &source_identity, &mut transaction, term_only);
     if let Err(error) = effect_result {
         transaction.failure = Some(error.clone());
         if matches!(
@@ -327,6 +329,7 @@ pub(crate) fn ensure_selected_runtime_host_supervised_with_admission(
                 plan,
                 &plan_digest,
                 parent_admission_transaction_id,
+                false,
             )?
         }
         SupervisorTakeoverDisposition::Blocked => {
@@ -704,6 +707,7 @@ fn execute_takeover(
     plan: &SupervisorTakeoverPlan,
     source_identity: &RecordedProcessIdentity,
     transaction: &mut SupervisorTakeoverTransaction,
+    term_only: bool,
 ) -> Result<(), String> {
     advance_transaction(transaction, SupervisorTakeoverState::CensusStable)?;
     write_admission_drain(transaction)?;
@@ -727,7 +731,7 @@ fn execute_takeover(
 
     process.signal(VerifiedProcessSignal::Terminate)?;
     wait_for_process_exit(&process, SOURCE_EXIT_TIMEOUT)?;
-    if process.is_running()? {
+    if !term_only && process.is_running()? {
         process.signal(VerifiedProcessSignal::Kill)?;
         wait_for_process_exit(&process, SOURCE_EXIT_TIMEOUT)?;
     }

@@ -240,3 +240,121 @@ fn dashboard_service_backend_bootstraps_on_first_attempt() {
     let diagnostics = fs::read_to_string(&stderr_path).unwrap();
     assert!(!diagnostics.contains("bootstrap attempt"), "{diagnostics}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn session_supervisor_prepare_pins_generation_and_enables_without_starting() {
+    use serde_json::{json, Value};
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempSupervisor::new();
+    let settings = concat!(
+        "AGENT_BROWSER_REMOTE_VIEW_ORIGIN=http://127.0.0.1:19443\n",
+        "AGENT_BROWSER_REMOTE_VIEW_POOL=fixture\n",
+    );
+    let manifest =
+        json!({"remoteViewSettingsSha256": format!("{:x}", Sha256::digest(settings))}).to_string();
+    let manifest_sha = format!("{:x}", Sha256::digest(&manifest));
+    let generation_id = format!("fixture-{}", &manifest_sha[..12]);
+    let generation = temp.root.join(&generation_id);
+    let support = generation.join("support");
+    fs::create_dir_all(&support).unwrap();
+    fs::create_dir(generation.join("bin")).unwrap();
+    fs::write(support.join("manifest.json"), manifest).unwrap();
+    let settings_file = support.join("remote-view.env");
+    fs::write(&settings_file, settings).unwrap();
+    fs::set_permissions(&settings_file, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::write(
+        generation.join("generation.json"),
+        json!({
+            "schemaVersion": "agent-browser.runtime-generation.v1",
+            "generationId": generation_id,
+            "supportManifestSha256": manifest_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let executable = generation.join("bin/agent-browser");
+    fs::copy(env!("CARGO_BIN_EXE_agent-browser"), &executable).unwrap();
+    let socket_dir = temp.root.join("selected");
+    let ingress = temp.root.join("ingress.json");
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    fs::write(
+        &ingress,
+        json!({
+            "schemaVersion": "agent-browser.runtime-host-ingress.v1",
+            "revision": 1,
+            "bootEpoch": format!("linux:{}", boot.trim()),
+            "activeTransactionId": null,
+            "candidateBackend": null,
+            "fallbackBackend": null,
+            "selectedBackend": {
+                "topology": "single_host",
+                "generationId": generation_id,
+                "socketDir": socket_dir,
+                "binarySha256": sha256(&executable),
+                "hostId": "fixture-host",
+                "pid": 1234,
+                "socketIdentity": "fixture-socket",
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let systemctl = temp.root.join("systemctl");
+    let log = temp.root.join("systemctl.log");
+    fs::write(
+        &systemctl,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FIXTURE_LOG\"\nif [ \"$2\" = show ]; then\n  printf '%s\\n' LoadState=not-found ActiveState=inactive MainPID=0\nfi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
+    let supervisor = temp.root.join("supervisor");
+    let output = Command::new(&executable)
+        .env_clear()
+        .env("HOME", &temp.root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("FIXTURE_LOG", &log)
+        .env("AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE", &ingress)
+        .env("AGENT_BROWSER_SESSION_SUPERVISOR_ROOT", &supervisor)
+        .env("AGENT_BROWSER_SESSION_SUPERVISOR_SYSTEMCTL", &systemctl)
+        .args([
+            "session",
+            "supervisor",
+            "prepare",
+            "fixture",
+            "--stream-port",
+            "39716",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["data"]["state"], "prepared");
+    let calls = fs::read_to_string(log).unwrap();
+    let verbs: Vec<_> = calls
+        .lines()
+        .map(|line| line.split_whitespace().nth(1).unwrap())
+        .collect();
+    assert_eq!(verbs, ["show", "daemon-reload", "enable"]);
+    assert!(calls.ends_with("--user enable agent-browser-runtime-host.service\n"));
+    let unit_dir = supervisor.join("units");
+    let unit = fs::read_to_string(unit_dir.join("agent-browser-runtime-host.service")).unwrap();
+    assert!(unit.contains("WantedBy=default.target"));
+    assert!(!unit.contains("After=default.target"));
+    assert!(unit.contains("Restart=on-failure"));
+    assert!(unit.contains("UnsetEnvironment=AGENT_BROWSER_DEV_TRANSITION_ID"));
+    assert_eq!(
+        fs::read_to_string(
+            unit_dir.join("agent-browser-runtime-host.service.d/selected-runtime.conf")
+        )
+        .unwrap(),
+        format!(
+            "[Service]\nEnvironment=AGENT_BROWSER_SOCKET_DIR=\"{}\"\n",
+            socket_dir.display()
+        )
+    );
+    assert!(!socket_dir.exists());
+}

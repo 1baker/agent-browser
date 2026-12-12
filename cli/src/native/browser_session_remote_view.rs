@@ -111,6 +111,27 @@ pub(super) fn configured_remote_view() -> Result<Option<RemoteViewRuntimeContext
     )
 }
 
+/// Inspect configuration without opening a token file or contacting the provider.
+pub(crate) fn require_chromiumq_remote_view_configuration() -> Result<(), String> {
+    if crate::workstation_install::selected_remote_view_settings()?.is_some() {
+        return Ok(());
+    }
+    let origin = setting("AGENT_BROWSER_REMOTE_VIEW_ORIGIN")?;
+    let pool = setting("AGENT_BROWSER_REMOTE_VIEW_POOL")?;
+    if origin.is_none() && pool.is_none() && !remote_view_settings_present() {
+        return Err("chromiumq_remote_view_not_configured".into());
+    }
+    if origin.is_none() || pool.is_none() {
+        return Err("remote_view_runtime_config_incomplete".into());
+    }
+    validate_remote_view_runtime_settings(
+        origin,
+        pool,
+        setting("AGENT_BROWSER_REMOTE_VIEW_APPLICATION")?,
+        setting("AGENT_BROWSER_REMOTE_VIEW_DESKTOP_COUNT")?,
+    )
+}
+
 type WorkspaceWindows =
     std::collections::BTreeMap<(String, u64), Option<RemoteViewApplicationWindows>>;
 
