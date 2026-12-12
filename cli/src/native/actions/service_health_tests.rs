@@ -424,6 +424,7 @@ async fn test_service_browser_repair_rejects_ready_browser() {
 }
 #[tokio::test]
 async fn test_service_browser_close_rejects_non_active_browser_without_launch() {
+    let _env = EnvGuard::new(&[]);
     let mut daemon_state = DaemonState::new();
     daemon_state.session_id = "active-session".to_string();
     let result = execute_command(

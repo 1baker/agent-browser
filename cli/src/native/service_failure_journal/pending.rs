@@ -242,41 +242,54 @@ mod tests {
     fn contention_preserves_synced_custody_and_recovery_without_resubmission() {
         let fixture = Fixture::new();
         let journal = fixture.journal();
-        let lock = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&journal)
-            .unwrap();
-        lock.lock().unwrap();
         let record = record();
-        stage(&journal, &record).unwrap();
-        recover(&journal).unwrap();
-        assert_eq!(count(&journal).unwrap(), 1);
-        assert_eq!(fs::read(&journal).unwrap().len(), 0);
-        assert!(read_service_failures_at(&journal, 10).is_err());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(directory(&journal))
+        std::thread::scope(|scope| {
+            let (locked, wait_locked) = std::sync::mpsc::channel();
+            let (release, wait_release) = std::sync::mpsc::channel();
+            let journal_path = &journal;
+            scope.spawn(move || {
+                let lock = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(journal_path)
+                    .unwrap();
+                lock.lock().unwrap();
+                locked.send(()).unwrap();
+                let _ = wait_release.recv();
+                // A concurrently forked test child may still hold an inherited
+                // descriptor even after this thread closes its handle.
+                lock.unlock().unwrap();
+            });
+            wait_locked.recv().unwrap();
+            stage(&journal, &record).unwrap();
+            recover(&journal).unwrap();
+            assert_eq!(count(&journal).unwrap(), 1);
+            assert_eq!(fs::read(&journal).unwrap().len(), 0);
+            assert!(read_service_failures_at(&journal, 10).is_err());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(directory(&journal))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
+                let path = fs::read_dir(directory(&journal))
                     .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
-            let path = fs::read_dir(directory(&journal))
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .path();
-            assert_eq!(
-                fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        drop(lock);
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            release.send(()).unwrap();
+        });
         recover(&journal).unwrap();
         assert_eq!(count(&journal).unwrap(), 0);
         assert_eq!(

@@ -113,6 +113,7 @@ use std::time::{Duration, Instant};
 
 #[tokio::test]
 async fn test_service_jobs_returns_limited_jobs() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_jobs", "id" : "svc-jobs-1", "limit" : 1, "serviceState" : {
@@ -131,6 +132,7 @@ async fn test_service_jobs_returns_limited_jobs() {
 }
 #[tokio::test]
 async fn test_service_jobs_filters_by_state_action_and_since() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_jobs", "id" : "svc-jobs-2", "state" :
@@ -168,6 +170,7 @@ async fn test_service_jobs_filters_by_state_action_and_since() {
 }
 #[tokio::test]
 async fn test_service_jobs_returns_job_by_id() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_jobs", "id" : "svc-jobs-3", "jobId" : "job-2",

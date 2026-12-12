@@ -113,6 +113,7 @@ use std::time::{Duration, Instant};
 
 #[tokio::test]
 async fn test_service_incidents_returns_limited_incidents() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_incidents", "id" : "svc-incidents-1", "limit" : 1,
@@ -134,6 +135,7 @@ async fn test_service_incidents_returns_limited_incidents() {
 }
 #[tokio::test]
 async fn test_service_incidents_remedies_only_groups_operator_ladder() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_incidents", "id" : "svc-incidents-remedies", "summary" :
@@ -190,6 +192,7 @@ async fn test_service_incidents_remedies_only_groups_operator_ladder() {
 }
 #[tokio::test]
 async fn test_service_incidents_filter_by_state_kind_browser_and_since() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_incidents", "id" : "svc-incidents-2", "state" :
@@ -238,6 +241,7 @@ async fn test_service_incidents_filter_by_state_kind_browser_and_since() {
 }
 #[tokio::test]
 async fn test_service_incidents_filter_by_handling_state() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_incidents", "id" : "svc-incidents-2b", "handlingState" :
@@ -261,6 +265,7 @@ async fn test_service_incidents_filter_by_handling_state() {
 }
 #[tokio::test]
 async fn test_service_incidents_filter_by_severity_and_escalation() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_incidents", "id" : "svc-incidents-severity", "severity" :
@@ -292,6 +297,7 @@ async fn test_service_incidents_filter_by_severity_and_escalation() {
 }
 #[tokio::test]
 async fn test_service_incidents_summary_groups_by_operator_remedy() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_incidents", "id" : "svc-incidents-summary", "summary" :
@@ -328,6 +334,7 @@ async fn test_service_incidents_summary_groups_by_operator_remedy() {
 }
 #[tokio::test]
 async fn test_service_incidents_returns_incident_by_id_with_related_records() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_incidents", "id" : "svc-incidents-3", "incidentId" :
@@ -351,6 +358,7 @@ async fn test_service_incidents_returns_incident_by_id_with_related_records() {
 }
 #[tokio::test]
 async fn test_service_incident_activity_returns_normalized_timeline() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_incident_activity", "id" : "svc-activity-1", "incidentId" :

@@ -123,6 +123,7 @@ fn unique_socket_dir(label: &str) -> PathBuf {
 
 #[tokio::test]
 async fn test_service_events_returns_limited_events() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_events", "id" : "svc-events-1", "limit" : 1, "serviceState"
@@ -143,6 +144,7 @@ async fn test_service_events_returns_limited_events() {
 }
 #[tokio::test]
 async fn test_service_events_filters_by_kind_browser_and_since() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_events", "id" : "svc-events-2", "kind" :
@@ -182,6 +184,7 @@ async fn test_service_events_filters_by_kind_browser_and_since() {
 }
 #[tokio::test]
 async fn test_service_events_rejects_invalid_since() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_events", "id" : "svc-events-3", "since" :

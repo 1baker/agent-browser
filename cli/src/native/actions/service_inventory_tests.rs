@@ -117,6 +117,7 @@ use std::time::{Duration, Instant};
 
 #[tokio::test]
 async fn test_service_status_via_actions_does_not_launch_browser() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_status", "id" : "svc1", "serviceState" : { "controlPlane" :
@@ -286,6 +287,7 @@ async fn test_service_status_legacy_launch_default_does_not_accept_present_malfo
 }
 #[tokio::test]
 async fn test_service_browsers_via_actions_returns_last_health_observation() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_browsers", "id" : "svc-browsers-1", "serviceState" : {
@@ -340,6 +342,7 @@ async fn test_service_browsers_via_actions_returns_last_health_observation() {
 }
 #[tokio::test]
 async fn retained_dead_browser_owner_evidence_remains_readable_across_collections() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let retained_state = json!({
         "profiles": {
@@ -458,6 +461,7 @@ async fn retained_dead_browser_owner_evidence_remains_readable_across_collection
 }
 #[tokio::test]
 async fn test_service_profiles_via_actions_returns_profile_collection() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_profiles", "id" : "svc-profiles-1", "serviceState" : {
@@ -537,6 +541,7 @@ async fn test_service_profiles_via_actions_returns_profile_collection() {
 }
 #[tokio::test]
 async fn test_service_profile_lookup_via_actions_is_ranked_and_no_launch() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_profile_lookup", "id" : "svc-profile-lookup-1",
@@ -557,6 +562,7 @@ async fn test_service_profile_lookup_via_actions_is_ranked_and_no_launch() {
 }
 #[tokio::test]
 async fn test_service_profile_seeding_handoff_via_actions_returns_command() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_profile_seeding_handoff", "id" : "svc-profile-seeding-1",
@@ -589,6 +595,7 @@ async fn test_service_profile_seeding_handoff_via_actions_returns_command() {
 }
 #[tokio::test]
 async fn test_service_sessions_via_actions_returns_session_collection() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_sessions", "id" : "svc-sessions-1", "serviceState" : {
@@ -609,6 +616,7 @@ async fn test_service_sessions_via_actions_returns_session_collection() {
 }
 #[tokio::test]
 async fn test_service_tabs_via_actions_returns_tab_collection() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_tabs", "id" : "svc-tabs-1", "serviceState" : { "tabs" : {
@@ -628,6 +636,7 @@ async fn test_service_tabs_via_actions_returns_tab_collection() {
 }
 #[tokio::test]
 async fn test_service_monitors_via_actions_returns_monitor_collection() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_monitors", "id" : "svc-monitors-1", "serviceState" : {
@@ -646,6 +655,7 @@ async fn test_service_monitors_via_actions_returns_monitor_collection() {
 }
 #[tokio::test]
 async fn test_service_monitors_via_actions_filters_and_summarizes_failures() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_monitors", "id" : "svc-monitors-filtered", "monitorState" :
@@ -672,6 +682,7 @@ async fn test_service_monitors_via_actions_filters_and_summarizes_failures() {
 }
 #[tokio::test]
 async fn test_service_prune_retained_dry_run_reports_candidates_without_launch() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_prune_retained", "id" : "svc-prune-retained-1",
@@ -691,6 +702,7 @@ async fn test_service_prune_retained_dry_run_reports_candidates_without_launch()
 }
 #[tokio::test]
 async fn test_service_repair_retained_dry_run_reports_legacy_missing_age() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_repair_retained", "id" : "svc-repair-retained-1",
@@ -726,6 +738,7 @@ async fn test_service_repair_retained_dry_run_reports_legacy_missing_age() {
 
 #[tokio::test]
 async fn test_service_site_policies_via_actions_returns_policy_collection() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_site_policies", "id" : "svc-site-policies-1",
@@ -756,6 +769,7 @@ async fn test_service_site_policies_via_actions_returns_policy_collection() {
 }
 #[tokio::test]
 async fn test_service_providers_via_actions_returns_provider_collection() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_providers", "id" : "svc-providers-1", "serviceState" : {
@@ -776,6 +790,7 @@ async fn test_service_providers_via_actions_returns_provider_collection() {
 }
 #[tokio::test]
 async fn test_service_challenges_via_actions_returns_challenge_collection() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_challenges", "id" : "svc-challenges-1", "serviceState" : {

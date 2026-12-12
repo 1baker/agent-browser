@@ -113,6 +113,7 @@ use std::time::{Duration, Instant};
 
 #[tokio::test]
 async fn test_service_trace_returns_related_records_and_activity() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_trace", "id" : "svc-trace-1", "serviceName" :
@@ -297,6 +298,7 @@ async fn test_service_trace_returns_related_records_and_activity() {
 }
 #[tokio::test]
 async fn test_service_trace_returns_browser_recovery_sequence() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_trace", "id" : "svc-trace-recovery-1", "browserId" :
@@ -362,6 +364,7 @@ async fn test_service_trace_returns_browser_recovery_sequence() {
 }
 #[tokio::test]
 async fn test_service_trace_filters_browser_recovery_override_events() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_trace", "id" : "svc-trace-recovery-override-1",

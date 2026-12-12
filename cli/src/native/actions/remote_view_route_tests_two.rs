@@ -230,6 +230,7 @@ async fn test_remote_view_open_dry_run_prefers_inline_route_pool_identity_over_s
 
 #[tokio::test]
 async fn test_service_route_pool_repair_dry_run_reports_stale_checkouts() {
+    let _env = EnvGuard::new(&[]);
     let mut state = DaemonState::new();
     let cmd = json!(
         { "action" : "service_route_pool_repair", "serviceState" : { "displayAllocations"
