@@ -22,3 +22,11 @@ Source: upstream tree `b4875645a3db1c1c7797b5c78ebcc8465b73ce2e`, `cli/src/nativ
 | `83b7149aaa8917f2130a60166fd3ba1e8dffdd14`, `bc1361c9484abadbbc36efa6689dee2620f2181e` | Ported worker-local stage and operation timing. Instrumented the existing owner load, refresh, retirement and publication stages. | The timing fixture verifies scoped aggregation and includes operations that return errors. |
 | `98e7c3e189d29733397e39158d09ccb5bb20ab85` | Kept the fork's fresh Service State read and guarded retirement transaction. The upstream candidate snapshot and retirement path depend on its worker and retention model. The port calls the fork manager's disposable-only sweep, which rechecks persisted allocation and process identity before effects. The reserved retained profile and registered service profiles stay outside that sweep. | The ownership fixture preserves retained chromiumQ, the registered service browser with a contradictory allocation, and a live root with a stale row but no launch or publication identity. |
 | `e78db857f666aa3840521f487739bfa73b566c5a` | Kept the fork's existing retirement history, tab accounting and state publication. Existing periodic session reconciliation and independent spare maintenance keep their own entry points. | Compare the browser-session, desktop inventory and default-parallel service filters against the pinned fork baseline. |
+
+## Linux browser liveness
+
+Source commits `62651d20fc6ed2c40e4d88d6ce043f994fd304e4` and `1d1b01039827e1c18c94206b3392437cb944d1c6`. Fork baseline `f6b12bde0eadb46cd5737d3ad53320975eaffd3f` (#2062 Slice 5).
+
+| Upstream commit | Disposition | Verification |
+| --- | --- | --- |
+| `62651d20f`, `1d1b01039` | Adapted Linux kernel liveness and birth-token matching for browser-level readback. A matching live instance keeps readback pending without dispatching to the runtime worker. Missing, replaced or ambiguous process evidence goes through the existing full readback. Target readback and effect admission continue to use the full observation and owner checks. | An offline fixture reads a live original with the worker unavailable, and shows that a changed birth token or an apply request still requires the worker. The existing retirement fixture checks that a mismatched live PID is untouched and a dead PID is observed as ended. |

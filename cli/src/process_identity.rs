@@ -744,15 +744,7 @@ fn linux_process_identity(pid: u32, allow_namespace_observer: bool) -> ProcessOb
     if linux_process_state(&stat) == Some("Z") {
         return ProcessObservation::Missing;
     }
-    let start_ticks = linux_start_ticks(&stat);
-    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-    let start_token = match (boot_id, start_ticks) {
-        (Some(boot_id), Some(start_ticks)) => Some(format!("linux:{boot_id}:{start_ticks}")),
-        _ => None,
-    };
+    let start_token = linux_process_birth_token(&stat);
     let executable_path = match std::fs::read_link(format!("/proc/{pid}/exe")) {
         Ok(path) => Some(path),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -786,6 +778,30 @@ fn linux_process_identity(pid: u32, allow_namespace_observer: bool) -> ProcessOb
         executable_path: executable_path.map(|path| path.to_string_lossy().into_owned()),
         command_line,
     })
+}
+
+/// Positive liveness evidence for the recorded kernel instance. This reads no
+/// executable, command line, or namespace observer and carries no effect authority.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_same_live_process_birth(recorded: &RecordedProcessIdentity) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", recorded.pid)) else {
+        return false;
+    };
+    matches!(linux_process_state(&stat), Some(state) if !matches!(state, "Z" | "X" | "x"))
+        && linux_process_birth_token(&stat).as_deref() == Some(recorded.start_token.as_str())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_birth_token(stat: &str) -> Option<String> {
+    let start_ticks = linux_start_ticks(stat);
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    match (boot_id, start_ticks) {
+        (Some(boot_id), Some(start_ticks)) => Some(format!("linux:{boot_id}:{start_ticks}")),
+        _ => None,
+    }
 }
 
 #[cfg(target_os = "linux")]
