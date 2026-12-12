@@ -45,6 +45,11 @@ expectSelection('dashboard only', ['packages/dashboard/src/components/service-pa
   jobs: { docs: false, dashboard: true, serviceClient: false, workstation: false, rustQuality: false, rust: false },
 });
 
+expectSelection('native task focus fixture', ['scripts/test-dashboard-native-task-focus.cjs'], {
+  tier: 'dashboard',
+  jobs: { docs: false, dashboard: true, serviceClient: false, workstation: false, rustQuality: false, rust: false },
+});
+
 expectSelection('service client only', ['packages/client/src/service-request.js'], {
   tier: 'service-client',
   jobs: { docs: false, dashboard: false, serviceClient: true, workstation: false, rustQuality: false, rust: false },

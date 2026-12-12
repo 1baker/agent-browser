@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
+  postServiceRequest,
+  requireServiceRequestSuccess,
   requestServiceRemoteViewHandoff,
   ServiceOperationError, ServiceRequestHttpError,
 } from "@agent-browser/client/service-request";
@@ -15,10 +17,19 @@ export type NativeTaskViewportTarget = {
 };
 
 type ViewFailure = "handoff" | "operator-access" | "viewer-page" | "viewer-access";
-type ViewState = { identity: string; status: "opening" | "opened" | "failed"; url?: string; failure?: ViewFailure };
+type ViewState = {
+  identity: string;
+  desktopIdentity: string;
+  status: "opening" | "opened" | "failed";
+  url?: string;
+  viewerReady?: boolean;
+  failure?: ViewFailure;
+};
 
 /** Native Remote View supplies the viewer and its authentication. This component
  * selects the exact owned task and embeds only its ready durable handoff.
+ * A loaded viewer can stay mounted while a fresh selection focuses another tab
+ * on the same browser, session, and desktop allocation.
  * Census expiry preserves only an already requested exact binding; stale metadata
  * cannot authorize a new selection. Missing or absent bindings clear the viewer.
  * Failure guidance distinguishes preparation, explicit operator policy and the
@@ -40,8 +51,12 @@ export function NativeTaskViewport({ target, unverifiedTarget = null, hasSelecti
   const targetId = binding?.targetId;
   const displayAllocationId = binding?.displayAllocationId;
   const identity = JSON.stringify([browserId, sessionName, targetId, displayAllocationId]);
+  const desktopIdentity = JSON.stringify([browserId, sessionName, displayAllocationId]);
   const [attempt, setAttempt] = useState(0);
   const [view, setView] = useState<ViewState | null>(null);
+  const readyViewer = useRef<HTMLIFrameElement | null>(null);
+  const mountedUrl = view?.desktopIdentity === desktopIdentity && view.viewerReady
+    && view.status !== "failed" ? view.url : undefined;
   const generation = useRef(0);
   const requested = useRef<{ identity: string; attempt: number } | null>(null);
   useEffect(() => () => {
@@ -62,7 +77,7 @@ export function NativeTaskViewport({ target, unverifiedTarget = null, hasSelecti
     if (requested.current?.identity === identity && requested.current.attempt === attempt) return;
     const current = ++generation.current;
     requested.current = { identity, attempt };
-    setView({ identity, status: "opening" });
+    setView({ identity, desktopIdentity, status: "opening", url: mountedUrl, viewerReady: Boolean(mountedUrl) });
     void queueWorkspaceFocusRequest(JSON.stringify(["native-desktop", displayAllocationId]), async () => {
       if (generation.current !== current) return;
       try {
@@ -70,6 +85,21 @@ export function NativeTaskViewport({ target, unverifiedTarget = null, hasSelecti
           browserId, sessionName, serviceName: "agent-browser-dashboard",
           agentName: "operator", taskName: "Select native browser task", jobTimeoutMs: 10000,
         };
+        if (mountedUrl && readyViewer.current?.isConnected && readyViewer.current.src === mountedUrl) {
+          requireServiceRequestSuccess(await postServiceRequest({
+            baseUrl: window.location.origin, signal: AbortSignal.timeout(15000),
+            request: {
+              ...attribution, action: "view_focus",
+              params: { targetId, displayAllocationId, maximize: true, operatorFocus: true },
+            },
+          }));
+          if (generation.current === current) {
+            setView(previous => previous?.identity === identity && previous.status === "opening"
+              ? { ...previous, status: "opened" } : previous);
+          }
+          return;
+        }
+        if (mountedUrl) setView({ identity, desktopIdentity, status: "opening" });
         const handoff = await requestServiceRemoteViewHandoff({
           ...attribution, baseUrl: window.location.origin,
           // Preparing an existing-task handoff already performs signed focus.
@@ -82,18 +112,18 @@ export function NativeTaskViewport({ target, unverifiedTarget = null, hasSelecti
         if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
           throw new Error("native_handoff_url_invalid");
         }
-        setView({ identity, status: "opened", url: url.toString() });
+        setView({ identity, desktopIdentity, status: "opened", url: url.toString() });
       } catch (error) {
         const failure = error instanceof ServiceOperationError || error instanceof ServiceRequestHttpError
           ? error.failure : null;
         const accessCheckRequired = failure?.code === "operator_focus_profile_policy_denied"
           || failure?.code === "operator_focus_authority_required";
-        if (generation.current === current) setView({ identity, status: "failed", failure: accessCheckRequired ? "operator-access" : "handoff" });
+        if (generation.current === current) setView({ identity, desktopIdentity, status: "failed", failure: accessCheckRequired ? "operator-access" : "handoff" });
       }
     });
-  }, [canRequest, browserId, sessionName, targetId, displayAllocationId, identity, attempt, unverifiedTarget]);
+  }, [canRequest, browserId, sessionName, targetId, displayAllocationId, identity, desktopIdentity, attempt, unverifiedTarget, mountedUrl]);
 
-  const current = view?.identity === identity ? view : null;
+  const current = view && (view.identity === identity || (canRequest && mountedUrl)) ? view : null;
   const hasBinding = Boolean(target || (unverifiedTarget && current));
   const selectionMissing = !hasBinding && hasSelection === true;
   return <section className="native-task-viewport" aria-label="Native desktop" data-native-task-failure={current?.status === "failed" ? current.failure : undefined} data-native-task-state={selectionMissing ? loading ? "refreshing" : desktopUnavailable || presenceUnavailable ? "unavailable" : "missing" : current?.status ?? "unselected"}>
@@ -124,7 +154,8 @@ export function NativeTaskViewport({ target, unverifiedTarget = null, hasSelecti
         {onRefresh && <button type="button" disabled={loading} onClick={() => void onRefresh()}>{loading ? "Refreshing browsers" : "Refresh browsers"}</button>}
         <button type="button" disabled={!canRequest} aria-label="Retry native desktop" onClick={() => setAttempt(value => value + 1)}>Retry</button>
       </div>
-        : current?.status === "opened" && current.url ? <iframe
+        : current?.url ? <iframe
+          key={desktopIdentity}
           title="Native Remote View desktop" src={current.url} allow="clipboard-read; clipboard-write; fullscreen"
           allowFullScreen referrerPolicy="same-origin"
           onLoad={event => {
@@ -137,13 +168,20 @@ export function NativeTaskViewport({ target, unverifiedTarget = null, hasSelecti
               // boundary; Remote View owns connection status and frame delivery.
               const body = frame.contentDocument?.body;
               if (!body) failure = "viewer-access";
-              if (body?.id === "viewer" && body.dataset.workspace === "true") return;
+              if (body?.id === "viewer" && body.dataset.workspace === "true") {
+                readyViewer.current = frame;
+                setView(previous => previous?.desktopIdentity === desktopIdentity && previous.url === frame.src
+                  && previous.status !== "failed" && !previous.viewerReady
+                  ? { ...previous, viewerReady: true } : previous);
+                return;
+              }
             } catch {
               // Cross-origin redirects and blocked frames are unverified access,
               // not evidence that authentication expired or the desktop ended.
               failure = "viewer-access";
             }
-            setView(previous => previous?.identity === identity && previous.url === frame.src
+            if (readyViewer.current === frame) readyViewer.current = null;
+            setView(previous => previous?.desktopIdentity === desktopIdentity && previous.url === frame.src
               ? { ...previous, status: "failed", failure } : previous);
           }}
         /> : <p role="status" className="native-task-message">Opening native desktop…</p>}
