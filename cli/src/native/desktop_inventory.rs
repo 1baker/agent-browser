@@ -1505,7 +1505,7 @@ mod tests {
     }
 
     #[test]
-    fn registered_service_survives_regular_startup_and_pressure_reaping() {
+    fn browser_session_reaper_retires_only_owned_disposables_with_service_registration() {
         use super::super::browser_session_host::{
             reap_shared_browser_sessions, reap_shared_disposables, SharedBrowserSessionHost,
         };
@@ -1521,7 +1521,7 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "native::desktop_inventory::tests::registered_service_survives_regular_startup_and_pressure_reaping",
+                    "native::desktop_inventory::tests::browser_session_reaper_retires_only_owned_disposables_with_service_registration",
                     "--nocapture",
                 ])
                 .env_clear()
@@ -1535,8 +1535,9 @@ mod tests {
                 .unwrap();
             assert!(
                 output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
             );
             return;
         }
@@ -1562,7 +1563,7 @@ mod tests {
         }
         let _config = RemoveConfig(config);
 
-        let service_process = TestChild::spawn();
+        let mut service_process = TestChild::spawn();
         let disposable = TestChild::spawn();
         record_browser_launch(service_process.0.id(), None, &service_profile, true).unwrap();
         record_browser_launch(disposable.0.id(), None, &fixture.0, true).unwrap();
@@ -1603,17 +1604,93 @@ mod tests {
                 active_session_ids: vec![],
             },
         );
+        let retained_id = super::super::remote_view::open::chromiumq::PROFILE;
+        let retained_profile = fixture.0.join("retained");
+        let unowned_root = fixture.0.join("unowned");
+        let owned_profile = fixture.0.join("owned");
+        for path in [&retained_profile, &unowned_root, &owned_profile] {
+            fs::create_dir(path).unwrap();
+        }
+        for (id, path) in [
+            (retained_id, &retained_profile),
+            ("unowned", &unowned_root),
+            ("owned", &owned_profile),
+        ] {
+            let mut allocation = seeded.disposable_profiles[profile_id].clone();
+            allocation.profile.id = id.into();
+            allocation.profile.user_data_dir = path.to_str().unwrap().into();
+            seeded.disposable_profiles.insert(id.into(), allocation);
+        }
+        let mut retained_process = TestChild::spawn();
+        let mut unowned_process = TestChild::spawn();
+        record_browser_launch(retained_process.0.id(), None, &retained_profile, false).unwrap();
+        for (id, pid) in [
+            (retained_id, retained_process.0.id()),
+            ("unowned", unowned_process.0.id()),
+            // The owned allocation's original browser has already exited.
+            ("owned", 2_000_000_001),
+        ] {
+            seeded.browsers.insert(
+                id.into(),
+                ManagedBrowserInstance {
+                    id: id.into(),
+                    profile_id: id.into(),
+                    pid,
+                    cdp_endpoint: "synthetic-no-endpoint".into(),
+                    desktop: None,
+                    active_session_ids: vec![],
+                },
+            );
+        }
         store
             .compare_and_save_session_state(&before, &seeded)
             .unwrap();
+
         let host: SharedBrowserSessionHost = Arc::new(Mutex::new(None));
-        // RAM pressure calls this exact entry point with startup=false.
-        for startup in [false, true] {
-            let result = reap_shared_disposables(Arc::clone(&host), startup).unwrap();
-            assert!(result.closed_browser_ids.is_empty());
-            assert!(result.deleted_disposable_profile_ids.is_empty());
+        let startup = reap_shared_disposables(Arc::clone(&host), true).unwrap();
+        let receipt_path = super::super::service_store::default_service_state_path()
+            .unwrap()
+            .with_file_name("browser-session-reaper.json");
+        let receipt: serde_json::Value = serde_json::from_slice(
+            &fs::read(receipt_path).expect("startup pass must publish a receipt"),
+        )
+        .unwrap();
+        assert_eq!(receipt["outcome"], "completed");
+        assert_eq!(receipt["deletedDisposableProfileCount"], 1);
+        assert_eq!(startup.deleted_disposable_profile_ids, ["owned"]);
+        assert_eq!(receipt["closedBrowserCount"], 1);
+        assert_eq!(startup.closed_browser_ids, ["owned"]);
+        let pressure = reap_shared_disposables(host, false).unwrap();
+        assert!(pressure.closed_browser_ids.is_empty());
+        assert!(pressure.deleted_disposable_profile_ids.is_empty());
+        assert!(!owned_profile.exists());
+        assert!(retained_profile.is_dir());
+        assert!(unowned_root.is_dir());
+        let after_startup = store.load_session_state().unwrap();
+        assert!(retained_process.0.try_wait().unwrap().is_none());
+        assert!(unowned_process.0.try_wait().unwrap().is_none());
+        assert!(service_process.0.try_wait().unwrap().is_none());
+        for id in [retained_id, "unowned", profile_id] {
+            assert_eq!(
+                after_startup.disposable_profiles.get(id),
+                seeded.disposable_profiles.get(id)
+            );
         }
-        reap_shared_browser_sessions(host).unwrap();
+        for id in [retained_id, "unowned", browser_id] {
+            assert_eq!(after_startup.browsers.get(id), seeded.browsers.get(id));
+        }
+        assert!(!after_startup.disposable_profiles.contains_key("owned"));
+        assert!(!after_startup.browsers.contains_key("owned"));
+        let mut regular_baseline = after_startup.clone();
+        for id in [retained_id, "unowned"] {
+            regular_baseline.disposable_profiles.remove(id);
+            regular_baseline.browsers.remove(id);
+        }
+        store
+            .compare_and_save_session_state(&after_startup, &regular_baseline)
+            .unwrap();
+        let regular_host: SharedBrowserSessionHost = Arc::new(Mutex::new(None));
+        reap_shared_browser_sessions(regular_host).unwrap();
         let after = store.load_session_state().unwrap();
         assert_eq!(
             after.browsers.get(browser_id),

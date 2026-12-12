@@ -1354,12 +1354,12 @@ impl BrowserRuntimeDriver for BrowserManagerRuntime {
         #[cfg(target_os = "linux")]
         {
             let services = super::desktop_inventory::ServiceProfiles::current();
-            if allocations
+            if allocations.iter().any(|allocation| {
+                allocation.profile.id == super::remote_view::open::chromiumq::PROFILE
+                    || services.contains(&allocation.profile.user_data_dir)
+            }) || browsers
                 .iter()
-                .any(|allocation| services.contains(&allocation.profile.user_data_dir))
-                || browsers
-                    .iter()
-                    .any(|browser| services.matches_process(browser.pid))
+                .any(|browser| services.matches_process(browser.pid))
             {
                 return Ok(None);
             }
