@@ -289,7 +289,18 @@ impl Effects for Live {
 
     fn retire(&self, transaction: &UpgradeTransaction, hosts: &Hosts) -> Result<(), String> {
         verify_forward_runtime_process(&hosts.old)?;
-        retire_finalized_source_runtime_host(transaction, &hosts.selected)
+        retire_finalized_source_runtime_host(transaction, &hosts.selected)?;
+        for handoff in &transaction.runtime_handoffs {
+            crate::connection::connect_exact_runtime_peer(
+                &hosts.candidate.socket_dir,
+                &hosts.probe,
+            )?;
+            clear_candidate_runtime_handoff_descriptor(
+                &transaction.transaction_id,
+                &handoff.source_session,
+            )?;
+        }
+        Ok(())
     }
 
     fn supervise(
@@ -597,6 +608,8 @@ fn qualify_ledger_hosts(
         || convergence.lanes.len() != transaction.runtime_handoffs.len()
         || !transaction.runtime_handoffs.iter().all(|handoff| {
             handoff.should_finalize_source()
+                && crate::validation::is_valid_session_name(&handoff.source_session)
+                && crate::validation::is_valid_session_name(&handoff.candidate_session)
                 && handoff.source_runtime_host
                 && !handoff.irreversible_source_revocation
                 && handoff

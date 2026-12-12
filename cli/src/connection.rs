@@ -1808,6 +1808,11 @@ pub(crate) fn connect_exact_runtime_peer(
     {
         return Err("forward_finalize_connected_peer_mismatch".into());
     }
+    let current =
+        fs::symlink_metadata(&endpoint).map_err(|_| "forward_finalize_peer_unavailable")?;
+    if current.dev() != socket.dev() || current.ino() != socket.ino() {
+        return Err("forward_finalize_peer_socket_changed".into());
+    }
     crate::workstation_install::verify_forward_runtime_process(expected)?;
     Ok(stream)
 }
