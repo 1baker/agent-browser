@@ -9,13 +9,13 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import socket
 import struct
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-NODE = Path('/home/user/.local/share/adoptions/runtime/node-v24.22.1-linux-x64/bin/node')
 NODE_SHA = 'e32e2d16081cf644f88392934288086e7662529d0d43277c34f7aad2207cfafb'
 GOLDEN = 'scripts/fixtures/authelia-private-pipe-v1.json'
 OWN = ['packages/client/src/authelia-private-owner-channel.js',
@@ -80,15 +80,19 @@ def main():
     args.add_argument('--emit-golden', action='store_true')
     args.add_argument('--guard-run', action='store_true', help=argparse.SUPPRESS)
     options = args.parse_args()
-    if digest(NODE) != NODE_SHA:
+    node_on_path = shutil.which('node')
+    if node_on_path is None:
+        raise SystemExit('Pinned Node is required on PATH')
+    node = Path(node_on_path).resolve()
+    if digest(node) != NODE_SHA:
         raise SystemExit('Pinned Node changed')
     if options.guard_run:
         guard()
-        command = [str(NODE), '--permission', '--allow-fs-read=' + str(ROOT),
+        command = [str(node), '--permission', '--allow-fs-read=' + str(ROOT),
                    str(ROOT / 'scripts/test-authelia-private-receiver.js')]
         if options.emit_golden:
             command += ['--emit-golden']
-        os.execve(str(NODE), command, {'PATH': '/usr/bin:/bin', 'LANG': 'C'})
+        os.execve(str(node), command, {'PATH': '/usr/bin:/bin', 'LANG': 'C'})
     if options.evidence_dir is None:
         args.error('--evidence-dir is required')
     options.evidence_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -97,7 +101,9 @@ def main():
     command = [sys.executable, '-I', str(Path(__file__).resolve()), '--guard-run']
     if options.emit_golden:
         command += ['--emit-golden']
-    run = subprocess.run(command, cwd=ROOT, env={'PATH': '/usr/bin:/bin', 'LANG': 'C'},
+    node_directory = str(Path(node_on_path).absolute().parent)
+    test_path = os.pathsep.join((node_directory, '/usr/bin', '/bin'))
+    run = subprocess.run(command, cwd=ROOT, env={'PATH': test_path, 'LANG': 'C'},
                          capture_output=True, text=True, timeout=15)
     after = pins(emit_golden=options.emit_golden)
     receipt = {'started_at': started, 'finished_at': datetime.now(timezone.utc).isoformat(),

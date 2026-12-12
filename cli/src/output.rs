@@ -6461,6 +6461,7 @@ Usage: agent-browser remote-view open-viewers --cdp http://127.0.0.1:<port>
 
 Open or refocus the public Guacamole viewers for ready Remote View routes.
 The JSON verdict gives the route ID, tab ID and any Authelia sign-in status.
+Set AGENT_BROWSER_AUTHELIA_HOST to the sign-in hostname, for example example.org.
 Complete Authelia sign-in yourself when needs_human_signin is authelia.
 "##
         }

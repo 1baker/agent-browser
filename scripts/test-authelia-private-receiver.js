@@ -218,6 +218,7 @@ check('shadowed Buffer getters and methods cannot be invoked', () => {
   assert.equal(called, 0);
 });
 const { createAutheliaPrivateReceiver } = await import(receiverUrl);
+const allowedOrigin = 'https://example.org';
 const original = {
   wire: {
     originalContextDigest: header.originalContextDigest,
@@ -228,10 +229,10 @@ const original = {
   passwordRequest: {
     requestId: 'public-password-request', attemptId: 'public-password-attempt',
     clientId: 'public-client', taskId: 'public-task', targetId: 'public-target',
-    origin: 'https://auth.private-domain.example', recordId: 'authelia-owner', credentialType: 'password',
+    origin: allowedOrigin, recordId: 'authelia-owner', credentialType: 'password',
   },
   factorBinding: {
-    version: 'authelia-private-factor/v2', origin: 'https://auth.private-domain.example',
+    version: 'authelia-private-factor/v2', origin: allowedOrigin,
     factor_request_ref: 'public-factor-request', factor_attempt_ref: 'public-factor-attempt',
     factor_grant_ref: 'public-factor-grant', original_password_request_ref: 'public-password-request',
     original_password_attempt_ref: 'public-password-attempt', principal_ref: 'public-client',
@@ -281,8 +282,14 @@ function receiverFixture(overrides = {}, {onPrepare, changeAck, attempt = origin
     readTerminal: async () => ({terminal:false, authenticated:false, released:false}),
     ...overrides,
   };
-  return {adapter: createAutheliaPrivateReceiver(attempt, native), operations, native};
+  return {adapter: createAutheliaPrivateReceiver(attempt, native, allowedOrigin), operations, native};
 }
+
+check('receiver constructor refuses absent and mismatched configured origins', () => {
+  const {native} = receiverFixture();
+  assert.throws(() => createAutheliaPrivateReceiver(original, native));
+  assert.throws(() => createAutheliaPrivateReceiver(original, native, 'https://example.internal'));
+});
 
 {
   const {adapter, operations} = receiverFixture();
@@ -343,7 +350,7 @@ const hostOptions = {
   const {createAutheliaPrivateHostEntry} = await import(entryUrl);
   const {native, operations} = receiverFixture();
   let delegated = 0;
-  const entry = createAutheliaPrivateHostEntry({original, native, hostOptions, createHost(options) {
+  const entry = createAutheliaPrivateHostEntry({original, native, hostOptions, allowedOrigin, createHost(options) {
     delegated++;
     return {
       password: {async use(actor, request) {
@@ -422,7 +429,7 @@ const correctionChecks = [
       if (++reads !== 1) throw new Error('PUBLIC observation unavailable');
       return proof;
     }});
-    const entry = createAutheliaPrivateHostEntry({original, native, hostOptions, createHost(options) {
+    const entry = createAutheliaPrivateHostEntry({original, native, hostOptions, allowedOrigin, createHost(options) {
       return {
         password: {async use(actor, request) {
           const {receiver} = await options.resolveReceiver(actor, request);

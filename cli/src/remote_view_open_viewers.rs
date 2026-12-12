@@ -10,8 +10,6 @@ use crate::{
     remote_view_doctor::read_persisted_service_state,
 };
 
-const AUTHELIA_HOST: &str = "auth.private-domain.example";
-
 #[derive(Deserialize)]
 struct CdpTab {
     id: String,
@@ -44,6 +42,22 @@ pub(crate) fn run(cdp: Option<&str>) -> Result<(), &'static str> {
         })
         .ok_or("open-viewers requires --cdp http://127.0.0.1:<port>")?;
     let routes = ready_routes()?;
+    // This runtime setting identifies the trusted HTTPS sign-in redirect host.
+    let authelia_host = std::env::var("AGENT_BROWSER_AUTHELIA_HOST")
+        .map_err(|_| "open-viewers requires AGENT_BROWSER_AUTHELIA_HOST")?;
+    let authelia_host = authelia_host.trim();
+    if authelia_host.is_empty() {
+        return Err("open-viewers requires AGENT_BROWSER_AUTHELIA_HOST");
+    }
+    let authelia_host = match url::Host::parse(authelia_host) {
+        Ok(url::Host::Domain(domain))
+            if domain.eq_ignore_ascii_case(authelia_host)
+                && domain.split('.').all(|label| safe_identifier(label, "")) =>
+        {
+            domain
+        }
+        _ => return Err("AGENT_BROWSER_AUTHELIA_HOST must be a hostname"),
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -51,6 +65,7 @@ pub(crate) fn run(cdp: Option<&str>) -> Result<(), &'static str> {
     let viewers = runtime.block_on(open_viewers(
         endpoint.as_str().trim_end_matches('/'),
         &routes,
+        &authelia_host,
     ))?;
     println!("{}", serde_json::json!({ "viewers": viewers }));
     Ok(())
@@ -119,11 +134,11 @@ fn safe_identifier(value: &str, extra: &str) -> bool {
 }
 
 impl CdpTab {
-    fn is_authelia(url: &Url) -> bool {
-        url.scheme() == "https" && url.host_str() == Some(AUTHELIA_HOST)
+    fn is_authelia(url: &Url, authelia_host: &str) -> bool {
+        url.scheme() == "https" && url.host_str() == Some(authelia_host)
     }
 
-    fn matches(&self, route: &Url) -> bool {
+    fn matches(&self, route: &Url, authelia_host: &str) -> bool {
         if self.kind != "page" {
             return false;
         }
@@ -136,7 +151,7 @@ impl CdpTab {
 
         // Authelia's return URL identifies the route when a viewer is at sign-in.
         // HTTP redirects can inherit the original fragment on the outer URL.
-        Self::is_authelia(&url)
+        Self::is_authelia(&url, authelia_host)
             && url.query_pairs().any(|(name, value)| {
                 if name != "rd" {
                     return false;
@@ -151,10 +166,10 @@ impl CdpTab {
             })
     }
 
-    fn needs_human_signin(&self) -> Option<&'static str> {
+    fn needs_human_signin(&self, authelia_host: &str) -> Option<&'static str> {
         Url::parse(&self.url)
             .ok()
-            .filter(Self::is_authelia)
+            .filter(|url| Self::is_authelia(url, authelia_host))
             .map(|_| "authelia")
     }
 }
@@ -162,6 +177,7 @@ impl CdpTab {
 async fn open_viewers<'a>(
     endpoint: &str,
     routes: &'a [(String, Url)],
+    authelia_host: &str,
 ) -> Result<Vec<Viewer<'a>>, &'static str> {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -174,7 +190,7 @@ async fn open_viewers<'a>(
 
     let mut viewers = Vec::new();
     for (route_id, url) in routes {
-        let mut existing = tabs.iter().filter(|tab| tab.matches(url));
+        let mut existing = tabs.iter().filter(|tab| tab.matches(url, authelia_host));
         let tab_id = if let Some(tab) = existing.next() {
             if existing.next().is_some() || !safe_identifier(&tab.id, "") {
                 return Err("ambiguous or invalid existing viewer tab");
@@ -210,7 +226,7 @@ async fn open_viewers<'a>(
             let tab = tabs
                 .iter()
                 .find(|tab| tab.id == viewer.tab_id && tab.kind == "page");
-            viewer.needs_human_signin = tab.and_then(CdpTab::needs_human_signin);
+            viewer.needs_human_signin = tab.and_then(|tab| tab.needs_human_signin(authelia_host));
         }
         if viewers
             .iter()
@@ -241,4 +257,25 @@ async fn cdp_json<T: DeserializeOwned>(
         .json()
         .await
         .map_err(|_| "invalid viewer response from loopback CDP")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authelia_redirect_requires_https_and_the_exact_configured_host() {
+        for (url, expected) in [
+            ("https://example.org/", true),
+            ("https://sub.example.org/", false),
+            ("https://example.org.example.internal/", false),
+            ("http://example.org/", false),
+        ] {
+            assert_eq!(
+                CdpTab::is_authelia(&Url::parse(url).unwrap(), "example.org"),
+                expected,
+                "{url}"
+            );
+        }
+    }
 }

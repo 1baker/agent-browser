@@ -4,7 +4,13 @@ import { readFileSync } from "node:fs";
 const dashboard = readFileSync("packages/dashboard/src/components/compact-native-workspace.tsx", "utf8");
 assert.match(dashboard, /<BakerSession>/, "The primary dashboard must expose the dedicated start action");
 
-const { watchBakerSession } = await import("../packages/dashboard/src/lib/baker-session.ts");
+const { isBakerSessionAvailable, watchBakerSession } = await import("../packages/dashboard/src/lib/baker-session.ts");
+assert.equal(isBakerSessionAvailable("https://example.org", undefined), false);
+assert.equal(isBakerSessionAvailable("https://example.org", ""), false);
+assert.equal(isBakerSessionAvailable("https://example.org", "https://example.internal"), false);
+assert.equal(isBakerSessionAvailable("https://example.org", "https://example.org"), true);
+assert.equal(isBakerSessionAvailable("http://example.org", "http://example.org"), false);
+
 const root = "/api/baker/chromiumq/sessions";
 const generation = "0123456789abcdef0123456789abcdef";
 const calls: [string, string][] = [];

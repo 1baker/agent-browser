@@ -27,6 +27,8 @@ For an existing operator chromiumQ instance with approved loopback CDP access,
 refocuses the public Guacamole viewers for ready routes. Report
 `needs_human_signin: authelia` to the operator and leave the sign-in form
 untouched. Use the returned tab IDs to identify the viewers.
+The host must have `AGENT_BROWSER_AUTHELIA_HOST` set to the HTTPS sign-in
+hostname, such as `example.org`.
 
 ## Observation exports
 

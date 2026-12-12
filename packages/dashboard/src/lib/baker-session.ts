@@ -5,6 +5,10 @@ export type BakerSessionUpdate =
   | { state: "creating" | "starting" | "disconnected" | "ended" | "unauthorized" | "unknown" }
   | { state: "ready"; jpeg: string };
 
+export function isBakerSessionAvailable(origin: string, configuredOrigin: string | undefined): boolean {
+  return origin === configuredOrigin && origin.startsWith("https://");
+}
+
 function pause(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
   return new Promise(resolve => {

@@ -26,7 +26,7 @@ export type PasswordRequest = Readonly<{
   clientId: string;
   taskId: string;
   targetId: string;
-  origin: 'https://auth.private-domain.example';
+  origin: string;
   recordId: 'authelia-owner';
   credentialType: 'password';
 }>;
@@ -125,7 +125,7 @@ export interface PrivateReceiverAdapter {
   readTerminal(): Promise<TerminalResult>;
 }
 
-export function snapshotAutheliaOriginal(original: OriginalAttempt): OriginalAttempt;
+export function snapshotAutheliaOriginal(original: OriginalAttempt, allowedOrigin: string): OriginalAttempt;
 export function createAutheliaPrivateReceiver(
-  original: OriginalAttempt, native: NativePrivatePorts,
+  original: OriginalAttempt, native: NativePrivatePorts, allowedOrigin: string,
 ): Readonly<PrivateReceiverAdapter>;

@@ -2,7 +2,6 @@ import {
   createAutheliaPrivateOwnerWorker, held, isPort, snapshot, snapshotOriginalWire,
 } from './authelia-private-owner-worker.js';
 
-const origin = 'https://auth.private-domain.example';
 const passwordKeys = ['requestId', 'attemptId', 'clientId', 'taskId', 'targetId', 'origin', 'recordId', 'credentialType'];
 const factorKeys = [
   'version', 'origin', 'factor_request_ref', 'factor_attempt_ref', 'factor_grant_ref',
@@ -24,11 +23,14 @@ function match(value, expected, keys) {
   if (keys.some((key) => copy[key] !== expected[key])) throw held();
 }
 
-export function snapshotAutheliaOriginal(rawOriginal) {
+export function snapshotAutheliaOriginal(rawOriginal, allowedOrigin) {
+  // The trusted host supplies an exact HTTPS origin independently of the attempt.
+  if (typeof allowedOrigin !== 'string' || !allowedOrigin.startsWith('https://')
+      || URL.parse(allowedOrigin)?.origin !== allowedOrigin) throw held();
   const supplied = snapshot(rawOriginal, ['wire', 'passwordRequest', 'factorBinding']);
   const request = snapshot(supplied.passwordRequest, passwordKeys);
   const binding = snapshot(supplied.factorBinding, factorKeys);
-  if (!Object.values(request).every(text) || request.origin !== origin
+  if (!Object.values(request).every(text) || request.origin !== allowedOrigin
       || request.recordId !== 'authelia-owner' || request.credentialType !== 'password'
       || !factorKeys.slice(0, -2).every((key) => text(binding[key]))
       || binding.version !== 'authelia-private-factor/v2' || binding.origin !== request.origin
@@ -42,8 +44,8 @@ export function snapshotAutheliaOriginal(rawOriginal) {
   return Object.freeze({wire: snapshotOriginalWire(supplied.wire), passwordRequest: request, factorBinding: binding});
 }
 
-export function createAutheliaPrivateReceiver(rawOriginal, rawPorts) {
-  const {wire, passwordRequest: request, factorBinding: binding} = snapshotAutheliaOriginal(rawOriginal);
+export function createAutheliaPrivateReceiver(rawOriginal, rawPorts, allowedOrigin) {
+  const {wire, passwordRequest: request, factorBinding: binding} = snapshotAutheliaOriginal(rawOriginal, allowedOrigin);
 
   const native = snapshot(rawPorts, [
     'isCurrent', 'prepare', 'exchange', 'verifyPrivateReadiness', 'validatePassword',

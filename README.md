@@ -968,6 +968,13 @@ To open ready Guacamole route viewers in an existing chromiumQ instance, use
 uses the public operator URL for each ready route and refocuses matching tabs
 on rerun. A verdict with `needs_human_signin: authelia` means the operator must
 sign in in chromiumQ.
+Set `AGENT_BROWSER_AUTHELIA_HOST` to the HTTPS sign-in hostname (for example,
+`example.org`). The command requires this setting.
+
+Set `NEXT_PUBLIC_AGENT_BROWSER_AUTHELIA_ORIGIN` when building the dashboard to
+enable the session controls on that exact HTTPS origin, such as
+`https://example.org`. To redact deployment-specific hosts and publication sites, add both rule sets to
+the local `~/.agent-browser/sanitizer.json` override.
 
 The checkout's `scripts/chromiumq --remote-view` can start chromiumQ if its
 loopback CDP endpoint is unavailable, then open the viewers. Set `CHROMIUMQ_BIN`
