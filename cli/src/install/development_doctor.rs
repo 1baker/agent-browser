@@ -165,8 +165,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn inventory_readiness_error_diagnostic_reports_field_only() {
+    fn fixture_inventory_readiness(inventory: &Value) -> Value {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
 
@@ -183,13 +182,7 @@ mod tests {
         guard.set("AGENT_BROWSER_REMOTE_VIEW_APPLICATION", "agent-browser");
         guard.remove("AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE");
 
-        let mut fixture: Value = serde_json::from_str(include_str!(
-            "../../../docs/dev/contracts/remote-view-application-r3.v1.fixture.json"
-        ))
-        .unwrap();
-        fixture["inventory"]["desktops"][0]["lifecycle"]["unexpectedField"] =
-            json!("fixture-value-must-remain-private");
-        let body = fixture["inventory"].to_string();
+        let body = inventory.to_string();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             socket
@@ -207,7 +200,10 @@ mod tests {
                     length = Some(value.trim().parse::<usize>().unwrap());
                 }
             }
-            request.read_exact(&mut vec![0; length.unwrap()]).unwrap();
+            let mut request_body = vec![0; length.unwrap()];
+            request.read_exact(&mut request_body).unwrap();
+            let envelope: Value = serde_json::from_slice(&request_body).unwrap();
+            assert_eq!(envelope["request"]["operation"], "inventory");
             write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -217,6 +213,23 @@ mod tests {
         });
         let report = native_provider_readiness(None);
         server.join().unwrap();
+        report
+    }
+
+    fn fixture_inventory() -> Value {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../docs/dev/contracts/remote-view-application-r3.v1.fixture.json"
+        ))
+        .unwrap();
+        fixture["inventory"].clone()
+    }
+
+    #[test]
+    fn inventory_readiness_error_diagnostic_reports_field_only() {
+        let mut inventory = fixture_inventory();
+        inventory["desktops"][0]["lifecycle"]["unexpectedField"] =
+            json!("fixture-value-must-remain-private");
+        let report = fixture_inventory_readiness(&inventory);
         assert_eq!(report["ready"], false);
         assert_eq!(report["reason"], "inventory_unavailable_or_invalid");
         assert_eq!(report["decodeField"], "unexpectedField");
@@ -224,6 +237,25 @@ mod tests {
             .to_string()
             .contains("fixture-value-must-remain-private"));
         assert!(!report.to_string().contains("expected one of"));
+    }
+
+    #[test]
+    fn native_pool_capacity_excludes_reserved_desktops() {
+        let mut inventory = fixture_inventory();
+        let capacity = |inventory: &Value| {
+            let report = fixture_inventory_readiness(inventory);
+            assert_eq!(report["ready"], true, "{report}");
+            report["poolCapacity"].clone()
+        };
+        let reserved = capacity(&inventory);
+        assert_eq!(reserved["configuredCapacity"], 2);
+        assert_eq!(reserved["policyMaximumReserved"], 2);
+        assert_eq!(reserved["reservedAssignments"], 1);
+        assert_eq!(reserved["unassignedReadyDesktops"], 0);
+        inventory["assignments"][0]["state"] = json!("released");
+        let free = capacity(&inventory);
+        assert_eq!(free["reservedAssignments"], 0);
+        assert_eq!(free["unassignedReadyDesktops"], 1);
     }
 
     struct Fixture {
@@ -348,6 +380,8 @@ pub(super) fn native_provider_readiness(
         use crate::native::remote_view_application_http::RemoteViewApplicationHttp;
         use agent_browser_service_model::{
             RemoteViewApplicationAdapter, RemoteViewApplicationAdapterError,
+            RemoteViewApplicationReadinessScope, RemoteViewAssignmentState,
+            RemoteViewResourceState,
         };
         let get = |key| match settings {
             Some(settings) => settings.get(key).map(str::to_owned),
@@ -377,17 +411,55 @@ pub(super) fn native_provider_readiness(
             }
             "inventory_unavailable_or_invalid"
         })?;
-        if !inventory.policy.pools.contains_key(&pool) {
-            return Err("pool_not_admitted");
-        }
-        if settings.is_some() && !inventory.pools.iter().any(|entry| entry.name == pool) {
+        let policy = inventory
+            .policy
+            .pools
+            .get(&pool)
+            .ok_or("pool_not_admitted")?;
+        let resolved = inventory.pools.iter().find(|entry| entry.name == pool);
+        if settings.is_some() && resolved.is_none() {
             return Err("pool_not_resolved");
         }
-        Ok(pool)
+        let capacity = resolved.map(|entry| {
+            let reserved = inventory
+                .assignments
+                .iter()
+                .filter(|assignment| {
+                    assignment.pool_id == entry.pool_id
+                        && assignment.state != RemoteViewAssignmentState::Released
+                })
+                .count();
+            let unassigned_ready_desktops = inventory
+                .desktops
+                .iter()
+                .filter(|desktop| {
+                    entry.desktop_members.contains(&desktop.desktop_id)
+                        && desktop.lifecycle.as_ref().is_some_and(|lifecycle| {
+                            lifecycle.state == RemoteViewResourceState::Ready
+                                && lifecycle.readiness_scope
+                                    == RemoteViewApplicationReadinessScope::LiveResource
+                                && lifecycle.readiness_error.is_none()
+                        })
+                        && !inventory.assignments.iter().any(|assignment| {
+                            assignment.desktop_id == desktop.desktop_id
+                                && !matches!(assignment.state, RemoteViewAssignmentState::Released)
+                        })
+                })
+                .count();
+            json!({
+                "configuredCapacity": entry.capacity,
+                "policyMaximumReserved": policy.maximum_reserved,
+                "reservedAssignments": reserved,
+                "unassignedReadyDesktops": unassigned_ready_desktops,
+            })
+        });
+        Ok((pool, capacity))
     })();
     match result {
-        Ok(pool) => json!({"mode":"native_remote_view","ready":true,"helperRequired":false,
-            "proofScope":"provider_inventory","pool":pool}),
+        Ok((pool, capacity)) => {
+            json!({"mode":"native_remote_view","ready":true,"helperRequired":false,
+            "proofScope":"provider_inventory","pool":pool,"poolCapacity":capacity})
+        }
         Err(reason) => {
             let mut report = json!({"mode":"native_remote_view","ready":false,"helperRequired":false,
                 "proofScope":"provider_inventory","reason":reason});

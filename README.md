@@ -2084,6 +2084,17 @@ references it. Replacing the unit does not repair a browser already holding a
 deleted temporary directory; that requires a separate ownership-preserving
 recovery.
 
+Use `session supervisor prepare <session> --stream-port <port>` to render and
+enable a stopped supervisor for the selected native Remote View generation
+without starting it. It pins the selected socket directory. The host reads
+sealed native settings from its executable generation on every start.
+Optional handoff token file paths, header identity and presentation limits can
+be supplied in `~/.agent-browser/runtime-host.env`. Keep token values in
+their separate private files.
+
+Use `recover-host --apply --term-only` with the reviewed plan digest to stop
+the takeover if TERM fails to retire the source host.
+
 After an accepted workstation convergence, repeating `supervisor install` for
 the same lane and port may rebind its stale manifest to the exact selected
 generation. A clean candidate rollback may do the same only when that selected
@@ -6936,8 +6947,10 @@ verified registered browser and its handoff, and `tab new` can open a tab in
 that same browser after verifying the retained process, endpoint and target.
 Page actions still require explicit admission.
 
-Run `agent-browser chromiumq --check` to inspect the decision against the
-persisted SQLite inventory. It reports the action, profile path, PID, CDP port,
+Run `agent-browser chromiumq --check` to validate the native Remote View
+configuration and inspect the decision against persisted SQLite inventory.
+`remoteViewConfigured` reports configuration only. A legacy-only configuration
+returns `chromiumq_remote_view_not_configured`. It reports the action, profile path, PID, CDP port,
 session and handoff when available. It flags stale sessions using current CDP
 targets and leaves state unchanged. For a managed attachment, `worker` is
 `unavailable` when the routed worker socket is absent and `unknown` when

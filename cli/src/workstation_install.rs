@@ -5445,6 +5445,32 @@ pub(crate) fn generation_remote_view_public_origin(
     )
 }
 
+/// Resolve bindings from the immutable payload that will actually run.
+pub(crate) fn runtime_executable_remote_view_settings(
+    executable: &Path,
+) -> Result<Option<RemoteViewSettings>, String> {
+    let Some(generation) = executable
+        .parent()
+        .filter(|path| path.file_name().is_some_and(|name| name == "bin"))
+        .and_then(Path::parent)
+    else {
+        return Ok(None);
+    };
+    remote_view_settings::read_generation(&generation.join("support"))
+}
+
+/// Apply the sealed control bindings before the supervised daemon starts.
+/// Supplemental per-user values fill unset variables through the CLI allowlist.
+pub(crate) fn load_supervised_runtime_remote_view(executable: &Path) -> Result<(), String> {
+    if let Some(settings) = runtime_executable_remote_view_settings(executable)? {
+        for (key, value) in settings.environment() {
+            env::set_var(key, value);
+        }
+        crate::agent_env::load_supervised_runtime_env_file()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn selected_remote_view_settings() -> Result<Option<RemoteViewSettings>, String> {
     selected_remote_view_settings_at(&workstation_root()?)
 }
@@ -22659,6 +22685,15 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["AGENT_BROWSER_DASHBOARD_POR
         assert!(command_env
             .iter()
             .any(|(key, value)| { key == "AGENT_BROWSER_REMOTE_VIEW_POOL" && value == "fixture" }));
+        assert_eq!(
+            runtime_executable_remote_view_settings(
+                &staged.generation_path.join("bin/agent-browser")
+            )
+            .unwrap()
+            .as_ref()
+            .and_then(|settings| settings.get(remote_view_settings::POOL)),
+            Some("fixture")
+        );
         assert_eq!(
             generation_remote_view_public_origin(&staged.generation_path)
                 .unwrap()

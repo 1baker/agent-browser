@@ -315,9 +315,26 @@ fn chromiumq_check_does_not_create_runtime_state() {
         json!({"runtimeProfiles":{"baker-personal":{"userDataDir":profile}}}).to_string(),
     )
     .unwrap();
+    let legacy = fixture
+        .cli(&["chromiumq", "--check"])
+        .env("AGENT_BROWSER_CONFIG", &config)
+        .env("AGENT_BROWSER_REMOTE_VIEW_PROVIDER", "rdp_gateway")
+        .output()
+        .unwrap();
+    assert_eq!(legacy.status.code(), Some(2), "{legacy:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&legacy.stderr).trim(),
+        "chromiumq_remote_view_not_configured"
+    );
     let check = || {
         let output = fixture
             .cli(&["chromiumq", "--check"])
+            .env("AGENT_BROWSER_REMOTE_VIEW_ORIGIN", "http://127.0.0.1:19443")
+            .env("AGENT_BROWSER_REMOTE_VIEW_POOL", "fixture")
+            .env(
+                "AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE",
+                fixture.root.join("deliberately-absent.token"),
+            )
             .env("AGENT_BROWSER_CONFIG", &config)
             .env("AGENT_BROWSER_RUNTIME_HOST", "1")
             .output()
@@ -330,6 +347,7 @@ fn chromiumq_check_does_not_create_runtime_state() {
     };
     let open = check();
     assert_eq!(open["action"], "open");
+    assert_eq!(open["remoteViewConfigured"], true);
     assert_eq!(open["inMemoryProvenance"], "unknown");
 
     let mut browser = Command::new("/bin/bash")

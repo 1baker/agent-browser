@@ -5711,6 +5711,8 @@ Operations:
   list                 List all active sessions
   supervisor install <session> --stream-port <port>
                        Install or rebind one named lane under the selected Linux runtime host
+  supervisor prepare <session> --stream-port <port>
+                       Render and enable the selected native Remote View host without starting it
   supervisor status <session>
                        Report shared host, executable, restart, and lane-port readiness
   supervisor remove <session>
@@ -5729,6 +5731,7 @@ Examples:
   agent-browser session supervisor install messages-v4 --stream-port 39716
   agent-browser session supervisor status messages-v4 --json
   agent-browser session supervisor recover-host --dry-run --json
+  Add --term-only to recover-host --apply to stop if TERM does not retire the source.
   agent-browser session supervisor remove messages-v4
   agent-browser --session test open example.com
 "##
@@ -6459,8 +6462,9 @@ Usage: agent-browser chromiumq [--json | --check]
 Open or attach the configured baker-personal browser through Remote View.
 Set runtimeProfiles.baker-personal.userDataDir or use the profile catalog.
 Print the verified viewer URL. --json includes the existing session and PID on attach.
---check prints a read-only decision from persisted inventory and current CDP targets.
-It reports the profile, PID, CDP port, selected session, handoff and stale links when available.
+--check verifies native Remote View configuration, then prints a read-only decision
+from persisted inventory and current CDP targets. remoteViewConfigured indicates
+configuration only. It reports the profile, PID, CDP port, selected session, handoff and stale links when available.
 Offline check takes a standalone SQLite backup and a JSON array of page target IDs.
 It reports session IDs and eligibility reasons without contacting the browser or writing to the copy.
 Exit code 2 indicates refusal or invalid input.
@@ -7982,6 +7986,7 @@ Sessions:
   session                    Show current session name
   session list               List active sessions
   session supervisor install Install one named lane under the Linux runtime host
+  session supervisor prepare Enable a selected native runtime host without starting it
   session supervisor status  Report shared host and lane-port readiness
   session supervisor recover-host
                              Transfer a proven browserless host into supervisor custody

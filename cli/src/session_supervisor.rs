@@ -120,6 +120,7 @@ enum RecoverHostRequest {
     DryRun,
     Apply {
         expected_plan_digest: String,
+        term_only: bool,
     },
     Resume {
         transaction_id: String,
@@ -209,7 +210,8 @@ pub(crate) fn render_unit(executable_path: &str) -> Result<String, String> {
         }
     }
     Ok(format!(
-        "[Unit]\nDescription=Agent Browser user runtime host\nAfter=default.target\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=simple\nExecStart={executable} session supervisor run-host\nRestart=on-failure\nRestartSec=2\nKillMode=process\nMemoryHigh={memory_high}\nMemoryMax=infinity\n{resource_environment}NoNewPrivileges=true\nPrivateTmp=false\nStateDirectory=agent-browser/runtime-tmp/%N/tmp agent-browser/runtime-tmp/%N/var-tmp\nStateDirectoryMode=0700\nBindPaths=%S/agent-browser/runtime-tmp/%N/tmp:/tmp %S/agent-browser/runtime-tmp/%N/var-tmp:/var/tmp\n\n[Install]\nWantedBy=default.target\n"
+        "[Unit]\nDescription=Agent Browser user runtime host\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=simple\nExecStart={executable} session supervisor run-host\nRestart=on-failure\nRestartSec=2\nUnsetEnvironment={}\nKillMode=process\nMemoryHigh={memory_high}\nMemoryMax=infinity\n{resource_environment}NoNewPrivileges=true\nPrivateTmp=false\nStateDirectory=agent-browser/runtime-tmp/%N/tmp agent-browser/runtime-tmp/%N/var-tmp\nStateDirectoryMode=0700\nBindPaths=%S/agent-browser/runtime-tmp/%N/tmp:/tmp %S/agent-browser/runtime-tmp/%N/var-tmp:/var/tmp\n\n[Install]\nWantedBy=default.target\n",
+        crate::native::daemon::DEV_TRANSITION_ENV
     ))
 }
 
@@ -245,6 +247,19 @@ fn render_selected_runtime_drop_in(socket_dir: &Path) -> Result<String, String> 
         "[Service]\nEnvironment=AGENT_BROWSER_SOCKET_DIR={}\n",
         systemd_quote(socket_dir)
     ))
+}
+
+fn write_selected_runtime_drop_in(
+    paths: &SessionSupervisorPaths,
+    socket_dir: &Path,
+) -> Result<(), String> {
+    let contents = render_selected_runtime_drop_in(socket_dir)?;
+    let drop_in = selected_runtime_drop_in_path(paths);
+    if let Some(parent) = drop_in.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("could not create supervisor drop-in directory: {error}"))?;
+    }
+    replace_file(&drop_in, contents.as_bytes(), false)
 }
 
 fn legacy_unit_path(paths: &SessionSupervisorPaths) -> PathBuf {
@@ -332,8 +347,10 @@ fn run_session_supervisor_inner(args: &[String]) -> Result<Value, String> {
             }
             RecoverHostRequest::Apply {
                 expected_plan_digest,
+                term_only,
             } => crate::runtime_host_supervisor_takeover::apply_supervisor_takeover(
                 &expected_plan_digest,
+                term_only,
             )
             .and_then(|outcome| serde_json::to_value(outcome).map_err(|error| error.to_string())),
             RecoverHostRequest::Resume {
@@ -354,9 +371,9 @@ fn run_session_supervisor_inner(args: &[String]) -> Result<Value, String> {
         return Err(crate::validation::session_name_error(session));
     }
     match operation {
-        "install" => {
+        "install" | "prepare" => {
             let request = parse_install_request(args, base, session)?;
-            install_supervisor(&paths, &request)
+            install_supervisor(&paths, &request, operation == "prepare")
         }
         "status" => status_report(&paths, session).map(|report| json!(report)),
         "remove" => remove_supervisor(&paths, session),
@@ -366,7 +383,7 @@ fn run_session_supervisor_inner(args: &[String]) -> Result<Value, String> {
 }
 
 fn supervisor_usage() -> String {
-    "Usage: agent-browser session supervisor <install|status|remove> <session> [--stream-port <port>] [--runtime-profile <id>] [--config <path>]\n       agent-browser session supervisor recover-host <--dry-run|--apply> [--expected-plan-digest <sha256>]\n       agent-browser session supervisor recover-host --resume --transaction-id <id> --expected-revision <revision>".to_string()
+    "Usage: agent-browser session supervisor <install|prepare|status|remove> <session> [--stream-port <port>] [--runtime-profile <id>] [--config <path>]\n       agent-browser session supervisor recover-host <--dry-run|--apply> [--expected-plan-digest <sha256>] [--term-only]\n       agent-browser session supervisor recover-host --resume --transaction-id <id> --expected-revision <revision>".to_string()
 }
 
 fn parse_install_request(
@@ -420,6 +437,7 @@ fn parse_recover_host_request(args: &[String], base: usize) -> Result<RecoverHos
     let mut dry_run = false;
     let mut apply = false;
     let mut resume = false;
+    let mut term_only = false;
     let mut expected_plan_digest = None;
     let mut transaction_id = None;
     let mut expected_revision = None;
@@ -429,6 +447,7 @@ fn parse_recover_host_request(args: &[String], base: usize) -> Result<RecoverHos
             "--dry-run" => dry_run = true,
             "--apply" => apply = true,
             "--resume" => resume = true,
+            "--term-only" => term_only = true,
             "--expected-plan-digest" => {
                 index += 1;
                 expected_plan_digest = Some(
@@ -469,6 +488,9 @@ fn parse_recover_host_request(args: &[String], base: usize) -> Result<RecoverHos
             "recover-host requires exactly one of --dry-run, --apply, or --resume".to_string(),
         );
     }
+    if term_only && !apply {
+        return Err("--term-only is valid only with --apply".into());
+    }
     if resume {
         if expected_plan_digest.is_some() {
             return Err("--expected-plan-digest is not valid with --resume".to_string());
@@ -504,6 +526,7 @@ fn parse_recover_host_request(args: &[String], base: usize) -> Result<RecoverHos
     }
     Ok(RecoverHostRequest::Apply {
         expected_plan_digest: expected_plan_digest.to_ascii_lowercase(),
+        term_only,
     })
 }
 
@@ -589,6 +612,7 @@ pub(crate) fn start_runtime_host_supervisor_once() -> Result<(), String> {
 fn install_supervisor(
     paths: &SessionSupervisorPaths,
     request: &InstallRequest,
+    prepare_only: bool,
 ) -> Result<Value, String> {
     validate_install_request(request)?;
     let existing_manifests = supervised_manifests(paths)?;
@@ -628,7 +652,7 @@ fn install_supervisor(
         manifest.executable_path != executable_path
             || manifest.executable_sha256 != executable_sha256
     }) {
-        if accepted_selected_executable.is_none() {
+        if prepare_only || accepted_selected_executable.is_none() {
             return Err(format!(
                 "runtime_host_convergence_required: supervised lane {} records another executable generation",
                 stale.session
@@ -650,14 +674,61 @@ fn install_supervisor(
         },
     };
     validate_manifest(&manifest)?;
+    if prepare_only {
+        if existing_manifests.iter().any(|lane| {
+            lane.session == manifest.session
+                && (lane.stream_port != manifest.stream_port
+                    || lane.runtime_profile != manifest.runtime_profile
+                    || lane.service_config_path != manifest.service_config_path)
+        }) {
+            return Err("runtime_host_prepare_lane_conflict".into());
+        }
+        let observation = observe_systemd_unit(&request.session)?;
+        if observation.main_pid.is_some()
+            || !matches!(observation.active_state.as_str(), "inactive" | "failed")
+        {
+            return Err("runtime_host_prepare_requires_stopped_supervisor".into());
+        }
+        let ingress = crate::runtime_host_ingress::RuntimeHostIngressRepository::new(
+            crate::runtime_host_ingress::RuntimeHostIngressRepository::default_path(),
+        )
+        .load()?;
+        let selected = ingress.selected_backend();
+        let executable = Path::new(&manifest.executable_path);
+        let generation = executable
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name);
+        if selected.topology != crate::runtime_host_ingress::RuntimeHostTopology::SingleHost
+            || generation != Some(std::ffi::OsStr::new(&selected.generation_id))
+            || ingress.boot_epoch_status() != crate::process_identity::BootEpochStatus::Current
+            || ingress.active_transaction_id.is_some()
+            || ingress.candidate_backend().is_some()
+            || selected.binary_sha256 != manifest.executable_sha256
+        {
+            return Err("runtime_host_prepare_requires_current_selected_generation".into());
+        }
+        let settings =
+            crate::workstation_install::runtime_executable_remote_view_settings(executable)?;
+        if settings.is_none() {
+            return Err("chromiumq_remote_view_not_configured".into());
+        }
+        // Pin the endpoint takeover expects even when the user manager starts
+        // in a new boot, before the selected ingress process can be observed.
+        write_selected_runtime_drop_in(paths, &selected.socket_dir)?;
+    }
     write_manifest_and_unit(paths, &manifest)?;
     run_systemctl(&["--user", "daemon-reload"])?;
     let unit = unit_name(&request.session);
-    run_systemctl(&["--user", "enable", "--now", &unit])?;
-    admit_supervised_lane(&manifest)?;
+    if prepare_only {
+        run_systemctl(&["--user", "enable", &unit])?;
+    } else {
+        run_systemctl(&["--user", "enable", "--now", &unit])?;
+        admit_supervised_lane(&manifest)?;
+    }
     Ok(json!({
         "schemaVersion": SUPERVISOR_SCHEMA_VERSION,
-        "state": "installed",
+        "state": if prepare_only { "prepared" } else { "installed" },
         "session": request.session,
         "unit": unit,
         "manifestPath": manifest_path(paths, &request.session),
@@ -740,12 +811,7 @@ pub(crate) fn rebind_supervisors_after_accepted_upgrade(
     for manifest in &rebound {
         write_manifest_and_unit(&paths, manifest)?;
     }
-    let drop_in = selected_runtime_drop_in_path(&paths);
-    if let Some(parent) = drop_in.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("could not create supervisor drop-in directory: {error}"))?;
-    }
-    replace_file(&drop_in, expected_drop_in.as_bytes(), false)?;
+    write_selected_runtime_drop_in(&paths, &selected.socket_dir)?;
     run_systemctl(&["--user", "daemon-reload"])?;
     run_systemctl(&["--user", "enable", &unit])?;
     Ok(json!({
@@ -941,6 +1007,11 @@ fn run_supervised_host(paths: &SessionSupervisorPaths) -> Result<Value, String> 
                 })?;
             drop(listener);
         }
+    }
+    if !passive_start {
+        let executable = env::current_exe()
+            .map_err(|error| format!("could not resolve current executable: {error}"))?;
+        crate::workstation_install::load_supervised_runtime_remote_view(&executable)?;
     }
     env::set_var(crate::runtime_host::RUNTIME_HOST_ENV, "1");
     let token = generate_daemon_auth_token()?;
@@ -1658,6 +1729,15 @@ mod tests {
     }
 
     #[test]
+    fn runtime_host_unit_can_start_under_default_target() {
+        let unit = render_unit("/opt/fixture/bin/agent-browser").unwrap();
+        assert!(unit.contains("[Install]\nWantedBy=default.target\n"));
+        assert!(!unit.contains("After=default.target"), "{unit}");
+        assert!(unit.contains("Restart=on-failure\n"));
+        assert!(unit.contains("UnsetEnvironment=AGENT_BROWSER_DEV_TRANSITION_ID\n"));
+    }
+
+    #[test]
     fn runtime_unit_has_soft_memory_budget_without_killing_active_work() {
         let unit = render_unit("/home/test/bin/agent-browser").unwrap();
         assert!(unit.contains("MemoryHigh=25%\n"));
@@ -1998,6 +2078,7 @@ mod tests {
             "supervisor",
             "recover-host",
             "--apply",
+            "--term-only",
             "--expected-plan-digest",
             &"a".repeat(64),
         ]
@@ -2006,6 +2087,7 @@ mod tests {
             parse_recover_host_request(&apply, 0).expect("apply request"),
             RecoverHostRequest::Apply {
                 expected_plan_digest: "a".repeat(64),
+                term_only: true,
             }
         );
 

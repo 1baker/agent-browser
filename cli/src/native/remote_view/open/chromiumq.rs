@@ -360,6 +360,7 @@ pub(crate) fn check_store_copy(
 pub(crate) fn check() -> Result<Value, String> {
     use crate::native::browser_session_store::BrowserSessionSqliteStore;
     use crate::process_identity::{observe_process, ProcessObservation};
+    crate::native::browser_session_remote_view::require_chromiumq_remote_view_configuration()?;
     let db = BrowserSessionSqliteStore::default_sqlite_path()?;
     let store = match std::fs::symlink_metadata(&db) {
         Ok(_) => Some(BrowserSessionSqliteStore::open_for_chromiumq_check(&db)?),
@@ -387,6 +388,7 @@ pub(crate) fn check() -> Result<Value, String> {
         .collect::<Vec<_>>();
     let mut result = json!({
         "profilePath": path, "inMemoryProvenance": "unknown", "browserRowSource": null,
+        "remoteViewConfigured": true,
         "pid": null, "cdpPort": null, "session": null, "handoffId": null,
         "worker": "not_applicable"
     });
