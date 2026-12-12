@@ -595,14 +595,10 @@ impl<
 
     fn observe_native_handoff_use(
         &mut self,
+        expected: &BrowserSessionState,
         target: &RemoteViewTabHandoffTarget,
         registered: &RemoteViewNativeHandoffObservation,
     ) -> Result<RemoteViewNativeHandoffUseRead, String> {
-        self.require_operation()?;
-        let expected = self
-            .expected
-            .as_ref()
-            .ok_or("remote_view_session_operation_baseline_missing")?;
         if expected.browsers.get(&target.browser.id) != Some(&target.browser)
             || expected.tabs.get(&target.tab.id) != Some(&target.tab)
             || expected.sessions.get(&target.session.id) != Some(&target.session)

@@ -30,3 +30,11 @@ Source commits `62651d20fc6ed2c40e4d88d6ce043f994fd304e4` and `1d1b01039827e1c18
 | Upstream commit | Disposition | Verification |
 | --- | --- | --- |
 | `62651d20f`, `1d1b01039` | Adapted Linux kernel liveness and birth-token matching for browser-level readback. A matching live instance keeps readback pending without dispatching to the runtime worker. Missing, replaced or ambiguous process evidence goes through the existing full readback. Target readback and effect admission continue to use the full observation and owner checks. | An offline fixture reads a live original with the worker unavailable, and shows that a changed birth token or an apply request still requires the worker. The existing retirement fixture checks that a mismatched live PID is untouched and a dead PID is observed as ended. |
+
+## Bounded native handoff observation
+
+Source commits `34624c567`, `fdc00c204` and `6bb71a8f3`. Fork baseline `f313f915cc59fcd1ad66e03d06e5608c5f98a8a6` (#2062 Slice 6).
+
+| Upstream commit | Disposition | Verification |
+| --- | --- | --- |
+| `34624c567`, `fdc00c204`, `6bb71a8f3` | Adapt the read-only exact handoff observation and reuse its result within warm preparation and the owner maintenance pass. Retain the fork's active-inventory and published-launch custody join, the provider's check during observation, the live generation readback, and the full preparation and focus checks for effects. | The synthetic owner fixture requires one assignment observation for warm preparation and one use observation for pending maintenance. It also verifies that unrelated retirement data cannot block a pending read, that stale or absent assignments preserve the binding and pending hold, and that competing publication prevents recording first use. Provider-wire fixtures cover exact context, post-read generation changes and missing context. |

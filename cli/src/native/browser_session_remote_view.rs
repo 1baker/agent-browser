@@ -497,12 +497,13 @@ impl BrowserSessionEffects for RuntimeSessionEffects {
     }
     fn observe_native_handoff_use(
         &mut self,
+        expected: &BrowserSessionState,
         target: &RemoteViewTabHandoffTarget,
         registered: &RemoteViewNativeHandoffObservation,
     ) -> Result<RemoteViewNativeHandoffUseRead, String> {
         match self {
-            Self::Local(e) => e.observe_native_handoff_use(target, registered),
-            Self::Remote(e) => e.observe_native_handoff_use(target, registered),
+            Self::Local(e) => e.observe_native_handoff_use(expected, target, registered),
+            Self::Remote(e) => e.observe_native_handoff_use(expected, target, registered),
         }
     }
     fn reconcile_profile_browser(

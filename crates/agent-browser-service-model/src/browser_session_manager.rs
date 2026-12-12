@@ -80,6 +80,7 @@ pub trait BrowserSessionEffects {
     /// Public command evidence must never substitute this owner read.
     fn observe_native_handoff_use(
         &mut self,
+        _expected: &BrowserSessionState,
         _target: &crate::RemoteViewTabHandoffTarget,
         _registered: &crate::RemoteViewNativeHandoffObservation,
     ) -> Result<crate::RemoteViewNativeHandoffUseRead, String> {

@@ -5268,6 +5268,56 @@ fn native_use_owner_reconciles_registration_restart_generation_and_publication_c
         "native_use_pending"
     );
     assert!(consumer.state().pending_human_tabs.contains_key(tab));
+    let bound = consumer.state().remote_view_tab_handoffs[id].clone();
+    // Pending reads should not load unrelated retirement history. Preserve
+    // the row exactly so maintenance and used paths still run their full checks.
+    let db = rusqlite::Connection::open(fixture.root.join("runtime.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TEMP TABLE saved_retirement AS SELECT * FROM state_documents
+          WHERE kind='browser_idle_retirement_custody';
+         INSERT INTO state_documents(kind,schema_version,json)
+         VALUES ('browser_idle_retirement_custody','synthetic','{}')
+         ON CONFLICT(kind) DO UPDATE SET schema_version='synthetic';",
+    )
+    .unwrap();
+    provider.borrow_mut().operations.clear();
+    let repeated = prepare(&mut consumer, 112);
+    assert_eq!(
+        repeated["data"]["correlationId"],
+        resumed["data"]["correlationId"]
+    );
+    assert_eq!(consumer.state().remote_view_tab_handoffs[id], bound);
+    assert_eq!(
+        provider
+            .borrow()
+            .operations
+            .iter()
+            .filter(|op| **op == "observe_assignment")
+            .count(),
+        1,
+        "warm preparation resolves the exact provider assignment once"
+    );
+    provider.borrow_mut().operations.clear();
+    let pending = observe(&mut consumer, 112);
+    assert_eq!(pending["data"]["status"], "native_use_pending", "{pending}");
+    db.execute_batch(
+        "DELETE FROM state_documents WHERE kind='browser_idle_retirement_custody';
+         INSERT INTO state_documents SELECT * FROM saved_retirement;",
+    )
+    .unwrap();
+    provider.borrow_mut().operations.clear();
+    consumer.reap(112).unwrap();
+    assert_eq!(
+        provider
+            .borrow()
+            .operations
+            .iter()
+            .filter(|op| **op == "observe_native_handoff_use")
+            .count(),
+        1,
+        "pending maintenance reads the same handoff once"
+    );
+    assert_eq!(consumer.state().remote_view_tab_handoffs[id], bound);
     // Producer retention can remove the context entirely. The owner must
     // recreate only that short context, preserving the exact task and hold.
     let link_before_missing = consumer.state().remote_view_tab_handoffs[id].clone();
@@ -5318,9 +5368,21 @@ fn native_use_owner_reconciles_registration_restart_generation_and_publication_c
     );
     provider.borrow_mut().native_observation_expired = false;
     provider.borrow_mut().native_viewing_generation = Some(999);
+    let binding_before_refusal = consumer.state().remote_view_tab_handoffs[id].clone();
     let stale = observe(&mut consumer, 115);
     assert_eq!(stale["success"], false, "{stale}");
+    let assignments = std::mem::take(&mut provider.borrow_mut().assignments);
+    let absent = observe(&mut consumer, 115);
+    assert_eq!(absent["success"], false, "{absent}");
+    provider.borrow_mut().assignments = assignments;
+    assert_eq!(
+        consumer.state().remote_view_tab_handoffs[id],
+        binding_before_refusal
+    );
     assert!(consumer.state().pending_human_tabs.contains_key(tab));
+    assert!(consumer.state().tab_metadata[tab]
+        .first_human_use_at_ms
+        .is_none());
     let relocated = prepare(&mut consumer, 116);
     assert_eq!(relocated["success"], true, "{relocated}");
     assert_ne!(
