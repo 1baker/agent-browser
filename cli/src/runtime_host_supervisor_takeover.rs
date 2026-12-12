@@ -117,11 +117,12 @@ pub(crate) struct SupervisorTakeoverOutcome {
 }
 
 pub(crate) fn plan_supervisor_takeover() -> Result<SupervisorTakeoverPlan, String> {
-    plan_supervisor_takeover_with_admission(None)
+    plan_supervisor_takeover_with_admission(None, None)
 }
 
 fn plan_supervisor_takeover_with_admission(
     parent_admission_transaction_id: Option<&str>,
+    exact_unit_state: Option<&str>,
 ) -> Result<SupervisorTakeoverPlan, String> {
     let repository =
         RuntimeHostIngressRepository::new(RuntimeHostIngressRepository::default_path());
@@ -168,7 +169,13 @@ fn plan_supervisor_takeover_with_admission(
         && supervisor.sub_state == "running"
         && supervisor.main_pid == Some(selected.pid);
 
-    validate_supervisor(&selected, &supervisor, already_supervised, &mut blockers);
+    validate_supervisor(
+        &selected,
+        &supervisor,
+        already_supervised,
+        exact_unit_state,
+        &mut blockers,
+    );
     validate_runtime_conflicts(
         &selected,
         &supervisor,
@@ -228,7 +235,7 @@ pub(crate) fn apply_supervisor_takeover(
     term_only: bool,
 ) -> Result<SupervisorTakeoverOutcome, String> {
     let initial = plan_supervisor_takeover()?;
-    apply_supervisor_takeover_from_plan(initial, expected_plan_digest, None, term_only)
+    apply_supervisor_takeover_from_plan(initial, expected_plan_digest, None, term_only, None, None)
 }
 
 fn apply_supervisor_takeover_from_plan(
@@ -236,6 +243,8 @@ fn apply_supervisor_takeover_from_plan(
     expected_plan_digest: &str,
     parent_admission_transaction_id: Option<&str>,
     term_only: bool,
+    exact_unit_state: Option<&str>,
+    before_signal: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<SupervisorTakeoverOutcome, String> {
     require_plan_digest(&initial, expected_plan_digest)?;
     if initial.disposition == SupervisorTakeoverDisposition::AlreadySupervised {
@@ -244,7 +253,8 @@ fn apply_supervisor_takeover_from_plan(
     require_ready_plan(&initial)?;
 
     let _lock = acquire_takeover_lock()?;
-    let plan = plan_supervisor_takeover_with_admission(parent_admission_transaction_id)?;
+    let plan =
+        plan_supervisor_takeover_with_admission(parent_admission_transaction_id, exact_unit_state)?;
     require_plan_digest(&plan, expected_plan_digest)?;
     require_ready_plan(&plan)?;
     let source_identity = plan
@@ -269,7 +279,13 @@ fn apply_supervisor_takeover_from_plan(
     };
     write_transaction(&transaction)?;
 
-    let effect_result = execute_takeover(&plan, &source_identity, &mut transaction, term_only);
+    let effect_result = execute_takeover(
+        &plan,
+        &source_identity,
+        &mut transaction,
+        term_only,
+        before_signal,
+    );
     if let Err(error) = effect_result {
         transaction.failure = Some(error.clone());
         if matches!(
@@ -320,14 +336,17 @@ pub(crate) fn ensure_selected_runtime_host_supervised_with_admission(
     if let Some(parent_id) = parent_admission_transaction_id {
         retire_superseded_runtime_hosts_for_accepted_upgrade(parent_id)?;
     }
-    ensure_exact_selected_runtime_host_supervised(parent_admission_transaction_id, None)
+    ensure_exact_selected_runtime_host_supervised(parent_admission_transaction_id, None, None, None)
 }
 
 pub(crate) fn ensure_exact_selected_runtime_host_supervised(
     parent_admission_transaction_id: Option<&str>,
     expected: Option<(&RuntimeHostBackend, &str)>,
+    exact_unit_state: Option<&str>,
+    before_signal: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<SupervisorTakeoverOutcome, String> {
-    let plan = plan_supervisor_takeover_with_admission(parent_admission_transaction_id)?;
+    let plan =
+        plan_supervisor_takeover_with_admission(parent_admission_transaction_id, exact_unit_state)?;
     if let Some((backend, start_token)) = expected {
         if &plan.selected_backend != backend
             || plan
@@ -346,7 +365,9 @@ pub(crate) fn ensure_exact_selected_runtime_host_supervised(
                 plan,
                 &plan_digest,
                 parent_admission_transaction_id,
-                false,
+                before_signal.is_some(),
+                exact_unit_state,
+                before_signal,
             )?
         }
         SupervisorTakeoverDisposition::Blocked => {
@@ -354,7 +375,8 @@ pub(crate) fn ensure_exact_selected_runtime_host_supervised(
             unreachable!("blocked supervisor takeover plan was accepted")
         }
     };
-    let verified = plan_supervisor_takeover_with_admission(parent_admission_transaction_id)?;
+    let verified =
+        plan_supervisor_takeover_with_admission(parent_admission_transaction_id, exact_unit_state)?;
     if verified.disposition != SupervisorTakeoverDisposition::AlreadySupervised {
         return Err(format!(
             "runtime_host_supervisor_post_upgrade_verification_failed:{:?}",
@@ -725,6 +747,7 @@ fn execute_takeover(
     source_identity: &RecordedProcessIdentity,
     transaction: &mut SupervisorTakeoverTransaction,
     term_only: bool,
+    before_signal: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<(), String> {
     advance_transaction(transaction, SupervisorTakeoverState::CensusStable)?;
     write_admission_drain(transaction)?;
@@ -744,6 +767,9 @@ fn execute_takeover(
         takeover_admission_owner_id(transaction),
         transaction.parent_admission_transaction_id.is_some(),
     )?;
+    if let Some(check) = before_signal {
+        check()?;
+    }
     advance_transaction(transaction, SupervisorTakeoverState::SourceRetiring)?;
 
     process.signal(VerifiedProcessSignal::Terminate)?;
@@ -814,6 +840,7 @@ fn validate_supervisor(
     selected: &RuntimeHostBackend,
     supervisor: &RuntimeHostSupervisorObservation,
     already_supervised: bool,
+    exact_unit_state: Option<&str>,
     blockers: &mut Vec<SupervisorTakeoverBlocker>,
 ) {
     if supervisor.load_state != "loaded" {
@@ -823,14 +850,22 @@ fn validate_supervisor(
             "The shared runtime-host unit is not loaded.",
         );
     }
-    if !matches!(
-        supervisor.unit_file_state.as_str(),
-        "enabled" | "enabled-runtime" | "static"
+    let unit_state = supervisor.unit_file_state.as_str();
+    if exact_unit_state.map_or_else(
+        || !matches!(unit_state, "enabled" | "enabled-runtime" | "static"),
+        |expected| !matches!(expected, "enabled" | "disabled") || unit_state != expected,
     ) {
         push_blocker(
             blockers,
             "blocked_supervisor_not_enabled",
             "The shared runtime-host unit is not enabled.",
+        );
+    }
+    if exact_unit_state.is_some() && !already_supervised && supervisor.active_state != "inactive" {
+        push_blocker(
+            blockers,
+            "blocked_supervisor_unit_not_inactive",
+            "The shared runtime-host unit changed state during terminal-lane recovery.",
         );
     }
     if supervisor.manifests.is_empty() {
@@ -998,6 +1033,9 @@ fn revalidate_source(
     }
     let ports = listener_ports_for_pid(plan.selected_backend.pid)?;
     let supervisor = crate::session_supervisor::runtime_host_supervisor_observation()?;
+    if supervisor.unit_file_state != plan.supervisor.unit_file_state {
+        return Err("blocked_supervisor_unit_state_changed_before_signal".into());
+    }
     if digest_json(&supervisor.manifests)? != digest_json(&plan.supervisor.manifests)? {
         return Err("blocked_supervisor_manifest_changed_before_signal".to_string());
     }
@@ -1636,7 +1674,7 @@ mod tests {
         observation.executable_matches = false;
         let mut blockers = Vec::new();
 
-        validate_supervisor(&selected, &observation, false, &mut blockers);
+        validate_supervisor(&selected, &observation, false, None, &mut blockers);
 
         assert!(blockers.is_empty());
     }

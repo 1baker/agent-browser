@@ -1732,6 +1732,61 @@ pub(crate) fn finalize_existing_runtime_peer(
     source: &crate::runtime_adoption::RuntimeHostIdentityEvidence,
     session: &str,
 ) -> Result<(), String> {
+    let response = query_exact_runtime_lane(
+        socket_dir,
+        source,
+        session,
+        "runtime_handoff_finalize",
+        false,
+    )?;
+    if !response.success {
+        return Err(match response.error {
+            Some(error) => format!("forward_finalize_effect_unproven: {error}"),
+            None => "forward_finalize_effect_unproven".into(),
+        });
+    }
+    if !response.data.is_some_and(|data| {
+        data["finalized"] == true
+            && data["browserPreserved"] == true
+            && data["sessionName"].as_str() == Some(session)
+    }) {
+        return Err("forward_finalize_effect_unproven".into());
+    }
+    Ok(())
+}
+
+/// Ask the old peer about an existing lane without starting or attaching a browser.
+#[cfg(target_os = "linux")]
+pub(crate) fn prove_exact_runtime_lane_browser_absent(
+    socket_dir: &Path,
+    source: &crate::runtime_adoption::RuntimeHostIdentityEvidence,
+    session: &str,
+) -> Result<(), String> {
+    let response = query_exact_runtime_lane(socket_dir, source, session, "tab_list", true)?;
+    if !response.success
+        && matches!(
+            response.error.as_deref(),
+            Some(NO_LAUNCH_SESSION_ABSENT | "no_launch_browser_unavailable")
+        )
+    {
+        return Ok(());
+    }
+    Err(match response.error {
+        Some(error) if !response.success => {
+            format!("forward_terminal_peer_browser_absence_unproven: {error}")
+        }
+        _ => "forward_terminal_peer_browser_absence_unproven".into(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn query_exact_runtime_lane(
+    socket_dir: &Path,
+    source: &crate::runtime_adoption::RuntimeHostIdentityEvidence,
+    session: &str,
+    action: &str,
+    no_launch: bool,
+) -> Result<Response, String> {
     let stream = connect_exact_runtime_peer(socket_dir, source)?;
     let uid = unsafe { libc::geteuid() };
     let token = read_managed_preflight_metadata(&socket_dir.join("runtime-host.token"), uid)
@@ -1741,26 +1796,20 @@ pub(crate) fn finalize_existing_runtime_peer(
         return Err("forward_finalize_peer_auth_invalid".into());
     }
     crate::workstation_install::verify_forward_runtime_process(source)?;
+    let request_id = uuid::Uuid::new_v4().to_string();
     let request = serde_json::json!({
-        "id": uuid::Uuid::new_v4().to_string(),
-        "action": "runtime_handoff_finalize",
+        "id": request_id,
+        "action": action,
+        "noLaunch": no_launch,
         (crate::runtime_host::RUNTIME_HOST_LANE_FIELD): session,
     });
-    let request_id = request["id"].as_str().unwrap().to_owned();
     let request = with_daemon_auth_token(request, token.to_owned())?;
     let response = send_authenticated_command(Connection::Unix(stream), &request)
         .map_err(|_| "forward_finalize_effect_uncertain")?;
-    if !response.success
-        || response.id.as_deref() != Some(&request_id)
-        || !response.data.is_some_and(|data| {
-            data["finalized"] == true
-                && data["browserPreserved"] == true
-                && data["sessionName"].as_str() == Some(session)
-        })
-    {
+    if response.id.as_deref() != Some(request_id.as_str()) {
         return Err("forward_finalize_effect_unproven".into());
     }
-    Ok(())
+    Ok(response)
 }
 
 /// Connect without allowing a fallback startup and qualify the kernel peer.
@@ -1951,6 +2000,78 @@ mod tests {
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn forward_exact_peer_preserves_refusal_and_requires_exact_absence_reply() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::net::UnixListener;
+
+        let directory = env::temp_dir().join(format!("ab-terminal-peer-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let endpoint = directory.join("runtime-host.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        let token_path = directory.join("runtime-host.token");
+        fs::write(&token_path, "a".repeat(64)).unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let metadata = fs::symlink_metadata(&endpoint).unwrap();
+        let pid = std::process::id();
+        let identity = crate::process_identity::capture_process_identity(pid, None, None).unwrap();
+        let mut executable = fs::File::open(format!("/proc/{pid}/exe")).unwrap();
+        let mut digest = Sha256::new();
+        std::io::copy(&mut executable, &mut digest).unwrap();
+        let source = crate::runtime_adoption::RuntimeHostIdentityEvidence {
+            endpoint_key: "runtime-host".into(),
+            generation_id: "fixture-source".into(),
+            binary_sha256: format!("{:x}", digest.finalize()),
+            pid,
+            process_start_token: identity.start_token,
+            executable_path: identity.executable_path,
+            socket_identity: format!("unix:{}:{}", metadata.dev(), metadata.ino()),
+            observation_only: false,
+        };
+        let worker = std::thread::spawn(move || {
+            for (action, error) in [
+                (
+                    "runtime_handoff_finalize",
+                    "runtime_lifecycle_relinquish_authority_unproven",
+                ),
+                ("tab_list", "no_launch_session_absent"),
+                ("tab_list", "no_launch_browser_unavailable"),
+                ("tab_list", "no_launch_browser_stale"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut stream).read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["action"], action);
+                assert_eq!(request["noLaunch"], action == "tab_list");
+                assert_eq!(
+                    request[crate::runtime_host::RUNTIME_HOST_LANE_FIELD],
+                    "fixture-lane"
+                );
+                let reply =
+                    serde_json::json!({"id": request["id"], "success": false, "error": error});
+                writeln!(stream, "{reply}").unwrap();
+            }
+        });
+        assert_eq!(
+            finalize_existing_runtime_peer(&directory, &source, "fixture-lane").unwrap_err(),
+            "forward_finalize_effect_unproven: runtime_lifecycle_relinquish_authority_unproven"
+        );
+        for _ in 0..2 {
+            prove_exact_runtime_lane_browser_absent(&directory, &source, "fixture-lane").unwrap();
+        }
+        assert_eq!(
+            prove_exact_runtime_lane_browser_absent(&directory, &source, "fixture-lane")
+                .unwrap_err(),
+            "forward_terminal_peer_browser_absence_unproven: no_launch_browser_stale"
+        );
+        worker.join().unwrap();
         fs::remove_dir_all(&directory).unwrap();
     }
 
