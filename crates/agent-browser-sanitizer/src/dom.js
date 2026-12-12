@@ -87,6 +87,20 @@
         setTimeout(restore, 45000);
         for (const { node, property, next } of changes) node[property] = next;
         const rendered = roots.filter(root => root.nodeType === 9).map(root => root.body.innerText);
+        // Per-node edits miss values split across adjacent elements or lines.
+        // Re-check the rendered, concatenated text, also with line breaks next
+        // to '@' or '.' removed, and fail closed if any rule still matches.
+        const joinSplitLines = value =>
+            value.replace(/\s*\n\s*([@.])/g, "$1").replace(/([@.])\s*\n\s*/g, "$1");
+        if (rendered.flatMap(value => [value, joinSplitLines(value)]).some(value =>
+            expressions.some(([, pattern]) => {
+                pattern.lastIndex = 0;
+                return pattern.test(value);
+            })
+        )) {
+            restore();
+            return { ok: false };
+        }
         const text = rendered.concat(visibleText.map(node => node.data)).join("\n");
         return { ok: true, expected: [...expected], originals: [...originals], text };
     } catch (_) {

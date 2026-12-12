@@ -195,7 +195,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pdf_refuses_shipped_sanitizer_defaults_before_printing() {
+    async fn sanitizer_redteam_pdf_refuses_shipped_defaults_before_printing() {
         assert_pdf_refused(None, "sanitize_unsupported").await;
     }
 

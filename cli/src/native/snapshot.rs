@@ -572,6 +572,13 @@ pub async fn take_snapshot(
     let sanitizer = super::observation_sanitizer::load()?;
     let sanitized = sanitizer.sanitize_text(&trimmed);
     sanitizer.verify_text(&sanitized, &[])?;
+    // Adjacent text nodes, one per line, so a value split across lines is rejoined.
+    let names: Vec<&str> = tree_nodes
+        .iter()
+        .map(|node| node.name.as_str())
+        .filter(|name| !name.is_empty())
+        .collect();
+    sanitizer.verify_joined(&names.join("\n"))?;
     Ok(sanitized)
 }
 

@@ -14,7 +14,7 @@ pub(crate) mod action_commands {
     };
     use crate::native::inspect_server::InspectServer;
     use crate::native::network;
-    use crate::native::observation_sanitizer::sanitize_json;
+    use crate::native::observation_sanitizer::{sanitize_html, sanitize_json};
     use crate::native::service_diagnostics::truncate_utf8;
     use crate::native::service_probe::handle_bounded_service_evaluate;
     use crate::native::webdriver::backend::BrowserBackend;
@@ -133,7 +133,7 @@ pub(crate) mod action_commands {
             if state.browser.is_none() {
                 let html = wb.get_content().await?;
                 let url = wb.get_url().await.unwrap_or_default();
-                return sanitize_json(json!({ "html" : html, "origin" : url }));
+                return sanitize_html(html, url);
             }
         }
         let desired_url = state
@@ -170,7 +170,7 @@ pub(crate) mod action_commands {
             .get_url()
             .await
             .unwrap_or_default();
-        sanitize_json(json!({ "html" : html, "origin" : url }))
+        sanitize_html(html, url)
     }
     pub(crate) async fn handle_setcontent(
         cmd: &Value,

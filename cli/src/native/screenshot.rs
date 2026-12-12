@@ -946,3 +946,7 @@ mod tests {
         assert_eq!(projected[0].box_.y, 1012);
     }
 }
+
+#[cfg(test)]
+#[path = "test_fixtures/sanitizer/redteam.rs"]
+mod sanitizer_redteam;

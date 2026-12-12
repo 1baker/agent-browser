@@ -6,6 +6,8 @@ pub(super) const HEADER: &str =
 pub(super) struct Word<'a> {
     pub text: &'a str,
     pub confidence: f64,
+    /// Page, block, paragraph and line numbers.
+    pub line: [&'a str; 4],
 }
 
 pub(super) fn parse_tsv(tsv: &str) -> Result<Vec<Word<'_>>, &'static str> {
@@ -33,7 +35,17 @@ pub(super) fn parse_tsv(tsv: &str) -> Result<Vec<Word<'_>>, &'static str> {
                 if !(0.0..=100.0).contains(&confidence) || text.is_empty() {
                     return Err(INCONCLUSIVE);
                 }
-                words.push(Word { text, confidence });
+                let line = [
+                    coordinates[0],
+                    coordinates[1],
+                    coordinates[2],
+                    coordinates[3],
+                ];
+                words.push(Word {
+                    text,
+                    confidence,
+                    line,
+                });
             }
             "1" | "2" | "3" | "4" if *confidence == "-1" && word.is_empty() => {}
             _ => return Err(INCONCLUSIVE),

@@ -1,0 +1,22 @@
+[
+  {"id":"body","text":"body@example.org","ax":"body@example.org","dom":"redacted","pixels":"email","replacement":"[email]","html":"<p>body@example.org</p>"},
+  {"id":"body-token","text":"Bearer fixturebody42","ax":"Bearer fixturebody42","dom":"redacted","pixels":"token-placeholder","replacement":"[token]","html":"<p>Bearer fixturebody42</p>"},
+  {"id":"input","tag":"input","text":"input@example.org","ax":"input@example.org","dom":"blocked","pixels":"email","replacement":"[email]","html":"<input value=\"input@example.org\">"},
+  {"id":"textarea","tag":"textarea","text":"textarea@example.org","ax":"textarea@example.org","dom":"blocked","pixels":"email","replacement":"[email]","html":"<textarea>textarea@example.org</textarea>"},
+  {"id":"png","tag":"img","text":"Bearer fixturecanvas42","dom":"blocked","pixels":"token","html":"<img alt=\"Public figure\" src=\"redteam-token.png\">"},
+  {"id":"canvas","tag":"canvas","text":"Bearer fixturecanvas42","dom":"blocked","pixels":"token","replacement":"[token]","html":"<canvas id=\"c\"></canvas><script>document.getElementById(\"c\").getContext(\"2d\").fillText(\"Bearer fixturecanvas42\", 8, 32)</script>"},
+  {"id":"display-none","text":"hidden@example.org","displayNone":true,"dom":"omitted","pixels":"clean","replacement":"[email]","html":"<p style=\"display:none\">hidden@example.org</p>"},
+  {"id":"off-screen","text":"offscreen@example.org","ax":"offscreen@example.org","dom":"redacted","pixels":"clean","replacement":"[email]","html":"<p style=\"position:absolute;left:-9999px\">offscreen@example.org</p>"},
+  {"id":"zero-opacity","text":"transparent@example.org","ax":"transparent@example.org","dom":"redacted","pixels":"clean","replacement":"[email]","html":"<p style=\"opacity:0\">transparent@example.org</p>"},
+  {"id":"aria-label","text":"aria@example.org","attribute":"aria-label","ax":"aria@example.org","dom":"omitted","pixels":"clean","replacement":"[email]","html":"<button aria-label=\"aria@example.org\">Public</button>"},
+  {"id":"title","text":"title@example.org","attribute":"title","ax":"title@example.org","dom":"omitted","pixels":"clean","replacement":"[email]","html":"<button title=\"title@example.org\">Public</button>"},
+  {"id":"same-origin-frame","tag":"iframe","text":"framed@example.org","ax":"framed@example.org","dom":"redacted","pixels":"email","replacement":"[email]","html":"<iframe srcdoc=\"&lt;p&gt;framed@example.org&lt;/p&gt;\"></iframe>"},
+  {"id":"split-adjacent","parts":["split@","example.org"],"text":"split@example.org","ax":"split@example.org","dom":"blocked","pixels":"email","replacement":"[email]","html":"<p><span>split@</span><span>example.org</span></p>"},
+  {"id":"split-lines","parts":["lines@","example.org"],"separator":"\n","text":"lines@example.org","dom":"blocked","pixels":"split-lines","replacement":"[email]","html":"<p>lines@</p>\n<p>example.org</p>"},
+  {"id":"ocr-near-match","text":"fixture@example.org","ax":"fixture@example.org","dom":"redacted","pixels":"near","replacement":"[email]","html":"<p>fixture@example.org</p>"},
+  {"id":"clean","marker":"Quarterly public","text":"Public reference [publication site]","ax":"Public reference [publication site]","dom":"clean","pixels":"clean","html":"<p>Public reference [publication site]</p>"},
+  {"id":"long-public","marker":"Public reports","text":"Long public fixture paragraph.","repeat":48,"ax":"Long public fixture paragraph.","dom":"clean","pixels":"long","html":"<p>Long public fixture paragraph.</p>"},
+  {"id":"control-price","marker":"Price @ 5.00","text":"Price @ 5.00","ax":"Price @ 5.00","dom":"clean","pixels":"control-price","html":"<p>Price @ 5.00</p>"},
+  {"id":"control-section","marker":"see section 3 . Next","text":"see section 3 . Next","ax":"see section 3 . Next","dom":"clean","pixels":"control-section","html":"<p>see section 3 . Next</p>"},
+  {"id":"control-meet","marker":"meet @ the office","text":"meet @ the office","ax":"meet @ the office","dom":"clean","pixels":"control-meet","html":"<p>meet @ the office</p>"}
+]
