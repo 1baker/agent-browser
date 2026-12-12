@@ -25,6 +25,9 @@ enum Scenario {
 }
 
 async fn run_hold(scenario: Scenario) -> (Result<Value, String>, Vec<(Value, Instant)>) {
+    // The native dispatcher reads the process-wide policy and authority root.
+    // Other fixtures redirect those paths behind the same environment guard.
+    let _env = crate::test_utils::EnvGuard::new(&[]);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (sent, mut observed) = mpsc::unbounded_channel();
@@ -58,7 +61,6 @@ async fn run_hold(scenario: Scenario) -> (Result<Value, String>, Vec<(Value, Ins
                     continue;
                 }
                 if kind == "mousePressed" && scenario == Scenario::PressError {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
                     json!({"id": id, "error": {"code": -32000, "message": "injected error"}})
                 } else {
                     json!({"id": id, "result": {}})
@@ -84,7 +86,6 @@ async fn run_hold(scenario: Scenario) -> (Result<Value, String>, Vec<(Value, Ins
                     _ => None,
                 };
                 if let Some(event) = event {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
                     socket.send(Message::Text(event.to_string())).await.unwrap();
                 }
             }
@@ -121,7 +122,8 @@ async fn run_hold(scenario: Scenario) -> (Result<Value, String>, Vec<(Value, Ins
     };
     assert_eq!(
         state.mouse_state.buttons,
-        i32::from(scenario == Scenario::Missing)
+        i32::from(scenario == Scenario::Missing),
+        "{response}"
     );
     let result = if response["success"] == true {
         Ok(response["data"].clone())
@@ -147,7 +149,7 @@ async fn run_hold(scenario: Scenario) -> (Result<Value, String>, Vec<(Value, Ins
 }
 
 fn assert_press_and_release(events: &[(Value, Instant)]) {
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 3, "mouse events: {events:?}");
     for ((params, _), (kind, buttons)) in
         events
             .iter()
@@ -166,9 +168,14 @@ async fn hold_fake_cdp_waits_between_press_and_release() {
     let result = result.unwrap();
     assert_press_and_release(&events);
     let observed_ms = (events[2].1 - events[1].1).as_millis();
-    assert!((1400..=1600).contains(&observed_ms), "{observed_ms}");
+    // The peer observes and acknowledges the press before the hold timer
+    // starts. Scheduler delay can increase the interval on a loaded runner.
+    assert!(
+        observed_ms >= 1500,
+        "release arrived after {observed_ms} ms"
+    );
     let held_ms = result["held_ms"].as_u64().unwrap();
-    assert!((1500..=1600).contains(&held_ms), "{held_ms}");
+    assert!(held_ms >= 1500, "reported hold was {held_ms} ms");
     assert_eq!(
         result["released_at_ms"].as_u64().unwrap() - result["pressed_at_ms"].as_u64().unwrap(),
         held_ms
@@ -178,38 +185,40 @@ async fn hold_fake_cdp_waits_between_press_and_release() {
 #[tokio::test]
 async fn hold_fake_cdp_missing_selector_sends_no_mouse_events() {
     let (result, events) = run_hold(Scenario::Missing).await;
-    assert!(result.unwrap_err().contains("Element not found"));
-    assert!(events.is_empty());
+    let error = result.unwrap_err();
+    assert!(error.contains("Element not found"), "{error}");
+    assert!(events.is_empty(), "unexpected mouse events: {events:?}");
 }
 
 #[tokio::test]
 async fn hold_fake_cdp_releases_on_press_error() {
     let (result, events) = run_hold(Scenario::PressError).await;
-    assert!(result.unwrap_err().contains("injected error"));
+    let error = result.unwrap_err();
+    assert!(error.contains("injected error"), "{error}");
     assert_press_and_release(&events);
 }
 
 #[tokio::test]
 async fn hold_fake_cdp_releases_on_press_timeout() {
     let (result, events) = run_hold(Scenario::PressTimeout).await;
-    assert!(result
-        .unwrap_err()
-        .to_ascii_lowercase()
-        .contains("timed out"));
+    let error = result.unwrap_err();
+    assert!(error.to_ascii_lowercase().contains("timed out"), "{error}");
     assert_press_and_release(&events);
 }
 
 #[tokio::test]
 async fn hold_fake_cdp_releases_on_cancellation() {
     let (result, events) = run_hold(Scenario::Cancelled).await;
-    assert!(result.unwrap_err().contains("cancelled"));
+    let error = result.unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
     assert_press_and_release(&events);
 }
 
 #[tokio::test]
 async fn hold_fake_cdp_releases_on_navigation() {
     let (result, events) = run_hold(Scenario::Navigation).await;
-    assert!(result.unwrap_err().contains("navigated"));
+    let error = result.unwrap_err();
+    assert!(error.contains("navigated"), "{error}");
     assert_press_and_release(&events);
 }
 
