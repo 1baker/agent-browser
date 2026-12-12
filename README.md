@@ -7200,7 +7200,11 @@ inactivity lifetime, defaulting to 1800000 ms. Existing persisted finite policy
 values remain configured until explicitly changed; set the matching link setting
 to 0 to make newly issued links perpetual.
 On Linux, run `agent-browser desktops` to see desktop and Chrome PIDs,
-ownership, and RSS. Operators can label service browsers with the optional
+ownership, and memory. Each owned browser row includes Chrome descendants
+attributed to that browser. Other unowned Chrome processes remain visible.
+The browser row reports summed RSS in `rssBytes`. It reports proportional
+set size in `pssBytes` when every included process has a reading and `null`
+otherwise. Operators can label service browsers with the optional
 private `~/.agent-browser/services.json` file, a JSON array of entries such as
 `{"owner":"example-service","profileDir":"/absolute/service/profile"}`. A browser
 whose `--user-data-dir` matches the listed path and its observed display get

@@ -5791,7 +5791,10 @@ agent-browser desktops - Inspect Linux desktop and Chrome processes
 
 Usage: agent-browser desktops [--json]
 
-Report process ownership, display and RSS. Optional ~/.agent-browser/services.json
+Report process ownership, display and memory. Owned browser rows include Chrome
+descendants. Browser rssBytes is the RSS sum. Browser pssBytes is proportional
+set size when every included process has a reading, or null otherwise.
+Optional ~/.agent-browser/services.json
 labels configured service browsers and their displays as service. A service
 browser reports the configured owner in ownerSession.
 "#
@@ -7896,7 +7899,7 @@ Service:
   service status             Show service worker health, profile lease waits, and configured service state
   service watch              Poll service worker health and reconciliation state
   service reconcile          Probe persisted records and optionally refresh authoritative route definitions
-  desktops                   Show Linux desktop and Chrome process ownership and RSS
+  desktops                   Show Linux desktop and Chrome process ownership and memory
   service resources          Inspect boot-scoped processes, runtime lanes, and cleanup obligations
                              Kinds follow executable names; classification does not authorize cleanup
                              Verified retained-browser descendants are protected by exact owner and ancestry evidence

@@ -129,6 +129,9 @@ pub(crate) struct ProcessSample {
     pub executable: Option<String>,
     pub command: Vec<String>,
     pub rss_bytes: Option<u64>,
+    /// Collected on demand for the desktop inventory.
+    #[cfg(target_os = "linux")]
+    pub pss_bytes: Option<u64>,
     pub cpu_seconds: Option<u64>,
     pub age_seconds: Option<u64>,
 }
@@ -3380,6 +3383,7 @@ fn linux_process_sample(
         executable,
         command,
         rss_bytes,
+        pss_bytes: None,
         cpu_seconds,
         age_seconds,
     })
@@ -3682,6 +3686,8 @@ mod tests {
                 format!("--user-data-dir={profile_root}"),
             ],
             rss_bytes: Some(1024),
+            #[cfg(target_os = "linux")]
+            pss_bytes: None,
             cpu_seconds: Some(1),
             age_seconds: Some(TEMP_PROFILE_MIN_AGE_SECONDS + 1),
         };
