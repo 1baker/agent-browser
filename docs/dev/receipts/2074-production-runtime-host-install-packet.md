@@ -37,7 +37,7 @@ In plain English: this file supplies the additional host settings without replac
 
 ## Before generation commit
 
-Run from the approved source revision as the production user. Supply `reviewed_binary`, `reviewed_source`, `native_settings`, `host_env_input`, `lane` and `port` as absolute paths or approved literal selectors, as applicable. Use the standard workstation and systemd user paths shown below. Inspect current install and supervisor status. Stop if another upgrade is active, a supervisor already owns a live PID, a lane conflicts, or the first-time install would take over automatically through existing production lane manifests. An already selected reviewed native generation can proceed directly to prepare. Leave the old dev unit and routes in place at this stage.
+Run from the approved source revision as the production user. Supply `reviewed_binary`, `reviewed_source`, `native_settings`, `host_env_input`, `lane` and `port` as absolute paths or approved literal selectors, as applicable. Use the standard workstation and systemd user paths shown below. Inspect current install and supervisor status. If an upgrade is active, inspect it before any generation staging. For the exact two-host forward-adoption case, use [the committed recovery sequence](#committed-forward-adoption-with-a-stranded-probe-host). Stop if a supervisor already owns a live PID, a lane conflicts, or the first-time install would take over automatically through existing production lane manifests. An already selected reviewed native generation can proceed directly to prepare. Leave the old dev unit and routes in place at this stage.
 
 Record both unit states, including exact enabled/disabled state and their fragment paths. Require the dev runtime host to be inactive or failed with MainPID 0. Require the production unit to be inactive or failed with MainPID 0. Record the previous selector and the install transaction's snapshot and backup reference. Keep the private backup directory outside this repo. These are the exact extra files the packet can create or replace:
 
@@ -243,3 +243,28 @@ After generation commit, follow the product's supported forward recovery. Never 
 ```
 
 In plain English: resume only the applicable named transaction and use the guards for that transaction. The workstation resume and supervisor resume are distinct recovery commands. Run the acceptance checks again after the corresponding transaction reaches ready state.
+
+## Committed forward adoption with a stranded probe host
+
+Obtain a fresh explicit operator approval for this exact sequence. Use the absolute path of the standalone recovery controller built from the reviewed source head. Keep the already committed sealed candidate selected. Check the controller digest independently of the installed candidate digest. The controller runs transaction resume in-process. The selected sealed candidate still supplies the runtime and the prepare-only command.
+
+Verify that the backed-up, approved supplemental `runtime-host.env` has been installed as specified in the packet inputs. Complete the approved provider and privilege preflights before runtime retirement. Qualify the recorded source against the selected ingress backend, current boot, live PID, start token, executable digest and socket. Require the recorded historical candidate to be absent. Qualify the only other listener against the committed candidate digest, live PID, start token, socket and transaction admission revision. Confirm the managed dashboard already selects the candidate, the supervisor is stopped with no lane manifests and the approved stream port is free. Keep these records private.
+
+Use an absolute path to a private, reviewed JSON request with the fields `ingressRevision`, `sourcePid`, `sourceStartToken`, `probePid`, `probeStartToken`, `lane` and `streamPort`. Use numeric JSON fields for the ingress revision, PIDs and port. Obtain the transaction ID, revision, candidate generation and census digest from the fresh inspect result. Stop if the inspect result describes a different transaction or admission owner.
+
+```bash
+set -euo pipefail
+test "$(sha256sum -- "$reviewed_controller" | cut -d ' ' -f 1)" = "$reviewed_controller_sha256"
+test "$(stat -c '%a' -- "$HOME/.agent-browser/runtime-host.env")" = 600
+cmp -s -- "$host_env_input" "$HOME/.agent-browser/runtime-host.env"
+"$reviewed_controller" install transactions inspect --transaction-id "$tx" --json
+"$reviewed_controller" install transactions resume --transaction-id "$tx" \
+  --expected-revision "$revision" --candidate-generation "$candidate" \
+  --census-digest "$census" --forward-host-recovery "$reviewed_request" --json
+"$reviewed_controller" install transactions inspect --transaction-id "$tx" --json
+"$selected_binary" session supervisor status "$lane" --json
+```
+
+In plain English: verify the controller build, inspect the existing transaction, resume with the exact reviewed host evidence, then confirm acceptance and the supervisor lane. The recovery commits candidate ingress with the recorded source as fallback, prepares the lane without starting it, finalizes each committed handoff over the authenticated source socket, and retires the source. Takeover starts the supervisor only after the probe has exited. Check the new unit MainPID, executable digest and start token against the sole selected runtime listener, the enabled unit and manifest, and `admissionDraining: false`.
+
+Requalify the PIDs and start tokens before each mutating step. The controller repeats host qualification before prepare, each finalize, source retirement, and takeover. Stop if the controller or candidate seal, selector, transaction or drain revision, host count, peer identity, lane, port, dashboard selection or unit ownership changes. Stop on any failed command or uncertain reply. In particular, do not rerun resume, adopt-forward, or finalize after `forward_recovery_effect_requires_review` or a partial-effect failure. Preserve the transaction and drain and report the checkpoint to the PM. No hand-written ledger changes or plain supervisor install are part of this path.

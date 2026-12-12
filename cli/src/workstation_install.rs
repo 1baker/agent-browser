@@ -56,6 +56,10 @@ pub(crate) use remote_view_settings::{
     RemoteViewSettings, PUBLIC_ORIGIN as REMOTE_VIEW_PUBLIC_ORIGIN_ENV,
 };
 mod cold_forward;
+#[cfg(target_os = "linux")]
+mod forward_host_recovery;
+#[cfg(target_os = "linux")]
+pub(crate) use forward_host_recovery::verify_forward_runtime_process;
 mod current_selection;
 mod progress;
 mod retention_hold;
@@ -329,6 +333,18 @@ pub fn run_install_transactions_command(args: &[String]) {
                 let (guard, replacement, settings) = parse_forward_adoption_guard(args)?;
                 let _lock = WorkstationLock::acquire(&root)?;
                 adopt_forward_install_transaction(&root, &guard, &replacement, settings.as_deref())
+            }
+            "resume" if args.iter().any(|arg| arg == "--forward-host-recovery") => {
+                #[cfg(target_os = "linux")]
+                {
+                    let (guard, request) = forward_host_recovery::parse_request(args)?;
+                    let _lock = WorkstationLock::acquire(&root)?;
+                    forward_host_recovery::resume(&root, &guard, &request)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err("forward_host_recovery_requires_linux".into())
+                }
             }
             "resume" | "rollback" | "close" | "recover-cold-host" => {
                 let guard = parse_install_transaction_mutation_guard(args, operation)?;
@@ -885,6 +901,10 @@ struct ForwardAdoption {
 
 fn forward_adoption_eligible(transaction: &crate::runtime_adoption::UpgradeTransaction) -> bool {
     transaction.state == crate::runtime_adoption::UpgradeTransactionState::OperatorRecoveryRequired
+        && !transaction
+            .checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.name == "forward_host_recovery_started")
         && transaction.terminal_result.as_deref() == Some("forward_completion_required")
         && transaction
             .service_state_migration
@@ -1219,6 +1239,14 @@ fn resume_install_transaction(
     use crate::runtime_adoption::UpgradeTransactionState;
 
     let (path, mut transaction) = load_guarded_install_transaction(root, guard)?;
+    if transaction
+        .checkpoints
+        .iter()
+        .any(|checkpoint| checkpoint.name == "forward_host_recovery_started")
+        && transaction.state != UpgradeTransactionState::Accepted
+    {
+        return Err("forward_recovery_effect_requires_review".into());
+    }
     if transaction.successor_fields.contains_key(COLD_FORWARD_HOST) {
         cold_forward::require_committed_ingress(&transaction)?;
     }
@@ -26720,6 +26748,152 @@ exit 83
         let inspected =
             inspect_install_transaction(&fixture.root, &transaction.transaction_id).unwrap();
         assert_eq!(inspected["admissionDraining"], false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn forward_adoption_resume_recovers_two_hosts_without_lane_manifest() {
+        use crate::runtime_host_ingress::{
+            RuntimeHostBackend, RuntimeHostIngressRepository, RuntimeHostTopology,
+        };
+        let root = env::temp_dir().join(format!("forward-two-hosts-{}", uuid::Uuid::new_v4()));
+        let env_guard = EnvGuard::new(&[
+            "AGENT_BROWSER_WORKSTATION_ROOT",
+            "AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+        ]);
+        env_guard.set("AGENT_BROWSER_WORKSTATION_ROOT", root.to_str().unwrap());
+        let ingress_path = root.join("fixture-ingress.json");
+        env_guard.set(
+            "AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE",
+            ingress_path.to_str().unwrap(),
+        );
+        env_guard.set(
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            root.join("supervisor").to_str().unwrap(),
+        );
+        let mut fixture = ForwardAdoptionFixture::new(root);
+        let transaction = &mut fixture.transaction;
+        let old = RuntimeHostBackend {
+            topology: RuntimeHostTopology::SingleHost,
+            generation_id: transaction.candidate_generation_id.clone(),
+            binary_sha256: transaction.candidate_binary_sha256.clone(),
+            socket_dir: fixture.root.join("runtime-hosts/old"),
+            host_id: "fixture-old-host".into(),
+            pid: 4101,
+            socket_identity: "fixture-old-socket".into(),
+        };
+        let candidate = RuntimeHostBackend {
+            topology: RuntimeHostTopology::SingleHost,
+            generation_id: fixture.replacement.generation_id.clone(),
+            binary_sha256: fixture.replacement.binary_sha256.clone(),
+            socket_dir: fixture.root.join("runtime-hosts/candidate"),
+            host_id: "fixture-doctor-probe".into(),
+            pid: 4102,
+            socket_identity: "fixture-candidate-socket".into(),
+        };
+        let mut registry = RuntimeHostIngressRepository::new(&ingress_path)
+            .initialize(old.clone())
+            .unwrap();
+        registry.revision = 58;
+        write_private_json_atomic(&ingress_path, &registry).unwrap();
+        let adoption = ForwardAdoption {
+            previous_generation_id: old.generation_id.clone(),
+            previous_binary_sha256: old.binary_sha256.clone(),
+            previous_support_manifest_sha256: transaction.candidate_support_manifest_sha256.clone(),
+            previous_stop_reason: transaction.stop_reason.clone(),
+            replacement_generation_id: candidate.generation_id.clone(),
+            replacement_binary_sha256: candidate.binary_sha256.clone(),
+            replacement_support_manifest_sha256: fixture
+                .replacement
+                .support_manifest_sha256
+                .clone(),
+            revision: 17,
+        };
+        transaction.successor_fields.insert(
+            FORWARD_ADOPTIONS.into(),
+            serde_json::to_value([adoption]).unwrap(),
+        );
+        transaction.candidate_generation_id = candidate.generation_id.clone();
+        transaction.candidate_binary_sha256 = candidate.binary_sha256.clone();
+        transaction.candidate_support_manifest_sha256 =
+            fixture.replacement.support_manifest_sha256.clone();
+        transaction.revision = 20;
+        transaction.stop_reason = Some("resume_transaction_acceptance_failed".into());
+        let old_identity = RuntimeHostIdentityEvidence {
+            endpoint_key: crate::runtime_host::RUNTIME_HOST_ENDPOINT_KEY.into(),
+            generation_id: old.generation_id.clone(),
+            binary_sha256: old.binary_sha256.clone(),
+            pid: old.pid,
+            process_start_token: "linux:fixture:4101".into(),
+            executable_path: None,
+            socket_identity: old.socket_identity.clone(),
+            observation_only: false,
+        };
+        let convergence = transaction.runtime_host_convergence.as_mut().unwrap();
+        convergence.old_host = Some(old_identity.clone());
+        convergence.candidate_host = Some(RuntimeHostIdentityEvidence {
+            pid: 4103,
+            process_start_token: "linux:fixture:4103".into(),
+            socket_identity: "fixture-historical-socket".into(),
+            observation_only: true,
+            ..old_identity.clone()
+        });
+        let mut second_handoff = transaction.runtime_handoffs[0].clone();
+        second_handoff.source_session = "second-source".into();
+        second_handoff.candidate_session = "second-candidate".into();
+        transaction.runtime_handoffs.push(second_handoff);
+        for handoff in &mut transaction.runtime_handoffs {
+            handoff.source_socket_dir = Some(old.socket_dir.display().to_string());
+            handoff.source_finalized = false;
+            handoff.source_process_identity =
+                Some(crate::process_identity::RecordedProcessIdentity {
+                    pid: old.pid,
+                    start_token: old_identity.process_start_token.clone(),
+                    executable_path: None,
+                    browser_family: None,
+                });
+            convergence
+                .lanes
+                .push(crate::runtime_adoption::RuntimeLaneTransferRecord {
+                    session_name: handoff.source_session.clone(),
+                    candidate_session_name: Some(handoff.candidate_session.clone()),
+                    source_generation_id: Some(old.generation_id.clone()),
+                    candidate_generation_id: old.generation_id.clone(),
+                    state: crate::runtime_adoption::RuntimeLaneTransferState::Committed,
+                    owner_generation_before: Some(2),
+                    owner_generation_after: Some(3),
+                    rollback_owner_generation: None,
+                    observation_receipt_id: Some("fixture-observation".into()),
+                    commit_receipt_id: Some("fixture-commit".into()),
+                    rollback_receipt_id: None,
+                    queued_work_count: 0,
+                });
+        }
+        for (name, revision) in [
+            ("forward_adoption_post_commit_validating", 18),
+            ("resume_requalified_before_admission", 19),
+        ] {
+            transaction
+                .checkpoints
+                .push(crate::runtime_adoption::UpgradeCheckpoint {
+                    name: name.into(),
+                    transaction_revision: revision,
+                    recorded_at: runtime_adoption_timestamp(),
+                });
+        }
+        select_generation(&fixture.paths, &candidate.generation_id).unwrap();
+        write_private_json_atomic(&fixture.ledger, transaction).unwrap();
+        persist_admission_drain(&fixture.drain, transaction).unwrap();
+
+        forward_host_recovery::exercise_fixture(
+            &fixture.root,
+            &fixture.guard(),
+            old_identity,
+            old,
+            candidate,
+            &ingress_path,
+        );
     }
 
     #[test]

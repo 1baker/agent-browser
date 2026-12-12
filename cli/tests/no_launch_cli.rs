@@ -958,3 +958,152 @@ exit 19
     assert!(!unexpected_browser_effect.load(Ordering::Relaxed));
     assert_eq!(fs::read_to_string(sentinel).unwrap(), "retained");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_forward_recovery_controller_refuses_wrong_reviewed_source() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let tx = "upgrade-controller-fixture";
+    let adoption = root.join(".agent-browser/runtime-adoption");
+    let ledger = adoption.join("transactions").join(format!("{tx}.json"));
+    fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    let candidate = "fixture-sealed-candidate";
+    let binary = b"sealed candidate fixture, distinct from invoking controller";
+    let digest = format!("{:x}", Sha256::digest(binary));
+    let install = root.join(".local/lib/agent-browser");
+    let sealed = install.join("generations").join(candidate).join("bin");
+    fs::create_dir_all(&sealed).unwrap();
+    fs::write(sealed.join("agent-browser"), binary).unwrap();
+    std::os::unix::fs::symlink(format!("generations/{candidate}"), install.join("current"))
+        .unwrap();
+    let old_digest = "a".repeat(64);
+    let seal_digest = "b".repeat(64);
+    let census = "c".repeat(64);
+    let ledger_bytes = serde_json::to_vec(&json!({
+        "schemaVersion": "agent-browser.runtime-adoption.v1",
+        "transactionId": tx, "requestedBy": "fixture", "oldGenerationId": "old",
+        "candidateGenerationId": candidate, "candidateBinarySha256": digest,
+        "candidateSupportManifestSha256": seal_digest, "runtimeCensusDigest": census,
+        "runtimeMigrations": [], "runtimeHandoffs": [],
+        "runtimeHostConvergence": {
+            "schemaVersion": "agent-browser.runtime-host-convergence.v1",
+            "deadlineAt": "fixture", "queueTransferPolicy": "drain_then_commit",
+            "oldHost": {
+                "endpointKey": "runtime-host", "generationId": "old",
+                "binarySha256": old_digest, "pid": 4101,
+                "processStartToken": "linux:fixture:4101", "socketIdentity": "fixture-old",
+                "observationOnly": false,
+            },
+            "candidateHost": {
+                "endpointKey": "runtime-host", "generationId": "old",
+                "binarySha256": old_digest, "pid": 4103,
+                "processStartToken": "linux:fixture:4103", "socketIdentity": "fixture-historical",
+                "observationOnly": true,
+            },
+            "lanes": [],
+        },
+        "serviceStateMigration": {
+            "schemaVersion": "fixture", "sourceStateSchema": "fixture", "targetStateSchema": "fixture",
+            "targetProfileLeaseSchema": "fixture", "status": "committed_no_change",
+            "authoritativeStatePath": "fixture", "authoritativeStateExisted": true,
+            "committed": true, "rollbackReady": true, "oldReaderCompatible": true,
+        },
+        "state": "operator_recovery_required", "revision": 20, "checkpoints": [],
+        "stopReason": "resume_transaction_acceptance_failed", "terminalResult": "forward_completion_required",
+        "forwardAdoptions": [{
+            "previousGenerationId": "old", "previousBinarySha256": old_digest,
+            "previousSupportManifestSha256": seal_digest,
+            "replacementGenerationId": candidate, "replacementBinarySha256": digest,
+            "replacementSupportManifestSha256": seal_digest, "revision": 17,
+        }],
+    })).unwrap();
+    fs::write(&ledger, &ledger_bytes).unwrap();
+    let drain = adoption.join("admission-drain.json");
+    let drain_bytes = serde_json::to_vec(&json!({
+        "schemaVersion": "agent-browser.runtime-adoption.v1",
+        "transactionId": tx, "candidateGenerationId": candidate,
+        "transactionRevision": 20, "recordedAt": "fixture",
+    }))
+    .unwrap();
+    fs::write(&drain, &drain_bytes).unwrap();
+    let ingress = root.join("ingress.json");
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let ingress_bytes = serde_json::to_vec(&json!({
+        "schemaVersion": "agent-browser.runtime-host-ingress.v1", "revision": 58,
+        "bootEpoch": format!("linux:{}", boot.trim()),
+        "selectedBackend": {
+            "topology": "single_host", "generationId": "old",
+            "socketDir": root.join("old-socket"), "binarySha256": old_digest,
+            "hostId": "fixture-old", "pid": 4101, "socketIdentity": "fixture-old",
+        },
+    }))
+    .unwrap();
+    fs::write(&ingress, &ingress_bytes).unwrap();
+    let request = root.join("reviewed-request.json");
+    fs::write(
+        &request,
+        json!({
+            "ingressRevision": 58, "sourcePid": 9999, "sourceStartToken": "linux:fixture:4101",
+            "probePid": 4102, "probeStartToken": "linux:fixture:4102",
+            "lane": "fixture-supervised", "streamPort": 39716,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&request, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let controller = |args: &[&str]| {
+        fixture
+            .cli(args)
+            .env("AGENT_BROWSER_WORKSTATION_ROOT", root)
+            .env("AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE", &ingress)
+            .output()
+            .unwrap()
+    };
+    let observed = controller(&[
+        "install",
+        "transactions",
+        "inspect",
+        "--transaction-id",
+        tx,
+        "--json",
+    ]);
+    assert!(
+        observed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&observed.stdout)
+    );
+    let result = controller(&[
+        "install",
+        "transactions",
+        "resume",
+        "--transaction-id",
+        tx,
+        "--expected-revision",
+        "20",
+        "--candidate-generation",
+        candidate,
+        "--census-digest",
+        &census,
+        "--forward-host-recovery",
+        request.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!result.status.success());
+    let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        response["error"],
+        "forward_recovery_reviewed_host_identity_mismatch"
+    );
+    assert_eq!(fs::read(&ledger).unwrap(), ledger_bytes);
+    assert_eq!(fs::read(&drain).unwrap(), drain_bytes);
+    assert_eq!(fs::read(&ingress).unwrap(), ingress_bytes);
+    assert_eq!(
+        fs::read_link(install.join("current")).unwrap(),
+        PathBuf::from(format!("generations/{candidate}"))
+    );
+    assert_eq!(fs::read(sealed.join("agent-browser")).unwrap(), binary);
+}

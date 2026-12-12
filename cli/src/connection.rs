@@ -1725,6 +1725,98 @@ pub(crate) fn send_managed_preflight(cmd: &Value, socket_dir: &Path) -> Result<R
     send_authenticated_command(Connection::Unix(stream), &authenticated)
 }
 
+/// Finalize an already committed handoff through the exact connected source.
+#[cfg(target_os = "linux")]
+pub(crate) fn finalize_existing_runtime_peer(
+    socket_dir: &Path,
+    source: &crate::runtime_adoption::RuntimeHostIdentityEvidence,
+    session: &str,
+) -> Result<(), String> {
+    let stream = connect_exact_runtime_peer(socket_dir, source)?;
+    let uid = unsafe { libc::geteuid() };
+    let token = read_managed_preflight_metadata(&socket_dir.join("runtime-host.token"), uid)
+        .map_err(|_| "forward_finalize_peer_auth_unavailable")?;
+    let token = token.trim();
+    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("forward_finalize_peer_auth_invalid".into());
+    }
+    crate::workstation_install::verify_forward_runtime_process(source)?;
+    let request = serde_json::json!({
+        "id": uuid::Uuid::new_v4().to_string(),
+        "action": "runtime_handoff_finalize",
+        (crate::runtime_host::RUNTIME_HOST_LANE_FIELD): session,
+    });
+    let request_id = request["id"].as_str().unwrap().to_owned();
+    let request = with_daemon_auth_token(request, token.to_owned())?;
+    let response = send_authenticated_command(Connection::Unix(stream), &request)
+        .map_err(|_| "forward_finalize_effect_uncertain")?;
+    if !response.success
+        || response.id.as_deref() != Some(&request_id)
+        || !response.data.is_some_and(|data| {
+            data["finalized"] == true
+                && data["browserPreserved"] == true
+                && data["sessionName"].as_str() == Some(session)
+        })
+    {
+        return Err("forward_finalize_effect_unproven".into());
+    }
+    Ok(())
+}
+
+/// Connect without allowing a fallback startup and qualify the kernel peer.
+#[cfg(target_os = "linux")]
+pub(crate) fn connect_exact_runtime_peer(
+    socket_dir: &Path,
+    expected: &crate::runtime_adoption::RuntimeHostIdentityEvidence,
+) -> Result<UnixStream, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let uid = unsafe { libc::geteuid() };
+    let endpoint = socket_dir.join("runtime-host.sock");
+    let socket =
+        fs::symlink_metadata(&endpoint).map_err(|_| "forward_finalize_peer_unavailable")?;
+    if !socket.file_type().is_socket()
+        || socket.uid() != uid
+        || socket.mode() & 0o077 != 0
+        || format!("unix:{}:{}", socket.dev(), socket.ino()) != expected.socket_identity
+    {
+        return Err("forward_finalize_peer_socket_invalid".into());
+    }
+    let stream =
+        connect_managed_preflight(&endpoint).map_err(|_| "forward_finalize_peer_unavailable")?;
+    let mut peer = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of_val(&peer) as libc::socklen_t;
+    // The kernel writes socket peer credentials into the supplied buffer.
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut peer).cast(),
+            &mut length,
+        )
+    };
+    if status != 0
+        || length as usize != std::mem::size_of_val(&peer)
+        || peer.uid != uid
+        || u32::try_from(peer.pid).ok() != Some(expected.pid)
+    {
+        return Err("forward_finalize_connected_peer_mismatch".into());
+    }
+    let current =
+        fs::symlink_metadata(&endpoint).map_err(|_| "forward_finalize_peer_unavailable")?;
+    if current.dev() != socket.dev() || current.ino() != socket.ino() {
+        return Err("forward_finalize_peer_socket_changed".into());
+    }
+    crate::workstation_install::verify_forward_runtime_process(expected)?;
+    Ok(stream)
+}
+
 /// Linux can block a Unix stream connect when the listener backlog is
 /// full. Refuse a pending connection before writing any request bytes.
 #[cfg(target_os = "linux")]
@@ -1812,6 +1904,55 @@ fn read_managed_preflight_metadata(path: &Path, uid: u32) -> Result<String, Stri
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn forward_finalize_refuses_missing_and_wrong_connected_peer_without_writing() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::net::UnixListener;
+
+        let directory = env::temp_dir().join(format!("ab-forward-peer-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let endpoint = directory.join("runtime-host.sock");
+        let mut source = crate::runtime_adoption::RuntimeHostIdentityEvidence {
+            endpoint_key: "runtime-host".into(),
+            generation_id: "fixture-source".into(),
+            binary_sha256: "a".repeat(64),
+            pid: std::process::id() + 1,
+            process_start_token: "linux:fixture:source".into(),
+            executable_path: None,
+            socket_identity: "fixture-socket".into(),
+            observation_only: false,
+        };
+        let finalize = |source: &crate::runtime_adoption::RuntimeHostIdentityEvidence| {
+            finalize_existing_runtime_peer(&directory, source, "fixture-lane")
+        };
+        assert_eq!(
+            finalize(&source).unwrap_err(),
+            "forward_finalize_peer_unavailable"
+        );
+        assert!(fs::read_dir(&directory).unwrap().next().is_none());
+
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        let metadata = fs::symlink_metadata(&endpoint).unwrap();
+        source.socket_identity = format!("unix:{}:{}", metadata.dev(), metadata.ino());
+        assert_eq!(
+            finalize(&source).unwrap_err(),
+            "forward_finalize_connected_peer_mismatch"
+        );
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut request = Vec::new();
+        peer.read_to_end(&mut request).unwrap();
+        assert!(request.is_empty());
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        fs::remove_dir_all(&directory).unwrap();
+    }
 
     #[test]
     fn no_launch_missing_endpoint_never_calls_spawner() {

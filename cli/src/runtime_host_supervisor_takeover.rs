@@ -320,7 +320,24 @@ pub(crate) fn ensure_selected_runtime_host_supervised_with_admission(
     if let Some(parent_id) = parent_admission_transaction_id {
         retire_superseded_runtime_hosts_for_accepted_upgrade(parent_id)?;
     }
+    ensure_exact_selected_runtime_host_supervised(parent_admission_transaction_id, None)
+}
+
+pub(crate) fn ensure_exact_selected_runtime_host_supervised(
+    parent_admission_transaction_id: Option<&str>,
+    expected: Option<(&RuntimeHostBackend, &str)>,
+) -> Result<SupervisorTakeoverOutcome, String> {
     let plan = plan_supervisor_takeover_with_admission(parent_admission_transaction_id)?;
+    if let Some((backend, start_token)) = expected {
+        if &plan.selected_backend != backend
+            || plan
+                .selected_process_identity
+                .as_ref()
+                .is_none_or(|identity| identity.start_token != start_token)
+        {
+            return Err("forward_recovery_takeover_identity_changed".into());
+        }
+    }
     let outcome = match plan.disposition {
         SupervisorTakeoverDisposition::AlreadySupervised => outcome_without_transaction(&plan),
         SupervisorTakeoverDisposition::ReadyForTakeover => {
