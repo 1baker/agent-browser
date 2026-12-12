@@ -4,6 +4,28 @@ Command help is local and read-only. Use `agent-browser service --help` or
 `agent-browser service -h` without starting a browser or changing Service State.
 Unsupported commands and subcommands return typed errors.
 
+## Text audit
+
+Run `agent-browser sanitize audit [--rules <file>] [--json] <path>...` to
+report matches from the Sanitizer rules without modifying local files or
+starting a browser. For example, run
+`agent-browser sanitize audit --json ./instructions ./WORKFLOW.md`.
+
+Directories are scanned recursively. Binary and non-UTF-8 files, symlinks, and
+files larger than 1 MiB are skipped and reported. The installed rules are used
+by default. Pass `--rules` with a file in the same JSON format to select a
+different rule set for this run.
+
+The default finding format is `path:line:col  [rule]  (N chars)`, with one-based
+line and column and length measured in Unicode characters. The command reports
+the rule label without including the matched text. Path labels are also
+redacted when they match a rule. With `--json`, stdout
+contains one JSON object per finding with `path`, `line`, `column`, `rule`,
+and `length` fields. Skips and per-rule counts go to stderr.
+
+Exit status is 0 for clean inputs, 1 for findings, or 2 for an error such as
+an unreadable path or invalid rule configuration.
+
 ## Core
 
 ```bash

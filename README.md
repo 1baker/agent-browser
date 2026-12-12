@@ -2884,7 +2884,8 @@ Guarded batches check every step before applying page actions.
 | `--allow-file-access` | Allow file:// URLs to access local files (Chromium only) |
 | `-p, --provider <name>` | Cloud browser provider (or `AGENT_BROWSER_PROVIDER` env) |
 | `--device <name>` | iOS device name, e.g. "iPhone 15 Pro" (or `AGENT_BROWSER_IOS_DEVICE` env) |
-| `--json` | JSON output (for agents) |
+| `--json` | JSON output (for agents). `sanitize audit` emits one JSON object per finding. |
+| `--rules <file>` | Override the installed rules for a single `sanitize audit` run. |
 | `--version --json` | Show the CLI version, source revision, source branch, and whether the source tree was dirty at build time |
 | `--progress-json` | Incremental workstation install observations on stderr; requires `--apply --json` |
 | `--annotate` | Annotated screenshot with numbered element labels (or `AGENT_BROWSER_ANNOTATE` env) |
@@ -3223,6 +3224,19 @@ The `chat` command translates natural language instructions into agent-browser c
 **Dashboard usage:**
 
 The Chat tab is always visible in the dashboard. When `AI_GATEWAY_API_KEY` is set, the Rust server proxies requests to the gateway and streams responses back using the Vercel AI SDK's UI Message Stream protocol. Without the key, sending a message shows an error inline.
+
+## Audit local text
+
+Run `agent-browser sanitize audit ./notes ./WORKFLOW.md` to report rule matches
+in UTF-8 files and directories. The audit reads inputs without changing them
+and reports rule labels, one-based line and column, and character lengths.
+Use `--rules ./audit-rules.json` to override the installed rules for one run.
+Use `--json` for JSON Lines findings. Skips (binary files, symlinks, files over
+1 MiB) and per-rule counts go to stderr. Exit status is 0 for clean inputs,
+1 for findings, and 2 for an error.
+
+Audit rules match patterns. A clean report says only that the rules found no
+matches.
 
 ## Configuration
 
