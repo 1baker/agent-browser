@@ -1,5 +1,6 @@
 #[allow(dead_code, unused_imports)]
 pub(crate) mod action_commands {
+    use crate::native::action_runtime::cancellation::{cancellable, cancellation_error};
     use crate::native::action_runtime::runtime::{
         is_stale_page_session_error, optional_command_string, recover_browser_command_channel,
         relaunch_and_restore_page, service_browser_id,
@@ -9,15 +10,20 @@ pub(crate) mod action_commands {
         AUTH_LOGIN_PREFERRED_SELECTOR_WINDOW_MS, AUTH_LOGIN_SELECTOR_POLL_INTERVAL_MS,
         AUTH_LOGIN_WAIT_UNTIL,
     };
+    use crate::native::cancellation::CancellationToken;
+    use crate::native::element::resolve_element_center;
     use crate::native::interaction;
     use crate::native::service_diagnostics::truncate_utf8;
     use crate::native::state;
+    use agent_browser_cdp::client::CdpClient;
     use agent_browser_cdp::types::{
         AttachToTargetParams, AttachToTargetResult, CdpEvent, CreateTargetResult,
         DispatchMouseEventParams, ExceptionThrownEvent, JavascriptDialogOpeningEvent,
         TargetCreatedEvent, TargetDestroyedEvent, TargetInfoChangedEvent,
     };
     use serde_json::{json, Map, Value};
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
     pub(crate) async fn handle_mouse(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         let session_id = mgr.active_session_id()?.to_string();
@@ -309,6 +315,237 @@ pub(crate) mod action_commands {
             .await?;
         Ok(json!({ "inserted" : true }))
     }
+    const HOLD_INPUT_TIMEOUT: Duration = Duration::from_secs(2);
+
+    pub(crate) async fn handle_hold(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        let session_id = mgr.active_session_id()?;
+        let result = hold_on_session(cmd, state, &mgr.client, session_id).await;
+        let (mouse, result) = result?;
+        state.mouse_state = mouse;
+        result
+    }
+
+    /// Resolve the target before emitting input. After press is attempted, every
+    /// outcome passes through release on the same CDP target and coordinates.
+    async fn hold_on_session(
+        cmd: &Value,
+        state: &DaemonState,
+        client: &Arc<CdpClient>,
+        session: &str,
+    ) -> Result<(MouseState, Result<Value, String>), String> {
+        let ms = cmd["ms"]
+            .as_u64()
+            .filter(|ms| (100..=10_000).contains(ms))
+            .ok_or("--ms must be an integer from 100 to 10000")?;
+        if cmd.get("button").is_some_and(|button| button != "left") {
+            return Err("hold supports only the left button".into());
+        }
+        let cancellation = state.current_cancellation.clone();
+        let (x, y, session) = if let Some(selector) = cmd["selector"].as_str() {
+            cancellable(
+                resolve_element_center(
+                    client,
+                    session,
+                    &state.ref_map,
+                    selector,
+                    &state.iframe_sessions,
+                ),
+                cancellation.clone(),
+            )
+            .await?
+        } else {
+            let x = cmd["x"].as_f64().ok_or("Missing hold target")?;
+            let y = cmd["y"].as_f64().ok_or("Missing hold target")?;
+            (x, y, session.to_string())
+        };
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return Err("Hold target must have finite, non-negative coordinates".into());
+        }
+        let mut mouse = state.mouse_state;
+        if mouse.buttons & mouse_button_mask("left") != 0 {
+            return Err("Left button is already pressed".into());
+        }
+
+        let movement = build_mouse_event_params(
+            &mut mouse,
+            "mouseMoved",
+            Some(x),
+            Some(y),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        cancellable(
+            dispatch_hold_mouse(client, &session, movement),
+            cancellation.clone(),
+        )
+        .await?;
+        if cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(cancellation_error());
+        }
+
+        let mut events = client.subscribe();
+        let pressed_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_millis();
+        let press_started = tokio::time::Instant::now();
+        let press = build_mouse_event_params(
+            &mut mouse,
+            "mousePressed",
+            None,
+            None,
+            Some("left"),
+            None,
+            Some(1),
+            None,
+            None,
+            None,
+        );
+        let mut release_mouse = mouse;
+        let release = build_mouse_event_params(
+            &mut release_mouse,
+            "mouseReleased",
+            None,
+            None,
+            Some("left"),
+            None,
+            Some(1),
+            None,
+            None,
+            None,
+        );
+        let mut release_guard = HoldRelease {
+            client,
+            session: &session,
+            pending: None,
+        };
+        let hold_result = cancellable(
+            async {
+                tokio::select! {
+                    biased;
+                    result = hold_interrupted(&mut events, &session) => result,
+                    result = async {
+                        release_guard.pending = Some(release);
+                        dispatch_hold_mouse(client, &session, press).await?;
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        Ok(())
+                    } => result,
+                }
+            },
+            cancellation,
+        )
+        .await;
+
+        let held_ms = press_started.elapsed().as_millis();
+        let Some(release) = release_guard.start() else {
+            return Ok((release_mouse, hold_result.map(|()| Value::Null)));
+        };
+        let release_result = release
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+        let mut mouse = release_mouse;
+        let result = match (hold_result, release_result) {
+            (Ok(()), Ok(())) => Ok(json!({
+                "pressed_at_ms": pressed_at_ms,
+                "released_at_ms": pressed_at_ms + held_ms,
+                "held_ms": held_ms,
+            })),
+            (Err(error), Ok(())) => Err(error),
+            (held, Err(error)) => {
+                // Retain the outstanding button state when CDP did not confirm release.
+                mouse.buttons |= mouse_button_mask("left");
+                let cleanup = format!("Hold release could not be confirmed: {error}");
+                Err(match held {
+                    Ok(()) => cleanup,
+                    Err(error) => format!("{error}; {cleanup}"),
+                })
+            }
+        };
+        Ok((mouse, result))
+    }
+
+    /// Keep release alive if an enclosing command future is dropped. The
+    /// normal hold path awaits the same release task before replying.
+    struct HoldRelease<'a> {
+        client: &'a Arc<CdpClient>,
+        session: &'a str,
+        pending: Option<DispatchMouseEventParams>,
+    }
+
+    impl HoldRelease<'_> {
+        fn start(&mut self) -> Option<tokio::task::JoinHandle<Result<(), String>>> {
+            let params = self.pending.take()?;
+            let client = self.client.clone();
+            let session = self.session.to_string();
+            Some(tokio::spawn(async move {
+                dispatch_hold_mouse(&client, &session, params).await
+            }))
+        }
+    }
+
+    impl Drop for HoldRelease<'_> {
+        fn drop(&mut self) {
+            // A dropped Tokio JoinHandle detaches the release task.
+            drop(self.start());
+        }
+    }
+
+    async fn dispatch_hold_mouse(
+        client: &CdpClient,
+        session: &str,
+        params: DispatchMouseEventParams,
+    ) -> Result<(), String> {
+        let send = client.send_command_with_timeout(
+            "Input.dispatchMouseEvent",
+            Some(serde_json::to_value(params).map_err(|error| error.to_string())?),
+            Some(session),
+            HOLD_INPUT_TIMEOUT,
+        );
+        tokio::time::timeout(HOLD_INPUT_TIMEOUT, send)
+            .await
+            .map_err(|_| "Timed out dispatching hold mouse event".to_string())?
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    async fn hold_interrupted(
+        events: &mut tokio::sync::broadcast::Receiver<CdpEvent>,
+        session: &str,
+    ) -> Result<(), String> {
+        loop {
+            let event = events
+                .recv()
+                .await
+                .map_err(|error| format!("Hold event stream: {error}"))?;
+            if event.session_id.as_deref() == Some(session) {
+                match event.method.as_str() {
+                    "Page.frameNavigated" if event.params.pointer("/frame/parentId").is_none() => {
+                        return Err("Page navigated during hold".into());
+                    }
+                    "Page.navigatedWithinDocument" => {
+                        return Err("Page navigated during hold".into())
+                    }
+                    "Inspector.targetCrashed" | "Inspector.detached" => {
+                        return Err("CDP target interrupted during hold".into());
+                    }
+                    _ => {}
+                }
+            }
+            if event.method == "Target.detachedFromTarget" && event.params["sessionId"] == session {
+                return Err("CDP target detached during hold".into());
+            }
+        }
+    }
+
     pub(crate) async fn handle_mousemove(
         cmd: &Value,
         state: &mut DaemonState,
@@ -386,3 +623,5 @@ pub(crate) mod action_commands {
 pub(crate) use action_commands::*;
 #[cfg(test)]
 mod action_tests;
+#[cfg(test)]
+mod hold_tests;

@@ -3150,6 +3150,10 @@ pub fn print_response_with_opts(resp: &Response, action: Option<&str>, opts: &Ou
     }
 
     if let Some(data) = &resp.data {
+        if action == Some("hold") {
+            println!("{data}");
+            return;
+        }
         // Dialog status response
         if action == Some("dialog") {
             if let Some(has_dialog) = data.get("hasDialog").and_then(|v| v.as_bool()) {
@@ -4336,6 +4340,19 @@ Examples:
   agent-browser click "//button[@type='submit']"
   agent-browser click @e3 --new-tab
   agent-browser click @e4 --capture-clipboard-write --json
+"##
+        }
+        "hold" => {
+            r##"
+agent-browser hold - Press and hold the left mouse button on an owned page
+
+Usage: agent-browser hold <selector|x,y> --ms <100..10000> [--button left]
+
+Moves to the element center or viewport point, then holds and releases.
+With --json, returns pressed_at_ms, released_at_ms, and held_ms.
+
+Example:
+  agent-browser hold "#charge" --ms 1500 --json
 "##
         }
         "dblclick" => {
@@ -7818,6 +7835,7 @@ Usage: agent-browser <command> [args] [options]
 Core Commands:
   open <url>                 Navigate to URL
   click <sel>                Click element (or @ref)
+  hold <sel|x,y> --ms <ms>   Hold the left button for 100 to 10000 ms
   dblclick <sel>             Double-click element
   type <sel> <text>          Type into element
   fill <sel> <text>          Clear and fill

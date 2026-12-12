@@ -1852,6 +1852,141 @@ async fn e2e_hover_scroll_press() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[ignore = "requires a disposable headless Chromium browser"]
+async fn e2e_hold_loopback_fixture_records_pointer_release() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let fixture = include_str!("test_fixtures/hold_probe.html");
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            if stream.read(&mut buffer).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{fixture}",
+                fixture.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let (profile_dir, profile) = e2e_temp_profile("hold");
+    let guard = EnvGuard::new(&["AGENT_BROWSER_PROFILE"]);
+    guard.set("AGENT_BROWSER_PROFILE", &profile);
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({"id": "1", "action": "launch", "headless": true}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "2", "action": "navigate", "url": url}),
+            &mut state,
+        )
+        .await,
+    );
+    let held = execute_command(
+        &json!({"id": "3", "action": "hold", "selector": "#charge", "ms": 1500}),
+        &mut state,
+    )
+    .await;
+    let missing = execute_command(
+        &json!({"id": "4", "action": "hold", "selector": "#missing", "ms": 1500}),
+        &mut state,
+    )
+    .await;
+    let recorded = execute_command(
+        &json!({"id": "5", "action": "evaluate", "script": "window.holdEvents"}),
+        &mut state,
+    )
+    .await;
+
+    let click = execute_command(
+        &json!({"id": "6", "action": "click", "selector": "#charge"}),
+        &mut state,
+    )
+    .await;
+    let click_count = execute_command(
+        &json!({"id": "7", "action": "evaluate", "script": "window.clickCount"}),
+        &mut state,
+    )
+    .await;
+
+    let manager = state.browser.as_ref().unwrap();
+    let client = manager.client.clone();
+    let session = manager.active_session_id().unwrap().to_string();
+    let cancellation = super::cancellation::CancellationToken::new();
+    state.current_cancellation = Some(cancellation.clone());
+    let cancel_after_pointer_down =
+        async {
+            let pointer_down =
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    loop {
+                        let result = client.send_command(
+                    "Runtime.evaluate",
+                    Some(json!({
+                        "expression": "window.holdEvents.at(-1)?.type === 'pointerdown'",
+                        "returnByValue": true,
+                    })),
+                    Some(&session),
+                ).await.unwrap();
+                        if result.pointer("/result/value") == Some(&json!(true)) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+            cancellation.cancel();
+            pointer_down
+        };
+    let interrupted_command =
+        json!({"id": "8", "action": "hold", "selector": "#charge", "ms": 10000});
+    let (interrupted, saw_down) = tokio::join!(
+        execute_command(&interrupted_command, &mut state),
+        cancel_after_pointer_down,
+    );
+    state.current_cancellation = None;
+    let after_interrupt = execute_command(
+        &json!({"id": "9", "action": "evaluate", "script": "window.holdEvents.slice(-2)"}),
+        &mut state,
+    )
+    .await;
+    let close = execute_command(&json!({"id": "10", "action": "close"}), &mut state).await;
+    server.abort();
+    std::fs::remove_dir_all(profile_dir).unwrap();
+
+    assert_success(&close);
+    assert_success(&held);
+    assert_eq!(missing["success"], false);
+    assert_success(&recorded);
+    let events = get_data(&recorded)["result"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["type"], "pointerdown");
+    assert_eq!(events[0]["buttons"], 1);
+    assert_eq!(events[1]["type"], "pointerup");
+    assert_eq!(events[1]["buttons"], 0);
+    let held_ms = events[1]["at"].as_f64().unwrap() - events[0]["at"].as_f64().unwrap();
+    assert!((1400.0..=1600.0).contains(&held_ms), "{held_ms} ms");
+
+    assert_success(&click);
+    assert_success(&click_count);
+    assert_eq!(get_data(&click_count)["result"], 2);
+    saw_down.expect("the fixture never observed the interrupted hold's press");
+    assert_eq!(interrupted["success"], false);
+    assert_success(&after_interrupt);
+    let events = get_data(&after_interrupt)["result"].as_array().unwrap();
+    assert_eq!(events[0]["type"], "pointerdown");
+    assert_eq!(events[1]["type"], "pointerup");
+    assert_eq!(events[1]["buttons"], 0);
+}
+
+#[tokio::test]
 #[ignore]
 async fn e2e_mouse_down_move_up_preserves_drag_state() {
     let mut state = DaemonState::new();

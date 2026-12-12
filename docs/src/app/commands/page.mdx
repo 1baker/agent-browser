@@ -429,11 +429,18 @@ Use `--download-path <dir>` (or `AGENT_BROWSER_DOWNLOAD_PATH` env) to set a defa
 ## Mouse
 
 ```bash
+agent-browser hold <sel|x,y> --ms <ms> # Hold the left mouse button
 agent-browser mouse move <x> <y>      # Move mouse
 agent-browser mouse down [button]     # Press button
 agent-browser mouse up [button]       # Release button
 agent-browser mouse wheel <dy> [dx]   # Scroll wheel
 ```
+
+For an owned game page, `agent-browser hold "#charge" --ms 1500 --json` moves to
+the element's center, presses the left button, and releases after the requested
+duration. A viewport point such as `240,180` also works. Supply `--ms` between
+100 and 10000 milliseconds. The optional `--button left` selects the default
+button. JSON data includes `pressed_at_ms`, `released_at_ms` and `held_ms`.
 
 ## Clipboard
 

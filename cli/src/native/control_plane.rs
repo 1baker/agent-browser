@@ -508,6 +508,10 @@ impl ControlPlaneHandle {
             profile_lease_wait_retry_after_ms: None,
             response_tx,
         };
+        // When the daemon drops this submission on socket EOF (including
+        // Ctrl-C in the CLI), wake the hold worker so it can release first.
+        let _cancel_hold_on_disconnect =
+            CancelHoldOnDisconnect((action == "hold").then(|| request.cancellation.clone()));
         let terminal_fallback = request.terminal_snapshot();
 
         self.status.queue_depth.fetch_add(1, Ordering::Relaxed);
@@ -715,6 +719,16 @@ fn command_with_effective_job_timeout(
         }
     }
     (command, timeout_ms)
+}
+
+struct CancelHoldOnDisconnect(Option<RunningJobCancel>);
+
+impl Drop for CancelHoldOnDisconnect {
+    fn drop(&mut self) {
+        if let Some(cancellation) = &self.0 {
+            cancellation.cancel();
+        }
+    }
 }
 
 fn route_bound_action_owns_completion(action: &str) -> bool {
@@ -2138,7 +2152,26 @@ async fn run_worker(
                             dispatch_refused = true;
                             ordinary_lane_closed_response(&request.id)
                         };
-                        let mut response = if route_bound_action_owns_completion(&request.action) {
+                        let mut response = if request.action == "hold" {
+                            tokio::pin!(execution);
+                            match timeout_ms.filter(|ms| *ms > 0) {
+                                Some(ms) => tokio::select! {
+                                    biased;
+                                    response = &mut execution => response,
+                                    _ = tokio::time::sleep(Duration::from_millis(ms)) => {
+                                        request.cancellation.cancel();
+                                        // The hold owns release and bounds its CDP calls.
+                                        let cleanup = execution.await;
+                                        let mut response = service_job_timed_out_response(&request, ms);
+                                        if let Some(error) = cleanup.get("error") {
+                                            response["data"]["holdError"] = error.clone();
+                                        }
+                                        response
+                                    }
+                                },
+                                None => execution.await,
+                            }
+                        } else if route_bound_action_owns_completion(&request.action) {
                             let execution = await_coordinated_execution(
                                 execution,
                                 request.cancellation.clone(),
