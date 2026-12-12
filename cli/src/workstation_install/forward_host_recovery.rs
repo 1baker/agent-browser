@@ -104,15 +104,40 @@ trait Effects {
         executable: &Path,
         request: &Request,
     ) -> Result<(), String>;
+    fn qualify_terminal_supervisor(
+        &self,
+        paths: &InstallPaths,
+        executable: &Path,
+        request: &Request,
+    ) -> Result<String, String>;
+    fn prove_terminal(
+        &self,
+        transaction: &UpgradeTransaction,
+        hosts: &Hosts,
+        source_available: bool,
+    ) -> Result<(), String>;
     fn prepare(&self, executable: &Path, request: &Request) -> Result<(), String>;
     fn finalize(&self, hosts: &Hosts, session: &str) -> Result<(), String>;
-    fn retire(&self, transaction: &UpgradeTransaction, hosts: &Hosts) -> Result<(), String>;
+    fn retire(
+        &self,
+        transaction: &UpgradeTransaction,
+        hosts: &Hosts,
+        terminal: bool,
+    ) -> Result<(), String>;
+    fn clear_descriptors(
+        &self,
+        _transaction: &UpgradeTransaction,
+        _hosts: &Hosts,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     fn supervise(
         &self,
         transaction: &UpgradeTransaction,
         hosts: &Hosts,
         executable: &Path,
         request: &Request,
+        terminal_unit_state: Option<&str>,
     ) -> Result<(), String>;
     fn validate_completion(
         &self,
@@ -122,6 +147,205 @@ trait Effects {
 }
 
 struct Live;
+
+const TERMINAL_RECOVERY_STOP: &str = "forward_host_recovery_effect_uncertain";
+
+fn is_terminal_recovery(transaction: &UpgradeTransaction) -> bool {
+    transaction.stop_reason.as_deref() == Some(TERMINAL_RECOVERY_STOP)
+}
+
+fn prove_terminal_lane(
+    registry: &crate::runtime_owner_transfer::RuntimeOwnerRegistry,
+    lane: &crate::runtime_adoption::RuntimeLaneTransferRecord,
+    descriptor: &crate::native::action_runtime::runtime::RuntimeHandoffDescriptor,
+) -> Result<
+    (
+        crate::process_identity::RecordedProcessIdentity,
+        u32,
+        PathBuf,
+    ),
+    String,
+> {
+    use crate::runtime_owner_transfer::{CleanupObligationState, RuntimeLaneLifecycleState};
+
+    let unproven = || "forward_terminal_lane_identity_unproven".to_string();
+    let proposal = descriptor.owner_transfer.as_ref().ok_or_else(unproven)?;
+    let transfer = &proposal.request;
+    let identity = descriptor.process_identity.as_ref().ok_or_else(unproven)?;
+    let profile = descriptor.runtime_profile.as_deref().ok_or_else(unproven)?;
+    let profile = crate::runtime_profile::runtime_profile_user_data_dir(profile)?;
+    let profile_digest =
+        agent_browser_lease_authority::canonical_profile_identity_digest(&profile)?;
+    let process_digest =
+        workstation_bytes_sha256(&serde_json::to_vec(identity).map_err(|_| unproven())?);
+    let owner = registry.owner(&profile_digest).ok_or_else(unproven)?;
+    let lifecycle = registry
+        .lifecycle_records()
+        .get(&owner.browser_id)
+        .ok_or_else(unproven)?;
+    if descriptor.schema_version != 2
+        || descriptor.session_name != lane.session_name
+        || descriptor.browser_pid != Some(identity.pid)
+        || identity.pid == 0
+        || identity.start_token.is_empty()
+        || transfer.profile_identity_digest != profile_digest
+        || transfer.process_instance_digest != process_digest
+        || owner.profile_identity_digest != profile_digest
+        || owner.process_instance_digest != process_digest
+        || owner.browser_id != transfer.logical_browser_id
+        || owner.daemon_session_route != transfer.candidate_daemon_session_route
+        || lane.candidate_session_name.as_deref() != Some(owner.daemon_session_route.as_str())
+        || lane.owner_generation_before != Some(proposal.previous_owner_generation)
+        || lane.owner_generation_after != Some(proposal.candidate_owner_generation)
+        || transfer.expected_owner_generation != proposal.previous_owner_generation
+        || owner.owner_generation < proposal.candidate_owner_generation
+        || owner.pending_transfer.is_some()
+        || lifecycle.logical_browser_id != owner.browser_id
+        || lifecycle.profile_identity_digest != profile_digest
+        || lifecycle.owner_generation != owner.owner_generation
+        || lifecycle.lifecycle_state != RuntimeLaneLifecycleState::Terminal
+        || lifecycle.cleanup_obligation_state != CleanupObligationState::Satisfied
+        || lifecycle.terminal_evidence.is_empty()
+        || lifecycle.boot_epoch != crate::process_identity::current_boot_epoch()
+    {
+        return Err(unproven());
+    }
+    let process_group = lifecycle
+        .process_group_id
+        .filter(|group| *group > 0)
+        .ok_or_else(unproven)?;
+    Ok((identity.clone(), process_group, profile))
+}
+
+fn read_handoff_evidence(
+    backend: &RuntimeHostBackend,
+    session: &str,
+) -> Result<crate::native::action_runtime::runtime::RuntimeHandoffDescriptor, String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let unavailable = |_| "forward_terminal_handoff_evidence_unavailable";
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(backend.socket_dir.join(format!("{session}.handoff.json")))
+        .map_err(unavailable)?;
+    let metadata = file.metadata().map_err(unavailable)?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("forward_terminal_handoff_evidence_unsafe".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(unavailable)?;
+    if bytes.len() > 65536 {
+        return Err("forward_terminal_handoff_evidence_oversized".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "forward_terminal_handoff_evidence_invalid".into())
+}
+
+fn prove_terminal_recorded_browser_absent(
+    identity: &crate::process_identity::RecordedProcessIdentity,
+) -> Result<(), String> {
+    match observe_process(identity.pid) {
+        ProcessObservation::Missing => {}
+        ProcessObservation::Observed(observed)
+            if observed
+                .start_token
+                .as_ref()
+                .is_some_and(|token| token != &identity.start_token) => {}
+        _ => return Err("forward_terminal_recorded_browser_absence_unproven".into()),
+    }
+    Ok(())
+}
+
+fn prove_terminal_group_and_profile_absent(
+    proc_root: &Path,
+    process_group: u32,
+    profile: &Path,
+) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let unavailable = |_| "forward_terminal_process_inventory_unavailable";
+    let profile_canonical = profile.canonicalize().map_err(unavailable)?;
+    for entry in fs::read_dir(proc_root).map_err(unavailable)? {
+        let entry = entry.map_err(unavailable)?;
+        if !entry.file_name().as_bytes().iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let path = entry.path();
+        let stat = match fs::read_to_string(path.join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(unavailable(error).into()),
+        };
+        let (_, fields) = stat
+            .rsplit_once(") ")
+            .ok_or("forward_terminal_process_inventory_invalid")?;
+        let mut fields = fields.split_whitespace();
+        let state = fields
+            .next()
+            .ok_or("forward_terminal_process_inventory_invalid")?;
+        let group = fields
+            .nth(1)
+            .and_then(|group| group.parse::<u32>().ok())
+            .ok_or("forward_terminal_process_inventory_invalid")?;
+        if matches!(state, "Z" | "X") {
+            continue;
+        }
+        if group == process_group {
+            return Err("forward_terminal_process_group_live".into());
+        }
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(unavailable(error).into()),
+        };
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            continue;
+        }
+        let args = match fs::read(path.join("cmdline")) {
+            Ok(args) => args,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(unavailable(error).into()),
+        };
+        let mut args = args.split(|byte| *byte == 0);
+        while let Some(arg) = args.next() {
+            let user_data_dir = if arg == b"--user-data-dir" {
+                Some(
+                    args.next()
+                        .filter(|value| !value.is_empty())
+                        .ok_or("forward_terminal_profile_argument_invalid")?,
+                )
+            } else {
+                arg.strip_prefix(b"--user-data-dir=")
+            };
+            if let Some(user_data_dir) = user_data_dir {
+                let dir = Path::new(std::ffi::OsStr::from_bytes(user_data_dir));
+                let dir = if dir.is_relative() {
+                    match fs::read_link(path.join("cwd")) {
+                        Ok(cwd) => cwd.join(dir),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                        Err(error) => return Err(unavailable(error).into()),
+                    }
+                } else {
+                    dir.to_path_buf()
+                };
+                if dir == profile
+                    || dir == profile_canonical
+                    || dir.canonicalize().ok().as_ref() == Some(&profile_canonical)
+                {
+                    return Err("forward_terminal_profile_in_use".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 fn listener_paths(backend: &RuntimeHostBackend) -> Result<Vec<PathBuf>, String> {
     let namespace = backend
@@ -134,6 +358,27 @@ fn listener_paths(backend: &RuntimeHostBackend) -> Result<Vec<PathBuf>, String> 
         .map_err(|_| "forward_recovery_listener_inventory_unavailable")?;
     paths.sort();
     Ok(paths)
+}
+
+impl Live {
+    fn qualify_dashboard(paths: &InstallPaths, executable: &Path) -> Result<(), String> {
+        if runtime_executable_remote_view_settings(executable)?.is_none() {
+            return Err("forward_recovery_remote_view_settings_missing".into());
+        }
+        let path = paths.root.join(".agent-browser/dashboard-ingress.json");
+        let dashboard = crate::dashboard_ingress::DashboardIngressRepository::new(path).load()?;
+        let generation = executable
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str());
+        if Some(dashboard.selected_backend().generation_id.as_str()) != generation
+            || dashboard.candidate_backend().is_some()
+        {
+            return Err("forward_recovery_dashboard_selection_unproven".into());
+        }
+        Ok(())
+    }
 }
 
 impl Effects for Live {
@@ -159,7 +404,9 @@ impl Effects for Live {
             return Err("forward_recovery_historical_candidate_not_absent".into());
         }
 
-        let selected = registry.selected_backend();
+        let selected = registry
+            .fallback_backend()
+            .unwrap_or_else(|| registry.selected_backend());
         let candidate_dir = candidate_runtime_host_socket_dir(&transaction.transaction_id)?;
         if selected.socket_dir.parent() != candidate_dir.parent()
             || selected.socket_dir == candidate_dir
@@ -227,6 +474,9 @@ impl Effects for Live {
             return Err("forward_recovery_probe_admission_mismatch".into());
         }
         crate::connection::connect_exact_runtime_peer(&candidate_dir, &probe)?;
+        if registry.fallback_backend().is_some() && registry.selected_backend() != &candidate {
+            return Err("forward_terminal_probe_backend_changed".into());
+        }
         Ok(Hosts {
             old: old.clone(),
             probe,
@@ -241,22 +491,72 @@ impl Effects for Live {
         executable: &Path,
         request: &Request,
     ) -> Result<(), String> {
-        if runtime_executable_remote_view_settings(executable)?.is_none() {
-            return Err("forward_recovery_remote_view_settings_missing".into());
-        }
-        let path = paths.root.join(".agent-browser/dashboard-ingress.json");
-        let dashboard = crate::dashboard_ingress::DashboardIngressRepository::new(path).load()?;
-        let generation = executable
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str());
-        if Some(dashboard.selected_backend().generation_id.as_str()) != generation
-            || dashboard.candidate_backend().is_some()
-        {
-            return Err("forward_recovery_dashboard_selection_unproven".into());
-        }
+        Self::qualify_dashboard(paths, executable)?;
         crate::session_supervisor::qualify_forward_recovery_lane(&request.lane, request.stream_port)
+    }
+
+    fn qualify_terminal_supervisor(
+        &self,
+        paths: &InstallPaths,
+        executable: &Path,
+        request: &Request,
+    ) -> Result<String, String> {
+        Self::qualify_dashboard(paths, executable)?;
+        let observation = crate::session_supervisor::runtime_host_supervisor_observation()?;
+        if observation.load_state != "loaded"
+            || !matches!(observation.unit_file_state.as_str(), "enabled" | "disabled")
+            || observation.active_state != "inactive"
+            || observation.main_pid.is_some()
+            || observation.manifests.len() != 1
+            || observation.manifests[0].session != request.lane
+            || observation.manifests[0].stream_port != request.stream_port
+            || !observation.reachable_stream_ports.is_empty()
+        {
+            return Err("forward_terminal_supervisor_unproven".into());
+        }
+        crate::session_supervisor::verify_manifest_for_executable(
+            &observation.manifests[0],
+            executable,
+        )?;
+        Ok(observation.unit_file_state)
+    }
+
+    fn prove_terminal(
+        &self,
+        transaction: &UpgradeTransaction,
+        hosts: &Hosts,
+        source_available: bool,
+    ) -> Result<(), String> {
+        use crate::native::service_store::{LockedServiceStateRepository, ServiceStateRepository};
+
+        let repository = LockedServiceStateRepository::default_json()?;
+        let state = repository.load_snapshot()?;
+        let convergence = transaction
+            .runtime_host_convergence
+            .as_ref()
+            .ok_or("forward_recovery_convergence_missing")?;
+        for lane in &convergence.lanes {
+            let candidate = read_handoff_evidence(&hosts.candidate, &lane.session_name)?;
+            let proof = prove_terminal_lane(&state.runtime_owner_registry, lane, &candidate)?;
+            if source_available {
+                let source = read_handoff_evidence(&hosts.selected, &lane.session_name)?;
+                if prove_terminal_lane(&state.runtime_owner_registry, lane, &source)? != proof {
+                    return Err("forward_terminal_handoff_evidence_changed".into());
+                }
+                crate::connection::prove_exact_runtime_lane_browser_absent(
+                    &hosts.selected.socket_dir,
+                    &hosts.old,
+                    &lane.session_name,
+                )?;
+            }
+            let (identity, process_group, profile) = proof;
+            prove_terminal_recorded_browser_absent(&identity)?;
+            prove_terminal_group_and_profile_absent(Path::new("/proc"), process_group, &profile)?;
+        }
+        if state.runtime_owner_registry != repository.load_snapshot()?.runtime_owner_registry {
+            return Err("forward_terminal_owner_registry_changed".into());
+        }
+        Ok(())
     }
 
     fn prepare(&self, executable: &Path, request: &Request) -> Result<(), String> {
@@ -287,9 +587,23 @@ impl Effects for Live {
         )
     }
 
-    fn retire(&self, transaction: &UpgradeTransaction, hosts: &Hosts) -> Result<(), String> {
+    fn retire(
+        &self,
+        transaction: &UpgradeTransaction,
+        hosts: &Hosts,
+        terminal: bool,
+    ) -> Result<(), String> {
         verify_forward_runtime_process(&hosts.old)?;
-        retire_finalized_source_runtime_host(transaction, &hosts.selected)?;
+        let check = || self.prove_terminal(transaction, hosts, true);
+        let guard = terminal.then_some(&check as &dyn Fn() -> Result<(), String>);
+        retire_finalized_source_runtime_host_guarded(transaction, &hosts.selected, guard)
+    }
+
+    fn clear_descriptors(
+        &self,
+        transaction: &UpgradeTransaction,
+        hosts: &Hosts,
+    ) -> Result<(), String> {
         for handoff in &transaction.runtime_handoffs {
             crate::connection::connect_exact_runtime_peer(
                 &hosts.candidate.socket_dir,
@@ -309,15 +623,30 @@ impl Effects for Live {
         hosts: &Hosts,
         executable: &Path,
         request: &Request,
+        terminal_unit_state: Option<&str>,
     ) -> Result<(), String> {
-        if listener_paths(&hosts.candidate)?
-            != [hosts.candidate.socket_dir.join("runtime-host.sock")]
+        if !recorded_runtime_host_is_absent(&hosts.old)?
+            || listener_paths(&hosts.candidate)?
+                != [hosts.candidate.socket_dir.join("runtime-host.sock")]
         {
             return Err("forward_recovery_source_exit_unproven".into());
         }
+        let before_signal = || {
+            self.prove_terminal(transaction, hosts, false)?;
+            let unit = crate::session_supervisor::runtime_host_supervisor_observation()?;
+            if terminal_unit_state != Some(unit.unit_file_state.as_str())
+                || unit.active_state != "inactive"
+                || unit.main_pid.is_some()
+            {
+                return Err("forward_terminal_takeover_unit_changed".into());
+            }
+            self.clear_descriptors(transaction, hosts)
+        };
         crate::runtime_host_supervisor_takeover::ensure_exact_selected_runtime_host_supervised(
             Some(&transaction.transaction_id),
             Some((&hosts.candidate, &hosts.probe.process_start_token)),
+            terminal_unit_state,
+            terminal_unit_state.map(|_| &before_signal as &dyn Fn() -> Result<(), String>),
         )?;
         let repository =
             RuntimeHostIngressRepository::new(RuntimeHostIngressRepository::default_path());
@@ -332,6 +661,7 @@ impl Effects for Live {
             || registry.active_transaction_id.is_some()
             || registry.fallback_backend().is_some()
             || registry.boot_epoch_status() != BootEpochStatus::Current
+            || terminal_unit_state.is_some_and(|state| state != observation.unit_file_state)
             || observation.main_pid != Some(selected.pid)
             || observation.active_state != "active"
             || observation.sub_state != "running"
@@ -387,8 +717,33 @@ fn recover(
     let (ledger, mut transaction) = load_guarded_install_transaction(root, guard)?;
     let history = forward_adoption_history(&transaction)?;
     let adoption = history.last().ok_or("forward_recovery_adoption_missing")?;
-    if !forward_adoption_eligible(&transaction)
-        || transaction.stop_reason.as_deref() != Some("resume_transaction_acceptance_failed")
+    let terminal = is_terminal_recovery(&transaction);
+    let eligible = if terminal {
+        transaction.state == UpgradeTransactionState::OperatorRecoveryRequired
+            && transaction.terminal_result.as_deref() == Some("forward_completion_required")
+            && transaction
+                .service_state_migration
+                .as_ref()
+                .is_some_and(|migration| {
+                    migration.committed && migration.status == "committed_no_change"
+                })
+            && transaction
+                .checkpoints
+                .iter()
+                .any(|checkpoint| checkpoint.name == "forward_host_recovery_started")
+            && !transaction
+                .checkpoints
+                .iter()
+                .any(|checkpoint| checkpoint.name == "forward_terminal_recovery_started")
+            && transaction.checkpoints.last().is_some_and(|checkpoint| {
+                checkpoint.name == TERMINAL_RECOVERY_STOP
+                    && checkpoint.transaction_revision == transaction.revision
+            })
+    } else {
+        forward_adoption_eligible(&transaction)
+            && transaction.stop_reason.as_deref() == Some("resume_transaction_acceptance_failed")
+    };
+    if !eligible
         || adoption.replacement_generation_id != transaction.candidate_generation_id
         || adoption.replacement_binary_sha256 != transaction.candidate_binary_sha256
         || adoption.replacement_support_manifest_sha256
@@ -420,27 +775,44 @@ fn recover(
         Ok::<_, String>(())
     };
     check_selector()?;
-    effects.qualify_lane(&paths, &executable, request)?;
+    let terminal_unit_state = if terminal {
+        Some(effects.qualify_terminal_supervisor(&paths, &executable, request)?)
+    } else {
+        effects.qualify_lane(&paths, &executable, request)?;
+        None
+    };
     let hosts = effects.qualify(&transaction, &registry, request)?;
+    if terminal {
+        effects.prove_terminal(&transaction, &hosts, true)?;
+    }
     check_selector()?;
     require_drain(&drain_path, &transaction)?;
 
+    let started = if terminal {
+        "forward_terminal_recovery_started"
+    } else {
+        "forward_host_recovery_started"
+    };
     with_transaction_candidate_install_custody(&paths, &mut transaction, |transaction| {
-        transaction.stop_reason = Some("forward_host_recovery_started".into());
+        transaction.stop_reason = Some(started.into());
         persist_upgrade_transition(
             &ledger,
             transaction,
             UpgradeTransactionState::RuntimesTransferring,
-            "forward_host_recovery_started",
+            started,
         )?;
         persist_admission_drain(&drain_path, transaction)
     })?;
     let result = (|| {
-        let current = repository.commit_forward_recovery(
-            &registry,
-            &transaction.transaction_id,
-            hosts.candidate.clone(),
-        )?;
+        let current = if terminal {
+            registry.clone()
+        } else {
+            repository.commit_forward_recovery(
+                &registry,
+                &transaction.transaction_id,
+                hosts.candidate.clone(),
+            )?
+        };
         let requalify = |transaction: &UpgradeTransaction| -> Result<(), String> {
             check_selector()?;
             require_drain(&drain_path, transaction)?;
@@ -457,27 +829,68 @@ fn recover(
             Ok(())
         };
         requalify(&transaction)?;
-        effects.prepare(&executable, request)?;
+        if terminal {
+            if Some(effects.qualify_terminal_supervisor(&paths, &executable, request)?)
+                != terminal_unit_state
+            {
+                return Err("forward_terminal_supervisor_enablement_changed".into());
+            }
+            effects.prove_terminal(&transaction, &hosts, true)?;
+        } else {
+            effects.prepare(&executable, request)?;
+        }
         for index in 0..transaction.runtime_handoffs.len() {
-            requalify(&transaction)?;
             let handoff = &transaction.runtime_handoffs[index];
-            effects.finalize(&hosts, &handoff.source_session)?;
+            if !terminal {
+                requalify(&transaction)?;
+                effects.finalize(&hosts, &handoff.source_session)?;
+            }
             let candidate_session = handoff.candidate_session.clone();
             transaction.runtime_handoffs[index].source_finalized = true;
             crate::runtime_adoption::finalize_runtime_lane_transfer(
                 &mut transaction,
                 &candidate_session,
             )?;
+            if !terminal {
+                write_private_json_atomic(&ledger, &transaction)?;
+            }
+        }
+        if terminal {
+            transaction.successor_fields.insert(
+                "runtimeHandoffsFinalizedByTerminalEvidence".into(),
+                serde_json::json!(transaction
+                    .runtime_handoffs
+                    .iter()
+                    .map(|handoff| &handoff.source_session)
+                    .collect::<Vec<_>>()),
+            );
             write_private_json_atomic(&ledger, &transaction)?;
         }
         requalify(&transaction)?;
-        effects.retire(&transaction, &hosts)?;
+        effects.retire(&transaction, &hosts, terminal)?;
         check_selector()?;
         require_drain(&drain_path, &transaction)?;
         if workstation_file_sha256(&executable).as_deref() != Ok(staged.binary_sha256.as_str()) {
             return Err("forward_recovery_candidate_executable_changed".into());
         }
-        effects.supervise(&transaction, &hosts, &executable, request)?;
+        if terminal {
+            if repository.load()? != current
+                || Some(effects.qualify_terminal_supervisor(&paths, &executable, request)?)
+                    != terminal_unit_state
+            {
+                return Err("forward_terminal_takeover_state_changed".into());
+            }
+            effects.prove_terminal(&transaction, &hosts, false)?;
+        } else {
+            effects.clear_descriptors(&transaction, &hosts)?;
+        }
+        effects.supervise(
+            &transaction,
+            &hosts,
+            &executable,
+            request,
+            terminal_unit_state.as_deref(),
+        )?;
         check_selector()?;
         require_drain(&drain_path, &transaction)?;
         with_transaction_candidate_install_custody(&paths, &mut transaction, |transaction| {
@@ -569,15 +982,30 @@ fn qualify_ledger_hosts(
         .candidate_host
         .as_ref()
         .ok_or("forward_recovery_history_missing")?;
+    let source = if is_terminal_recovery(transaction) {
+        if registry.selected_backend().generation_id != adoption.replacement_generation_id
+            || registry.selected_backend().binary_sha256 != adoption.replacement_binary_sha256
+            || registry.selected_backend().pid != request.probe_pid
+        {
+            return Err("forward_terminal_probe_backend_changed".into());
+        }
+        registry
+            .fallback_backend()
+            .ok_or("forward_terminal_fallback_missing")?
+    } else {
+        if registry.fallback_backend().is_some() {
+            return Err("forward_recovery_ingress_changed".into());
+        }
+        registry.selected_backend()
+    };
     if registry.revision != request.ingress_revision
         || registry.boot_epoch_status() != BootEpochStatus::Current
         || registry.active_transaction_id.is_some()
         || registry.candidate_backend().is_some()
-        || registry.fallback_backend().is_some()
     {
         return Err("forward_recovery_ingress_changed".into());
     }
-    if !cold_forward::matches_backend(old, registry.selected_backend())
+    if !cold_forward::matches_backend(old, source)
         || old.observation_only
         || old.pid != request.source_pid
         || old.process_start_token != request.source_start_token
@@ -621,7 +1049,7 @@ fn qualify_ledger_hosts(
                 && handoff
                     .source_socket_dir
                     .as_ref()
-                    .is_none_or(|dir| Path::new(dir) == registry.selected_backend().socket_dir)
+                    .is_none_or(|dir| Path::new(dir) == source.socket_dir)
                 && convergence
                     .lanes
                     .iter()
@@ -649,7 +1077,9 @@ pub(super) fn exercise_fixture(
     selected: RuntimeHostBackend,
     candidate: RuntimeHostBackend,
     ingress_path: &Path,
+    terminal_unit_state: Option<&str>,
 ) {
+    let terminal = terminal_unit_state.is_some();
     use std::cell::{Cell, RefCell};
 
     struct Fixture {
@@ -657,6 +1087,8 @@ pub(super) fn exercise_fixture(
         listeners: RefCell<Vec<u32>>,
         effects: RefCell<Vec<String>>,
         unknown: Cell<bool>,
+        browser_still_live: Cell<bool>,
+        terminal_unit_state: Option<String>,
         lane_path: PathBuf,
         ingress_path: PathBuf,
     }
@@ -688,6 +1120,31 @@ pub(super) fn exercise_fixture(
             Ok(())
         }
 
+        fn qualify_terminal_supervisor(
+            &self,
+            _: &InstallPaths,
+            _: &Path,
+            _: &Request,
+        ) -> Result<String, String> {
+            assert!(self.lane_path.exists());
+            Ok(self.terminal_unit_state.clone().unwrap())
+        }
+
+        fn prove_terminal(
+            &self,
+            _: &UpgradeTransaction,
+            _: &Hosts,
+            source_available: bool,
+        ) -> Result<(), String> {
+            if self.browser_still_live.get() {
+                return Err("forward_terminal_profile_in_use".into());
+            }
+            self.effects
+                .borrow_mut()
+                .push(format!("prove-terminal:{source_available}"));
+            Ok(())
+        }
+
         fn prepare(&self, executable: &Path, request: &Request) -> Result<(), String> {
             self.effects.borrow_mut().push("prepare".into());
             fs::write(
@@ -708,7 +1165,13 @@ pub(super) fn exercise_fixture(
             Ok(())
         }
 
-        fn retire(&self, transaction: &UpgradeTransaction, hosts: &Hosts) -> Result<(), String> {
+        fn retire(
+            &self,
+            transaction: &UpgradeTransaction,
+            hosts: &Hosts,
+            terminal: bool,
+        ) -> Result<(), String> {
+            assert_eq!(terminal, self.terminal_unit_state.is_some());
             assert!(transaction
                 .runtime_handoffs
                 .iter()
@@ -726,7 +1189,9 @@ pub(super) fn exercise_fixture(
             hosts: &Hosts,
             _: &Path,
             _: &Request,
+            terminal_unit_state: Option<&str>,
         ) -> Result<(), String> {
+            assert_eq!(terminal_unit_state, self.terminal_unit_state.as_deref());
             assert!(self.lane_path.is_file());
             assert_eq!(&*self.listeners.borrow(), &[hosts.probe.pid]);
             self.effects.borrow_mut().push("retire-probe".into());
@@ -766,7 +1231,7 @@ pub(super) fn exercise_fixture(
         ..old.clone()
     };
     let mut request = Request {
-        ingress_revision: 58,
+        ingress_revision: if terminal { 60 } else { 58 },
         source_pid: old.pid,
         source_start_token: old.process_start_token.clone(),
         probe_pid: probe.pid,
@@ -784,6 +1249,8 @@ pub(super) fn exercise_fixture(
         },
         effects: RefCell::default(),
         unknown: Cell::new(false),
+        browser_still_live: Cell::new(false),
+        terminal_unit_state: terminal_unit_state.map(str::to_owned),
         lane_path: root.join("fixture-lane.json"),
         ingress_path: ingress_path.to_path_buf(),
     };
@@ -796,6 +1263,9 @@ pub(super) fn exercise_fixture(
             fs::read(ingress_path).unwrap(),
         ]
     };
+    if terminal {
+        fs::write(&effects.lane_path, b"fixture existing lane").unwrap();
+    }
     let before = snapshot();
     request.source_pid += 1;
     assert_eq!(
@@ -816,7 +1286,18 @@ pub(super) fn exercise_fixture(
     );
     effects.unknown.set(false);
     assert_eq!(snapshot(), before);
-    assert!(effects.effects.borrow().is_empty() && !effects.lane_path.exists());
+    assert!(effects.effects.borrow().is_empty());
+    assert_eq!(effects.lane_path.exists(), terminal);
+    if terminal {
+        effects.browser_still_live.set(true);
+        assert_eq!(
+            recover(root, guard, &request, &repository, &effects).unwrap_err(),
+            "forward_terminal_profile_in_use"
+        );
+        effects.browser_still_live.set(false);
+        assert_eq!(snapshot(), before);
+        assert!(effects.effects.borrow().is_empty());
+    }
 
     let report = recover(root, guard, &request, &repository, &effects).unwrap();
     assert_eq!(report["transaction"]["state"], "accepted");
@@ -829,17 +1310,167 @@ pub(super) fn exercise_fixture(
         effects.hosts.candidate.generation_id
     );
     assert!(registry.fallback_backend().is_none());
-    assert_eq!(
-        &*effects.effects.borrow(),
-        &[
+    let transaction: UpgradeTransaction =
+        serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+    let expected = if terminal {
+        assert_eq!(
+            transaction.successor_fields["runtimeHandoffsFinalizedByTerminalEvidence"],
+            serde_json::json!(["retained-source", "second-source"])
+        );
+        [
+            "prove-terminal:true",
+            "prove-terminal:true",
+            "retire-old",
+            "prove-terminal:false",
+            "retire-probe",
+            "start-supervisor",
+        ]
+    } else {
+        [
             "prepare",
             "finalize:retained-source",
             "finalize:second-source",
             "retire-old",
             "retire-probe",
-            "start-supervisor"
+            "start-supervisor",
         ]
-    );
+    };
+    assert_eq!(effects.effects.borrow().as_slice(), expected);
     assert_eq!(&*effects.listeners.borrow(), &[4104]);
     assert!(effects.lane_path.is_file());
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_lane_evidence_joins_current_owner_and_rejects_a_live_browser_or_group() {
+    use crate::native::action_runtime::runtime::RuntimeHandoffDescriptor;
+    use crate::process_identity::RecordedProcessIdentity;
+    use crate::runtime_owner_transfer::RuntimeOwnerRegistry;
+
+    let profile_name = format!("fixture-terminal-{}", uuid::Uuid::new_v4());
+    let profile = crate::runtime_profile::runtime_profile_user_data_dir(&profile_name).unwrap();
+    fs::create_dir_all(&profile).unwrap();
+    let profile_digest =
+        agent_browser_lease_authority::canonical_profile_identity_digest(&profile).unwrap();
+    let identity = RecordedProcessIdentity {
+        pid: u32::MAX,
+        start_token: "linux:fixture:1".into(),
+        executable_path: None,
+        browser_family: None,
+    };
+    let process_digest = workstation_bytes_sha256(&serde_json::to_vec(&identity).unwrap());
+    let lane = crate::runtime_adoption::RuntimeLaneTransferRecord {
+        session_name: "fixture-source".into(),
+        candidate_session_name: Some("fixture-candidate".into()),
+        source_generation_id: Some("fixture-generation".into()),
+        candidate_generation_id: "fixture-generation".into(),
+        state: RuntimeLaneTransferState::Committed,
+        owner_generation_before: Some(2),
+        owner_generation_after: Some(3),
+        rollback_owner_generation: None,
+        observation_receipt_id: Some("fixture-observation".into()),
+        commit_receipt_id: Some("fixture-commit".into()),
+        rollback_receipt_id: None,
+        queued_work_count: 0,
+    };
+    let descriptor: RuntimeHandoffDescriptor = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 2,
+        "sessionName": lane.session_name,
+        "cdpUrl": "ws://127.0.0.1:1/devtools/browser/fixture",
+        "browserPid": identity.pid,
+        "runtimeProfile": profile_name,
+        "processIdentity": identity,
+        "engine": "chrome",
+        "host": "attached_existing",
+        "closeBrowserOnClose": false,
+        "preparedAt": "2026-01-01T00:00:00Z",
+        "ownerTransfer": {
+            "request": {
+                "mode": "cooperative_transfer",
+                "logicalBrowserId": "fixture-browser",
+                "profileIdentityDigest": profile_digest,
+                "expectedOwnerId": "fixture-source",
+                "expectedOwnerGeneration": 2,
+                "candidateOwnerId": "fixture-candidate",
+                "candidateDaemonSessionRoute": "fixture-candidate",
+                "processInstanceDigest": process_digest,
+                "browserFamily": "chrome",
+                "cdpEndpointIdentityDigest": "fixture-endpoint",
+                "targetSetDigest": "fixture-target-set",
+                "selectedTargetIdentityDigest": "fixture-target",
+                "transferNonceDigest": "fixture-nonce"
+            },
+            "previousOwnerGeneration": 2,
+            "candidateOwnerGeneration": 3,
+            "candidateEffectCapable": false
+        }
+    }))
+    .unwrap();
+    let mut registry_json = serde_json::json!({
+        "revision": 68,
+        "owners": {
+            (profile_digest.clone()): {
+                "ownerId": "fixture-candidate",
+                "profileIdentityDigest": profile_digest,
+                "state": "ready",
+                "ownerGeneration": 4,
+                "browserId": "fixture-browser",
+                "daemonSessionRoute": "fixture-candidate",
+                "processInstanceDigest": process_digest,
+                "browserFamily": "chrome",
+                "cdpEndpointIdentityDigest": "fixture-endpoint",
+                "targetSetDigest": "fixture-target-set"
+            }
+        },
+        "lifecycleRecords": {
+            "fixture-browser": {
+                "logicalBrowserId": "fixture-browser",
+                "bootEpoch": crate::process_identity::current_boot_epoch(),
+                "profileIdentityDigest": profile_digest,
+                "ownerGeneration": 4,
+                "lifecycleState": "terminal",
+                "cleanupObligationState": "satisfied",
+                "processGroupId": u32::MAX,
+                "terminalEvidence": ["exact_process_exited", "profile_lock_released"]
+            }
+        }
+    });
+    let registry: RuntimeOwnerRegistry = serde_json::from_value(registry_json.clone()).unwrap();
+    let (recorded, group, proved_profile) =
+        prove_terminal_lane(&registry, &lane, &descriptor).unwrap();
+    assert_eq!(recorded, identity);
+    assert_eq!(proved_profile, profile);
+    prove_terminal_recorded_browser_absent(&recorded).unwrap();
+    let live =
+        crate::process_identity::capture_process_identity(std::process::id(), None, None).unwrap();
+    assert_eq!(
+        prove_terminal_recorded_browser_absent(&live).unwrap_err(),
+        "forward_terminal_recorded_browser_absence_unproven"
+    );
+
+    let proc_root = profile.parent().unwrap().join("fixture-proc");
+    let process = proc_root.join("101");
+    fs::create_dir_all(&process).unwrap();
+    fs::write(process.join("stat"), format!("101 (fixture) Z 1 {group}")).unwrap();
+    prove_terminal_group_and_profile_absent(&proc_root, group, &profile).unwrap();
+    fs::write(process.join("stat"), format!("101 (fixture) S 1 {group}")).unwrap();
+    assert_eq!(
+        prove_terminal_group_and_profile_absent(&proc_root, group, &profile).unwrap_err(),
+        "forward_terminal_process_group_live"
+    );
+    fs::write(process.join("stat"), "101 (fixture) S 1 101").unwrap();
+    fs::write(
+        process.join("cmdline"),
+        format!("fixture\0--user-data-dir={}\0", profile.display()),
+    )
+    .unwrap();
+    assert_eq!(
+        prove_terminal_group_and_profile_absent(&proc_root, group, &profile).unwrap_err(),
+        "forward_terminal_profile_in_use"
+    );
+
+    registry_json["lifecycleRecords"]["fixture-browser"]["ownerGeneration"] = serde_json::json!(3);
+    let stale: RuntimeOwnerRegistry = serde_json::from_value(registry_json).unwrap();
+    assert!(prove_terminal_lane(&stale, &lane, &descriptor).is_err());
+    fs::remove_dir_all(profile.parent().unwrap()).unwrap();
 }

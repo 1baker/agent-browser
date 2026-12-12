@@ -13402,6 +13402,14 @@ fn retire_finalized_source_runtime_host(
     transaction: &crate::runtime_adoption::UpgradeTransaction,
     source_backend: &crate::runtime_host_ingress::RuntimeHostBackend,
 ) -> Result<(), String> {
+    retire_finalized_source_runtime_host_guarded(transaction, source_backend, None)
+}
+
+fn retire_finalized_source_runtime_host_guarded(
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
+    source_backend: &crate::runtime_host_ingress::RuntimeHostBackend,
+    before_signal: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<(), String> {
     let convergence = transaction
         .runtime_host_convergence
         .as_ref()
@@ -13440,12 +13448,18 @@ fn retire_finalized_source_runtime_host(
     else {
         return Ok(());
     };
+    if let Some(check) = before_signal {
+        check()?;
+    }
     process.signal(crate::process_identity::VerifiedProcessSignal::Terminate)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while process.is_running()? && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     if process.is_running()? {
+        if before_signal.is_some() {
+            return Err("runtime_source_host_exit_timeout".into());
+        }
         process.signal(crate::process_identity::VerifiedProcessSignal::Kill)?;
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -26753,6 +26767,19 @@ exit 83
     #[cfg(target_os = "linux")]
     #[test]
     fn forward_adoption_resume_recovers_two_hosts_without_lane_manifest() {
+        exercise_forward_adoption_resume(None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn forward_adoption_resume_recovers_terminal_lanes_without_relinquish() {
+        for unit_state in ["enabled", "disabled"] {
+            exercise_forward_adoption_resume(Some(unit_state));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn exercise_forward_adoption_resume(terminal_unit_state: Option<&str>) {
         use crate::runtime_host_ingress::{
             RuntimeHostBackend, RuntimeHostIngressRepository, RuntimeHostTopology,
         };
@@ -26882,6 +26909,27 @@ exit 83
                     recorded_at: runtime_adoption_timestamp(),
                 });
         }
+        if terminal_unit_state.is_some() {
+            let repository = RuntimeHostIngressRepository::new(&ingress_path);
+            let committed = repository
+                .commit_forward_recovery(&registry, &transaction.transaction_id, candidate.clone())
+                .unwrap();
+            assert_eq!(committed.revision, 60);
+            transaction.revision = 22;
+            transaction.stop_reason = Some("forward_host_recovery_effect_uncertain".into());
+            for (name, revision) in [
+                ("forward_host_recovery_started", 21),
+                ("forward_host_recovery_effect_uncertain", 22),
+            ] {
+                transaction
+                    .checkpoints
+                    .push(crate::runtime_adoption::UpgradeCheckpoint {
+                        name: name.into(),
+                        transaction_revision: revision,
+                        recorded_at: runtime_adoption_timestamp(),
+                    });
+            }
+        }
         select_generation(&fixture.paths, &candidate.generation_id).unwrap();
         write_private_json_atomic(&fixture.ledger, transaction).unwrap();
         persist_admission_drain(&fixture.drain, transaction).unwrap();
@@ -26893,6 +26941,7 @@ exit 83
             old,
             candidate,
             &ingress_path,
+            terminal_unit_state,
         );
     }
 

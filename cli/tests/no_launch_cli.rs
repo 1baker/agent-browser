@@ -1107,3 +1107,45 @@ fn standalone_forward_recovery_controller_refuses_wrong_reviewed_source() {
     );
     assert_eq!(fs::read(sealed.join("agent-browser")).unwrap(), binary);
 }
+
+#[test]
+fn production_install_packet_cli_commands_have_help() {
+    let packet =
+        include_str!("../../docs/dev/receipts/2074-production-runtime-host-install-packet.md");
+    let fixture = Fixture::new();
+    let mut commands = std::collections::BTreeSet::new();
+    for line in packet.lines() {
+        for program in [
+            "$selected_binary",
+            "$reviewed_binary",
+            "$reviewed_controller",
+        ] {
+            let prefix = format!("\"{program}\" ");
+            if let Some(command) = line.trim_start().strip_prefix(&prefix) {
+                let path = command
+                    .split_whitespace()
+                    .take_while(|part| {
+                        part.bytes()
+                            .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+                            && !part.starts_with('-')
+                    })
+                    .collect::<Vec<_>>();
+                assert!(
+                    !path.is_empty(),
+                    "packet command without a CLI path: {line}"
+                );
+                commands.insert(path);
+            }
+        }
+    }
+    assert!(commands.contains(&vec!["doctor", "remote-view"]));
+    for mut command in commands {
+        command.push("--help");
+        let output = fixture.cli(&command).output().unwrap();
+        assert!(
+            output.status.success() && !output.stdout.is_empty(),
+            "packet help failed for {command:?}: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}

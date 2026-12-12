@@ -2668,6 +2668,69 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn committed_handoff_real_handler_refuses_terminal_gen4_lifecycle() {
+        use crate::runtime_owner_transfer::{
+            edit_registry_fixture, CleanupObligationState, OwnerAuthorityClaim, ProfileOwner,
+            ProfileOwnerState, RuntimeLaneLifecycleState, RuntimeLifecycleRecord,
+            RuntimeOwnerBinding,
+        };
+
+        let mut source = ProfileOwner {
+            owner_id: "fixture-source".into(),
+            profile_identity_digest: "1".repeat(64),
+            state: ProfileOwnerState::Ready,
+            owner_generation: 2,
+            browser_id: "fixture-browser".into(),
+            daemon_session_route: "fixture-source".into(),
+            process_instance_digest: "2".repeat(64),
+            browser_family: "chrome".into(),
+            cdp_endpoint_identity_digest: "3".repeat(64),
+            target_set_digest: "4".repeat(64),
+            pending_transfer: None,
+            last_transition: None,
+        };
+        let claim = OwnerAuthorityClaim::from_owner(&source);
+        source.owner_id = "fixture-candidate".into();
+        source.daemon_session_route = "fixture-candidate".into();
+        source.owner_generation = 4;
+        runtime_handoff_service_repository()
+            .unwrap()
+            .mutate(|state| {
+                let mut registry = edit_registry_fixture(&mut state.runtime_owner_registry);
+                registry.lifecycle_rows.insert(
+                    source.browser_id.clone(),
+                    RuntimeLifecycleRecord {
+                        logical_browser_id: source.browser_id.clone(),
+                        profile_identity_digest: source.profile_identity_digest.clone(),
+                        owner_generation: 4,
+                        lifecycle_state: RuntimeLaneLifecycleState::Terminal,
+                        cleanup_obligation_state: CleanupObligationState::Satisfied,
+                        terminal_evidence: vec![
+                            "exact_process_exited".into(),
+                            "profile_lock_released".into(),
+                        ],
+                        ..RuntimeLifecycleRecord::default()
+                    },
+                );
+                registry
+                    .owner_records
+                    .insert(source.profile_identity_digest.clone(), source.clone());
+                Ok(())
+            })
+            .unwrap();
+        let mut state = DaemonState::new();
+        state.session_id = "fixture-source".into();
+        state.runtime_owner_binding = Some(RuntimeOwnerBinding::effect_capable(claim));
+
+        assert_eq!(
+            handle_runtime_handoff_finalize(&mut state)
+                .await
+                .unwrap_err(),
+            "runtime_lifecycle_relinquish_authority_unproven"
+        );
+    }
+
+    #[tokio::test]
     async fn browserless_handoff_exposes_executable_recovery_without_erasing_custody() {
         let root = std::env::temp_dir().join(format!("ab-handoff-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();

@@ -116,7 +116,7 @@ case "$(systemctl --user show "$unit" -p ActiveState --value)" in
   inactive|failed) ;;
   *) exit 1 ;;
 esac
-"$selected_binary" remote-view doctor --json > "$backup/native-provider.json"
+"$selected_binary" doctor remote-view --json > "$backup/native-provider.json"
 jq -e '
   .success and (.data.nativeRemoteView |
     .ready and .proofScope == "provider_inventory" and .pool == "ab01-dev"
@@ -268,3 +268,48 @@ cmp -s -- "$host_env_input" "$HOME/.agent-browser/runtime-host.env"
 In plain English: verify the controller build, inspect the existing transaction, resume with the exact reviewed host evidence, then confirm acceptance and the supervisor lane. The recovery commits candidate ingress with the recorded source as fallback, prepares the lane without starting it, finalizes each committed handoff over the authenticated source socket, and retires the source. Takeover starts the supervisor only after the probe has exited. Check the new unit MainPID, executable digest and start token against the sole selected runtime listener, the enabled unit and manifest, and `admissionDraining: false`.
 
 Requalify the PIDs and start tokens before each mutating step. The controller repeats host qualification before prepare, each finalize, source retirement, and takeover. Stop if the controller or candidate seal, selector, transaction or drain revision, host count, peer identity, lane, port, dashboard selection or unit ownership changes. Stop on any failed command or uncertain reply. In particular, do not rerun resume, adopt-forward, or finalize after `forward_recovery_effect_requires_review` or a partial-effect failure. Preserve the transaction and drain and report the checkpoint to the PM. No hand-written ledger changes or plain supervisor install are part of this path.
+
+### Resume after an interrupted handoff finalize
+
+Use this sequence when fresh inspection still shows the interrupted handoff
+finalize checkpoint (transaction revision 22 and ingress revision 60 in the
+reviewed case). Obtain fresh approval for the exact resume. Start with the
+standalone reviewed controller and private request described above. Use the
+transaction guards from a fresh inspect. For the request, use the current
+ingress revision, the old host from the fallback slot, and the existing
+candidate from the selected slot. Bind both hosts by their recorded birth
+tokens. Take the lane and stream port from the existing production manifest.
+
+Verify that the production unit is loaded and inactive with MainPID 0. For
+an enabled unit, leave its boot link enabled and keep the user manager
+running through completion. For a disabled unit, leave it disabled and
+allow only the transaction's supervised start after the probe has exited.
+Use the same guarded resume in either case. Preserve the already prepared
+manifest and supplemental environment.
+
+```bash
+set -euo pipefail
+test "$(sha256sum -- "$reviewed_controller" | cut -d ' ' -f 1)" = "$reviewed_controller_sha256"
+test "$(stat -c '%a' -- "$HOME/.agent-browser/runtime-host.env")" = 600
+cmp -s -- "$host_env_input" "$HOME/.agent-browser/runtime-host.env"
+test "$(systemctl --user show "$unit" -p ActiveState --value)" = inactive
+test "$(systemctl --user show "$unit" -p MainPID --value)" = 0
+unit_state=$(systemctl --user show "$unit" -p UnitFileState --value)
+case "$unit_state" in enabled|disabled) ;; *) exit 1 ;; esac
+"$reviewed_controller" install transactions inspect --transaction-id "$tx" --json
+"$reviewed_controller" install transactions resume --transaction-id "$tx" \
+  --expected-revision "$revision" --candidate-generation "$candidate" \
+  --census-digest "$census" --forward-host-recovery "$reviewed_request" --json
+"$reviewed_controller" install transactions inspect --transaction-id "$tx" --json
+"$selected_binary" session supervisor status "$lane" --json
+test "$(systemctl --user show "$unit" -p UnitFileState --value)" = "$unit_state"
+```
+
+In plain English: check the controller, stopped unit and frozen transaction.
+The controller requires fresh evidence for every terminal lane, including
+an authenticated no-launch reply from the old host, before retiring that
+host. It then verifies absence again before taking over the probe. Verify
+acceptance, released admission and one selected host whose PID and executable
+match the supervisor, with no fallback. A refusal or uncertain result ends
+this sequence. Preserve the checkpoint for review. Provider assignments and
+opening a browser are outside this recovery.
