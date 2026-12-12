@@ -1304,14 +1304,15 @@ mod tests {
     }
 
     #[test]
-    fn owned_browser_rows_include_children_and_keep_unowned_roots() {
+    fn scrapaper_isu_registration_rolls_up_children_and_leaves_sibling_unowned() {
         let fixture = Fixture::new();
         let config = fixture.0.join("services.json");
         fs::write(
             &config,
-            r#"[{"owner":"fixture","profileDir":"/fixture/owned"}]"#,
+            r#"[{"owner":"scrapaper-isu","profileDir":"/fixture/home/.local/state/scrapaper/runtime/browser/profile"}]"#,
         )
         .unwrap();
+        let profile = "/fixture/home/.local/state/scrapaper/runtime/browser/profile";
         let browser = |pid, ppid, argument: &str, rss| ProcessSample {
             pid,
             ppid,
@@ -1320,10 +1321,10 @@ mod tests {
             ..Default::default()
         };
         let processes = [
-            browser(40, None, "--user-data-dir=/fixture/owned", 900),
+            browser(40, None, &format!("--user-data-dir={profile}"), 900),
             browser(41, Some(40), "--type=zygote", 100),
             browser(42, Some(41), "--type=renderer", 200),
-            browser(43, None, "--user-data-dir=/fixture/unowned", 300),
+            browser(43, None, &format!("--user-data-dir={profile}-other"), 300),
         ];
         let report = ownership_inventory(
             &processes,
@@ -1335,8 +1336,10 @@ mod tests {
             |_| None,
         );
         let browsers = report["browsers"].as_array().unwrap();
-        assert_eq!(browsers.len(), 2);
         assert_eq!(browsers[0]["pid"], 40);
+        assert_eq!(browsers[0]["kind"], "service");
+        assert_eq!(browsers[0]["ownerSession"], "scrapaper-isu");
+        assert_eq!(browsers.len(), 2);
         assert_eq!(browsers[0]["rssBytes"], 1200);
         assert_eq!(browsers[1]["pid"], 43);
         assert_eq!(browsers[1]["kind"], "unowned");
