@@ -270,7 +270,9 @@ jobs:
         working-directory: packages/dashboard
 
       - name: Test dashboard contracts
-        run: pnpm test:dashboard-incident-summary
+        run: |
+          pnpm test:dashboard-incident-summary
+          pnpm test:dashboard-native-task-focus
 
       - name: Build dashboard
         run: pnpm build

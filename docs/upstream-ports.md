@@ -38,3 +38,12 @@ Source commits `34624c567`, `fdc00c204` and `6bb71a8f3`. Fork baseline `f313f915
 | Upstream commit | Disposition | Verification |
 | --- | --- | --- |
 | `34624c567`, `fdc00c204`, `6bb71a8f3` | Adapt the read-only exact handoff observation and reuse its result within warm preparation and the owner maintenance pass. Retain the fork's active-inventory and published-launch custody join, the provider's check during observation, the live generation readback, and the full preparation and focus checks for effects. | The synthetic owner fixture requires one assignment observation for warm preparation and one use observation for pending maintenance. It also verifies that unrelated retirement data cannot block a pending read, that stale or absent assignments preserve the binding and pending hold, and that competing publication prevents recording first use. Provider-wire fixtures cover exact context, post-read generation changes and missing context. |
+
+## Dashboard same-desktop focus
+
+Source commits `5a3e389b5` and `208678f16`. Fork baseline `f313f915` (#2068, slice 7), rebased onto `c78515ad` after slice 6.
+
+| Upstream commit | Disposition | Verification |
+| --- | --- | --- |
+| `5a3e389b5` | Adapt the direct signed focus path to the fork's exact browser, session and display allocation binding. Reuse the loaded Native viewer for a fresh matching selection. Route unverified selections and viewer failures through the existing census and handoff rules. | The offline viewport fixture checks a single signed focus dispatch, retained iframe binding and URL, signed handoff for other or unready desktops, and authority denial without a second dispatch. |
+| `208678f16` | Register the offline continuity fixture in the fork's dashboard validation job and file classifier. | The dashboard test command runs directly and the classifier fixture selects the dashboard job for a fixture-only change. |

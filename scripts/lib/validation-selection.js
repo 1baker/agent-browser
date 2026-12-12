@@ -70,7 +70,7 @@ function normalizeFiles(files) {
 function surfacesFor(file) {
   const surfaces = [];
   if (isDocsOrGovernance(file)) surfaces.push('docs');
-  if (file.startsWith('packages/dashboard/')) surfaces.push('dashboard');
+  if (file.startsWith('packages/dashboard/') || file === 'scripts/test-dashboard-native-task-focus.cjs') surfaces.push('dashboard');
   if (isServiceClient(file)) surfaces.push('service-client');
   if (isRepositoryTooling(file)) surfaces.push('repository-tooling');
   if (isWorkstationOrRelease(file)) surfaces.push('workstation');
