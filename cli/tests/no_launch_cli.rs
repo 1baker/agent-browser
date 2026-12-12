@@ -393,14 +393,27 @@ fn check_registered_orphan_adoption(existing_host: bool, chromiumq_entry: bool) 
     fs::write(&sentinel, "retained").unwrap();
     let executable = fixture.root.join("chrome");
     fs::copy("/bin/bash", &executable).unwrap();
-    let mut browser = FixtureChild(
-        Command::new(&executable)
-            .args(["-c", "read -r", "chrome"])
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+    let mut command = Command::new(&executable);
+    command
+        .args(["-c", "read -r", "chrome"])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .stdin(Stdio::piped());
+    // A concurrent fork can briefly inherit the copied executable's write
+    // descriptor before exec closes it. Retry only that transient spawn error.
+    let mut remaining_retries = 50;
+    let mut browser = FixtureChild(loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && remaining_retries > 0 =>
+            {
+                remaining_retries -= 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("could not start the copied browser fixture: {error}"),
+        }
+    });
     let pid = browser.0.id();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
