@@ -18,12 +18,17 @@ const { buildWorkspaceViewportFixture } = require('./lib/workspace-viewport-brow
   try {
     browser = await chromium.launch({ executablePath: process.env.AGENT_BROWSER_TEST_CHROME || '/opt/google/chrome/chrome', headless: true });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-    const requests = []; let failNative = true; let hang = false;
+    const requests = []; let failNative = true; let hang = false; let nativeHealth = false;
     await page.route('**/api/**', route => {
-      const url = new URL(route.request().url()); requests.push(url.pathname);
+      const url = new URL(route.request().url()); requests.push(url.pathname + url.search);
       assert.equal(route.request().method(), 'GET'); if (hang) return;
       if (url.pathname === '/api/runtime/health') return route.fulfill({ json: { ready: true, state: 'ready', observedAtEpochMs: Date.now() } });
-      if (url.pathname === '/api/v1/slots') return route.fulfill({ json: [{ slot: 1, state: failNative ? 'unavailable' : 'ready' }] });
+      if (url.pathname === '/api/v1/slots') {
+        assert.equal(url.searchParams.get('health'), 'native');
+        return route.fulfill({ json: nativeHealth
+          ? [{ slot: 1, requestedState: 'ready', observedState: 'ready' }, { slot: 2, requestedState: 'stopped', observedState: 'absent' }]
+          : [{ slot: 1, state: failNative ? 'unavailable' : 'ready' }] });
+      }
       return route.abort();
     });
     await page.goto(`http://127.0.0.1:${server.address().port}`);
@@ -34,7 +39,7 @@ const { buildWorkspaceViewportFixture } = require('./lib/workspace-viewport-brow
     const drawer = page.getByRole('dialog', { name: 'Subsystem health' });
     await drawer.waitFor(); await page.getByText('0 of 1 desktops pass Native readiness.', { exact: false }).waitFor();
     assert.equal(await trigger.getAttribute('aria-label'), 'Subsystem health: Unavailable');
-    assert.deepEqual(requests.sort(), ['/api/runtime/health', '/api/v1/slots']);
+    assert.deepEqual(requests.sort(), ['/api/runtime/health', '/api/v1/slots?health=native']);
     if (process.env.HEALTH_SCREENSHOT) await page.screenshot({ path: process.env.HEALTH_SCREENSHOT });
     const box = await drawer.boundingBox(); assert(box.x > 800 && box.x + box.width <= 1440, 'drawer docks at right edge');
     await page.keyboard.press('Escape'); await drawer.waitFor({ state: 'hidden' });
@@ -42,6 +47,10 @@ const { buildWorkspaceViewportFixture } = require('./lib/workspace-viewport-brow
     assert(await trigger.evaluate(el => el === document.activeElement), 'focus returns to SVG control');
     failNative = false; await trigger.click();
     await page.getByText('1 of 1 desktops pass Native readiness.', { exact: false }).waitFor();
+    assert.equal(await trigger.getAttribute('aria-label'), 'Subsystem health: Healthy');
+    nativeHealth = true;
+    await page.getByRole('button', { name: 'Refresh health', exact: true }).click();
+    await page.getByText('1 ready · 1 stopped.', { exact: false }).waitFor();
     assert.equal(await trigger.getAttribute('aria-label'), 'Subsystem health: Healthy');
     await page.evaluate(() => document.querySelector('.native-task-viewport').setAttribute('data-native-task-state', 'failed'));
     await page.getByText('The selected Native desktop failed to open.', { exact: false }).waitFor();
