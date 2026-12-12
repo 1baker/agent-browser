@@ -982,18 +982,28 @@ pub(super) fn reap_shared_disposables(
     shared: SharedBrowserSessionHost,
     startup: bool,
 ) -> Result<ReapBrowserSessionsResult, String> {
+    use super::browser_session_reaper::{receipt_path, run_pass, timing};
+
     let mut host = shared
         .lock()
         .map_err(|_| "browser_session_host_lock_poisoned")?;
-    if host.is_none() {
-        let stored = BrowserSessionSqliteStore::default_session_state_read_only()?;
-        if stored.is_none_or(|state| state.disposable_profiles.is_empty()) {
-            return Ok(ReapBrowserSessionsResult::default());
+    run_pass(&receipt_path()?, startup, || {
+        if host.is_none() {
+            let stored = timing::measure(
+                "loadStoredOwner",
+                BrowserSessionSqliteStore::default_session_state_read_only,
+            )?;
+            if stored.is_none_or(|state| state.disposable_profiles.is_empty()) {
+                return Ok(ReapBrowserSessionsResult::default());
+            }
+            *host = Some(timing::measure(
+                "loadOwnerHost",
+                load_default_browser_session_host,
+            )?);
         }
-        *host = Some(load_default_browser_session_host()?);
-    }
-    let host = host.as_mut().expect("browser session host initialized");
-    host.reap_owned_disposables(current_unix_ms(), startup)
+        let host = host.as_mut().expect("browser session host initialized");
+        host.reap_owned_disposables(current_unix_ms(), startup)
+    })
 }
 
 fn reap_browser_session_host<P: BrowserSessionPersistence, E: BrowserSessionEffects>(
@@ -2037,8 +2047,13 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         now_ms: u64,
         startup: bool,
     ) -> Result<ReapBrowserSessionsResult, String> {
+        use super::browser_session_reaper::timing;
+
+        timing::stage("refreshOwner");
         self.refresh_before_ordinary_command()?;
+        timing::stage("retireDisposables");
         let result = self.manager()?.reap_disposable_profiles(now_ms, startup)?;
+        timing::stage("publishOwner");
         self.commit_state()?;
         Ok(result)
     }
@@ -3884,7 +3899,7 @@ fn optional_string<'a>(command: &'a serde_json::Value, field: &str) -> Option<&'
         .filter(|value| !value.is_empty())
 }
 
-fn current_unix_ms() -> u64 {
+pub(super) fn current_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
