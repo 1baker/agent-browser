@@ -715,7 +715,10 @@ fn retained_display(
 }
 
 pub(crate) fn status() -> Result<Value, String> {
-    let (processes, mut warnings) = collect_process_samples();
+    let (mut processes, mut warnings) = collect_process_samples();
+    for process in processes.iter_mut().filter(|sample| chrome_process(sample)) {
+        process.pss_bytes = process_pss_bytes(Path::new("/proc"), process);
+    }
     let state =
         super::service_store::load_default_service_state_snapshot().unwrap_or_else(|error| {
             warnings.push(format!("service_inventory_unavailable: {error}"));
@@ -741,6 +744,43 @@ pub(crate) fn status() -> Result<Value, String> {
         services_path.as_deref(),
         service_display_from_process,
     ))
+}
+
+fn process_start_ticks(sample: &ProcessSample) -> Option<u64> {
+    sample
+        .start_token
+        .as_deref()?
+        .rsplit_once(':')?
+        .1
+        .parse()
+        .ok()
+}
+
+/// smaps_rollup is optional and may be unreadable. Check birth time and parent
+/// before and after the read so a recycled or reparented PID yields no PSS.
+fn process_pss_bytes(proc_root: &Path, sample: &ProcessSample) -> Option<u64> {
+    let expected_ticks = process_start_ticks(sample)?;
+    let directory = proc_root.join(sample.pid.to_string());
+    let still_sampled = || {
+        let stat = fs::read_to_string(directory.join("stat")).ok()?;
+        let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
+        let parent = fields.nth(1)?.parse::<u32>().ok()?;
+        let ticks = fields.nth(17)?.parse::<u64>().ok()?;
+        Some(ticks == expected_ticks && Some(parent) == sample.ppid)
+    };
+    if still_sampled() != Some(true) {
+        return None;
+    }
+    let rollup = fs::read_to_string(directory.join("smaps_rollup")).ok()?;
+    let pss = rollup.lines().find_map(|line| {
+        let mut fields = line.strip_prefix("Pss:")?.split_whitespace();
+        let kib = fields.next()?.parse::<u64>().ok()?;
+        if fields.next()? != "kB" || fields.next().is_some() {
+            return None;
+        }
+        kib.checked_mul(1024)
+    })?;
+    (still_sampled() == Some(true)).then_some(pss)
 }
 
 /// Only called for a matched profile. Tie the DISPLAY read to a current-UID
@@ -810,6 +850,7 @@ fn ownership_inventory(
     });
     let service_browsers: BTreeMap<_, _> = services
         .observed(processes)
+        .filter(|(sample, _)| !chrome_subprocess(sample))
         .map(|(sample, owner)| (sample.pid, (owner, process_display(sample))))
         .collect();
     let mut service_displays = BTreeMap::new();
@@ -951,7 +992,7 @@ fn ownership_inventory(
                     })
                     .max()
             });
-            json!({
+            let row = json!({
                 "pid": sample.pid,
                 "kind": kind,
                 "ownerSession": service.map(|&(owner, _)| owner)
@@ -966,10 +1007,115 @@ fn ownership_inventory(
                 "lastActivityAtMs": session.map(|row| row.last_activity_at_ms),
                 "ageSeconds": sample.age_seconds,
                 "rssBytes": sample.rss_bytes,
-            })
+                "pssBytes": sample.pss_bytes,
+            });
+            (sample, kind != "unowned", row)
         })
         .collect();
+    let browser_rows = roll_up_owned_browser_memory(browser_rows, processes);
     json!({"desktops": desktop_rows, "browsers": browser_rows, "warnings": warnings})
+}
+
+struct BrowserMemory {
+    rss_bytes: Option<u64>,
+    pss_bytes: Option<u64>,
+}
+
+impl BrowserMemory {
+    fn from_sample(sample: &ProcessSample) -> Self {
+        Self {
+            rss_bytes: sample.rss_bytes,
+            pss_bytes: sample.pss_bytes,
+        }
+    }
+
+    fn add_sample(&mut self, sample: &ProcessSample) {
+        let sum = |total: Option<u64>, next: Option<u64>| {
+            total
+                .zip(next)
+                .and_then(|(total, next)| total.checked_add(next))
+        };
+        self.rss_bytes = sum(self.rss_bytes, sample.rss_bytes);
+        self.pss_bytes = sum(self.pss_bytes, sample.pss_bytes);
+    }
+}
+
+fn roll_up_owned_browser_memory(
+    rows: Vec<(&ProcessSample, bool, Value)>,
+    processes: &[ProcessSample],
+) -> Vec<Value> {
+    let by_pid: BTreeMap<_, _> = processes
+        .iter()
+        .map(|sample| (sample.pid, sample))
+        .collect();
+    let mut owned_memory: BTreeMap<_, _> = rows
+        .iter()
+        .filter(|(_, owned, _)| *owned)
+        .map(|(sample, _, _)| (sample.pid, BrowserMemory::from_sample(sample)))
+        .collect();
+    let mut visible = Vec::new();
+    for (sample, owned, row) in rows {
+        // An independently owned browser starts its own group, even when it
+        // happens to descend from another owned browser.
+        if !owned {
+            let owner =
+                nearest_browser_owner(sample, &by_pid, |pid| owned_memory.contains_key(&pid))
+                    .and_then(|pid| owned_memory.get_mut(&pid));
+            if let Some(total) = owner {
+                total.add_sample(sample);
+                continue;
+            }
+        }
+        visible.push((sample.pid, row));
+    }
+    visible
+        .into_iter()
+        .map(|(pid, mut row)| {
+            if let Some(total) = owned_memory.get(&pid) {
+                row["rssBytes"] = json!(total.rss_bytes);
+                row["pssBytes"] = json!(total.pss_bytes);
+            }
+            row
+        })
+        .collect()
+}
+
+fn nearest_browser_owner<'a>(
+    mut sample: &'a ProcessSample,
+    by_pid: &BTreeMap<u32, &'a ProcessSample>,
+    is_owner: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    let mut seen = BTreeSet::new();
+    while seen.insert(sample.pid) {
+        let parent = *by_pid.get(&sample.ppid?)?;
+        if process_start_ticks(parent)
+            .zip(process_start_ticks(sample))
+            .is_some_and(|(parent, child)| parent > child)
+        {
+            return None;
+        }
+        if is_owner(parent.pid) {
+            return Some(parent.pid);
+        }
+        sample = parent;
+    }
+    None
+}
+
+// Chromium subprocesses can carry an inherited profile argument. The service
+// declaration identifies a browser root, so apply it only to browser processes.
+fn chrome_subprocess(sample: &ProcessSample) -> bool {
+    sample
+        .command
+        .iter()
+        .skip(1)
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| {
+            arg == "--type"
+                || arg
+                    .strip_prefix("--type=")
+                    .is_some_and(|kind| !kind.is_empty())
+        })
 }
 
 fn chrome_process(sample: &ProcessSample) -> bool {
@@ -1155,6 +1301,136 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn owned_browser_rows_include_children_and_keep_unowned_roots() {
+        let fixture = Fixture::new();
+        let config = fixture.0.join("services.json");
+        fs::write(
+            &config,
+            r#"[{"owner":"fixture","profileDir":"/fixture/owned"}]"#,
+        )
+        .unwrap();
+        let browser = |pid, ppid, argument: &str, rss| ProcessSample {
+            pid,
+            ppid,
+            command: vec!["/usr/bin/chrome".into(), argument.into()],
+            rss_bytes: Some(rss),
+            ..Default::default()
+        };
+        let processes = [
+            browser(40, None, "--user-data-dir=/fixture/owned", 900),
+            browser(41, Some(40), "--type=zygote", 100),
+            browser(42, Some(41), "--type=renderer", 200),
+            browser(43, None, "--user-data-dir=/fixture/unowned", 300),
+        ];
+        let report = ownership_inventory(
+            &processes,
+            &[],
+            (&Default::default(), &Default::default(), &BTreeMap::new()),
+            None,
+            vec![],
+            Some(&config),
+            |_| None,
+        );
+        let browsers = report["browsers"].as_array().unwrap();
+        assert_eq!(browsers.len(), 2);
+        assert_eq!(browsers[0]["pid"], 40);
+        assert_eq!(browsers[0]["rssBytes"], 1200);
+        assert_eq!(browsers[1]["pid"], 43);
+        assert_eq!(browsers[1]["kind"], "unowned");
+    }
+
+    #[test]
+    fn nested_owned_browsers_report_complete_pss_separately() {
+        let fixture = Fixture::new();
+        let config = fixture.0.join("services.json");
+        fs::write(
+            &config,
+            r#"[
+                {"owner":"outer","profileDir":"/fixture/outer"},
+                {"owner":"inner","profileDir":"/fixture/inner"}
+            ]"#,
+        )
+        .unwrap();
+        let browser = |pid, ppid, rss_bytes: u64, arguments: &[&str]| ProcessSample {
+            pid,
+            ppid: Some(ppid),
+            start_token: Some(format!("linux:fixture:{pid}")),
+            command: std::iter::once("/usr/bin/chrome")
+                .chain(arguments.iter().copied())
+                .map(str::to_string)
+                .collect(),
+            rss_bytes: Some(rss_bytes * 1024),
+            ..Default::default()
+        };
+        let mut processes = [
+            browser(40, 1, 900, &["--user-data-dir=/fixture/outer"]),
+            browser(
+                41,
+                40,
+                100,
+                &["--type=renderer", "--user-data-dir=/fixture/outer"],
+            ),
+            browser(42, 40, 800, &["--user-data-dir=/fixture/inner"]),
+            browser(43, 42, 200, &["--type=gpu-process"]),
+            // The sampled parent started after this row. Keep the row unowned.
+            browser(39, 42, 300, &["--type=renderer"]),
+        ];
+        for (pid, parent, pss_kib) in [(40, 1, 9), (41, 40, 1), (42, 40, 8), (43, 42, 4)] {
+            let process_dir = fixture.0.join(pid.to_string());
+            fs::create_dir(&process_dir).unwrap();
+            fs::write(
+                process_dir.join("stat"),
+                format!(
+                    "{pid} (name with ) and spaces) S {parent} {}{pid}",
+                    "0 ".repeat(17)
+                ),
+            )
+            .unwrap();
+            fs::write(
+                process_dir.join("smaps_rollup"),
+                format!("Rss: 100 kB\nPss: {pss_kib} kB\nPss_Anon: 5 kB\n"),
+            )
+            .unwrap();
+        }
+        let inventory = |samples: &mut [ProcessSample]| {
+            for sample in samples.iter_mut() {
+                sample.pss_bytes = process_pss_bytes(&fixture.0, sample);
+            }
+            ownership_inventory(
+                samples,
+                &[],
+                (&Default::default(), &Default::default(), &BTreeMap::new()),
+                None,
+                vec![],
+                Some(&config),
+                |_| None,
+            )
+        };
+        let report = inventory(&mut processes);
+        let browsers = report["browsers"].as_array().unwrap();
+        assert_eq!(browsers.len(), 3);
+        for (row, (pid, pss_kib)) in browsers.iter().zip([(40, 10), (42, 12)]) {
+            assert_eq!(row["pid"], pid);
+            assert_eq!(row["rssBytes"], 1000 * 1024);
+            assert_eq!(row["pssBytes"], pss_kib * 1024);
+        }
+        assert_eq!(browsers[2]["pid"], 39);
+        assert_eq!(browsers[2]["kind"], "unowned");
+        assert!(browsers[2]["pssBytes"].is_null());
+
+        fs::remove_file(fixture.0.join("41/smaps_rollup")).unwrap();
+        let missing = inventory(&mut processes);
+        assert!(missing["browsers"][0]["pssBytes"].is_null());
+        assert_eq!(missing["browsers"][0]["rssBytes"], 1000 * 1024);
+        assert_eq!(missing["browsers"][1]["pssBytes"], 12 * 1024);
+
+        processes[3].start_token = Some("linux:fixture:44".into());
+        let recycled = inventory(&mut processes);
+        assert!(recycled["browsers"][1]["pssBytes"].is_null());
+        assert_eq!(recycled["browsers"][1]["rssBytes"], 1000 * 1024);
     }
 
     #[test]

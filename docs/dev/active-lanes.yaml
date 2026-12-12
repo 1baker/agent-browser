@@ -874,3 +874,19 @@ lanes:
     overlaps: []
     validation_status: Source-only fixture and build evidence tracked on work-tracker issue 1846
     updated_at: 2026-12-08
+
+  - id: WT2041-B
+    product_lane: PL-BUGFIX
+    objective: Attribute Chrome process memory to verified desktop inventory owners
+    plan: https://github.com/1baker/work-tracker/issues/2041#issuecomment-7644061564
+    branch: fix/2041-desktop-memory-97e4482b2407
+    target: main
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#2041]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: []
+    overlaps: []
+    validation_status: Source and fixture evidence recorded on the assigned builder-work branch
+    limitations: [Inventory and fixture scope only]
+    updated_at: 2026-12-12

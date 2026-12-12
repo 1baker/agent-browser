@@ -951,7 +951,9 @@ inactivity lifetime, defaulting to 1800000 ms. Existing persisted finite policy
 values remain configured until explicitly changed; set the matching link setting
 to 0 to make newly issued links perpetual.
 On Linux, run `agent-browser desktops` to see desktop and Chrome PIDs,
-ownership, and RSS. Private display admission allows at most three
+ownership, summed browser RSS, and proportional set size (PSS) when all
+included processes have a reading. Chrome descendants roll up to their
+nearest owned browser. Private display admission allows at most three
 non-retained displays and refuses incomplete observations. Managed session
 admission allows two disposable browsers. The service checks memory every
 minute. Configure its thresholds with `AGENT_BROWSER_RAM_BROWSER_RSS_BYTES`
