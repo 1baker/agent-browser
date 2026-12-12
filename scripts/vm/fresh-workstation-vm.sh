@@ -15,7 +15,7 @@ GUACAMOLE_PORT="${AGENT_BROWSER_VM_GUACAMOLE_PORT:-18092}"
 VM_MEMORY_MB="${AGENT_BROWSER_VM_MEMORY_MB:-8192}"
 VM_CPUS="${AGENT_BROWSER_VM_CPUS:-4}"
 VM_DISK_SIZE="${AGENT_BROWSER_VM_DISK_SIZE:-24G}"
-VM_PASSWORD="${AGENT_BROWSER_VM_PASSWORD:-agent-browser-fresh-install}"
+VM_PASSWORD="${AGENT_BROWSER_VM_PASSWORD:-agent-browser-vm-install}"
 QEMU_SYSTEM_BIN="${QEMU_SYSTEM_BIN:-qemu-system-x86_64}"
 QEMU_IMG_BIN="${QEMU_IMG_BIN:-qemu-img}"
 QEMU_FIRMWARE_DIR="${AGENT_BROWSER_VM_QEMU_FIRMWARE_DIR:-}"
@@ -116,8 +116,8 @@ ssh_pwauth: false
 package_update: false
 EOF
   cat > "$STATE_DIR/meta-data" <<'EOF'
-instance-id: agent-browser-fresh-install
-local-hostname: agent-browser-fresh-install
+instance-id: agent-browser-vm-install
+local-hostname: agent-browser-vm-install
 EOF
   "$CLOUD_LOCALDS_BIN" "$STATE_DIR/seed.img" \
     "$STATE_DIR/user-data" "$STATE_DIR/meta-data"
