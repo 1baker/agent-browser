@@ -61,6 +61,8 @@ For tasks you create, supply `serviceName`, `agentName` and a concrete `taskName
 
 Creation context is retained once. Later polling or Share does not replace it. Cards fall back to profile/session context and omit missing identity fields, rather than inventing an owner. A job ID alone does not provide useful creator attribution.
 
+Workspace health distinguishes intentionally stopped desktops once Remote View provides native health. Legacy providers report ready and unavailable desktops.
+
 ## MCP task workflow
 
 For an explicitly selected owner-controlled bootstrap, service action `url` with

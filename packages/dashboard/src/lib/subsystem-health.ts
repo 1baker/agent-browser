@@ -30,6 +30,23 @@ export function runtimeHealthRow(value: unknown, checkedAt: number): SubsystemHe
 }
 export function nativeHealthRow(value: unknown, checkedAt: number): SubsystemHealth {
   const row = { id: "native", label: "Remote View desktops", checkedAt };
+  if (Array.isArray(value) && value.length && value.every(slot => Number.isInteger(slot?.slot)
+    && typeof slot.observedState === "string" && typeof slot.requestedState === "string")) {
+    let ready = 0;
+    let stopped = 0;
+    const findings: string[] = [];
+    for (const slot of value) {
+      if (slot.observedState === "ready" && slot.requestedState === "ready") ready++;
+      else if (slot.observedState === "absent" && slot.requestedState === "stopped") stopped++;
+      else if (slot.observedState === "absent" && slot.requestedState === "ready") {
+        findings.push(`Desktop ${slot.slot} failed to start. Retry Start in Remote View.`);
+      } else {
+        findings.push(`Desktop ${slot.slot} failed native verification. Inspect its Remote View diagnostics and refresh health.`);
+      }
+    }
+    return { ...row, state: findings.length ? (ready || stopped ? "attention" : "failed") : "healthy",
+      detail: [`${ready} ready · ${stopped} stopped.`, ...findings].join(" ") };
+  }
   if (!Array.isArray(value) || !value.length || value.some(slot => !slot || typeof slot.slot !== "number" || typeof slot.state !== "string")) {
     return { ...row, state: "unknown", detail: "Native desktop health response was empty or unrecognized." };
   }
