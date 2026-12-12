@@ -26,7 +26,7 @@ import {
   type SelectedWorkspaceContext,
 } from "@/lib/selected-workspace-context";
 import { updateDashboardWorkspaceUrlSelection } from "@/lib/workspace-url-selection";
-import type { WorkspaceNodeAction, WorkspaceNodeActionId } from "@/lib/service-workspaces";
+import { formatWorkspaceCdpPort, type WorkspaceNodeAction, type WorkspaceNodeActionId } from "@/lib/service-workspaces";
 
 type WorkspaceSelectionPanelProps = {
   context: SelectedWorkspaceContext;
@@ -311,7 +311,7 @@ function workspaceFactRows(context: SelectedWorkspaceContext): Array<[string, un
     ["Memory", formatSelectedWorkspaceRuntimeValue(context.runtime.rssBytes, "bytes")],
     ["CPU", formatSelectedWorkspaceRuntimeValue(context.runtime.cpuSeconds, "seconds")],
     ["Uptime", "not reported"],
-    ["CDP", context.runtime.cdpPort],
+    ["CDP", formatWorkspaceCdpPort(context.runtime.cdpPort)],
     ["Stream", context.runtime.streamPort],
     ["Last frame", context.runtime.lastFrameAt ? formatTimestampAge(context.runtime.lastFrameAt) : "not reported"],
     ["Provider", context.stream?.provider],
@@ -351,8 +351,8 @@ function buildStatusFacts(context: SelectedWorkspaceContext) {
     },
     {
       label: "CDP",
-      value: displayValue(context.runtime.cdpPort),
-      title: `CDP port: ${displayValue(context.runtime.cdpPort)}`,
+      value: formatWorkspaceCdpPort(context.runtime.cdpPort),
+      title: formatWorkspaceCdpPort(context.runtime.cdpPort),
       icon: RadioTower,
     },
     {
