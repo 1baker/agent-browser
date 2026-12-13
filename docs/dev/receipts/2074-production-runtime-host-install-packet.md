@@ -271,16 +271,31 @@ Requalify the PIDs and start tokens before each mutating step. The controller re
 
 ### Resume after an interrupted handoff finalize
 
-First run the same guarded resume command with `--qualify-only` and require a passing JSON report before requesting authorization for recovery. Terminal qualification matches the handoff descriptors and repeats the three OS absence checks around the owner registry recheck. The old host is observed through process and socket metadata. The peer tab query was removed because the old shared route can write browser activity before returning an error.
+Terminal qualification matches the handoff descriptors and repeats the three
+OS absence checks around the owner registry recheck. It observes the old host
+through process and socket metadata. The peer tab query was removed because
+the old shared route can write browser activity before returning an error.
 
 Use this sequence when fresh inspection still shows the interrupted handoff
 finalize checkpoint (transaction revision 22 and ingress revision 60 in the
-reviewed case). Obtain fresh approval for the exact resume. Start with the
-standalone reviewed controller and private request described above. Use the
-transaction guards from a fresh inspect. For the request, use the current
+reviewed case). Start with the standalone reviewed controller and private
+request described above. Use the transaction guards from a fresh inspect.
+For the request, use the current
 ingress revision, the old host from the fallback slot, and the existing
 candidate from the selected slot. Bind both hosts by their recorded birth
 tokens. Take the lane and stream port from the existing production manifest.
+
+```bash
+set -euo pipefail
+test "$(sha256sum -- "$reviewed_controller" | cut -d ' ' -f 1)" = "$reviewed_controller_sha256"
+"$reviewed_controller" install transactions resume --transaction-id "$tx" \
+  --expected-revision "$revision" --candidate-generation "$candidate" \
+  --census-digest "$census" --forward-host-recovery "$reviewed_request" --qualify-only
+```
+
+In plain English: rehearse the guarded recovery and require a zero exit with
+`result: "pass"`. Checks that need recovery effects are marked `not_run`.
+Obtain fresh approval for the exact resume after the rehearsal passes.
 
 Verify that the production unit is loaded and inactive with MainPID 0. For
 an enabled unit, leave its boot link enabled and keep the user manager
@@ -308,9 +323,10 @@ test "$(systemctl --user show "$unit" -p UnitFileState --value)" = "$unit_state"
 ```
 
 In plain English: check the controller, stopped unit and frozen transaction.
-The controller requires fresh evidence for every terminal lane, including
-an authenticated no-launch reply from the old host, before retiring that
-host. It then verifies absence again before taking over the probe. Verify
+Before retiring the old host, the controller matches terminal descriptors
+and checks the recorded browser identity, process group and profile directory
+on both sides of the owner registry recheck. It verifies absence again before
+taking over the probe. Verify
 acceptance, released admission and one selected host whose PID and executable
 match the supervisor, with no fallback. A refusal or uncertain result ends
 this sequence. Preserve the checkpoint for review. Provider assignments and

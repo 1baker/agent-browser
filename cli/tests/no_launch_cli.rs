@@ -1165,28 +1165,144 @@ fn production_install_packet_cli_commands_have_help() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn qualify_only_missing_request_emits_one_refusal_before_dispatch() {
+fn qualify_only_rejects_invalid_dispatch_without_effects() {
+    use std::os::unix::fs::PermissionsExt;
+
     let fixture = Fixture::new();
+    let request = fixture.root.join("request.json");
+    let body = br#"{"ingressRevision":60,"sourcePid":1,"sourceStartToken":"source","probePid":2,"probeStartToken":"probe","lane":"fixture","streamPort":39716}"#;
+    fs::write(&request, body).unwrap();
+    fs::set_permissions(&request, fs::Permissions::from_mode(0o600)).unwrap();
+    let path = request.to_str().unwrap();
+    let cases: &[(&[&str], &str, &str)] = &[
+        (
+            &[
+                "install",
+                "transactions",
+                "resume",
+                "--forward-host-recovery",
+                "--qualify-only",
+            ],
+            "request",
+            "forward_recovery_request_missing",
+        ),
+        (
+            &[
+                "install",
+                "transactions",
+                "resume",
+                "--forward-host-recovery",
+                "--json",
+                "--qualify-only",
+            ],
+            "request",
+            "forward_recovery_request_missing",
+        ),
+        (
+            &[
+                "install",
+                "transactions",
+                "resume",
+                "--forward-host-recovery",
+                "--qualify-only",
+                path,
+            ],
+            "request",
+            "forward_recovery_request_missing",
+        ),
+        (
+            &[
+                "install",
+                "transactions",
+                "resume",
+                "--forward-host-recovery",
+                path,
+                "--qualify-only",
+                "--qualify-only",
+            ],
+            "request",
+            "forward_recovery_duplicate_qualify_only",
+        ),
+        (
+            &[
+                "install",
+                "transactions",
+                "resume",
+                "--forward-host-recovery",
+                path,
+                "--forward-host-recovery",
+                path,
+                "--qualify-only",
+            ],
+            "request",
+            "forward_recovery_duplicate_request",
+        ),
+        (
+            &[
+                "install",
+                "transactions",
+                "rollback",
+                "--forward-host-recovery",
+                path,
+                "--qualify-only",
+            ],
+            "request",
+            "forward_recovery_qualify_only_requires_forward_resume",
+        ),
+        (
+            &["install", "transactions", "resume", "--qualify-only"],
+            "request",
+            "forward_recovery_qualify_only_requires_forward_resume",
+        ),
+        (
+            &[
+                "install",
+                "transactions",
+                "resume",
+                "--forward-host-recovery",
+                path,
+                "--qualify-only",
+            ],
+            "guard",
+            "forward_recovery_guard_invalid",
+        ),
+    ];
+    for (args, name, code) in cases {
+        let output = fixture.cli(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["schemaVersion"], 1);
+        assert_eq!(report["mode"], "qualify_only");
+        assert_eq!(report["result"], "refused");
+        let checks = report["checks"].as_array().unwrap();
+        let failed = checks
+            .iter()
+            .filter(|row| row["status"] == "fail")
+            .collect::<Vec<_>>();
+        assert_eq!(failed.len(), 1, "{report}");
+        assert_eq!(failed[0]["name"], *name);
+        assert_eq!(failed[0]["code"], *code);
+        assert!(!fixture.root.join(".agent-browser").exists());
+        assert!(!fixture.root.join("runtime-host.sock").exists());
+        assert_eq!(fs::read(&request).unwrap(), body);
+    }
+    use std::os::unix::ffi::OsStrExt;
     let output = fixture
         .cli(&[
             "install",
             "transactions",
             "resume",
             "--forward-host-recovery",
-            "--qualify-only",
         ])
+        .arg(std::ffi::OsStr::from_bytes(b"/tmp/\xff"))
+        .arg("--qualify-only")
         .output()
         .unwrap();
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["schemaVersion"], 1);
-    assert_eq!(report["mode"], "qualify_only");
-    assert_eq!(report["result"], "refused");
-    assert_eq!(report["checks"][0]["name"], "request");
     assert_eq!(
         report["checks"][0]["code"],
-        "forward_recovery_request_missing"
+        "forward_recovery_request_argument_invalid"
     );
     assert!(!fixture.root.join(".agent-browser").exists());
-    assert!(!fixture.root.join("runtime-host.sock").exists());
 }

@@ -9,9 +9,12 @@ use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::io::{Seek, SeekFrom};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+#[cfg(not(target_os = "linux"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +29,7 @@ const SUPERVISOR_SCHEMA_VERSION: &str = "agent-browser.session-supervisor.v1";
 const SUPERVISOR_UNIT_NAME: &str = "agent-browser-runtime-host.service";
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(5);
 const SYSTEMCTL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+#[cfg(not(target_os = "linux"))]
 static SYSTEMCTL_OUTPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -618,7 +622,10 @@ pub(crate) fn qualify_forward_recovery_lane(session: &str, stream_port: u16) -> 
         runtime_profile: None,
         service_config_path: None,
     })?;
-    if !supervised_manifests(&paths)?.is_empty() || legacy_supervisor_is_active(&paths, session)? {
+    if !supervised_manifests(&paths)?.is_empty()
+        || (legacy_supervisor_is_installed(&paths)
+            && observe_systemd_unit_named(&legacy_unit_name(session))?.active_state == "active")
+    {
         return Err("forward_recovery_supervisor_lane_conflict".into());
     }
     let unit = observe_systemd_unit(session)?;
@@ -928,22 +935,26 @@ fn workstation_status_authorizes_supervisor_rebind(status: &Value) -> bool {
             == Some(selected)
 }
 
+fn legacy_supervisor_is_installed(paths: &SessionSupervisorPaths) -> bool {
+    let template = legacy_unit_path(paths);
+    template.is_file()
+        && !fs::read_to_string(&template)
+            .ok()
+            .is_some_and(|unit| unit.contains("session supervisor run-lane %i"))
+}
+
+fn legacy_unit_name(session: &str) -> String {
+    format!("agent-browser-session@{session}.service")
+}
+
 fn legacy_supervisor_is_active(
     paths: &SessionSupervisorPaths,
     session: &str,
 ) -> Result<bool, String> {
-    let template = legacy_unit_path(paths);
-    if !template.is_file() {
+    if !legacy_supervisor_is_installed(paths) {
         return Ok(false);
     }
-    if fs::read_to_string(&template)
-        .ok()
-        .is_some_and(|unit| unit.contains("session supervisor run-lane %i"))
-    {
-        return Ok(false);
-    }
-    let unit = format!("agent-browser-session@{session}.service");
-    let output = run_systemctl_output(&["--user", "is-active", &unit])?;
+    let output = run_systemctl_output(&["--user", "is-active", &legacy_unit_name(session)])?;
     Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "active")
 }
 
@@ -1390,11 +1401,14 @@ fn issue_with_severity(code: &str, severity: &str, message: &str) -> Value {
 }
 
 fn observe_systemd_unit(session: &str) -> Result<SystemdUnitObservation, String> {
-    let unit = unit_name(session);
+    observe_systemd_unit_named(&unit_name(session))
+}
+
+fn observe_systemd_unit_named(unit: &str) -> Result<SystemdUnitObservation, String> {
     let output = run_systemctl_output(&[
         "--user",
         "show",
-        &unit,
+        unit,
         "--property=LoadState",
         "--property=UnitFileState",
         "--property=ActiveState",
@@ -1454,6 +1468,66 @@ fn run_systemctl_output(args: &[&str]) -> Result<Output, String> {
     run_command_with_timeout(command, SYSTEMCTL_TIMEOUT)
 }
 
+#[cfg(target_os = "linux")]
+fn run_command_with_timeout(mut command: Command, timeout: Duration) -> Result<Output, String> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let capture = || {
+        // An anonymous descriptor avoids filesystem writes during read-only
+        // systemd qualification and lets the child emit output without a pipe limit.
+        let fd =
+            unsafe { libc::memfd_create(c"agent-browser-systemctl".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(format!(
+                "could not prepare systemctl capture: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(fs::File::from(fd))
+    };
+    let mut stdout = capture()?;
+    let mut stderr = capture()?;
+    let duplicate = |file: &fs::File| {
+        file.try_clone()
+            .map(Stdio::from)
+            .map_err(|error| format!("could not duplicate systemctl capture: {error}"))
+    };
+    let mut child = command
+        .stdout(duplicate(&stdout)?)
+        .stderr(duplicate(&stderr)?)
+        .spawn()
+        .map_err(|error| format!("could not execute systemctl: {error}"))?;
+    let started = Instant::now();
+    let status = loop {
+        let error = match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < timeout => {
+                thread::sleep(SYSTEMCTL_POLL_INTERVAL);
+                continue;
+            }
+            Ok(None) => format!("systemctl timed out after {} ms", timeout.as_millis()),
+            Err(error) => format!("could not wait for systemctl: {error}"),
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    };
+    let read_capture = |file: &mut fs::File| {
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_to_end(&mut bytes))
+            .map_err(|error| format!("could not read systemctl capture: {error}"))?;
+        Ok::<_, String>(bytes)
+    };
+    Ok(Output {
+        status,
+        stdout: read_capture(&mut stdout)?,
+        stderr: read_capture(&mut stderr)?,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
 fn run_command_with_timeout(mut command: Command, timeout: Duration) -> Result<Output, String> {
     let output_id = SYSTEMCTL_OUTPUT_COUNTER.fetch_add(1, Ordering::Relaxed);
     let output_prefix = env::temp_dir().join(format!(

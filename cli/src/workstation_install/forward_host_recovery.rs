@@ -6,6 +6,7 @@ use crate::runtime_adoption::{
 };
 
 #[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Request {
     ingress_revision: u64,
@@ -119,6 +120,7 @@ trait Effects {
         transaction: &UpgradeTransaction,
         hosts: &Hosts,
         source_available: bool,
+        report: &mut Qualification,
     ) -> Result<(), String>;
     fn prepare(&self, executable: &Path, request: &Request) -> Result<(), String>;
     fn finalize(&self, hosts: &Hosts, session: &str) -> Result<(), String>;
@@ -254,7 +256,14 @@ fn read_handoff_evidence(
 fn prove_terminal_recorded_browser_absent(
     identity: &crate::process_identity::RecordedProcessIdentity,
 ) -> Result<(), String> {
-    match observe_process(identity.pid) {
+    prove_terminal_recorded_browser_absent_from(identity, observe_process(identity.pid))
+}
+
+fn prove_terminal_recorded_browser_absent_from(
+    identity: &crate::process_identity::RecordedProcessIdentity,
+    observation: ProcessObservation,
+) -> Result<(), String> {
+    match observation {
         ProcessObservation::Missing => {}
         ProcessObservation::Observed(observed)
             if observed
@@ -364,14 +373,39 @@ fn listener_paths(backend: &RuntimeHostBackend) -> Result<Vec<PathBuf>, String> 
     Ok(paths)
 }
 
-fn repeat_terminal_proofs<T>(
-    lanes: &[T],
+const TERMINAL_SNAPSHOT: &str = "terminal.registry_snapshot";
+const TERMINAL_LANE_CHECKS: &[&str] = &["descriptors", "os_pre", "registry_recheck", "os_post"];
+
+fn terminal_lane_check(session: &str, check: &str) -> String {
+    format!("terminal.lane[{session}].{check}")
+}
+
+fn prove_terminal_lane_checks<T>(
+    report: &mut Qualification,
+    session: &str,
+    descriptors: impl FnOnce() -> Result<T, String>,
     prove_os: impl Fn(&T) -> Result<(), String>,
     recheck_registry: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    lanes.iter().try_for_each(&prove_os)?;
-    recheck_registry()?;
-    lanes.iter().try_for_each(prove_os)
+    let proof = report.check(&terminal_lane_check(session, "descriptors"), descriptors())?;
+    report.check(&terminal_lane_check(session, "os_pre"), prove_os(&proof))?;
+    report.check(
+        &terminal_lane_check(session, "registry_recheck"),
+        recheck_registry(),
+    )?;
+    report.check(&terminal_lane_check(session, "os_post"), prove_os(&proof))
+}
+
+fn qualify_source_peer(
+    directory: &Path,
+    source: &RuntimeHostIdentityEvidence,
+    observation_only: bool,
+) -> Result<(), String> {
+    if observation_only {
+        verify_source_without_ipc(directory, source)
+    } else {
+        crate::connection::connect_exact_runtime_peer(directory, source).map(|_| ())
+    }
 }
 
 fn verify_source_without_ipc(
@@ -410,6 +444,26 @@ impl Live {
         }
         Ok(())
     }
+}
+
+fn qualify_terminal_unit(executable: &Path, request: &Request) -> Result<String, String> {
+    let observation = crate::session_supervisor::runtime_host_supervisor_observation()?;
+    if observation.load_state != "loaded"
+        || !matches!(observation.unit_file_state.as_str(), "enabled" | "disabled")
+        || observation.active_state != "inactive"
+        || observation.main_pid.is_some()
+        || observation.manifests.len() != 1
+        || observation.manifests[0].session != request.lane
+        || observation.manifests[0].stream_port != request.stream_port
+        || !observation.reachable_stream_ports.is_empty()
+    {
+        return Err("forward_terminal_supervisor_unproven".into());
+    }
+    crate::session_supervisor::verify_manifest_for_executable(
+        &observation.manifests[0],
+        executable,
+    )?;
+    Ok(observation.unit_file_state)
 }
 
 impl Effects for Live {
@@ -462,11 +516,7 @@ impl Effects for Live {
         if !old.matches_capture(&seen_old) || &old_backend != selected {
             return Err("forward_recovery_source_identity_changed".into());
         }
-        if observation_only || is_terminal_recovery(transaction) {
-            verify_source_without_ipc(&selected.socket_dir, old)?;
-        } else {
-            crate::connection::connect_exact_runtime_peer(&selected.socket_dir, old)?;
-        }
+        qualify_source_peer(&selected.socket_dir, old, observation_only)?;
         let (probe, candidate) = capture_runtime_host_identity(
             &candidate_dir,
             &transaction.candidate_generation_id,
@@ -538,23 +588,7 @@ impl Effects for Live {
         request: &Request,
     ) -> Result<String, String> {
         Self::qualify_dashboard(paths, executable)?;
-        let observation = crate::session_supervisor::runtime_host_supervisor_observation()?;
-        if observation.load_state != "loaded"
-            || !matches!(observation.unit_file_state.as_str(), "enabled" | "disabled")
-            || observation.active_state != "inactive"
-            || observation.main_pid.is_some()
-            || observation.manifests.len() != 1
-            || observation.manifests[0].session != request.lane
-            || observation.manifests[0].stream_port != request.stream_port
-            || !observation.reachable_stream_ports.is_empty()
-        {
-            return Err("forward_terminal_supervisor_unproven".into());
-        }
-        crate::session_supervisor::verify_manifest_for_executable(
-            &observation.manifests[0],
-            executable,
-        )?;
-        Ok(observation.unit_file_state)
+        qualify_terminal_unit(executable, request)
     }
 
     fn prove_terminal(
@@ -562,11 +596,13 @@ impl Effects for Live {
         transaction: &UpgradeTransaction,
         hosts: &Hosts,
         source_available: bool,
+        report: &mut Qualification,
     ) -> Result<(), String> {
         use crate::native::service_store::{JsonServiceStateStore, ServiceStateStore};
 
-        let store = JsonServiceStateStore::new(JsonServiceStateStore::default_path()?);
-        let read_state = || {
+        let state_path = report.check(TERMINAL_SNAPSHOT, JsonServiceStateStore::default_path())?;
+        let store = JsonServiceStateStore::new(state_path);
+        let read_state = || -> Result<_, String> {
             if store.recovery_required() {
                 return Err("forward_terminal_service_state_recovery_required".into());
             }
@@ -576,39 +612,44 @@ impl Effects for Live {
             }
             Ok(state)
         };
-        let state = read_state()?;
-        let convergence = transaction
-            .runtime_host_convergence
-            .as_ref()
-            .ok_or("forward_recovery_convergence_missing")?;
-        let proofs = convergence
-            .lanes
-            .iter()
-            .map(|lane| {
-                let candidate = read_handoff_evidence(&hosts.candidate, &lane.session_name)?;
-                let proof = prove_terminal_lane(&state.runtime_owner_registry, lane, &candidate)?;
-                if source_available {
-                    let source = read_handoff_evidence(&hosts.selected, &lane.session_name)?;
-                    if prove_terminal_lane(&state.runtime_owner_registry, lane, &source)? != proof {
-                        return Err("forward_terminal_handoff_evidence_changed".into());
-                    }
-                }
-                Ok(proof)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        repeat_terminal_proofs(
-            &proofs,
-            |(identity, group, profile)| {
-                prove_terminal_recorded_browser_absent(identity)?;
-                prove_terminal_group_and_profile_absent(Path::new("/proc"), *group, profile)
-            },
-            || {
-                if state.runtime_owner_registry != read_state()?.runtime_owner_registry {
-                    return Err("forward_terminal_owner_registry_changed".into());
-                }
-                Ok(())
-            },
+        let convergence = report.check(
+            TERMINAL_SNAPSHOT,
+            transaction
+                .runtime_host_convergence
+                .as_ref()
+                .ok_or_else(|| "forward_recovery_convergence_missing".to_owned()),
         )?;
+        let state = report.check(TERMINAL_SNAPSHOT, read_state())?;
+        for lane in &convergence.lanes {
+            prove_terminal_lane_checks(
+                report,
+                &lane.session_name,
+                || {
+                    let candidate = read_handoff_evidence(&hosts.candidate, &lane.session_name)?;
+                    let proof =
+                        prove_terminal_lane(&state.runtime_owner_registry, lane, &candidate)?;
+                    if source_available {
+                        let source = read_handoff_evidence(&hosts.selected, &lane.session_name)?;
+                        if prove_terminal_lane(&state.runtime_owner_registry, lane, &source)?
+                            != proof
+                        {
+                            return Err("forward_terminal_handoff_evidence_changed".into());
+                        }
+                    }
+                    Ok(proof)
+                },
+                |(identity, group, profile)| {
+                    prove_terminal_recorded_browser_absent(identity)?;
+                    prove_terminal_group_and_profile_absent(Path::new("/proc"), *group, profile)
+                },
+                || {
+                    if state.runtime_owner_registry != read_state()?.runtime_owner_registry {
+                        return Err("forward_terminal_owner_registry_changed".into());
+                    }
+                    Ok(())
+                },
+            )?;
+        }
         Ok(())
     }
 
@@ -647,7 +688,7 @@ impl Effects for Live {
         terminal: bool,
     ) -> Result<(), String> {
         verify_forward_runtime_process(&hosts.old)?;
-        let check = || self.prove_terminal(transaction, hosts, true);
+        let check = || self.prove_terminal(transaction, hosts, true, &mut Qualification::default());
         let guard = terminal.then_some(&check as &dyn Fn() -> Result<(), String>);
         retire_finalized_source_runtime_host_guarded(transaction, &hosts.selected, guard)
     }
@@ -685,7 +726,7 @@ impl Effects for Live {
             return Err("forward_recovery_source_exit_unproven".into());
         }
         let before_signal = || {
-            self.prove_terminal(transaction, hosts, false)?;
+            self.prove_terminal(transaction, hosts, false, &mut Qualification::default())?;
             let unit = crate::session_supervisor::runtime_host_supervisor_observation()?;
             if terminal_unit_state != Some(unit.unit_file_state.as_str())
                 || unit.active_state != "inactive"
@@ -771,7 +812,7 @@ const PREFLIGHT_CHECKS: &[&str] = &[
     "selector.pre",
     "supervisor",
     "hosts",
-    "terminal",
+    TERMINAL_SNAPSHOT,
     "selector.post",
     "drain.post",
 ];
@@ -779,6 +820,25 @@ const PREFLIGHT_CHECKS: &[&str] = &[
 #[derive(Default)]
 struct Qualification {
     checks: Vec<Value>,
+    terminal_lanes: Vec<String>,
+}
+
+fn qualification_failure_code<'a>(name: &str, error: &'a str) -> &'a str {
+    let prefix = error.split(':').next().unwrap_or(error);
+    if prefix.starts_with(|character: char| character.is_ascii_lowercase())
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return prefix;
+    }
+    match name {
+        "guard" => "forward_recovery_guard_invalid",
+        "ledger" => "forward_recovery_ledger_unreadable",
+        "supervisor" => "forward_recovery_supervisor_unproven",
+        TERMINAL_SNAPSHOT => "forward_terminal_registry_unavailable",
+        _ => "forward_recovery_check_failed",
+    }
 }
 
 impl Qualification {
@@ -787,7 +847,7 @@ impl Qualification {
             Ok(_) => serde_json::json!({"name":name,"status":"pass"}),
             Err(error) => serde_json::json!({
                 "name":name,"status":"fail",
-                "code":error.split(':').next().unwrap_or(error),"reason":error,
+                "code":qualification_failure_code(name, error),"reason":error,
             }),
         };
         self.checks.retain(|check| check["name"] != name);
@@ -795,15 +855,42 @@ impl Qualification {
         result
     }
 
+    fn terminal_names(&self) -> impl Iterator<Item = String> + '_ {
+        std::iter::once(TERMINAL_SNAPSHOT.to_owned()).chain(self.terminal_lanes.iter().flat_map(
+            |session| {
+                TERMINAL_LANE_CHECKS
+                    .iter()
+                    .map(move |check| terminal_lane_check(session, check))
+            },
+        ))
+    }
+
+    fn skip_terminal(&mut self) {
+        let rows = self.terminal_names().map(|name| {
+            serde_json::json!({"name":name,"status":"skipped","reason":"not_applicable"})
+        }).collect::<Vec<_>>();
+        self.checks.extend(rows);
+    }
+
     fn report(self, result: &Result<(), String>) -> Value {
-        let mut checks = PREFLIGHT_CHECKS
-            .iter()
+        let names = PREFLIGHT_CHECKS.iter().flat_map(|name| {
+            if *name == TERMINAL_SNAPSHOT {
+                self.terminal_names().collect::<Vec<_>>()
+            } else {
+                vec![(*name).to_owned()]
+            }
+        });
+        let mut checks = names
             .map(|name| {
-                self.checks.iter().find(|row| row["name"] == *name).cloned()
-                .unwrap_or_else(|| serde_json::json!({
-                    "name":name,"status":"skipped",
-                    "reason":if result.is_ok() {"not_applicable"} else {"prerequisite_failed"}
-                }))
+                self.checks
+                    .iter()
+                    .find(|row| row["name"] == name)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        serde_json::json!({
+                            "name":name,"status":"skipped","reason":"prerequisite_failed"
+                        })
+                    })
             })
             .collect::<Vec<_>>();
         checks.extend(["source_exit", "takeover_state", "completion"].map(|name| {
@@ -814,7 +901,24 @@ impl Qualification {
     }
 }
 
-pub(super) fn qualify_only(args: &[String]) -> (bool, Value) {
+pub(super) fn qualify_only(args: impl Iterator<Item = std::ffi::OsString>) -> (bool, Value) {
+    let args = args
+        .map(std::ffi::OsString::into_string)
+        .collect::<Result<Vec<_>, _>>();
+    match args {
+        Ok(args) => qualify_only_with(&args, &Live),
+        Err(_) => {
+            let mut report = Qualification::default();
+            let result = report.check(
+                "request",
+                Err("forward_recovery_request_argument_invalid".into()),
+            );
+            (false, report.report(&result))
+        }
+    }
+}
+
+fn qualify_only_with(args: &[String], effects: &impl Effects) -> (bool, Value) {
     let mut report = Qualification::default();
     let result = (|| {
         let (args, request) = report.check(
@@ -827,8 +931,7 @@ pub(super) fn qualify_only(args: &[String]) -> (bool, Value) {
             "guard",
             parse_install_transaction_mutation_guard(&args, "resume"),
         )?;
-        let root = workstation_root()
-            .map_err(|error| report.check::<()>("ledger", Err(error)).unwrap_err())?;
+        let root = report.check("ledger", workstation_root())?;
         let repository =
             RuntimeHostIngressRepository::new(RuntimeHostIngressRepository::default_path());
         recover_with_report(
@@ -836,7 +939,7 @@ pub(super) fn qualify_only(args: &[String]) -> (bool, Value) {
             &guard,
             &request,
             &repository,
-            &Live,
+            effects,
             &mut report,
             true,
         )?;
@@ -849,11 +952,6 @@ fn qualification_args(args: &[String]) -> Result<(Vec<String>, String), String> 
     if args.iter().filter(|arg| *arg == "--qualify-only").count() != 1 {
         return Err("forward_recovery_duplicate_qualify_only".into());
     }
-    let mut args = args
-        .iter()
-        .filter(|arg| *arg != "--qualify-only")
-        .cloned()
-        .collect::<Vec<_>>();
     if !args
         .iter()
         .take(3)
@@ -862,24 +960,29 @@ fn qualification_args(args: &[String]) -> Result<(Vec<String>, String), String> 
     {
         return Err("forward_recovery_qualify_only_requires_forward_resume".into());
     }
-    let index = args
+    let mut forward_flags = args
         .iter()
-        .position(|arg| arg == "--forward-host-recovery")
+        .enumerate()
+        .filter(|(_, arg)| *arg == "--forward-host-recovery");
+    let (index, _) = forward_flags
+        .next()
         .ok_or("forward_recovery_qualify_only_requires_forward_resume")?;
-    if args
-        .iter()
-        .filter(|arg| *arg == "--forward-host-recovery")
-        .count()
-        != 1
-    {
+    if forward_flags.next().is_some() {
         return Err("forward_recovery_duplicate_request".into());
     }
-    if args.get(index + 1).is_none_or(|arg| arg.starts_with('-')) {
-        return Err("forward_recovery_request_missing".into());
-    }
-    let path = args.remove(index + 1);
-    args.remove(index);
-    Ok((args, path))
+    let path = args
+        .get(index + 1)
+        .filter(|arg| !arg.starts_with('-'))
+        .ok_or("forward_recovery_request_missing")?;
+    let guard_args = args
+        .iter()
+        .enumerate()
+        .filter(|(position, arg)| {
+            *position != index && *position != index + 1 && *arg != "--qualify-only"
+        })
+        .map(|(_, arg)| arg.clone())
+        .collect();
+    Ok((guard_args, path.clone()))
 }
 
 fn recover(
@@ -911,6 +1014,13 @@ fn recover_with_report(
 ) -> Result<Value, String> {
     let (ledger, mut transaction) =
         report.check("ledger", load_guarded_install_transaction(root, guard))?;
+    if let Some(convergence) = &transaction.runtime_host_convergence {
+        report.terminal_lanes = convergence
+            .lanes
+            .iter()
+            .map(|lane| lane.session_name.clone())
+            .collect();
+    }
     let history = report.check("ledger", forward_adoption_history(&transaction))?;
     let adoption = report.check(
         "ledger",
@@ -1013,10 +1123,9 @@ fn recover_with_report(
         ),
     )?;
     if terminal {
-        report.check(
-            "terminal",
-            effects.prove_terminal(&transaction, &hosts, true),
-        )?;
+        effects.prove_terminal(&transaction, &hosts, true, report)?;
+    } else {
+        report.skip_terminal();
     }
     report.check("selector.post", check_selector())?;
     report.check("drain.post", require_drain(&drain_path, &transaction))?;
@@ -1071,7 +1180,7 @@ fn recover_with_report(
             {
                 return Err("forward_terminal_supervisor_enablement_changed".into());
             }
-            effects.prove_terminal(&transaction, &hosts, true)?;
+            effects.prove_terminal(&transaction, &hosts, true, &mut Qualification::default())?;
         } else {
             effects.prepare(&executable, request)?;
         }
@@ -1116,7 +1225,7 @@ fn recover_with_report(
             {
                 return Err("forward_terminal_takeover_state_changed".into());
             }
-            effects.prove_terminal(&transaction, &hosts, false)?;
+            effects.prove_terminal(&transaction, &hosts, false, &mut Qualification::default())?;
         } else {
             effects.clear_descriptors(&transaction, &hosts)?;
         }
@@ -1317,11 +1426,15 @@ pub(super) fn exercise_fixture(
 ) {
     let terminal = terminal_unit_state.is_some();
     use std::cell::{Cell, RefCell};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
 
     struct Fixture {
         hosts: Hosts,
         listeners: RefCell<Vec<u32>>,
         effects: RefCell<Vec<String>>,
+        terminal_observations: RefCell<Vec<bool>>,
+        source_trap: Option<(UnixListener, RuntimeHostIdentityEvidence)>,
         unknown: Cell<bool>,
         browser_still_live: Cell<bool>,
         terminal_unit_state: Option<String>,
@@ -1335,7 +1448,7 @@ pub(super) fn exercise_fixture(
             _: &UpgradeTransaction,
             _: &RuntimeHostIngressRegistry,
             request: &Request,
-            _: bool,
+            observation_only: bool,
         ) -> Result<Hosts, String> {
             if self.unknown.get() {
                 return Err("forward_recovery_listener_inventory_mismatch".into());
@@ -1349,6 +1462,9 @@ pub(super) fn exercise_fixture(
                 &*self.listeners.borrow(),
                 &[self.hosts.old.pid, self.hosts.probe.pid]
             );
+            if let Some((_, source)) = &self.source_trap {
+                qualify_source_peer(&self.hosts.selected.socket_dir, source, observation_only)?;
+            }
             Ok(self.hosts.clone())
         }
 
@@ -1360,25 +1476,38 @@ pub(super) fn exercise_fixture(
         fn qualify_terminal_supervisor(
             &self,
             _: &InstallPaths,
-            _: &Path,
-            _: &Request,
+            executable: &Path,
+            request: &Request,
         ) -> Result<String, String> {
             assert!(self.lane_path.exists());
-            Ok(self.terminal_unit_state.clone().unwrap())
+            qualify_terminal_unit(executable, request)
         }
 
         fn prove_terminal(
             &self,
-            _: &UpgradeTransaction,
+            transaction: &UpgradeTransaction,
             _: &Hosts,
             source_available: bool,
+            report: &mut Qualification,
         ) -> Result<(), String> {
-            if self.browser_still_live.get() {
-                return Err("forward_terminal_profile_in_use".into());
+            report.check(TERMINAL_SNAPSHOT, Ok(()))?;
+            for lane in &transaction.runtime_host_convergence.as_ref().unwrap().lanes {
+                prove_terminal_lane_checks(
+                    report,
+                    &lane.session_name,
+                    || Ok(()),
+                    |_| {
+                        if self.browser_still_live.get() {
+                            return Err("forward_terminal_profile_in_use".into());
+                        }
+                        Ok(())
+                    },
+                    || Ok(()),
+                )?;
             }
-            self.effects
+            self.terminal_observations
                 .borrow_mut()
-                .push(format!("prove-terminal:{source_available}"));
+                .push(source_available);
             Ok(())
         }
 
@@ -1413,6 +1542,9 @@ pub(super) fn exercise_fixture(
                 .runtime_handoffs
                 .iter()
                 .all(|handoff| handoff.source_finalized));
+            if terminal {
+                assert_eq!(*self.terminal_observations.borrow(), [true, true]);
+            }
             self.effects.borrow_mut().push("retire-old".into());
             self.listeners
                 .borrow_mut()
@@ -1429,6 +1561,9 @@ pub(super) fn exercise_fixture(
             terminal_unit_state: Option<&str>,
         ) -> Result<(), String> {
             assert_eq!(terminal_unit_state, self.terminal_unit_state.as_deref());
+            if terminal_unit_state.is_some() {
+                assert_eq!(*self.terminal_observations.borrow(), [true, true, false]);
+            }
             assert!(self.lane_path.is_file());
             assert_eq!(&*self.listeners.borrow(), &[hosts.probe.pid]);
             self.effects.borrow_mut().push("retire-probe".into());
@@ -1476,6 +1611,10 @@ pub(super) fn exercise_fixture(
         lane: "fixture-supervised".into(),
         stream_port: 39716,
     };
+    let observations_dir = root.join("observations");
+    let systemctl_trace = observations_dir.join("systemctl.trace");
+    let source_trap = terminal.then(|| source_observation_fixture(&selected.socket_dir));
+    let unit_path = root.join("supervisor/units/agent-browser-runtime-host.service");
     let effects = Fixture {
         listeners: RefCell::new(vec![old.pid, probe.pid]),
         hosts: Hosts {
@@ -1485,10 +1624,16 @@ pub(super) fn exercise_fixture(
             candidate,
         },
         effects: RefCell::default(),
+        terminal_observations: RefCell::default(),
+        source_trap,
         unknown: Cell::new(false),
         browser_still_live: Cell::new(false),
         terminal_unit_state: terminal_unit_state.map(str::to_owned),
-        lane_path: root.join("fixture-lane.json"),
+        lane_path: if terminal {
+            unit_path
+        } else {
+            root.join("fixture-lane.json")
+        },
         ingress_path: ingress_path.to_path_buf(),
     };
     let ledger = transaction_path(root, &guard.transaction_id);
@@ -1498,12 +1643,176 @@ pub(super) fn exercise_fixture(
             fs::read(&ledger).unwrap(),
             fs::read(&drain).unwrap(),
             fs::read(ingress_path).unwrap(),
+            fs::read(&effects.lane_path).unwrap_or_else(|error| {
+                assert!(!terminal && error.kind() == io::ErrorKind::NotFound);
+                Vec::new()
+            }),
         ]
     };
-    if terminal {
+    let assert_no_source_connections = || {
+        if let Some((listener, _)) = &effects.source_trap {
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    };
+    if let Some(unit_state) = terminal_unit_state {
+        let manifest_path = root.join("supervisor/manifests/fixture-supervised.json");
+        let executable = root
+            .join(".local/lib/agent-browser/current/bin/agent-browser")
+            .canonicalize()
+            .unwrap();
+        write_private_json_atomic(
+            &manifest_path,
+            &serde_json::json!({
+                "schemaVersion": "agent-browser.session-supervisor.v1",
+                "session": request.lane,
+                "streamPort": request.stream_port,
+                "executablePath": executable,
+                "executableSha256": effects.hosts.candidate.binary_sha256,
+                "provenance": {"packageVersion": env!("CARGO_PKG_VERSION"),
+                    "installedAt": "fixture", "installedBy": "fixture"}
+            }),
+        )
+        .unwrap();
+        fs::create_dir_all(effects.lane_path.parent().unwrap()).unwrap();
         fs::write(&effects.lane_path, b"fixture existing lane").unwrap();
+        fs::create_dir(&observations_dir).unwrap();
+        let systemctl = observations_dir.join("systemctl");
+        fs::write(&systemctl, format!(r#"#!/bin/sh
+printf '%s %s\n' "$1" "$2" >> "${{0%/*}}/systemctl.trace"
+[ "$1" = "--user" ] && [ "$2" = "show" ] || exit 1
+printf '%s\n' LoadState=loaded ActiveState=inactive SubState=dead MainPID=0 UnitFileState={unit_state}
+"#)).unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
+        env::set_var("AGENT_BROWSER_SESSION_SUPERVISOR_SYSTEMCTL", systemctl);
     }
     let before = snapshot();
+    if terminal {
+        let request_path = root.join("forward-request.json");
+        write_private_json_atomic(&request_path, &request).unwrap();
+        let args = [
+            "install",
+            "transactions",
+            "resume",
+            "--transaction-id",
+            &guard.transaction_id,
+            "--expected-revision",
+            &guard.expected_revision.to_string(),
+            "--candidate-generation",
+            &guard.candidate_generation_id,
+            "--census-digest",
+            guard.census_digest.as_deref().unwrap_or("none"),
+            "--forward-host-recovery",
+            request_path.to_str().unwrap(),
+            "--qualify-only",
+        ]
+        .map(str::to_string);
+        let mut mutation_trace = watch_fixture_writes(&[
+            root,
+            &root.join(".agent-browser"),
+            ledger.parent().unwrap(),
+            drain.parent().unwrap(),
+            effects.lane_path.parent().unwrap(),
+            &root.join("supervisor/manifests"),
+        ]);
+        let (passed, report) = qualify_only_with(&args, &effects);
+        assert!(passed, "{report}");
+        assert_no_fixture_writes(&mut mutation_trace);
+        assert!(!root
+            .join(".agent-browser/convergence/workstation.lock")
+            .exists());
+        assert_eq!(report["result"], "pass");
+        let terminal_checks = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| {
+                row["name"]
+                    .as_str()
+                    .filter(|name| name.starts_with("terminal"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            terminal_checks,
+            [
+                "terminal.registry_snapshot",
+                "terminal.lane[retained-source].descriptors",
+                "terminal.lane[retained-source].os_pre",
+                "terminal.lane[retained-source].registry_recheck",
+                "terminal.lane[retained-source].os_post",
+                "terminal.lane[second-source].descriptors",
+                "terminal.lane[second-source].os_pre",
+                "terminal.lane[second-source].registry_recheck",
+                "terminal.lane[second-source].os_post",
+            ]
+        );
+        assert!(report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take_while(|row| row["name"] != "source_exit")
+            .all(|row| row["status"] == "pass"));
+        assert_eq!(snapshot(), before);
+        assert_eq!(
+            fs::read_to_string(&systemctl_trace).unwrap(),
+            "--user show\n"
+        );
+        assert_no_source_connections();
+        assert!(effects.effects.borrow().is_empty());
+        assert_eq!(effects.terminal_observations.take(), [true]);
+
+        effects.browser_still_live.set(true);
+        let (passed, report) = qualify_only_with(&args, &effects);
+        assert!(!passed);
+        assert_no_fixture_writes(&mut mutation_trace);
+        assert_eq!(report["result"], "refused");
+        let checks = report["checks"].as_array().unwrap();
+        let failed = checks
+            .iter()
+            .position(|row| row["status"] == "fail")
+            .unwrap();
+        assert_eq!(
+            checks[failed]["name"],
+            "terminal.lane[retained-source].os_pre"
+        );
+        assert_eq!(checks[failed]["code"], "forward_terminal_profile_in_use");
+        assert!(checks[failed + 1..]
+            .iter()
+            .take_while(|row| row["name"] != "source_exit")
+            .all(|row| row["status"] == "skipped" && row["reason"] == "prerequisite_failed"));
+        assert!(checks[checks.len() - 3..].iter().all(|row| {
+            row["status"] == "not_run" && row["reason"] == "requires_recovery_effects"
+        }));
+        effects.browser_still_live.set(false);
+        assert_eq!(snapshot(), before);
+        assert_eq!(
+            fs::read_to_string(&systemctl_trace).unwrap(),
+            "--user show\n--user show\n"
+        );
+        assert_no_source_connections();
+        assert!(effects.effects.borrow().is_empty());
+        assert!(effects.terminal_observations.borrow().is_empty());
+
+        let mut stale_guard = args.clone();
+        stale_guard[6] = "0".into();
+        let (passed, report) = qualify_only_with(&stale_guard, &effects);
+        assert!(!passed);
+        assert_no_fixture_writes(&mut mutation_trace);
+        assert_eq!(
+            fs::read_to_string(&systemctl_trace).unwrap(),
+            "--user show\n--user show\n"
+        );
+        assert_eq!(report["checks"][2]["name"], "ledger");
+        assert_eq!(
+            report["checks"][2]["code"],
+            "install_transaction_compare_and_swap_rejected"
+        );
+        assert_eq!(report["checks"][3]["reason"], "prerequisite_failed");
+        assert_eq!(snapshot(), before);
+    }
+
     request.source_pid += 1;
     assert_eq!(
         recover(root, guard, &request, &repository, &effects).unwrap_err(),
@@ -1537,6 +1846,7 @@ pub(super) fn exercise_fixture(
     }
 
     let report = recover(root, guard, &request, &repository, &effects).unwrap();
+    assert_no_source_connections();
     assert_eq!(report["transaction"]["state"], "accepted");
     assert_eq!(report["admissionDraining"], false);
     assert!(!drain.exists());
@@ -1549,21 +1859,14 @@ pub(super) fn exercise_fixture(
     assert!(registry.fallback_backend().is_none());
     let transaction: UpgradeTransaction =
         serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
-    let expected = if terminal {
+    let expected: &[&str] = if terminal {
         assert_eq!(
             transaction.successor_fields["runtimeHandoffsFinalizedByTerminalEvidence"],
             serde_json::json!(["retained-source", "second-source"])
         );
-        [
-            "prove-terminal:true",
-            "prove-terminal:true",
-            "retire-old",
-            "prove-terminal:false",
-            "retire-probe",
-            "start-supervisor",
-        ]
+        &["retire-old", "retire-probe", "start-supervisor"]
     } else {
-        [
+        &[
             "prepare",
             "finalize:retained-source",
             "finalize:second-source",
@@ -1717,39 +2020,116 @@ fn terminal_lane_evidence_joins_current_owner_and_rejects_a_live_browser_or_grou
 fn forward_terminal_second_os_pass_refuses_each_race() {
     use std::cell::Cell;
 
-    for code in [
+    let root = env::temp_dir().join(format!("ab-forward-race-{}", uuid::Uuid::new_v4()));
+    let proc_root = root.join("proc");
+    let process = proc_root.join("101");
+    let profile = root.join("profile");
+    fs::create_dir_all(&process).unwrap();
+    fs::create_dir(&profile).unwrap();
+    let pid = std::process::id();
+    let live = crate::process_identity::capture_process_identity(pid, None, None).unwrap();
+    let group = 200;
+    for (race, code) in [
         "forward_terminal_recorded_browser_absence_unproven",
         "forward_terminal_process_group_live",
         "forward_terminal_profile_in_use",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::write(process.join("stat"), "101 (fixture) S 1 101").unwrap();
+        fs::write(process.join("cmdline"), b"fixture\0").unwrap();
         let rechecked = Cell::new(false);
-        let failure = repeat_terminal_proofs(
-            &[()],
+        let mut report = Qualification::default();
+        let failure = prove_terminal_lane_checks(
+            &mut report,
+            "fixture",
+            || Ok(()),
             |_| {
-                if rechecked.get() {
-                    Err(code.to_owned())
+                let observation = if race == 0 && rechecked.get() {
+                    observe_process(pid)
                 } else {
-                    Ok(())
-                }
+                    ProcessObservation::Missing
+                };
+                prove_terminal_recorded_browser_absent_from(&live, observation)?;
+                prove_terminal_group_and_profile_absent(&proc_root, group, &profile)
             },
             || {
                 rechecked.set(true);
+                if race == 1 {
+                    fs::write(process.join("stat"), format!("101 (fixture) S 1 {group}")).unwrap();
+                }
+                if race == 2 {
+                    fs::write(
+                        process.join("cmdline"),
+                        format!("fixture\0--user-data-dir={}\0", profile.display()),
+                    )
+                    .unwrap();
+                }
                 Ok(())
             },
         );
         assert_eq!(failure.unwrap_err(), code);
+        assert_eq!(report.checks[1]["status"], "pass");
+        assert_eq!(report.checks[2]["status"], "pass");
+        assert_eq!(report.checks[3]["name"], "terminal.lane[fixture].os_post");
+        assert_eq!(report.checks[3]["code"], code);
     }
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(test)]
-#[test]
-fn forward_source_identity_observation_does_not_connect() {
+fn watch_fixture_writes(directories: &[&Path]) -> fs::File {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    assert!(fd >= 0, "{}", io::Error::last_os_error());
+    let trace = unsafe { fs::File::from_raw_fd(fd) };
+    for dir in directories {
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        let changes = libc::IN_MODIFY
+            | libc::IN_ATTRIB
+            | libc::IN_CLOSE_WRITE
+            | libc::IN_MOVED_FROM
+            | libc::IN_MOVED_TO
+            | libc::IN_CREATE
+            | libc::IN_DELETE
+            | libc::IN_DELETE_SELF
+            | libc::IN_MOVE_SELF;
+        let watch = unsafe { libc::inotify_add_watch(trace.as_raw_fd(), path.as_ptr(), changes) };
+        assert!(
+            watch >= 0,
+            "{}: {}",
+            dir.display(),
+            io::Error::last_os_error()
+        );
+    }
+    trace
+}
+
+#[cfg(test)]
+fn assert_no_fixture_writes(trace: &mut fs::File) {
+    use std::io::Read;
+    let mut event = [0; 4096];
+    assert_eq!(
+        trace.read(&mut event).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(test)]
+fn source_observation_fixture(
+    directory: &Path,
+) -> (
+    std::os::unix::net::UnixListener,
+    RuntimeHostIdentityEvidence,
+) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
 
-    let root = env::temp_dir().join(format!("ab-forward-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&root).unwrap();
-    let path = root.join("runtime-host.sock");
+    fs::create_dir_all(directory).unwrap();
+    let path = directory.join("runtime-host.sock");
     let listener = UnixListener::bind(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -1766,10 +2146,5 @@ fn forward_source_identity_observation_does_not_connect() {
         socket_identity: format!("unix:{}:{}", metadata.dev(), metadata.ino()),
         observation_only: false,
     };
-    verify_source_without_ipc(&root, &source).unwrap();
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
-    fs::remove_dir_all(root).unwrap();
+    (listener, source)
 }

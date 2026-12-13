@@ -2084,7 +2084,7 @@ fn exit_close_identity_failure(error: &str, json_mode: bool) -> ! {
 
 fn main() {
     if env::args_os().skip(1).any(|arg| arg == "--qualify-only") {
-        workstation_install::run_qualify_only(&env::args().skip(1).collect::<Vec<_>>());
+        workstation_install::run_qualify_only(env::args_os().skip(1));
     }
 
     let mut local_args = env::args_os().skip(1);

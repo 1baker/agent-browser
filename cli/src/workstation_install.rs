@@ -313,7 +313,7 @@ pub fn run_workstation_command(args: &[String]) {
     }
 }
 
-pub fn run_qualify_only(args: &[String]) -> ! {
+pub fn run_qualify_only(args: impl Iterator<Item = std::ffi::OsString>) -> ! {
     #[cfg(target_os = "linux")]
     let (passed, report) = forward_host_recovery::qualify_only(args);
     #[cfg(not(target_os = "linux"))]
@@ -26804,6 +26804,7 @@ exit 83
             "AGENT_BROWSER_WORKSTATION_ROOT",
             "AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE",
             "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_SYSTEMCTL",
         ]);
         env_guard.set("AGENT_BROWSER_WORKSTATION_ROOT", root.to_str().unwrap());
         let ingress_path = root.join("fixture-ingress.json");
