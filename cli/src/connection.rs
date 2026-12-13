@@ -1732,13 +1732,28 @@ pub(crate) fn finalize_existing_runtime_peer(
     source: &crate::runtime_adoption::RuntimeHostIdentityEvidence,
     session: &str,
 ) -> Result<(), String> {
-    let response = query_exact_runtime_lane(
-        socket_dir,
-        source,
-        session,
-        "runtime_handoff_finalize",
-        false,
-    )?;
+    let stream = connect_exact_runtime_peer(socket_dir, source)?;
+    let uid = unsafe { libc::geteuid() };
+    let token = read_managed_preflight_metadata(&socket_dir.join("runtime-host.token"), uid)
+        .map_err(|_| "forward_finalize_peer_auth_unavailable")?;
+    let token = token.trim();
+    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("forward_finalize_peer_auth_invalid".into());
+    }
+    crate::workstation_install::verify_forward_runtime_process(source)?;
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let request = serde_json::json!({
+        "id": request_id,
+        "action": "runtime_handoff_finalize",
+        "noLaunch": false,
+        (crate::runtime_host::RUNTIME_HOST_LANE_FIELD): session,
+    });
+    let request = with_daemon_auth_token(request, token.to_owned())?;
+    let response = send_authenticated_command(Connection::Unix(stream), &request)
+        .map_err(|_| "forward_finalize_effect_uncertain")?;
+    if response.id.as_deref() != Some(request_id.as_str()) {
+        return Err("forward_finalize_effect_unproven".into());
+    }
     if !response.success {
         return Err(match response.error {
             Some(error) => format!("forward_finalize_effect_unproven: {error}"),
@@ -1753,63 +1768,6 @@ pub(crate) fn finalize_existing_runtime_peer(
         return Err("forward_finalize_effect_unproven".into());
     }
     Ok(())
-}
-
-/// Ask the old peer about an existing lane without starting or attaching a browser.
-#[cfg(target_os = "linux")]
-pub(crate) fn prove_exact_runtime_lane_browser_absent(
-    socket_dir: &Path,
-    source: &crate::runtime_adoption::RuntimeHostIdentityEvidence,
-    session: &str,
-) -> Result<(), String> {
-    let response = query_exact_runtime_lane(socket_dir, source, session, "tab_list", true)?;
-    if !response.success
-        && matches!(
-            response.error.as_deref(),
-            Some(NO_LAUNCH_SESSION_ABSENT | "no_launch_browser_unavailable")
-        )
-    {
-        return Ok(());
-    }
-    Err(match response.error {
-        Some(error) if !response.success => {
-            format!("forward_terminal_peer_browser_absence_unproven: {error}")
-        }
-        _ => "forward_terminal_peer_browser_absence_unproven".into(),
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn query_exact_runtime_lane(
-    socket_dir: &Path,
-    source: &crate::runtime_adoption::RuntimeHostIdentityEvidence,
-    session: &str,
-    action: &str,
-    no_launch: bool,
-) -> Result<Response, String> {
-    let stream = connect_exact_runtime_peer(socket_dir, source)?;
-    let uid = unsafe { libc::geteuid() };
-    let token = read_managed_preflight_metadata(&socket_dir.join("runtime-host.token"), uid)
-        .map_err(|_| "forward_finalize_peer_auth_unavailable")?;
-    let token = token.trim();
-    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("forward_finalize_peer_auth_invalid".into());
-    }
-    crate::workstation_install::verify_forward_runtime_process(source)?;
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let request = serde_json::json!({
-        "id": request_id,
-        "action": action,
-        "noLaunch": no_launch,
-        (crate::runtime_host::RUNTIME_HOST_LANE_FIELD): session,
-    });
-    let request = with_daemon_auth_token(request, token.to_owned())?;
-    let response = send_authenticated_command(Connection::Unix(stream), &request)
-        .map_err(|_| "forward_finalize_effect_uncertain")?;
-    if response.id.as_deref() != Some(request_id.as_str()) {
-        return Err("forward_finalize_effect_unproven".into());
-    }
-    Ok(response)
 }
 
 /// Connect without allowing a fallback startup and qualify the kernel peer.
@@ -2005,7 +1963,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn forward_exact_peer_preserves_refusal_and_requires_exact_absence_reply() {
+    fn forward_finalize_preserves_the_exact_peer_refusal() {
         use sha2::{Digest, Sha256};
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         use std::os::unix::net::UnixListener;
@@ -2035,41 +1993,26 @@ mod tests {
             observation_only: false,
         };
         let worker = std::thread::spawn(move || {
-            for (action, error) in [
-                (
-                    "runtime_handoff_finalize",
-                    "runtime_lifecycle_relinquish_authority_unproven",
-                ),
-                ("tab_list", "no_launch_session_absent"),
-                ("tab_list", "no_launch_browser_unavailable"),
-                ("tab_list", "no_launch_browser_stale"),
-            ] {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut line = String::new();
-                BufReader::new(&mut stream).read_line(&mut line).unwrap();
-                let request: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(request["action"], action);
-                assert_eq!(request["noLaunch"], action == "tab_list");
-                assert_eq!(
-                    request[crate::runtime_host::RUNTIME_HOST_LANE_FIELD],
-                    "fixture-lane"
-                );
-                let reply =
-                    serde_json::json!({"id": request["id"], "success": false, "error": error});
-                writeln!(stream, "{reply}").unwrap();
-            }
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream).read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["action"], "runtime_handoff_finalize");
+            assert_eq!(request["noLaunch"], false);
+            assert_eq!(
+                request[crate::runtime_host::RUNTIME_HOST_LANE_FIELD],
+                "fixture-lane"
+            );
+            let reply = serde_json::json!({
+                "id": request["id"],
+                "success": false,
+                "error": "runtime_lifecycle_relinquish_authority_unproven",
+            });
+            writeln!(stream, "{reply}").unwrap();
         });
         assert_eq!(
             finalize_existing_runtime_peer(&directory, &source, "fixture-lane").unwrap_err(),
             "forward_finalize_effect_unproven: runtime_lifecycle_relinquish_authority_unproven"
-        );
-        for _ in 0..2 {
-            prove_exact_runtime_lane_browser_absent(&directory, &source, "fixture-lane").unwrap();
-        }
-        assert_eq!(
-            prove_exact_runtime_lane_browser_absent(&directory, &source, "fixture-lane")
-                .unwrap_err(),
-            "forward_terminal_peer_browser_absence_unproven: no_launch_browser_stale"
         );
         worker.join().unwrap();
         fs::remove_dir_all(&directory).unwrap();

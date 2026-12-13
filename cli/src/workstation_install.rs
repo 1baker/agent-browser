@@ -313,6 +313,22 @@ pub fn run_workstation_command(args: &[String]) {
     }
 }
 
+pub fn run_qualify_only(args: impl Iterator<Item = std::ffi::OsString>) -> ! {
+    #[cfg(target_os = "linux")]
+    let (passed, report) = forward_host_recovery::qualify_only(args);
+    #[cfg(not(target_os = "linux"))]
+    let (passed, report) = {
+        let _ = args;
+        (
+            false,
+            serde_json::json!({"schemaVersion":1,"mode":"qualify_only","result":"refused",
+            "checks":[{"name":"request","status":"fail","code":"forward_host_recovery_requires_linux"}]}),
+        )
+    };
+    println!("{report}");
+    std::process::exit(if passed { 0 } else { 1 });
+}
+
 pub fn run_install_transactions_command(args: &[String]) {
     let json = args.iter().any(|arg| arg == "--json");
     let result = (|| {
@@ -26767,19 +26783,30 @@ exit 83
     #[cfg(target_os = "linux")]
     #[test]
     fn forward_adoption_resume_recovers_two_hosts_without_lane_manifest() {
-        exercise_forward_adoption_resume(None);
+        exercise_forward_adoption_resume(None, None);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn forward_adoption_resume_recovers_terminal_lanes_without_relinquish() {
         for unit_state in ["enabled", "disabled"] {
-            exercise_forward_adoption_resume(Some(unit_state));
+            exercise_forward_adoption_resume(Some(unit_state), None);
         }
     }
 
     #[cfg(target_os = "linux")]
-    fn exercise_forward_adoption_resume(terminal_unit_state: Option<&str>) {
+    #[test]
+    #[ignore = "requires the separately built a009d5cf test harness"]
+    fn forward_converges_after_pinned_old_host_sigterm() {
+        let binary = PathBuf::from(env::var_os("AB_PINNED_SHUTDOWN_BINARY").unwrap());
+        exercise_forward_adoption_resume(Some("enabled"), Some(&binary));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn exercise_forward_adoption_resume(
+        terminal_unit_state: Option<&str>,
+        pinned_binary: Option<&Path>,
+    ) {
         use crate::runtime_host_ingress::{
             RuntimeHostBackend, RuntimeHostIngressRepository, RuntimeHostTopology,
         };
@@ -26788,6 +26815,7 @@ exit 83
             "AGENT_BROWSER_WORKSTATION_ROOT",
             "AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE",
             "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_SYSTEMCTL",
         ]);
         env_guard.set("AGENT_BROWSER_WORKSTATION_ROOT", root.to_str().unwrap());
         let ingress_path = root.join("fixture-ingress.json");
@@ -26801,14 +26829,23 @@ exit 83
         );
         let mut fixture = ForwardAdoptionFixture::new(root);
         let transaction = &mut fixture.transaction;
+        let old_socket_dir = fixture.root.join("runtime-hosts/old");
+        let pinned_host = pinned_binary.map(|binary| {
+            forward_host_recovery::PinnedShutdownChild::start(binary, &old_socket_dir).unwrap()
+        });
+        let pinned_identity = pinned_host.as_ref().map(|host| &host.identity);
         let old = RuntimeHostBackend {
             topology: RuntimeHostTopology::SingleHost,
             generation_id: transaction.candidate_generation_id.clone(),
-            binary_sha256: transaction.candidate_binary_sha256.clone(),
-            socket_dir: fixture.root.join("runtime-hosts/old"),
+            binary_sha256: pinned_identity
+                .map(|identity| identity.binary_sha256.clone())
+                .unwrap_or_else(|| transaction.candidate_binary_sha256.clone()),
+            socket_dir: old_socket_dir,
             host_id: "fixture-old-host".into(),
-            pid: 4101,
-            socket_identity: "fixture-old-socket".into(),
+            pid: pinned_identity.map_or(4101, |identity| identity.pid),
+            socket_identity: pinned_identity
+                .map(|identity| identity.socket_identity.clone())
+                .unwrap_or_else(|| "fixture-old-socket".into()),
         };
         let candidate = RuntimeHostBackend {
             topology: RuntimeHostTopology::SingleHost,
@@ -26857,6 +26894,12 @@ exit 83
             socket_identity: old.socket_identity.clone(),
             observation_only: false,
         };
+        let old_identity = pinned_identity
+            .map(|identity| RuntimeHostIdentityEvidence {
+                generation_id: old.generation_id.clone(),
+                ..identity.clone()
+            })
+            .unwrap_or(old_identity);
         let convergence = transaction.runtime_host_convergence.as_mut().unwrap();
         convergence.old_host = Some(old_identity.clone());
         convergence.candidate_host = Some(RuntimeHostIdentityEvidence {
@@ -26942,6 +26985,7 @@ exit 83
             candidate,
             &ingress_path,
             terminal_unit_state,
+            pinned_host,
         );
     }
 
