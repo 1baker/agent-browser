@@ -1415,6 +1415,92 @@ fn qualify_ledger_hosts(
 }
 
 #[cfg(test)]
+pub(super) struct PinnedShutdownChild {
+    child: std::process::Child,
+    directory: PathBuf,
+    pub(super) identity: RuntimeHostIdentityEvidence,
+}
+
+#[cfg(test)]
+impl PinnedShutdownChild {
+    pub(super) fn start(binary: &Path, directory: &Path) -> Result<Self, String> {
+        use std::os::unix::fs::MetadataExt;
+        let binary = binary.canonicalize().map_err(|error| error.to_string())?;
+        let binary_sha256 = workstation_file_sha256(&binary)?;
+        fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        let child = std::process::Command::new(&binary)
+            .args([
+                "--ignored",
+                "--exact",
+                "native::daemon::pinned_shutdown_fixture::stale_terminal_host",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("HOME", directory)
+            .env("AGENT_BROWSER_HOME", directory)
+            .env("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1")
+            .env("AB_PINNED_SHUTDOWN_ROOT", directory)
+            .env("RUST_MIN_STACK", "16777216")
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let pid = child.id();
+        let mut host = Self {
+            child,
+            directory: directory.into(),
+            identity: RuntimeHostIdentityEvidence {
+                endpoint_key: "runtime-host".into(),
+                generation_id: String::new(),
+                binary_sha256,
+                pid,
+                process_start_token: String::new(),
+                executable_path: None,
+                socket_identity: String::new(),
+                observation_only: false,
+            },
+        };
+        let started = std::time::Instant::now();
+        while fs::read(directory.join("ready")).as_deref().ok() != Some(b"a009d5cf") {
+            if let Some(status) = host.child.try_wait().map_err(|error| error.to_string())? {
+                return Err(format!(
+                    "pinned shutdown harness exited before readiness: {status}"
+                ));
+            }
+            if started.elapsed() >= std::time::Duration::from_secs(20) {
+                return Err("pinned shutdown harness readiness timed out".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let process = crate::process_identity::capture_process_identity(pid, Some(&binary), None)
+            .ok_or("pinned shutdown harness process identity unavailable")?;
+        let socket = fs::symlink_metadata(directory.join("runtime-host.sock"))
+            .map_err(|error| error.to_string())?;
+        host.identity.process_start_token = process.start_token.clone();
+        host.identity.executable_path = process.executable_path.clone();
+        host.identity.socket_identity = format!("unix:{}:{}", socket.dev(), socket.ino());
+        write_private_json_atomic(&directory.join("runtime-host.identity.json"), &process)?;
+        Ok(host)
+    }
+
+    fn assert_clean_shutdown(mut self) {
+        assert!(self.child.wait().unwrap().success());
+        assert_eq!(
+            fs::read(self.directory.join("shutdown-complete")).unwrap(),
+            b"a009d5cf"
+        );
+    }
+}
+
+#[cfg(test)]
+impl Drop for PinnedShutdownChild {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn exercise_fixture(
     root: &Path,
     guard: &InstallTransactionMutationGuard,
@@ -1423,6 +1509,7 @@ pub(super) fn exercise_fixture(
     candidate: RuntimeHostBackend,
     ingress_path: &Path,
     terminal_unit_state: Option<&str>,
+    pinned_host: Option<PinnedShutdownChild>,
 ) {
     let terminal = terminal_unit_state.is_some();
     use std::cell::{Cell, RefCell};
@@ -1435,6 +1522,7 @@ pub(super) fn exercise_fixture(
         effects: RefCell<Vec<String>>,
         terminal_observations: RefCell<Vec<bool>>,
         source_trap: Option<(UnixListener, RuntimeHostIdentityEvidence)>,
+        pinned_host: RefCell<Option<PinnedShutdownChild>>,
         unknown: Cell<bool>,
         browser_still_live: Cell<bool>,
         terminal_unit_state: Option<String>,
@@ -1462,7 +1550,13 @@ pub(super) fn exercise_fixture(
                 &*self.listeners.borrow(),
                 &[self.hosts.old.pid, self.hosts.probe.pid]
             );
-            if let Some((_, source)) = &self.source_trap {
+            if self.pinned_host.borrow().is_some() {
+                qualify_source_peer(
+                    &self.hosts.selected.socket_dir,
+                    &self.hosts.old,
+                    observation_only,
+                )?;
+            } else if let Some((_, source)) = &self.source_trap {
                 qualify_source_peer(&self.hosts.selected.socket_dir, source, observation_only)?;
             }
             Ok(self.hosts.clone())
@@ -1545,6 +1639,20 @@ pub(super) fn exercise_fixture(
             if terminal {
                 assert_eq!(*self.terminal_observations.borrow(), [true, true]);
             }
+            if let Some(child) = self.pinned_host.borrow_mut().take() {
+                verify_forward_runtime_process(&hosts.old)?;
+                let check =
+                    || self.prove_terminal(transaction, hosts, true, &mut Qualification::default());
+                retire_finalized_source_runtime_host_guarded(
+                    transaction,
+                    &hosts.selected,
+                    Some(&check),
+                )?;
+                child.assert_clean_shutdown();
+                // The signal-time proof is additional to the controller's
+                // preflight and effect-time checks tracked by this fixture.
+                assert_eq!(self.terminal_observations.borrow_mut().pop(), Some(true));
+            }
             self.effects.borrow_mut().push("retire-old".into());
             self.listeners
                 .borrow_mut()
@@ -1613,7 +1721,8 @@ pub(super) fn exercise_fixture(
     };
     let observations_dir = root.join("observations");
     let systemctl_trace = observations_dir.join("systemctl.trace");
-    let source_trap = terminal.then(|| source_observation_fixture(&selected.socket_dir));
+    let source_trap = (terminal && pinned_host.is_none())
+        .then(|| source_observation_fixture(&selected.socket_dir));
     let unit_path = root.join("supervisor/units/agent-browser-runtime-host.service");
     let effects = Fixture {
         listeners: RefCell::new(vec![old.pid, probe.pid]),
@@ -1626,6 +1735,7 @@ pub(super) fn exercise_fixture(
         effects: RefCell::default(),
         terminal_observations: RefCell::default(),
         source_trap,
+        pinned_host: RefCell::new(pinned_host),
         unknown: Cell::new(false),
         browser_still_live: Cell::new(false),
         terminal_unit_state: terminal_unit_state.map(str::to_owned),
