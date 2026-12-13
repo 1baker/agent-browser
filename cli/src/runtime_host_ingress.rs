@@ -440,6 +440,10 @@ impl RuntimeHostIngressRepository {
         load_registry(&self.path)
     }
 
+    pub(crate) fn observe(&self) -> Result<RuntimeHostIngressRegistry, String> {
+        load_registry(&self.path)
+    }
+
     pub(crate) fn initialize(
         &self,
         selected_backend: RuntimeHostBackend,

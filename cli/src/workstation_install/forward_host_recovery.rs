@@ -34,7 +34,11 @@ pub(super) fn parse_request(
         }
     }
     let guard = parse_install_transaction_mutation_guard(&standard, "resume")?;
-    let path = Path::new(path.ok_or("forward_recovery_request_missing")?);
+    let request = read_request(Path::new(path.ok_or("forward_recovery_request_missing")?))?;
+    Ok((guard, request))
+}
+
+fn read_request(path: &Path) -> Result<Request, String> {
     if !path.is_absolute() {
         return Err("forward_recovery_request_path_not_absolute".into());
     }
@@ -61,8 +65,7 @@ pub(super) fn parse_request(
     if bytes.len() > 8192 {
         return Err("forward_recovery_request_too_large".into());
     }
-    let request = serde_json::from_slice(&bytes).map_err(|_| "forward_recovery_request_invalid")?;
-    Ok((guard, request))
+    serde_json::from_slice(&bytes).map_err(|_| "forward_recovery_request_invalid".into())
 }
 
 pub(crate) fn verify_forward_runtime_process(
@@ -97,6 +100,7 @@ trait Effects {
         transaction: &UpgradeTransaction,
         registry: &RuntimeHostIngressRegistry,
         request: &Request,
+        observation_only: bool,
     ) -> Result<Hosts, String>;
     fn qualify_lane(
         &self,
@@ -360,6 +364,33 @@ fn listener_paths(backend: &RuntimeHostBackend) -> Result<Vec<PathBuf>, String> 
     Ok(paths)
 }
 
+fn repeat_terminal_proofs<T>(
+    lanes: &[T],
+    prove_os: impl Fn(&T) -> Result<(), String>,
+    recheck_registry: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    lanes.iter().try_for_each(&prove_os)?;
+    recheck_registry()?;
+    lanes.iter().try_for_each(prove_os)
+}
+
+fn verify_source_without_ipc(
+    directory: &Path,
+    source: &RuntimeHostIdentityEvidence,
+) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let socket = fs::symlink_metadata(directory.join("runtime-host.sock"))
+        .map_err(|_| "forward_recovery_source_socket_unavailable")?;
+    if !socket.file_type().is_socket()
+        || socket.uid() != unsafe { libc::geteuid() }
+        || socket.mode() & 0o077 != 0
+        || format!("unix:{}:{}", socket.dev(), socket.ino()) != source.socket_identity
+    {
+        return Err("forward_recovery_source_socket_changed".into());
+    }
+    verify_forward_runtime_process(source)
+}
+
 impl Live {
     fn qualify_dashboard(paths: &InstallPaths, executable: &Path) -> Result<(), String> {
         if runtime_executable_remote_view_settings(executable)?.is_none() {
@@ -387,6 +418,7 @@ impl Effects for Live {
         transaction: &UpgradeTransaction,
         registry: &RuntimeHostIngressRegistry,
         request: &Request,
+        observation_only: bool,
     ) -> Result<Hosts, String> {
         let convergence = transaction
             .runtime_host_convergence
@@ -430,7 +462,11 @@ impl Effects for Live {
         if !old.matches_capture(&seen_old) || &old_backend != selected {
             return Err("forward_recovery_source_identity_changed".into());
         }
-        crate::connection::connect_exact_runtime_peer(&selected.socket_dir, old)?;
+        if observation_only || is_terminal_recovery(transaction) {
+            verify_source_without_ipc(&selected.socket_dir, old)?;
+        } else {
+            crate::connection::connect_exact_runtime_peer(&selected.socket_dir, old)?;
+        }
         let (probe, candidate) = capture_runtime_host_identity(
             &candidate_dir,
             &transaction.candidate_generation_id,
@@ -527,35 +563,52 @@ impl Effects for Live {
         hosts: &Hosts,
         source_available: bool,
     ) -> Result<(), String> {
-        use crate::native::service_store::{LockedServiceStateRepository, ServiceStateRepository};
+        use crate::native::service_store::{JsonServiceStateStore, ServiceStateStore};
 
-        let repository = LockedServiceStateRepository::default_json()?;
-        let state = repository.load_snapshot()?;
+        let store = JsonServiceStateStore::new(JsonServiceStateStore::default_path()?);
+        let read_state = || {
+            if store.recovery_required() {
+                return Err("forward_terminal_service_state_recovery_required".into());
+            }
+            let state = store.load_without_recovery()?;
+            if store.recovery_required() {
+                return Err("forward_terminal_service_state_recovery_required".into());
+            }
+            Ok(state)
+        };
+        let state = read_state()?;
         let convergence = transaction
             .runtime_host_convergence
             .as_ref()
             .ok_or("forward_recovery_convergence_missing")?;
-        for lane in &convergence.lanes {
-            let candidate = read_handoff_evidence(&hosts.candidate, &lane.session_name)?;
-            let proof = prove_terminal_lane(&state.runtime_owner_registry, lane, &candidate)?;
-            if source_available {
-                let source = read_handoff_evidence(&hosts.selected, &lane.session_name)?;
-                if prove_terminal_lane(&state.runtime_owner_registry, lane, &source)? != proof {
-                    return Err("forward_terminal_handoff_evidence_changed".into());
+        let proofs = convergence
+            .lanes
+            .iter()
+            .map(|lane| {
+                let candidate = read_handoff_evidence(&hosts.candidate, &lane.session_name)?;
+                let proof = prove_terminal_lane(&state.runtime_owner_registry, lane, &candidate)?;
+                if source_available {
+                    let source = read_handoff_evidence(&hosts.selected, &lane.session_name)?;
+                    if prove_terminal_lane(&state.runtime_owner_registry, lane, &source)? != proof {
+                        return Err("forward_terminal_handoff_evidence_changed".into());
+                    }
                 }
-                crate::connection::prove_exact_runtime_lane_browser_absent(
-                    &hosts.selected.socket_dir,
-                    &hosts.old,
-                    &lane.session_name,
-                )?;
-            }
-            let (identity, process_group, profile) = proof;
-            prove_terminal_recorded_browser_absent(&identity)?;
-            prove_terminal_group_and_profile_absent(Path::new("/proc"), process_group, &profile)?;
-        }
-        if state.runtime_owner_registry != repository.load_snapshot()?.runtime_owner_registry {
-            return Err("forward_terminal_owner_registry_changed".into());
-        }
+                Ok(proof)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        repeat_terminal_proofs(
+            &proofs,
+            |(identity, group, profile)| {
+                prove_terminal_recorded_browser_absent(identity)?;
+                prove_terminal_group_and_profile_absent(Path::new("/proc"), *group, profile)
+            },
+            || {
+                if state.runtime_owner_registry != read_state()?.runtime_owner_registry {
+                    return Err("forward_terminal_owner_registry_changed".into());
+                }
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 
@@ -707,6 +760,128 @@ pub(super) fn resume(
     recover(root, guard, request, &repository, &Live)
 }
 
+const PREFLIGHT_CHECKS: &[&str] = &[
+    "request",
+    "guard",
+    "ledger",
+    "drain.pre",
+    "ingress",
+    "ledger_hosts",
+    "candidate_seal",
+    "selector.pre",
+    "supervisor",
+    "hosts",
+    "terminal",
+    "selector.post",
+    "drain.post",
+];
+
+#[derive(Default)]
+struct Qualification {
+    checks: Vec<Value>,
+}
+
+impl Qualification {
+    fn check<T>(&mut self, name: &str, result: Result<T, String>) -> Result<T, String> {
+        let row = match &result {
+            Ok(_) => serde_json::json!({"name":name,"status":"pass"}),
+            Err(error) => serde_json::json!({
+                "name":name,"status":"fail",
+                "code":error.split(':').next().unwrap_or(error),"reason":error,
+            }),
+        };
+        self.checks.retain(|check| check["name"] != name);
+        self.checks.push(row);
+        result
+    }
+
+    fn report(self, result: &Result<(), String>) -> Value {
+        let mut checks = PREFLIGHT_CHECKS
+            .iter()
+            .map(|name| {
+                self.checks.iter().find(|row| row["name"] == *name).cloned()
+                .unwrap_or_else(|| serde_json::json!({
+                    "name":name,"status":"skipped",
+                    "reason":if result.is_ok() {"not_applicable"} else {"prerequisite_failed"}
+                }))
+            })
+            .collect::<Vec<_>>();
+        checks.extend(["source_exit", "takeover_state", "completion"].map(|name| {
+            serde_json::json!({"name":name,"status":"not_run","reason":"requires_recovery_effects"})
+        }));
+        serde_json::json!({"schemaVersion":1,"mode":"qualify_only",
+            "result":if result.is_ok() {"pass"} else {"refused"},"checks":checks})
+    }
+}
+
+pub(super) fn qualify_only(args: &[String]) -> (bool, Value) {
+    let mut report = Qualification::default();
+    let result = (|| {
+        let (args, request) = report.check(
+            "request",
+            qualification_args(args).and_then(|(args, path)| {
+                read_request(Path::new(&path)).map(|request| (args, request))
+            }),
+        )?;
+        let guard = report.check(
+            "guard",
+            parse_install_transaction_mutation_guard(&args, "resume"),
+        )?;
+        let root = workstation_root()
+            .map_err(|error| report.check::<()>("ledger", Err(error)).unwrap_err())?;
+        let repository =
+            RuntimeHostIngressRepository::new(RuntimeHostIngressRepository::default_path());
+        recover_with_report(
+            &root,
+            &guard,
+            &request,
+            &repository,
+            &Live,
+            &mut report,
+            true,
+        )?;
+        Ok(())
+    })();
+    (result.is_ok(), report.report(&result))
+}
+
+fn qualification_args(args: &[String]) -> Result<(Vec<String>, String), String> {
+    if args.iter().filter(|arg| *arg == "--qualify-only").count() != 1 {
+        return Err("forward_recovery_duplicate_qualify_only".into());
+    }
+    let mut args = args
+        .iter()
+        .filter(|arg| *arg != "--qualify-only")
+        .cloned()
+        .collect::<Vec<_>>();
+    if !args
+        .iter()
+        .take(3)
+        .map(String::as_str)
+        .eq(["install", "transactions", "resume"])
+    {
+        return Err("forward_recovery_qualify_only_requires_forward_resume".into());
+    }
+    let index = args
+        .iter()
+        .position(|arg| arg == "--forward-host-recovery")
+        .ok_or("forward_recovery_qualify_only_requires_forward_resume")?;
+    if args
+        .iter()
+        .filter(|arg| *arg == "--forward-host-recovery")
+        .count()
+        != 1
+    {
+        return Err("forward_recovery_duplicate_request".into());
+    }
+    if args.get(index + 1).is_none_or(|arg| arg.starts_with('-')) {
+        return Err("forward_recovery_request_missing".into());
+    }
+    let path = args.remove(index + 1);
+    args.remove(index);
+    Ok((args, path))
+}
+
 fn recover(
     root: &Path,
     guard: &InstallTransactionMutationGuard,
@@ -714,9 +889,35 @@ fn recover(
     repository: &RuntimeHostIngressRepository,
     effects: &impl Effects,
 ) -> Result<Value, String> {
-    let (ledger, mut transaction) = load_guarded_install_transaction(root, guard)?;
-    let history = forward_adoption_history(&transaction)?;
-    let adoption = history.last().ok_or("forward_recovery_adoption_missing")?;
+    recover_with_report(
+        root,
+        guard,
+        request,
+        repository,
+        effects,
+        &mut Qualification::default(),
+        false,
+    )
+}
+
+fn recover_with_report(
+    root: &Path,
+    guard: &InstallTransactionMutationGuard,
+    request: &Request,
+    repository: &RuntimeHostIngressRepository,
+    effects: &impl Effects,
+    report: &mut Qualification,
+    observation_only: bool,
+) -> Result<Value, String> {
+    let (ledger, mut transaction) =
+        report.check("ledger", load_guarded_install_transaction(root, guard))?;
+    let history = report.check("ledger", forward_adoption_history(&transaction))?;
+    let adoption = report.check(
+        "ledger",
+        history
+            .last()
+            .ok_or_else(|| "forward_recovery_adoption_missing".into()),
+    )?;
     let terminal = is_terminal_recovery(&transaction);
     let eligible = if terminal {
         transaction.state == UpgradeTransactionState::OperatorRecoveryRequired
@@ -750,15 +951,30 @@ fn recover(
             != transaction.candidate_support_manifest_sha256
         || !crate::runtime_adoption::upgrade_runtime_preservation_proven(&transaction)
     {
-        return Err("forward_recovery_transaction_not_eligible".into());
+        return report.check(
+            "ledger",
+            Err("forward_recovery_transaction_not_eligible".into()),
+        );
     }
     let paths = install_paths(root);
     let drain_path = root.join(".agent-browser/runtime-adoption/admission-drain.json");
-    require_drain(&drain_path, &transaction)?;
-    let registry = repository.load()?;
-    qualify_ledger_hosts(&transaction, adoption, &registry, request)?;
-    let staged =
-        validate_forward_adoption_generation(&paths, &transaction.candidate_generation_id)?;
+    report.check("drain.pre", require_drain(&drain_path, &transaction))?;
+    let registry = report.check(
+        "ingress",
+        if observation_only {
+            repository.observe()
+        } else {
+            repository.load()
+        },
+    )?;
+    report.check(
+        "ledger_hosts",
+        qualify_ledger_hosts(&transaction, adoption, &registry, request),
+    )?;
+    let staged = report.check(
+        "candidate_seal",
+        validate_forward_adoption_generation(&paths, &transaction.candidate_generation_id),
+    )?;
     let executable = staged.generation_path.join("bin/agent-browser");
     let check_selector = || {
         if fs::read_link(&paths.current_selector).ok().as_deref()
@@ -774,19 +990,39 @@ fn recover(
         }
         Ok::<_, String>(())
     };
-    check_selector()?;
+    report.check("selector.pre", check_selector())?;
     let terminal_unit_state = if terminal {
-        Some(effects.qualify_terminal_supervisor(&paths, &executable, request)?)
+        Some(report.check(
+            "supervisor",
+            effects.qualify_terminal_supervisor(&paths, &executable, request),
+        )?)
     } else {
-        effects.qualify_lane(&paths, &executable, request)?;
+        report.check(
+            "supervisor",
+            effects.qualify_lane(&paths, &executable, request),
+        )?;
         None
     };
-    let hosts = effects.qualify(&transaction, &registry, request)?;
+    let hosts = report.check(
+        "hosts",
+        effects.qualify(
+            &transaction,
+            &registry,
+            request,
+            observation_only || terminal,
+        ),
+    )?;
     if terminal {
-        effects.prove_terminal(&transaction, &hosts, true)?;
+        report.check(
+            "terminal",
+            effects.prove_terminal(&transaction, &hosts, true),
+        )?;
     }
-    check_selector()?;
-    require_drain(&drain_path, &transaction)?;
+    report.check("selector.post", check_selector())?;
+    report.check("drain.post", require_drain(&drain_path, &transaction))?;
+    if observation_only {
+        return Ok(Value::Null);
+    }
 
     let started = if terminal {
         "forward_terminal_recovery_started"
@@ -819,7 +1055,7 @@ fn recover(
             if repository.load()? != current {
                 return Err("forward_recovery_ingress_changed".into());
             }
-            let seen = effects.qualify(transaction, &registry, request)?;
+            let seen = effects.qualify(transaction, &registry, request, terminal)?;
             if seen.old != hosts.old
                 || seen.probe != hosts.probe
                 || seen.candidate != hosts.candidate
@@ -1099,6 +1335,7 @@ pub(super) fn exercise_fixture(
             _: &UpgradeTransaction,
             _: &RuntimeHostIngressRegistry,
             request: &Request,
+            _: bool,
         ) -> Result<Hosts, String> {
             if self.unknown.get() {
                 return Err("forward_recovery_listener_inventory_mismatch".into());
@@ -1473,4 +1710,66 @@ fn terminal_lane_evidence_joins_current_owner_and_rejects_a_live_browser_or_grou
     let stale: RuntimeOwnerRegistry = serde_json::from_value(registry_json).unwrap();
     assert!(prove_terminal_lane(&stale, &lane, &descriptor).is_err());
     fs::remove_dir_all(profile.parent().unwrap()).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn forward_terminal_second_os_pass_refuses_each_race() {
+    use std::cell::Cell;
+
+    for code in [
+        "forward_terminal_recorded_browser_absence_unproven",
+        "forward_terminal_process_group_live",
+        "forward_terminal_profile_in_use",
+    ] {
+        let rechecked = Cell::new(false);
+        let failure = repeat_terminal_proofs(
+            &[()],
+            |_| {
+                if rechecked.get() {
+                    Err(code.to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                rechecked.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(failure.unwrap_err(), code);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn forward_source_identity_observation_does_not_connect() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+
+    let root = env::temp_dir().join(format!("ab-forward-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("runtime-host.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let metadata = fs::metadata(&path).unwrap();
+    let pid = std::process::id();
+    let identity = crate::process_identity::capture_process_identity(pid, None, None).unwrap();
+    let source = RuntimeHostIdentityEvidence {
+        endpoint_key: "runtime-host".into(),
+        generation_id: "fixture".into(),
+        binary_sha256: workstation_file_sha256(&std::env::current_exe().unwrap()).unwrap(),
+        pid,
+        process_start_token: identity.start_token,
+        executable_path: identity.executable_path,
+        socket_identity: format!("unix:{}:{}", metadata.dev(), metadata.ino()),
+        observation_only: false,
+    };
+    verify_source_without_ipc(&root, &source).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    fs::remove_dir_all(root).unwrap();
 }

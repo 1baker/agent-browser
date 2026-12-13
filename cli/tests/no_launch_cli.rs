@@ -1162,3 +1162,31 @@ fn production_install_packet_cli_commands_have_help() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn qualify_only_missing_request_emits_one_refusal_before_dispatch() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .cli(&[
+            "install",
+            "transactions",
+            "resume",
+            "--forward-host-recovery",
+            "--qualify-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schemaVersion"], 1);
+    assert_eq!(report["mode"], "qualify_only");
+    assert_eq!(report["result"], "refused");
+    assert_eq!(report["checks"][0]["name"], "request");
+    assert_eq!(
+        report["checks"][0]["code"],
+        "forward_recovery_request_missing"
+    );
+    assert!(!fixture.root.join(".agent-browser").exists());
+    assert!(!fixture.root.join("runtime-host.sock").exists());
+}

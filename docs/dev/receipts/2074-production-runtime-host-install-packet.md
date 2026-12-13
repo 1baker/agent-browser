@@ -271,6 +271,8 @@ Requalify the PIDs and start tokens before each mutating step. The controller re
 
 ### Resume after an interrupted handoff finalize
 
+First run the same guarded resume command with `--qualify-only` and require a passing JSON report before requesting authorization for recovery. Terminal qualification matches the handoff descriptors and repeats the three OS absence checks around the owner registry recheck. The old host is observed through process and socket metadata. The peer tab query was removed because the old shared route can write browser activity before returning an error.
+
 Use this sequence when fresh inspection still shows the interrupted handoff
 finalize checkpoint (transaction revision 22 and ingress revision 60 in the
 reviewed case). Obtain fresh approval for the exact resume. Start with the

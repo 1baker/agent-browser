@@ -313,6 +313,22 @@ pub fn run_workstation_command(args: &[String]) {
     }
 }
 
+pub fn run_qualify_only(args: &[String]) -> ! {
+    #[cfg(target_os = "linux")]
+    let (passed, report) = forward_host_recovery::qualify_only(args);
+    #[cfg(not(target_os = "linux"))]
+    let (passed, report) = {
+        let _ = args;
+        (
+            false,
+            serde_json::json!({"schemaVersion":1,"mode":"qualify_only","result":"refused",
+            "checks":[{"name":"request","status":"fail","code":"forward_host_recovery_requires_linux"}]}),
+        )
+    };
+    println!("{report}");
+    std::process::exit(if passed { 0 } else { 1 });
+}
+
 pub fn run_install_transactions_command(args: &[String]) {
     let json = args.iter().any(|arg| arg == "--json");
     let result = (|| {

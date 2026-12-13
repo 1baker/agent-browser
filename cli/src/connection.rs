@@ -1755,30 +1755,6 @@ pub(crate) fn finalize_existing_runtime_peer(
     Ok(())
 }
 
-/// Ask the old peer about an existing lane without starting or attaching a browser.
-#[cfg(target_os = "linux")]
-pub(crate) fn prove_exact_runtime_lane_browser_absent(
-    socket_dir: &Path,
-    source: &crate::runtime_adoption::RuntimeHostIdentityEvidence,
-    session: &str,
-) -> Result<(), String> {
-    let response = query_exact_runtime_lane(socket_dir, source, session, "tab_list", true)?;
-    if !response.success
-        && matches!(
-            response.error.as_deref(),
-            Some(NO_LAUNCH_SESSION_ABSENT | "no_launch_browser_unavailable")
-        )
-    {
-        return Ok(());
-    }
-    Err(match response.error {
-        Some(error) if !response.success => {
-            format!("forward_terminal_peer_browser_absence_unproven: {error}")
-        }
-        _ => "forward_terminal_peer_browser_absence_unproven".into(),
-    })
-}
-
 #[cfg(target_os = "linux")]
 fn query_exact_runtime_lane(
     socket_dir: &Path,
@@ -2035,15 +2011,10 @@ mod tests {
             observation_only: false,
         };
         let worker = std::thread::spawn(move || {
-            for (action, error) in [
-                (
-                    "runtime_handoff_finalize",
-                    "runtime_lifecycle_relinquish_authority_unproven",
-                ),
-                ("tab_list", "no_launch_session_absent"),
-                ("tab_list", "no_launch_browser_unavailable"),
-                ("tab_list", "no_launch_browser_stale"),
-            ] {
+            for (action, error) in [(
+                "runtime_handoff_finalize",
+                "runtime_lifecycle_relinquish_authority_unproven",
+            )] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut line = String::new();
                 BufReader::new(&mut stream).read_line(&mut line).unwrap();
@@ -2062,14 +2033,6 @@ mod tests {
         assert_eq!(
             finalize_existing_runtime_peer(&directory, &source, "fixture-lane").unwrap_err(),
             "forward_finalize_effect_unproven: runtime_lifecycle_relinquish_authority_unproven"
-        );
-        for _ in 0..2 {
-            prove_exact_runtime_lane_browser_absent(&directory, &source, "fixture-lane").unwrap();
-        }
-        assert_eq!(
-            prove_exact_runtime_lane_browser_absent(&directory, &source, "fixture-lane")
-                .unwrap_err(),
-            "forward_terminal_peer_browser_absence_unproven: no_launch_browser_stale"
         );
         worker.join().unwrap();
         fs::remove_dir_all(&directory).unwrap();
