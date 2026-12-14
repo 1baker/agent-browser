@@ -189,6 +189,7 @@ pub fn spawn_recording_task(
                 &client,
                 Some(&session_id),
                 capture,
+                false,
             )
             .await
             {

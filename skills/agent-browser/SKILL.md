@@ -41,6 +41,8 @@ The threshold applies to OCR words that closely resemble a protected original.
 An image with no recognized words passes the OCR check.
 A screenshot that cannot be sanitized or verified returns `sanitize_failed` or
 `sanitize_inconclusive` without publishing an image.
+The JSON failure can include `failure.sanitizerReason` with the stage and any
+matched placeholder. The Sanitizer dashboard shows the same redacted detail.
 Page PDFs are unavailable while sanitizing until the Sanitizer can verify them.
 
 Use `agent-browser sanitize audit [--rules <file>] [--json] <path>...` to

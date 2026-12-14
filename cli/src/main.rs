@@ -3863,7 +3863,7 @@ fn main() {
 
     let output_opts = OutputOptions::from_flags(&flags);
 
-    match send_command(cmd.clone(), &flags.session) {
+    match send_cli_command(cmd.clone(), &flags, false) {
         Ok(resp) => {
             let success = resp.success;
             // Handle interactive confirmation
@@ -3908,7 +3908,16 @@ fn main() {
                                     eprintln!("{} Action denied", color::error_indicator());
                                     exit(1);
                                 }
-                                print_response_with_opts(&r, None, &output_opts);
+                                let confirmed = r.success;
+                                let response = project_navigation_response(
+                                    cmd["action"].as_str(),
+                                    r,
+                                    native::observation_sanitizer::sanitize_json,
+                                );
+                                print_response_with_opts(&response, None, &output_opts);
+                                if confirmed && !response.success {
+                                    exit(1);
+                                }
                             }
                             Err(e) => {
                                 eprintln!("{} {}", color::error_indicator(), e);
@@ -4080,16 +4089,124 @@ fn parse_cli_command(
     Ok(command)
 }
 
+/// Redact URL echoes after the response has crossed the effect/persistence boundary.
+fn project_navigation_response(
+    action: Option<&str>,
+    mut response: connection::Response,
+    mut sanitize: impl FnMut(serde_json::Value) -> Result<serde_json::Value, String>,
+) -> connection::Response {
+    if let Some(data) = response.data.as_mut() {
+        if let Err(error) = project_command_result(action, data, &mut sanitize) {
+            return connection::Response {
+                id: response.id,
+                error: Some(error),
+                ..Default::default()
+            };
+        }
+    }
+    response
+}
+
+fn project_command_result(
+    action: Option<&str>,
+    data: &mut serde_json::Value,
+    sanitize: &mut impl FnMut(serde_json::Value) -> Result<serde_json::Value, String>,
+) -> Result<(), String> {
+    match action {
+        Some("navigate" | "tab_new" | "browser_session_navigate" | "browser_session_tab_new") => {
+            sanitize_result_urls(data, sanitize)?;
+        }
+        Some("dependent_batch") => {
+            let mut had_error = false;
+            if let Some(steps) = data
+                .get_mut("results")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for step in steps {
+                    let action = step["action"].as_str().map(str::to_owned);
+                    if let Some(result) = step.get_mut("result") {
+                        if let Err(error) =
+                            project_command_result(action.as_deref(), result, sanitize)
+                        {
+                            step["success"] = json!(false);
+                            step["result"] = serde_json::Value::Null;
+                            step["error"] = json!(error);
+                            had_error = true;
+                        }
+                    }
+                }
+            }
+            if had_error {
+                data["hadError"] = json!(true);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn sanitize_result_urls(
+    data: &mut serde_json::Value,
+    sanitize: &mut impl FnMut(serde_json::Value) -> Result<serde_json::Value, String>,
+) -> Result<(), String> {
+    fn collect_urls<'a>(
+        data: &'a mut serde_json::Value,
+        urls: &mut Vec<&'a mut serde_json::Value>,
+    ) {
+        match data {
+            serde_json::Value::Object(fields) => {
+                for (key, value) in fields {
+                    if value.is_string()
+                        && (key == "url" || key.ends_with("Url") || key.ends_with("_url"))
+                    {
+                        urls.push(value);
+                    } else {
+                        collect_urls(value, urls);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_urls(item, urls);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut urls = Vec::new();
+    collect_urls(data, &mut urls);
+    if !urls.is_empty() {
+        let input = urls.iter().map(|url| (**url).clone()).collect();
+        let serde_json::Value::Array(sanitized) = sanitize(serde_json::Value::Array(input))? else {
+            return Err(agent_browser_sanitizer::FAILED.to_owned());
+        };
+        if sanitized.len() != urls.len() || !sanitized.iter().all(serde_json::Value::is_string) {
+            return Err(agent_browser_sanitizer::FAILED.to_owned());
+        }
+        for (url, sanitized) in urls.into_iter().zip(sanitized) {
+            *url = sanitized;
+        }
+    }
+    Ok(())
+}
+
 fn send_cli_command(
     command: serde_json::Value,
     flags: &Flags,
     no_launch: bool,
 ) -> Result<connection::Response, String> {
-    if no_launch {
+    let action = command["action"].as_str().map(str::to_owned);
+    let response = if no_launch {
         connection::send_existing_no_launch(command, &flags.session)
     } else {
         send_command(command, &flags.session)
-    }
+    }?;
+    Ok(project_navigation_response(
+        action.as_deref(),
+        response,
+        native::observation_sanitizer::sanitize_json,
+    ))
 }
 
 fn run_cli_batch(command: &serde_json::Value, flags: &Flags, no_launch: bool) {
@@ -4435,6 +4552,50 @@ fn command_targets_existing_daemon_before_prestart(cmd: &serde_json::Value) -> b
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
+
+    #[test]
+    fn navigation_echo_projects_urls_for_native_and_managed_actions() {
+        let sanitizer = agent_browser_sanitizer::Sanitizer::from_config(
+            r#"{"minimum_ocr_confidence":80,"rules":[
+                {"replacement":"[publication site]","domains":["example-library.test"]}
+            ]}"#,
+        )
+        .unwrap();
+        for action in [
+            "navigate",
+            "tab_new",
+            "browser_session_navigate",
+            "browser_session_tab_new",
+        ] {
+            let input = connection::Response {
+                success: true,
+                data: Some(json!({
+                    "url": "https://example-library.test/path",
+                    "serviceTabHandle": {
+                        "url": "https://example-library.test/path",
+                        "tabId": "target:example-library.test",
+                    },
+                    "requestedUrl": null,
+                })),
+                ..Default::default()
+            };
+            let response = project_navigation_response(Some(action), input, |value| {
+                sanitizer.sanitize_json(value).map_err(str::to_owned)
+            });
+            assert!(response.success);
+            assert_eq!(
+                response.data.unwrap(),
+                json!({
+                    "url": "https://[publication site]/path",
+                    "serviceTabHandle": {
+                        "url": "https://[publication site]/path",
+                        "tabId": "target:example-library.test",
+                    },
+                    "requestedUrl": null,
+                })
+            );
+        }
+    }
 
     #[test]
     fn runtime_admission_claim_is_exact_and_installer_action_only() {

@@ -3270,7 +3270,7 @@ async fn capture_foreign_cdp_screenshot(
             .map(str::to_string)
             .ok_or_else(|| "CDP screenshot response did not include image data".to_string())
     };
-    crate::native::observation_sanitizer::capture_cdp(&client, None, capture).await
+    crate::native::observation_sanitizer::capture_cdp(&client, None, capture, false).await
 }
 
 async fn send_foreign_cdp_command(

@@ -45,6 +45,8 @@ struct SanitizerStats {
 struct Refusal {
     unix_ms: u64,
     reason: RefusalReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -56,13 +58,14 @@ enum RefusalReason {
 }
 
 impl SanitizerStats {
-    fn refuse(&mut self, reason: RefusalReason) {
+    fn refuse(&mut self, reason: RefusalReason, detail: Option<&str>) {
         if self.refusals.len() == 50 {
             self.refusals.pop_front();
         }
         self.refusals.push_back(Refusal {
             unix_ms: unix_ms(),
             reason,
+            detail: detail.map(str::to_owned),
         });
     }
 }
@@ -94,10 +97,18 @@ impl StatsState {
 
 impl StatsStore {
     fn load(&self, directory: Option<&Path>) -> Result<Arc<Generation>, String> {
+        self.load_with_detail(directory, None)
+    }
+
+    fn load_with_detail(
+        &self,
+        directory: Option<&Path>,
+        detail: Option<&str>,
+    ) -> Result<Arc<Generation>, String> {
         let mut state = self.0.lock().unwrap();
         let result = state.load(directory);
         if result.is_err() {
-            state.stats.refuse(RefusalReason::LoadFailed);
+            state.stats.refuse(RefusalReason::LoadFailed, detail);
         }
         result.map_err(str::to_owned)
     }
@@ -106,6 +117,7 @@ impl StatsStore {
         &self,
         generation: &Arc<Generation>,
         result: Result<(T, Vec<u32>, usize), String>,
+        detail: Option<&str>,
     ) -> Result<T, String> {
         let mut state = self.0.lock().unwrap();
         if state
@@ -121,11 +133,14 @@ impl StatsStore {
                     }
                     stats.unattributed = stats.unattributed.saturating_add(*unattributed as u64);
                 }
-                Err(error) => stats.refuse(if error == INCONCLUSIVE {
-                    RefusalReason::Inconclusive
-                } else {
-                    RefusalReason::Failed
-                }),
+                Err(error) => stats.refuse(
+                    if error == INCONCLUSIVE {
+                        RefusalReason::Inconclusive
+                    } else {
+                        RefusalReason::Failed
+                    },
+                    detail,
+                ),
             }
         }
         result.map(|(value, _, _)| value)
@@ -140,7 +155,7 @@ impl StatsStore {
         let result = redact(&generation.sanitizer)
             .map(|(value, counts)| (value, counts, 0))
             .map_err(str::to_owned);
-        self.finish(&generation, result)
+        self.finish(&generation, result, None)
     }
 
     fn response(&self, directory: Option<&Path>) -> Value {
@@ -195,7 +210,7 @@ pub(super) fn observe_batch<T>(
     let result = observe(&mut observation)
         .map(|value| (value, observation.counts, 0))
         .map_err(str::to_owned);
-    STATS.finish(&generation, result)
+    STATS.finish(&generation, result, None)
 }
 
 pub(super) struct Observation<'a> {
@@ -301,24 +316,76 @@ async fn evaluate(
     result.result.value.ok_or_else(|| FAILED.into())
 }
 
+#[derive(Debug)]
+struct CaptureFailure {
+    error: String,
+    detail: String,
+}
+
+impl CaptureFailure {
+    fn new(error: impl Into<String>, stage: &str) -> Self {
+        Self {
+            error: error.into(),
+            detail: stage.into(),
+        }
+    }
+
+    fn response_error(self, include_detail: bool) -> String {
+        if include_detail && matches!(self.error.as_str(), FAILED | INCONCLUSIVE) {
+            format!("{}:{}", self.error, self.detail)
+        } else {
+            self.error
+        }
+    }
+}
+
+impl From<agent_browser_sanitizer::ScreenshotVerificationError> for CaptureFailure {
+    fn from(error: agent_browser_sanitizer::ScreenshotVerificationError) -> Self {
+        let mut failure = Self::new(error.code, error.reason);
+        if let Some(placeholder) = error.placeholder {
+            failure.detail.push(':');
+            failure.detail.push_str(placeholder);
+        }
+        failure
+    }
+}
+
+pub(super) fn screenshot_error_detail(error: &str) -> Option<(&str, &str)> {
+    let (code, detail) = error.split_once(':')?;
+    if !matches!(code, FAILED | INCONCLUSIVE) {
+        return None;
+    }
+    let (stage, placeholder) = detail
+        .split_once(':')
+        .map_or((detail, None), |(stage, label)| (stage, Some(label)));
+    if !matches!(
+        stage,
+        "dom_redaction" | "ocr_original_visible" | "ocr_inconclusive" | "verify_error"
+    ) || placeholder.is_some_and(|label| !agent_browser_sanitizer::is_placeholder(label))
+    {
+        return None;
+    }
+    Some((code, detail))
+}
+
 async fn verify_image(
     sanitizer: &Sanitizer,
     encoded: &str,
     observation: &DomObservation,
-) -> Result<(), String> {
+) -> Result<(), CaptureFailure> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
-        .map_err(|_| agent_browser_sanitizer::INCONCLUSIVE)?;
+        .map_err(|_| CaptureFailure::new(INCONCLUSIVE, "verify_error"))?;
     sanitizer
-        .verify_with_originals(
+        .verify_screenshot(
             &bytes,
             &observation.text,
             &observation.expected,
             &observation.originals,
         )
         .await
-        .map_err(str::to_owned)
+        .map_err(CaptureFailure::from)
 }
 
 /// Apply the same gate to CDP exports that return bytes without saving a file.
@@ -326,13 +393,20 @@ pub(crate) async fn capture_cdp(
     client: &CdpClient,
     session: Option<&str>,
     capture: impl Future<Output = Result<String, String>>,
+    include_detail: bool,
 ) -> Result<String, String> {
-    capture_with_dom(|expression| evaluate(client, session, expression), capture).await
+    capture_with_dom(
+        |expression| evaluate(client, session, expression),
+        capture,
+        include_detail,
+    )
+    .await
 }
 
 pub(super) async fn capture_with_dom<F>(
     evaluate: impl Fn(String) -> F,
     capture: impl Future<Output = Result<String, String>>,
+    include_detail: bool,
 ) -> Result<String, String>
 where
     F: Future<Output = Result<Value, String>>,
@@ -340,6 +414,7 @@ where
     STATS
         .capture(config_directory().as_deref(), evaluate, capture)
         .await
+        .map_err(|failure| failure.response_error(include_detail))
 }
 
 impl StatsStore {
@@ -348,15 +423,26 @@ impl StatsStore {
         directory: Option<&Path>,
         evaluate: impl Fn(String) -> F,
         capture: impl Future<Output = Result<String, String>>,
-    ) -> Result<String, String>
+    ) -> Result<String, CaptureFailure>
     where
         F: Future<Output = Result<Value, String>>,
     {
-        let generation = self.load(directory)?;
-        let result = capture_verified(&generation.sanitizer, evaluate, capture)
-            .await
-            .map(|(encoded, originals)| (encoded, Vec::new(), originals));
-        self.finish(&generation, result)
+        let generation = self
+            .load_with_detail(directory, Some("verify_error"))
+            .map_err(|error| CaptureFailure::new(error, "verify_error"))?;
+        match capture_verified(&generation.sanitizer, evaluate, capture).await {
+            Ok((encoded, originals)) => self
+                .finish(&generation, Ok((encoded, Vec::new(), originals)), None)
+                .map_err(|error| CaptureFailure::new(error, "verify_error")),
+            Err(failure) => {
+                let _ = self.finish::<()>(
+                    &generation,
+                    Err(failure.error.clone()),
+                    Some(&failure.detail),
+                );
+                Err(failure)
+            }
+        }
     }
 }
 
@@ -364,7 +450,7 @@ async fn capture_verified<F>(
     sanitizer: &Sanitizer,
     evaluate: impl Fn(String) -> F,
     capture: impl Future<Output = Result<String, String>>,
-) -> Result<(String, usize), String>
+) -> Result<(String, usize), CaptureFailure>
 where
     F: Future<Output = Result<Value, String>>,
 {
@@ -381,19 +467,21 @@ where
         Ok(observation) => observation,
         Err(error) => {
             let _ = evaluate(Sanitizer::restore_dom(&key)).await;
-            return Err(error);
+            return Err(CaptureFailure::new(error, "dom_redaction"));
         }
     };
-    if let Err(error) = sanitizer.verify_text(&observation.text, &observation.expected) {
+    if let Err(error) = sanitizer.verify_screenshot_text(&observation.text, &observation.expected) {
         let _ = evaluate(Sanitizer::restore_dom(&key)).await;
         return Err(error.into());
     }
     let captured = timeout(Duration::from_secs(20), capture).await;
     let restored = evaluate(Sanitizer::restore_dom(&key)).await;
     drop(capture_lock);
-    let encoded = captured.map_err(|_| agent_browser_sanitizer::INCONCLUSIVE)??;
+    let encoded = captured
+        .map_err(|_| CaptureFailure::new(INCONCLUSIVE, "verify_error"))?
+        .map_err(|error| CaptureFailure::new(error, "verify_error"))?;
     if restored.ok() != Some(Value::Bool(true)) {
-        return Err(FAILED.into());
+        return Err(CaptureFailure::new(FAILED, "dom_redaction"));
     }
     verify_image(sanitizer, &encoded, &observation).await?;
     Ok((encoded, observation.originals.len()))
@@ -557,6 +645,43 @@ mod tests {
             .all(|entry| entry["reason"] == "failed"));
         assert_eq!(refusals[49]["reason"], "inconclusive");
         assert_eq!(snapshot["counts"], json!([0, 0, 0, 0, 0, 0]));
+    }
+
+    #[tokio::test]
+    async fn screenshot_reports_visible_phone_without_disclosing_it() {
+        use base64::Engine;
+        let config = TestConfig::new();
+        let stats = StatsStore::default();
+        let pixels = base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!("test_fixtures/sanitizer/residual-phone.png"));
+        let evaluate = |expression: String| async move {
+            if expression.starts_with("(() => { const restore =") {
+                Ok(json!(true))
+            } else {
+                Ok(json!({
+                    "ok": true, "expected": ["[phone]"], "originals": ["+1 202-555-0142"], "text": "[phone]"
+                }))
+            }
+        };
+        let error = stats
+            .capture(config.directory(), evaluate, async { Ok(pixels) })
+            .await
+            .unwrap_err();
+        let response =
+            super::super::actions::error_response("synthetic", &error.response_error(true));
+        assert_eq!(response["success"], false);
+        assert_eq!(response["error"], "sanitize_failed");
+        assert_eq!(
+            response["failure"]["sanitizerReason"],
+            "ocr_original_visible:[phone]"
+        );
+        let refusals = stats.response(config.directory());
+        assert_eq!(
+            refusals["refusals"][0]["detail"],
+            "ocr_original_visible:[phone]"
+        );
+        assert!(!response.to_string().contains("555-0142"));
+        assert!(!refusals.to_string().contains("555-0142"));
     }
 
     #[tokio::test]

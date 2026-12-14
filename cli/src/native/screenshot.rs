@@ -60,6 +60,7 @@ pub struct ScreenshotOptions {
     pub quality: Option<i32>,
     pub annotate: bool,
     pub output_dir: Option<String>,
+    pub include_sanitizer_detail: bool,
 }
 
 impl Default for ScreenshotOptions {
@@ -72,6 +73,7 @@ impl Default for ScreenshotOptions {
             quality: None,
             annotate: false,
             output_dir: None,
+            include_sanitizer_detail: false,
         }
     }
 }
@@ -134,6 +136,7 @@ pub async fn take_screenshot(
         client,
         Some(session_id),
         capture_screenshot_base64(client, session_id, ref_map, options, iframe_sessions),
+        options.include_sanitizer_detail,
     )
     .await;
 
@@ -869,6 +872,7 @@ mod tests {
         let result = super::super::observation_sanitizer::capture_with_dom(
             |_| async { Err("script unavailable".into()) },
             async { panic!("capture must stay uncalled without DOM access") },
+            false,
         )
         .await;
         assert_eq!(result.unwrap_err(), "sanitize_failed");

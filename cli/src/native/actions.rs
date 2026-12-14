@@ -1981,5 +1981,11 @@ pub(crate) fn success_response(id: &str, data: Value) -> Value {
 }
 
 pub(crate) fn error_response(id: &str, error: &str) -> Value {
+    if let Some((code, detail)) = super::observation_sanitizer::screenshot_error_detail(error) {
+        let mut response = json!({"id": id, "success": false, "error": code});
+        super::service_failure::attach_service_failure_recourse(&mut response);
+        response["failure"]["sanitizerReason"] = json!(detail);
+        return response;
+    }
     json!({ "id" : id, "success" : false, "error" : error, })
 }

@@ -38,6 +38,7 @@ pub(crate) mod action_commands {
                 let base64_data = crate::native::observation_sanitizer::capture_with_dom(
                     |expression| async move { wb.evaluate(&format!("return {expression};")).await },
                     cancellable(wb.screenshot(), cancellation.clone()),
+                    true,
                 )
                 .await?;
                 let path = cmd.get("path").and_then(|v| v.as_str());
@@ -92,6 +93,7 @@ pub(crate) mod action_commands {
                 .and_then(|v| v.as_i64())
                 .map(|q| q as i32),
             annotate,
+            include_sanitizer_detail: true,
             output_dir: cmd
                 .get("screenshotDir")
                 .and_then(|v| v.as_str())
