@@ -897,6 +897,13 @@ pub(super) async fn handle_guarded_http_request(
         return;
     }
 
+    if method == "GET" && path == "/api/service/sanitizer" {
+        let result =
+            relay_service_command(session_name, json!({"action": "sanitizer_stats"})).await;
+        write_json_result(&mut stream, result, "502 Bad Gateway").await;
+        return;
+    }
+
     if method == "GET" && path == "/api/service/resources" {
         let result = relay_service_command(session_name, service_resources_command()).await;
         write_json_result(&mut stream, result, "502 Bad Gateway").await;

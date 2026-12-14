@@ -48,6 +48,12 @@ export function fetchSharedServiceResources(revalidate = false): Promise<Respons
   });
 }
 
+export function fetchSanitizerStats(): Promise<Response> {
+  return fetchCoordinatedDashboardRead(`${SERVICE_API_BASE}/sanitizer`, {
+    revalidate: true,
+  });
+}
+
 export function fetchSharedServiceContracts(): Promise<Response> {
   return fetchCoordinatedDashboardRead(`${SERVICE_API_BASE}/contracts`, {
     cacheGroup: RUNTIME_STATIC_READ_GROUP,

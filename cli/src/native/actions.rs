@@ -397,6 +397,7 @@ pub(crate) fn action_skips_browser_launch(action: &str) -> bool {
             | "service_browser_retirement_plan"
             | "service_browser_retirement_apply"
             | "service_resources"
+            | "sanitizer_stats"
             | "service_resources_monitor_summary"
             | "service_resources_write_monitor_summary"
             | "service_gc"
@@ -715,6 +716,10 @@ async fn execute_command_with_target_custody(
     managed_target: Option<ManagedTarget>,
 ) -> Value {
     let id = cmd.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if cmd["action"] == "sanitizer_stats" {
+        // This host-only read has no browser target or stream result.
+        return success_response(id, super::observation_sanitizer::sanitizer_stats());
+    }
     let no_launch = no_launch_requested(cmd);
     if no_launch {
         if let Err(error) = validate_no_launch_command(cmd) {

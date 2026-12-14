@@ -1485,6 +1485,7 @@ fn dashboard_ingress_request_identity(request: &[u8]) -> (String, String, String
         .unwrap_or("/");
     let (path, action) = match raw_path {
         "/api/service/resources" => (raw_path.to_string(), "service_resources".to_string()),
+        "/api/service/sanitizer" => (raw_path.to_string(), "sanitizer_stats".to_string()),
         "/api/service/status" => (raw_path.to_string(), "service_status".to_string()),
         "/api/service/contracts" => (raw_path.to_string(), "service_contracts".to_string()),
         "/api/service/browser-capability-registry" => (

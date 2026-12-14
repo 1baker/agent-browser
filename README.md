@@ -2985,6 +2985,14 @@ Ordinary task updates do not consult malformed launch history or unchanged peer 
 
 ## Observability Dashboard
 
+The read-only Sanitizer page at `/sanitizer` reports rule totals and the last
+50 blocked outputs from this Agent Browser runtime host. Counts cover JSON
+output, page HTML, and screenshot captures. Snapshot text, screenshot
+annotations, and service diagnostics are redacted but not yet counted. The
+totals reset on host restart or when a counted invocation loads changed
+configuration. The page shows placeholders, pattern counts, rule scope, and
+refusal categories and timestamps.
+
 On the protected Agent Browser dashboard, **Start Baker session** uses the
 dedicated viewer proxy to authorize the start request.
 After a successful start, the dashboard polls the returned chromiumQ

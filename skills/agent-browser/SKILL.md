@@ -330,6 +330,14 @@ message and makes no view requests.
 
 ### Dashboard summary diagnostics
 
+The read-only Sanitizer page at `/sanitizer` reports rule totals and the last
+50 blocked outputs from this Agent Browser runtime host. Counts cover JSON
+output, page HTML, and screenshot captures. Snapshot text, screenshot
+annotations, and service diagnostics are redacted but not yet counted. The
+totals reset on host restart or when a counted invocation loads changed
+configuration. The page shows placeholders, pattern counts, rule scope, and
+refusal categories and timestamps.
+
 For subsystem health, workspace inventory or embedded-viewer failures, read [Dashboard summary diagnostics](references/cli-and-service.md#dashboard-summary-diagnostics). A prepared handoff or reachable service alone does not prove a connected Native display. For a failed embedded page, read [failure guidance](references/cli-and-service.md#embedded-native-desktop-failure-guidance) before retrying.
 
 

@@ -1,9 +1,10 @@
 //! Shared redaction and local verification for browser observation exports.
 
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::HashSet,
     io,
     ops::Range,
@@ -65,6 +66,15 @@ pub struct Sanitizer {
     rules: Vec<Rule>,
     original_tokens: HashSet<Vec<char>>,
     minimum_ocr_confidence: f64,
+}
+
+/// Public rule metadata. Patterns and domains never appear in this projection.
+#[derive(Serialize)]
+pub struct RuleSummary {
+    index: usize,
+    placeholder: String,
+    pattern_count: usize,
+    scope: String,
 }
 
 /// A replacement reported against the original text, with one-based line and
@@ -154,13 +164,40 @@ impl TextAudit {
 impl Sanitizer {
     /// Load the operator's single config, or use the shipped table when absent.
     pub fn load(config_dir: &Path) -> Result<Arc<Self>, &'static str> {
-        match std::fs::read_to_string(config_dir.join("sanitizer.json")) {
-            Ok(contents) => Self::from_config(&contents).map(Arc::new),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => DEFAULT_SANITIZER
-                .get_or_init(|| Self::from_config(DEFAULT_CONFIG).map(Arc::new))
+        match Self::read_config(config_dir)? {
+            Cow::Owned(contents) => Self::from_config(&contents).map(Arc::new),
+            Cow::Borrowed(contents) => DEFAULT_SANITIZER
+                .get_or_init(|| Self::from_config(contents).map(Arc::new))
                 .clone(),
+        }
+    }
+
+    /// Fetch the exact effective input, including the shipped default.
+    pub fn read_config(config_dir: &Path) -> Result<Cow<'static, str>, &'static str> {
+        match std::fs::read_to_string(config_dir.join("sanitizer.json")) {
+            Ok(contents) => Ok(Cow::Owned(contents)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Ok(Cow::Borrowed(DEFAULT_CONFIG))
+            }
             Err(_) => Err(FAILED),
         }
+    }
+
+    pub fn rule_summaries(&self) -> Vec<RuleSummary> {
+        self.rules
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| RuleSummary {
+                index,
+                placeholder: rule.replacement.clone(),
+                pattern_count: rule.patterns.len(),
+                scope: if rule.domains.is_empty() {
+                    "all sites".into()
+                } else {
+                    format!("{} domains", rule.domains.len())
+                },
+            })
+            .collect()
     }
 
     pub fn from_config(contents: &str) -> Result<Self, &'static str> {
@@ -260,21 +297,25 @@ impl Sanitizer {
 
     /// Redact a single browser string, with token URLs handled before emails and hosts.
     pub fn sanitize_text(&self, text: &str) -> String {
-        self.redact_text(text, |_| {}, None)
+        self.redact_text(text, |_, _| {}, None)
     }
 
     /// Retain matched originals locally when a caller will verify the same
     /// observation's pixels. These values must never be exported or logged.
     pub fn sanitize_text_with_originals(&self, text: &str) -> (String, Vec<String>) {
         let mut originals = Vec::new();
-        let redacted = self.redact_text(text, |original| originals.push(original.to_owned()), None);
+        let redacted = self.redact_text(
+            text,
+            |_, original| originals.push(original.to_owned()),
+            None,
+        );
         (redacted, originals)
     }
 
     /// Report each replacement made by the text rules without returning the match.
     pub fn audit_text(&self, text: &str) -> Vec<Finding> {
         let mut audit = TextAudit::new(text);
-        self.redact_text(text, |_| {}, Some(&mut audit));
+        self.redact_text(text, |_, _| {}, Some(&mut audit));
         audit
             .findings
             .sort_by_key(|finding| (finding.line, finding.column));
@@ -284,16 +325,16 @@ impl Sanitizer {
     fn redact_text(
         &self,
         text: &str,
-        mut replaced: impl FnMut(&str),
+        mut replaced: impl FnMut(usize, &str),
         mut audit: Option<&mut TextAudit>,
     ) -> String {
         let mut output = text.to_owned();
-        for rule in &self.rules {
+        for (index, rule) in self.rules.iter().enumerate() {
             for pattern in &rule.patterns {
                 output = pattern
                     .replace_all(&output, |captures: &regex::Captures<'_>| {
                         let found = captures.get(0).expect("whole regex match");
-                        replaced(found.as_str());
+                        replaced(index, found.as_str());
                         if let Some(audit) = audit.as_deref_mut() {
                             audit.record_pattern(found.range(), &rule.replacement);
                         }
@@ -313,7 +354,7 @@ impl Sanitizer {
                     .and_then(|captures| captures.get(1))
                 {
                     let start = found.start();
-                    replaced(found.as_str());
+                    replaced(index, found.as_str());
                     if let Some(audit) = audit.as_deref_mut() {
                         // Translate the current match back to the start of this
                         // pass. Earlier replacements only shifted its offset.
@@ -380,23 +421,49 @@ impl Sanitizer {
 
     /// Preserve JSON types and enforce the same policy on keys and values.
     pub fn sanitize_json(&self, value: Value) -> Result<Value, &'static str> {
+        self.sanitize_json_counted(value).map(|(value, _)| value)
+    }
+
+    /// Redact JSON and count replacements by rule index in the same pass.
+    pub fn sanitize_json_counted(&self, value: Value) -> Result<(Value, Vec<u32>), &'static str> {
+        let mut counts = vec![0u32; self.rules.len()];
+        let value = self.sanitize_json_inner(value, &mut counts)?;
+        Ok((value, counts))
+    }
+
+    fn sanitize_json_inner(&self, value: Value, counts: &mut [u32]) -> Result<Value, &'static str> {
         match value {
             Value::String(text) => {
-                let text = self.sanitize_text(&text);
+                let text = self.redact_text(
+                    &text,
+                    |index, _| {
+                        counts[index] = counts[index].saturating_add(1);
+                    },
+                    None,
+                );
                 self.verify_text(&text, &[])?;
                 Ok(Value::String(text))
             }
             Value::Array(values) => values
                 .into_iter()
-                .map(|value| self.sanitize_json(value))
+                .map(|value| self.sanitize_json_inner(value, counts))
                 .collect::<Result<Vec<_>, _>>()
                 .map(Value::Array),
             Value::Object(values) => {
                 let mut sanitized = serde_json::Map::new();
                 for (key, value) in values {
-                    let key = self.sanitize_text(&key);
+                    let key = self.redact_text(
+                        &key,
+                        |index, _| {
+                            counts[index] = counts[index].saturating_add(1);
+                        },
+                        None,
+                    );
                     self.verify_text(&key, &[])?;
-                    if sanitized.insert(key, self.sanitize_json(value)?).is_some() {
+                    if sanitized
+                        .insert(key, self.sanitize_json_inner(value, counts)?)
+                        .is_some()
+                    {
                         return Err(FAILED);
                     }
                 }
@@ -540,6 +607,20 @@ mod tests {
             ));
         }
         result
+    }
+
+    #[test]
+    fn counted_json_tracks_decoded_keys_and_values() {
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let input =
+            serde_json::from_str(r#"{"key a@b.example":["c@d.example","e\u0040f.example",42]}"#)
+                .unwrap();
+        let (output, counts) = sanitizer.sanitize_json_counted(input).unwrap();
+        assert_eq!(
+            output,
+            serde_json::json!({"key [email]": ["[email]", "[email]", 42]})
+        );
+        assert_eq!(counts, vec![0, 3, 0, 0]);
     }
 
     #[test]
