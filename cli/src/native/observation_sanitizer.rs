@@ -278,19 +278,27 @@ fn redact_html(
 
 #[derive(Deserialize)]
 struct DomObservation {
-    ok: bool,
     expected: Vec<String>,
     originals: Vec<String>,
     text: String,
 }
 
 impl DomObservation {
-    fn parse(value: Value) -> Result<Self, String> {
-        let observation: Self = serde_json::from_value(value).map_err(|_| FAILED)?;
-        if !observation.ok {
-            return Err(FAILED.into());
+    fn parse(value: Value) -> Result<Self, CaptureFailure> {
+        match value["ok"].as_bool() {
+            Some(true) => serde_json::from_value(value)
+                .map_err(|_| CaptureFailure::dom("observation_invalid")),
+            Some(false) => {
+                // The page can return arbitrary strings. Only closed DOM reasons
+                // may reach the response or the blocked-output record.
+                let reason = value["reason"]
+                    .as_str()
+                    .filter(|reason| is_script_dom_reason(reason))
+                    .unwrap_or("observation_invalid");
+                Err(CaptureFailure::dom(reason))
+            }
+            None => Err(CaptureFailure::dom("observation_invalid")),
         }
-        Ok(observation)
     }
 }
 
@@ -330,6 +338,13 @@ impl CaptureFailure {
         }
     }
 
+    fn dom(reason: &str) -> Self {
+        Self {
+            error: FAILED.into(),
+            detail: format!("dom_redaction:{reason}"),
+        }
+    }
+
     fn response_error(self, include_detail: bool) -> String {
         if include_detail && matches!(self.error.as_str(), FAILED | INCONCLUSIVE) {
             format!("{}:{}", self.error, self.detail)
@@ -350,17 +365,43 @@ impl From<agent_browser_sanitizer::ScreenshotVerificationError> for CaptureFailu
     }
 }
 
+fn is_script_dom_reason(reason: &str) -> bool {
+    match reason.split_once(':') {
+        None => matches!(
+            reason,
+            "document_without_body"
+                | "key_unset"
+                | "rendered_text_match"
+                | "traversal_error"
+                | "text_apply_error"
+                | "text_check_failed"
+        ),
+        Some(("mask_apply_error" | "mask_check_failed", kind)) => {
+            matches!(kind, "media" | "frame" | "css_image" | "pseudo" | "control")
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn screenshot_error_detail(error: &str) -> Option<(&str, &str)> {
     let (code, detail) = error.split_once(':')?;
     if !matches!(code, FAILED | INCONCLUSIVE) {
         return None;
+    }
+    if let Some(reason) = detail.strip_prefix("dom_redaction:") {
+        return (code == FAILED
+            && (matches!(
+                reason,
+                "evaluate_error" | "observation_invalid" | "restore_failed"
+            ) || is_script_dom_reason(reason)))
+        .then_some((code, detail));
     }
     let (stage, placeholder) = detail
         .split_once(':')
         .map_or((detail, None), |(stage, label)| (stage, Some(label)));
     if !matches!(
         stage,
-        "dom_redaction" | "ocr_original_visible" | "ocr_inconclusive" | "verify_error"
+        "ocr_original_visible" | "ocr_inconclusive" | "verify_error"
     ) || placeholder.is_some_and(|label| !agent_browser_sanitizer::is_placeholder(label))
     {
         return None;
@@ -458,16 +499,16 @@ where
     let capture_lock = DOM_CAPTURE.lock().await;
     let observation = match evaluate(sanitizer.sanitize_dom(&key)).await {
         Ok(observed) => DomObservation::parse(observed),
-        Err(error) if super::action_runtime::runtime::is_stale_page_session_error(&error) => {
-            Err("No session with given id".into())
-        }
-        Err(_) => Err(FAILED.into()),
+        Err(error) if super::action_runtime::runtime::is_stale_page_session_error(&error) => Err(
+            CaptureFailure::new("No session with given id", "dom_redaction:evaluate_error"),
+        ),
+        Err(_) => Err(CaptureFailure::dom("evaluate_error")),
     };
     let observation = match observation {
         Ok(observation) => observation,
         Err(error) => {
             let _ = evaluate(Sanitizer::restore_dom(&key)).await;
-            return Err(CaptureFailure::new(error, "dom_redaction"));
+            return Err(error);
         }
     };
     if let Err(error) = sanitizer.verify_screenshot_text(&observation.text, &observation.expected) {
@@ -478,7 +519,7 @@ where
     let restored = evaluate(Sanitizer::restore_dom(&key)).await;
     drop(capture_lock);
     if restored.ok() != Some(Value::Bool(true)) {
-        return Err(CaptureFailure::new(FAILED, "dom_redaction"));
+        return Err(CaptureFailure::dom("restore_failed"));
     }
     let encoded = captured
         .map_err(|_| CaptureFailure::new(INCONCLUSIVE, "verify_error"))?
@@ -685,36 +726,104 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn screenshot_refuses_mask_apply_and_restore_failures() {
+    async fn screenshot_reports_only_enum_dom_refusals() {
         use std::cell::Cell;
 
-        let config = TestConfig::new();
-        let stats = StatsStore::default();
-        for apply_succeeded in [false, true] {
+        let mut cases = vec![
+            ("evaluate_error", Err("synthetic transport payload".into())),
+            (
+                "observation_invalid",
+                Ok(json!({"ok": true, "text": "synthetic payload"})),
+            ),
+            (
+                "observation_invalid",
+                Ok(json!({"ok": false, "reason": "restore_failed"})),
+            ),
+            (
+                "observation_invalid",
+                Ok(json!({"ok": false, "reason": "mask_check_failed:frame:payload"})),
+            ),
+            (
+                "restore_failed",
+                Ok(json!({"ok": true, "expected": [], "originals": [], "text": "fixture"})),
+            ),
+        ];
+        let script_reasons = [
+            "document_without_body",
+            "key_unset",
+            "rendered_text_match",
+            "traversal_error",
+            "text_apply_error",
+            "text_check_failed",
+            "mask_apply_error:media",
+            "mask_apply_error:frame",
+            "mask_apply_error:css_image",
+            "mask_apply_error:pseudo",
+            "mask_apply_error:control",
+            "mask_check_failed:media",
+            "mask_check_failed:frame",
+            "mask_check_failed:css_image",
+            "mask_check_failed:pseudo",
+            "mask_check_failed:control",
+        ];
+        cases.extend(
+            script_reasons.map(|reason| (reason, Ok(json!({"ok": false, "reason": reason})))),
+        );
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for (reason, observation) in cases {
+            let config = TestConfig::new();
+            let stats = StatsStore::default();
             let capture_started = Cell::new(false);
             let restore_attempted = Cell::new(false);
             let evaluate = |expression: String| {
-                std::future::ready(Ok(if expression.starts_with("(() => { const restore =") {
+                std::future::ready(if expression.starts_with("(() => { const restore =") {
                     restore_attempted.set(true);
-                    json!(false)
-                } else if apply_succeeded {
-                    json!({"ok": true, "expected": [], "originals": [], "text": "fixture"})
+                    Ok(json!(false))
                 } else {
-                    json!({"ok": false})
-                }))
+                    observation.clone()
+                })
             };
             let error = stats
                 .capture(config.directory(), evaluate, async {
                     capture_started.set(true);
-                    // Restore failure must win even if capture also failed.
-                    Err("fixture capture error".into())
+                    // Restore failure wins even when capture also failed.
+                    Err("synthetic capture payload".into())
                 })
                 .await
                 .unwrap_err();
-            assert_eq!(error.error, FAILED);
-            assert_eq!(error.detail, "dom_redaction");
-            assert_eq!(capture_started.get(), apply_succeeded);
-            assert!(restore_attempted.get());
+            assert!(restore_attempted.get(), "{reason}");
+            assert_eq!(
+                capture_started.get(),
+                reason == "restore_failed",
+                "{reason}"
+            );
+            let response =
+                super::super::actions::error_response("synthetic", &error.response_error(true));
+            assert_eq!(response["success"], false);
+            let record = stats.response(config.directory());
+            actual.push((
+                response["error"].clone(),
+                response["failure"]["sanitizerReason"].clone(),
+                record["refusals"][0]["detail"].clone(),
+            ));
+            let detail = format!("dom_redaction:{reason}");
+            expected.push((json!(FAILED), json!(detail), json!(detail)));
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn screenshot_dom_detail_rejects_unlisted_values() {
+        for error in [
+            "sanitize_failed:dom_redaction:rendered_text_match:payload",
+            "sanitize_failed:dom_redaction:mask_apply_error:unknown",
+            "sanitize_failed:dom_redaction:mask_apply_error",
+            "sanitize_failed:dom_redaction:[email]",
+            "sanitize_failed:dom_redaction",
+            "sanitize_inconclusive:dom_redaction:restore_failed",
+        ] {
+            assert_eq!(screenshot_error_detail(error), None, "{error}");
         }
     }
 
