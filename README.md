@@ -7430,14 +7430,21 @@ The detector binds to `127.0.0.1` and calls Ollama directly over loopback
 without proxy or redirect handling. Its defaults are
 `http://127.0.0.1:11434/api/chat` and `qwen2.5:14b`. The operator can change
 the listener port with `--port`, the model with `--model`, and the literal
-loopback Ollama endpoint with `--ollama-url`. The user unit template requires
-substituting `@SITE_DETECTOR_SCRIPT@` with the absolute script path. Connect an
-installed service by setting `AGENT_BROWSER_DETECTOR_URL` to its `/detect` URL.
+loopback Ollama endpoint with `--ollama-url`. Set `--keep-alive` to an Ollama
+duration such as `5m` or a number of seconds. The default `-1` keeps the
+model resident.
+
+The service sends a synthetic warm-up request with a 60-second socket timeout
+before binding the detector port. A failed warm-up exits nonzero with only
+a fixed error code. The user unit uses `Type=simple`, so the listening socket
+indicates HTTP readiness. In the unit template, substitute
+`@SITE_DETECTOR_SCRIPT@` with the absolute script path. Connect an installed
+service by setting `AGENT_BROWSER_DETECTOR_URL` to its `/detect` URL.
 
 The sanitizer gives the entire detector request two seconds and blocks the
-observation on errors or timeout. The adapter gives Ollama socket operations
-a 1.75-second timeout and returns an empty HTTP error with a fixed error code
-when upstream fails. It sends one request for the full text. Serial chunks
+observation on errors or timeout. For detection, the adapter gives Ollama socket
+operations a 1.75-second timeout and returns an empty HTTP error with a fixed
+error code when upstream fails. It sends one request for the full text. Serial chunks
 would spend the same client deadline on multiple inferences, and splitting
 the input could miss names that cross chunk boundaries. Model throughput and
 queueing determine whether long requests meet the deadline. A warm

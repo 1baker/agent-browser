@@ -15,6 +15,8 @@ OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 MODEL = "qwen2.5:14b"
 BODY_LIMIT = 1024 * 1024
 UPSTREAM_TIMEOUT = 1.75
+WARMUP_TIMEOUT = 60
+KEEP_ALIVE = -1
 KINDS = ("person", "org", "place", "other")
 PROMPT = (
     'Extract names of people, organizations, places, and other proper entities '
@@ -72,19 +74,19 @@ def byte_spans(text, entities):
     return spans
 
 
-def query_ollama(target, model, text):
+def query_ollama(target, model, text, keep_alive=KEEP_ALIVE, *, timeout=UPSTREAM_TIMEOUT):
     request = {
         "model": model,
         "stream": False,
         "format": "json",
-        "keep_alive": "10m",
+        "keep_alive": keep_alive,
         "options": {"temperature": 0},
         "messages": [
             {"role": "system", "content": PROMPT},
             {"role": "user", "content": text},
         ],
     }
-    connection = HTTPConnection(*target, timeout=UPSTREAM_TIMEOUT)
+    connection = HTTPConnection(*target, timeout=timeout)
     try:
         connection.request("POST", "/api/chat", json.dumps(request), {"Content-Type": "application/json"})
         with connection.getresponse() as response:
@@ -146,7 +148,7 @@ class DetectorHandler(BaseHTTPRequestHandler):
 
         started = time.monotonic()
         try:
-            spans = query_ollama(self.server.ollama_target, self.server.model, text)
+            spans = query_ollama(self.server.ollama_target, self.server.model, text, self.server.keep_alive)
             body = json.dumps({"spans": spans}, separators=(",", ":")).encode()
             if len(body) > BODY_LIMIT:
                 raise ValueError
@@ -177,17 +179,18 @@ class DetectorServer(ThreadingHTTPServer):
         print("error=connection_error", file=sys.stderr)
 
 
-def make_server(bind=BIND, port=8765, ollama_url=OLLAMA_URL, model=MODEL):
+def make_server(bind=BIND, port=8765, ollama_url=OLLAMA_URL, model=MODEL, keep_alive=KEEP_ALIVE):
     if bind != BIND:
         raise ValueError("invalid_bind")
     target = ollama_target(ollama_url)
     server = DetectorServer((bind, port), DetectorHandler)
     server.ollama_target = target
     server.model = model
+    server.keep_alive = keep_alive
     return server
 
 
-def benchmark(target, model, samples=20):
+def benchmark(target, model, samples=20, *, keep_alive=KEEP_ALIVE):
     print("chars | samples | errors | p50 ms | p95 ms")
     for size in (200, 1000, 4000):
         text = ("[person] met [org] at [place]. " * size)[:size]
@@ -196,7 +199,7 @@ def benchmark(target, model, samples=20):
         for sample in range(samples + 1):
             started = time.monotonic()
             try:
-                query_ollama(target, model, text)
+                query_ollama(target, model, text, keep_alive)
             except (HTTPException, OSError, ValueError, KeyError, TypeError, RecursionError):
                 if sample:
                     errors += 1
@@ -208,12 +211,21 @@ def benchmark(target, model, samples=20):
             print("At 1000 chars, consider qwen2.5:3b before enabling the detector.", file=sys.stderr)
 
 
+def keep_alive_value(value):
+    try:
+        return int(value)
+    except ValueError:
+        return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", default=BIND)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--ollama-url", default=OLLAMA_URL)
     parser.add_argument("--model", default=MODEL)
+    parser.add_argument("--keep-alive", type=keep_alive_value, default=KEEP_ALIVE,
+                        help="Ollama residency as seconds or a duration (default: -1, resident)")
     parser.add_argument("--bench", action="store_true", help="measure synthetic Ollama requests")
     args = parser.parse_args()
     try:
@@ -221,9 +233,14 @@ def main():
             raise ValueError
         target = ollama_target(args.ollama_url)
         if args.bench:
-            benchmark(target, args.model)
+            benchmark(target, args.model, keep_alive=args.keep_alive)
         else:
-            with make_server(args.bind, args.port, args.ollama_url, args.model) as server:
+            try:
+                query_ollama(target, args.model, "[person] met [org] at [place].",
+                             args.keep_alive, timeout=WARMUP_TIMEOUT)
+            except (HTTPException, OSError, ValueError, KeyError, TypeError, RecursionError):
+                parser.exit(2, "error=warmup_failed\n")
+            with make_server(args.bind, args.port, args.ollama_url, args.model, args.keep_alive) as server:
                 server.serve_forever()
     except (OSError, ValueError, OverflowError):
         parser.exit(2, "error=invalid_configuration_or_listener\n")
