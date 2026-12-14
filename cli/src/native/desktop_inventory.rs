@@ -78,6 +78,9 @@ impl ServiceProfiles {
     }
 
     fn owner(&self, command: &[String]) -> Option<&str> {
+        if let [flattened] = command {
+            return self.flattened_owner(flattened);
+        }
         let mut args = command
             .iter()
             .skip(1)
@@ -91,6 +94,36 @@ impl ServiceProfiles {
             }
         }
         self.0.get(profile?).map(String::as_str)
+    }
+
+    fn flattened_owner(&self, command: &str) -> Option<&str> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let words = split_flattened_argv(command)?;
+        let mut args = words.iter().skip(1).take_while(|arg| arg.as_str() != "--");
+        let mut profile = None;
+        while let Some(arg) = args.next() {
+            let path = if let Some(path) = arg.strip_prefix("--user-data-dir=") {
+                path
+            } else if arg == "--user-data-dir" {
+                args.next()?.as_str()
+            } else {
+                continue;
+            };
+            let path = Path::new(path);
+            if profile.is_some() || !path.is_absolute() {
+                return None;
+            }
+            profile = Some(path);
+        }
+
+        let profile = profile?.canonicalize().ok()?;
+        let mut owners = self.0.iter().filter_map(|(registered, owner)| {
+            (Path::new(registered).canonicalize().ok()? == profile).then_some(owner.as_str())
+        });
+        let owner = owners.next()?;
+        owners.next().is_none().then_some(owner)
     }
 
     pub(super) fn matches_process(&self, pid: u32) -> bool {
@@ -1118,6 +1151,46 @@ fn chrome_subprocess(sample: &ProcessSample) -> bool {
         })
 }
 
+// Parse quoting and escapes without shell expansion. Preserve empty arguments
+// and reject incomplete quoting so a malformed option cannot acquire an owner.
+fn split_flattened_argv(command: &str) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut word = None;
+    let mut quote = None;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(delimiter) if ch == delimiter => quote = None,
+            None if matches!(ch, '\'' | '"') => {
+                quote = Some(ch);
+                word.get_or_insert_with(String::new);
+            }
+            None if ch.is_ascii_whitespace() => {
+                if let Some(word) = word.take() {
+                    args.push(word);
+                }
+            }
+            _ => {
+                let escape = ch == '\\'
+                    && (quote.is_none()
+                        || (quote == Some('"')
+                            && chars.peek().is_some_and(|&next| {
+                                matches!(next, '"' | '\\' | '$' | '\x60' | '\n')
+                            })));
+                let ch = if escape { chars.next()? } else { ch };
+                if !escape || ch != '\n' {
+                    word.get_or_insert_with(String::new).push(ch);
+                }
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    args.extend(word);
+    Some(args)
+}
+
 fn chrome_process(sample: &ProcessSample) -> bool {
     sample
         .executable
@@ -1343,6 +1416,60 @@ mod tests {
         assert_eq!(browsers[0]["rssBytes"], 1200);
         assert_eq!(browsers[1]["pid"], 43);
         assert_eq!(browsers[1]["kind"], "unowned");
+    }
+
+    #[test]
+    fn flattened_service_profile_classifies_only_an_exact_unique_match() {
+        let fixture = Fixture::new();
+        let profile = fixture.0.join("registered profile");
+        let other = fixture.0.join("other");
+        fs::create_dir(&profile).unwrap();
+        fs::create_dir(&other).unwrap();
+        let command = format!(
+            "/usr/bin/chrome --headless --user-data-dir='{}'",
+            profile.display()
+        );
+        let sample = ProcessSample {
+            pid: 40,
+            executable: Some("/usr/bin/chrome".into()),
+            command: vec![command.clone()],
+            ..Default::default()
+        };
+        let services = ServiceProfiles(BTreeMap::from([(
+            profile.to_str().unwrap().into(),
+            "fixture-service".into(),
+        )]));
+        assert_eq!(
+            services
+                .observed(std::slice::from_ref(&sample))
+                .next()
+                .map(|(_, owner)| owner),
+            Some("fixture-service")
+        );
+        assert_eq!(
+            services.owner(&[format!(
+                "/usr/bin/chrome --user-data-dir '{}'",
+                profile.display()
+            )]),
+            Some("fixture-service")
+        );
+        for rejected in [
+            "/usr/bin/chrome --headless".to_owned(),
+            format!("{command} --user-data-dir='{}'", profile.display()),
+            format!("{command} --user-data-dir"),
+            format!("/usr/bin/chrome --user-data-dir '' '{}'", profile.display()),
+            format!("/usr/bin/chrome --user-data-dir='{}", profile.display()),
+            format!("/usr/bin/chrome --user-data-dir={}", other.display()),
+        ] {
+            assert_eq!(services.owner(&[rejected]), None);
+        }
+
+        let mut ambiguous = services;
+        ambiguous.0.insert(
+            profile.join(".").to_str().unwrap().into(),
+            "second-service".into(),
+        );
+        assert_eq!(ambiguous.owner(&[command]), None);
     }
 
     #[test]
