@@ -166,7 +166,7 @@ pub(crate) mod action_commands {
 
     /// Refuse page PDF exports until the Sanitizer can verify them.
     pub(crate) async fn handle_pdf(_cmd: &Value, _state: &DaemonState) -> Result<Value, String> {
-        crate::native::observation_sanitizer::load()?;
+        crate::native::observation_sanitizer::check_config()?;
         Err("sanitize_unsupported".to_owned())
     }
 }
@@ -202,6 +202,30 @@ mod tests {
     #[tokio::test]
     async fn pdf_reports_invalid_sanitizer_override_before_printing() {
         assert_pdf_refused(Some("{}"), "sanitize_failed").await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn sanitizer_stats_pdf_guard_records_only_load_failure() {
+        use crate::native::observation_sanitizer::{sanitizer_stats, test_override};
+        let guard = EnvGuard::new(&["AGENT_BROWSER_HOME"]);
+        let home = test_override(&guard);
+        let state = DaemonState::new();
+        let before = sanitizer_stats();
+        assert_eq!(
+            handle_pdf(&Value::Null, &state).await.unwrap_err(),
+            "sanitize_unsupported"
+        );
+        assert_eq!(sanitizer_stats(), before);
+        fs::write(home.path().join("sanitizer.json"), "{}").unwrap();
+        assert_eq!(
+            handle_pdf(&Value::Null, &state).await.unwrap_err(),
+            "sanitize_failed"
+        );
+        let after = sanitizer_stats();
+        assert_eq!(after["counts"], before["counts"]);
+        assert_eq!(after["refusals"].as_array().unwrap().len(), 1);
+        assert_eq!(after["refusals"][0]["reason"], "load_failed");
     }
 
     #[allow(clippy::await_holding_lock)]

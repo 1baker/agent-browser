@@ -569,17 +569,17 @@ pub async fn take_snapshot(
         return Ok("(empty page)".to_string());
     }
 
-    let sanitizer = super::observation_sanitizer::load()?;
-    let sanitized = sanitizer.sanitize_text(&trimmed);
-    sanitizer.verify_text(&sanitized, &[])?;
-    // Adjacent text nodes, one per line, so a value split across lines is rejoined.
-    let names: Vec<&str> = tree_nodes
-        .iter()
-        .map(|node| node.name.as_str())
-        .filter(|name| !name.is_empty())
-        .collect();
-    sanitizer.verify_joined(&names.join("\n"))?;
-    Ok(sanitized)
+    super::observation_sanitizer::observe_batch(|observation| {
+        let sanitized = observation.text(&trimmed)?;
+        // Adjacent text nodes, one per line, so a value split across lines is rejoined.
+        let names: Vec<&str> = tree_nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .filter(|name| !name.is_empty())
+            .collect();
+        observation.verify_joined(&names.join("\n"))?;
+        Ok(sanitized)
+    })
 }
 
 /// Resolve the child frame ID for an iframe element given its backendNodeId.

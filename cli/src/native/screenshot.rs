@@ -154,13 +154,14 @@ pub async fn take_screenshot(
     };
 
     if !annotations.is_empty() {
-        let sanitizer = super::observation_sanitizer::load()?;
-        for annotation in &mut annotations {
-            if let Some(name) = &mut annotation.name {
-                *name = sanitizer.sanitize_text(name);
-                sanitizer.verify_text(name, &[])?;
+        super::observation_sanitizer::observe_batch(|observation| {
+            for annotation in &mut annotations {
+                if let Some(name) = &mut annotation.name {
+                    *name = observation.text(name)?;
+                }
             }
-        }
+            Ok(())
+        })?;
     }
 
     let ext = if options.format == "jpeg" {
@@ -615,8 +616,9 @@ fn get_screenshot_dir() -> PathBuf {
 mod tests {
     use super::*;
 
-    async fn observation_fixture(
+    async fn observation_fixture_with_names(
         pixels: &[u8],
+        names: &[&str],
     ) -> (
         CdpClient,
         tokio::sync::mpsc::UnboundedReceiver<String>,
@@ -632,6 +634,18 @@ mod tests {
         let endpoint = format!("ws://{}", listener.local_addr().unwrap());
         let (observed, events) = tokio::sync::mpsc::unbounded_channel();
         let image = base64::engine::general_purpose::STANDARD.encode(pixels);
+        let nodes: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                json!({
+                    "nodeId": format!("fixture-{index}"),
+                    "ignored": false,
+                    "role": {"type": "role", "value": "button"},
+                    "name": {"type": "computedString", "value": name},
+                })
+            })
+            .collect();
         let server = tokio::spawn(async move {
             let (connection, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(connection).await.unwrap();
@@ -641,12 +655,11 @@ mod tests {
                 let _ = observed.send(method.to_owned());
                 let result = match method {
                     "Page.captureScreenshot" => json!({"data": image}),
-                    "Accessibility.getFullAXTree" => json!({"nodes": [{
-                        "nodeId": "fixture-node",
-                        "ignored": false,
-                        "role": {"type": "role", "value": "button"},
-                        "name": {"type": "computedString", "value": "fixture@example.test ACS"}
-                    }]}),
+                    "Accessibility.getFullAXTree" => json!({"nodes": nodes}),
+                    "DOM.resolveNode" => json!({"object": {"objectId": "fixture"}}),
+                    "Runtime.callFunctionOn" => json!({"result": {
+                        "type": "object", "value": {"x": 10, "y": 20, "width": 30, "height": 40},
+                    }}),
                     "Runtime.evaluate"
                         if command["params"]["expression"]
                             .as_str()
@@ -671,6 +684,114 @@ mod tests {
         });
         let client = CdpClient::connect(&endpoint).await.unwrap();
         (client, events, server)
+    }
+
+    async fn observation_fixture(
+        pixels: &[u8],
+    ) -> (
+        CdpClient,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        observation_fixture_with_names(pixels, &["fixture@example.test ACS"]).await
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn sanitizer_stats_count_snapshot_text() {
+        use super::super::observation_sanitizer::{sanitizer_stats, test_override};
+        let env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_HOME"]);
+        let _home = test_override(&env);
+        let before = sanitizer_stats();
+        let (client, _, server) =
+            observation_fixture_with_names(&[], &["fixture@example.com (202) 555-0101"]).await;
+        let output = super::super::snapshot::take_snapshot(
+            &client,
+            "page",
+            &Default::default(),
+            &mut RefMap::new(),
+            None,
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(output, "- button \"[email] [phone]\" [ref=e1]");
+
+        let counted = sanitizer_stats();
+        assert_delta(&before, &counted, 0, 1);
+        assert_delta(&before, &counted, 2, 1);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn sanitizer_stats_record_snapshot_joined_refusal() {
+        use super::super::observation_sanitizer::{sanitizer_stats, test_override};
+        let env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_HOME"]);
+        let _home = test_override(&env);
+        let counted = sanitizer_stats();
+        let (client, _, server) =
+            observation_fixture_with_names(&[], &["fixture@", "example.com"]).await;
+        let result = super::super::snapshot::take_snapshot(
+            &client,
+            "page",
+            &Default::default(),
+            &mut RefMap::new(),
+            None,
+            &HashMap::new(),
+        )
+        .await;
+        server.abort();
+        assert_eq!(result.unwrap_err(), "sanitize_failed");
+        let refused = sanitizer_stats();
+        assert_eq!(refused["counts"], counted["counts"]);
+        assert_eq!(refused["refusals"].as_array().unwrap().len(), 1);
+        assert_eq!(refused["refusals"][0]["reason"], "failed");
+    }
+
+    fn assert_delta(before: &Value, after: &Value, index: usize, expected: u64) {
+        let before = before["counts"][index].as_u64().unwrap();
+        let after = after["counts"][index].as_u64().unwrap();
+        assert_eq!(after, before + expected);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn sanitizer_stats_count_screenshot_annotation_labels() {
+        use super::super::observation_sanitizer::{sanitizer_stats, test_override};
+        let env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_HOME"]);
+        let home = test_override(&env);
+        let before = sanitizer_stats();
+        let pixels = include_bytes!("test_fixtures/sanitizer/redacted.png");
+        let (client, _, server) = observation_fixture(pixels).await;
+        let output = home.path().join("annotation.png");
+        let mut refs = RefMap::new();
+        refs.add("e1".into(), Some(1), "button", "label@example.com", None);
+        let result = take_screenshot(
+            &client,
+            "page",
+            &refs,
+            &ScreenshotOptions {
+                annotate: true,
+                path: Some(output.to_str().unwrap().to_owned()),
+                ..Default::default()
+            },
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(std::fs::read(output).unwrap(), pixels);
+        assert_eq!(
+            serde_json::to_value(result.annotations).unwrap(),
+            serde_json::json!([{
+                "ref": "e1", "number": 1, "role": "button", "name": "[email]",
+                "box": {"x": 10, "y": 20, "width": 30, "height": 40}
+            }])
+        );
+        let after = sanitizer_stats();
+        assert_eq!(after["unattributed"], 1);
+        assert_delta(&before, &after, 0, 1);
     }
 
     #[tokio::test]

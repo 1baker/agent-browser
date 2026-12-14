@@ -228,26 +228,27 @@ pub(crate) async fn handle_service_diagnostics(
         .unwrap_or(Value::Null), "jobId" : cmd.get("id").cloned()
         .unwrap_or(Value::Null), }, }
     );
-    let sanitizer = observation_sanitizer::load()?;
-    for pointer in [
-        "/url",
-        "/title",
-        "/tab/url",
-        "/tab/title",
-        "/serviceTabHandle/url",
-        "/serviceTabHandle/title",
-        "/browser/host",
-        "/browser/lastError",
-        "/console",
-        "/errors",
-        "/requests/items",
-        "/screenshot/error",
-    ] {
-        if let Some(value) = bundle.pointer_mut(pointer) {
-            *value = sanitizer.sanitize_json(value.take())?;
+    observation_sanitizer::observe_batch(|observation| {
+        for pointer in [
+            "/url",
+            "/title",
+            "/tab/url",
+            "/tab/title",
+            "/serviceTabHandle/url",
+            "/serviceTabHandle/title",
+            "/browser/host",
+            "/browser/lastError",
+            "/console",
+            "/errors",
+            "/requests/items",
+            "/screenshot/error",
+        ] {
+            if let Some(value) = bundle.pointer_mut(pointer) {
+                *value = observation.json(value.take())?;
+            }
         }
-    }
-    Ok(bundle)
+        Ok(bundle)
+    })
 }
 
 pub(super) async fn capture_diagnostic_screenshot(
@@ -610,6 +611,51 @@ mod tests {
     use crate::runtime_owner_transfer::{
         CandidateOwnerAttachment, OwnerTransferRequest, ProfileOwner, RuntimeOwnerRegistry,
     };
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn sanitizer_stats_count_diagnostics_bundle_values_once() {
+        let env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_HOME"]);
+        let _home = observation_sanitizer::test_override(&env);
+        let mut state = DaemonState::new();
+        state.tracked_requests.push(TrackedRequest {
+            url: "Bearer fixturebody42".into(),
+            method: "GET".into(),
+            headers: Value::Null,
+            timestamp: 0,
+            resource_type: "Fetch".into(),
+            request_id: "fixture".into(),
+            post_data: None,
+            status: Some(200),
+            response_headers: None,
+            mime_type: None,
+        });
+        let bundle = handle_service_diagnostics(
+            &json!({
+                "action": "diagnostics",
+                "serviceTabHandle": {
+                    "browserId": service_browser_id(&state.session_id),
+                    "tabId": "fixture",
+                    "valid": true
+                },
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            bundle["requests"],
+            json!({"count": 1, "returned": 1, "items": [{
+                "requestId": "fixture",
+                "url": "[token]",
+                "method": "GET",
+                "status": 200,
+                "resourceType": "Fetch",
+                "mimeType": null
+            }]})
+        );
+        assert_eq!(observation_sanitizer::sanitizer_stats()["counts"][1], 1);
+    }
 
     fn digest(value: impl AsRef<[u8]>) -> String {
         format!("{:x}", Sha256::digest(value))
