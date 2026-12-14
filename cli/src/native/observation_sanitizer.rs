@@ -183,6 +183,56 @@ pub(crate) fn load() -> Result<Arc<Sanitizer>, String> {
     Sanitizer::load(&directory).map_err(str::to_owned)
 }
 
+/// A counted output and all its verification share one sanitizer generation.
+pub(super) fn observe_batch<T>(
+    observe: impl FnOnce(&mut Observation<'_>) -> Result<T, &'static str>,
+) -> Result<T, String> {
+    let generation = STATS.load(config_directory().as_deref())?;
+    let mut observation = Observation {
+        sanitizer: &generation.sanitizer,
+        counts: vec![0; generation.rules.len()],
+    };
+    let result = observe(&mut observation)
+        .map(|value| (value, observation.counts, 0))
+        .map_err(str::to_owned);
+    STATS.finish(&generation, result)
+}
+
+pub(super) struct Observation<'a> {
+    sanitizer: &'a Sanitizer,
+    counts: Vec<u32>,
+}
+
+impl Observation<'_> {
+    pub(super) fn text(&mut self, text: &str) -> Result<String, &'static str> {
+        let (text, counts) = self.sanitizer.sanitize_text_counted(text);
+        self.sanitizer.verify_text(&text, &[])?;
+        self.add_counts(counts);
+        Ok(text)
+    }
+
+    pub(super) fn verify_joined(&self, text: &str) -> Result<(), &'static str> {
+        self.sanitizer.verify_joined(text)
+    }
+
+    pub(super) fn json(&mut self, value: Value) -> Result<Value, &'static str> {
+        let (value, counts) = self.sanitizer.sanitize_json_counted(value)?;
+        self.add_counts(counts);
+        Ok(value)
+    }
+
+    fn add_counts(&mut self, counts: Vec<u32>) {
+        for (total, count) in self.counts.iter_mut().zip(counts) {
+            *total = total.saturating_add(count);
+        }
+    }
+}
+
+/// Record load failures for guards that have no output to redact.
+pub(super) fn check_config() -> Result<(), String> {
+    STATS.load(config_directory().as_deref()).map(|_| ())
+}
+
 pub(crate) fn sanitizer_stats() -> Value {
     STATS.response(config_directory().as_deref())
 }
@@ -350,6 +400,9 @@ where
 }
 
 #[cfg(test)]
+pub(super) use tests::test_override;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -357,13 +410,28 @@ mod tests {
     const DEFAULT_CONFIG: &str =
         include_str!("../../../crates/agent-browser-sanitizer/sanitizer.json");
 
-    struct TestConfig(PathBuf);
+    pub(in crate::native) struct TestConfig(PathBuf);
+
+    pub(in crate::native) fn test_override(env: &crate::test_utils::EnvGuard) -> TestConfig {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static TEST_GENERATION: AtomicUsize = AtomicUsize::new(1);
+        let home = TestConfig::new();
+        let padding = " ".repeat(TEST_GENERATION.fetch_add(1, Ordering::Relaxed));
+        home.write(&format!("{DEFAULT_CONFIG}{padding}"));
+        env.set("AGENT_BROWSER_HOME", home.path().to_str().unwrap());
+        sanitize_json(Value::Null).unwrap();
+        home
+    }
 
     impl TestConfig {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!("s1-{}", uuid::Uuid::new_v4().simple()));
             std::fs::create_dir(&path).unwrap();
             Self(path)
+        }
+
+        pub(in crate::native) fn path(&self) -> &Path {
+            &self.0
         }
 
         fn directory(&self) -> Option<&Path> {

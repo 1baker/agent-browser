@@ -70,8 +70,8 @@ export default function SanitizerPage() {
         </div>
         <p className="text-sm font-medium">This Agent Browser runtime host</p>
         <p className="max-w-2xl text-sm text-muted-foreground">
-          Counts cover JSON output, page HTML, and screenshot captures. Snapshot text,
-          screenshot annotations, and service diagnostics are redacted but not yet counted.
+          Counts cover command output, page HTML, screenshots, snapshot text,
+          screenshot labels, and diagnostics.
         </p>
       </header>
 

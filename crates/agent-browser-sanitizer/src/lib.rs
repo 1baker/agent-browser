@@ -374,6 +374,17 @@ impl Sanitizer {
         self.redact_text(text, |_, _| {}, None)
     }
 
+    /// Redact a browser string and count replacements by rule index in the same pass.
+    pub fn sanitize_text_counted(&self, text: &str) -> (String, Vec<u32>) {
+        let mut counts = vec![0u32; self.rules.len()];
+        let text = self.redact_text(
+            text,
+            |index, _| counts[index] = counts[index].saturating_add(1),
+            None,
+        );
+        (text, counts)
+    }
+
     /// Retain matched originals locally when a caller will verify the same
     /// observation's pixels. These values must never be exported or logged.
     pub fn sanitize_text_with_originals(&self, text: &str) -> (String, Vec<String>) {

@@ -11,6 +11,13 @@ const activityRoutePage = readFileSync('packages/dashboard/src/app/activity/page
 const browsersRoutePage = readFileSync('packages/dashboard/src/app/browsers/page.tsx', 'utf8');
 const validationSelector = readFileSync('scripts/dev/select-validation.js', 'utf8');
 
+const sanitizerPage = readFileSync('packages/dashboard/src/app/sanitizer/page.tsx', 'utf8');
+assert.match(
+  sanitizerPage,
+  /Counts cover command output, page HTML, screenshots, snapshot text,\s+screenshot labels, and diagnostics\./,
+  'The Sanitizer page must list the counted outputs',
+);
+
 assert.match(
   servicePanel,
   /export type ServiceInspectorSelection =[\s\S]*\| \{ kind: "incident"; incident: IncidentRecord \}[\s\S]*\| \{ kind: "job"; job: ServiceJob \};/,
