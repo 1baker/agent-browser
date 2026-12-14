@@ -10,7 +10,7 @@ const legacyEmailPatterns = require("./legacy-config.json").rules
     .filter(rule => rule.replacement === "[email]")
     .flatMap(rule => rule.patterns.map(pattern => [rule.replacement, pattern, false]));
 
-function fixture(parts = ["fixture@example.test and ACS"]) {
+function fixture(parts = ["fixture@example.test and ACS"], configure = () => {}) {
     const style = { visibility: "visible", content: "none", getPropertyValue: () => "" };
     const paragraph = {
         nodeType: 1,
@@ -44,6 +44,7 @@ function fixture(parts = ["fixture@example.test and ACS"]) {
         setTimeout: callback => { timer = callback; },
         clearTimeout: () => {},
     });
+    configure({ document, nodes, context });
     const patterns = legacyEmailPatterns;
     const report = vm.runInContext(`${script.trim()}(${JSON.stringify(patterns)}, "restoreFixture")`, context);
     return { report, text: nodes[0], rendered, original, restore: () => timer?.() };
@@ -68,18 +69,43 @@ test("redacts the same node observed by capture and restores it afterwards", () 
 // The original red version of this test is preserved in c3d4d81e.
 test("refuses a rendered email split across adjacent elements", () => {
     const { report, rendered, original } = fixture(["split@", "example.org"]);
-    assert.deepEqual(Object.keys(report), ["ok"], "LEAK: split email reached the DOM observation");
-    assert.equal(report.ok, false);
+    assert.deepEqual({ ...report }, { ok: false, reason: "rendered_text_match" });
     assert.equal(rendered(), original, "page left unchanged after refusal");
 });
 
 test("rolls back node edits when a split email remains after redaction", () => {
     const parts = ["whole@example.org and ", "split@", "example.org"];
     const { report, rendered, original } = fixture(parts);
-    assert.deepEqual(Object.keys(report), ["ok"], "LEAK: split email reached the DOM observation");
-    assert.equal(report.ok, false);
+    assert.deepEqual({ ...report }, { ok: false, reason: "rendered_text_match" });
     assert.equal(rendered(), original, "per-node redaction rolled back");
 });
+
+const failFixture = () => { throw new Error("synthetic private payload"); };
+
+for (const [reason, configure] of [
+    ["document_without_body", ({ document }) => { document.body = null; }],
+    ["traversal_error", ({ document }) => { document.createTreeWalker = failFixture; }],
+    ["traversal_error", ({ document }) => {
+        Object.defineProperty(document.body, "innerText", { get: failFixture });
+    }],
+    ["key_unset", ({ context }) => {
+        Object.defineProperty(context, "restoreFixture", { value: null });
+    }],
+    ["text_apply_error", ({ nodes }) => {
+        Object.defineProperty(nodes[0], "data", {
+            get: () => "fixture@example.test and ACS", set: failFixture,
+        });
+    }],
+    ["text_check_failed", ({ nodes }) => {
+        Object.defineProperty(nodes[0], "data", { writable: false });
+    }],
+]) {
+    test(`DOM refusal fixture: ${reason}`, () => {
+        const { report, rendered, original } = fixture(undefined, configure);
+        assert.deepEqual({ ...report }, { ok: false, reason });
+        assert.equal(rendered(), original);
+    });
+}
 
 const { evaluate, fixtures } = require("./dom-fixture.cjs");
 const rules = require("./legacy-config.json").rules.flatMap(({ replacement, patterns = [], domains = [] }) => [
@@ -153,7 +179,7 @@ test("rolls back applied masks when a later mask cannot be installed", () => {
     const page = evaluate({ ...mixedPage, elements, failSheet: true }, mixedExpression, () => {
         assert.fail("capture ran after a partial masking failure");
     });
-    assert.equal(page.report.ok, false);
+    assert.deepEqual({ ...page.report }, { ok: false, reason: "mask_apply_error:pseudo" });
     assert.equal(page.overlays.size, 0);
     assert.equal(page.document.adoptedStyleSheets.length, 0);
     assert.equal(page.rendered(), mixedPage.text);
@@ -161,6 +187,35 @@ test("rolls back applied masks when a later mask cannot be installed", () => {
     assert.equal(page.elements[2].getAttribute("style"), null);
     assert.equal(page.elements[3].attributes.size, 0);
 });
+
+for (const [kind, element] of [
+    ["media", { localName: "img" }],
+    ["frame", { localName: "iframe", contentDocument: null }],
+    ["control", { localName: "input", type: "text", value: "mock@example.test" }],
+    ["css_image", { localName: "div", backgroundImage: 'url("fixture.png")' }],
+    ["pseudo", { localName: "div", "::before": '"fixture label"' }],
+]) {
+    for (const operation of ["apply_error", "check_failed"]) {
+        test(`DOM refusal fixture: mask_${operation}:${kind}`, () => {
+            const elements = [{
+                ...element,
+                ...(operation === "apply_error"
+                    ? { setAttribute: failFixture, hasAttribute: failFixture, getAttribute: failFixture }
+                    : kind === "pseudo" ? { getRootNode: () => ({ adoptedStyleSheets: [] }) }
+                    : { style: {
+                        getPropertyValue: () => "", getPropertyPriority: () => "",
+                        setProperty: () => {}, cssText: "",
+                    } }),
+            }];
+            const { report, overlays, rendered } = evaluate(
+                { ...mixedPage, elements }, mixedExpression, () => assert.fail("capture ran"),
+            );
+            assert.deepEqual({ ...report }, { ok: false, reason: `mask_${operation}:${kind}` });
+            assert.equal(overlays.size, 0);
+            assert.equal(rendered(), mixedPage.text);
+        });
+    }
+}
 
 test("reports changed masks as a restore failure and preserves unrelated page edits", () => {
     const page = evaluate(mixedPage, mixedExpression, ({ elements }) => {
@@ -180,8 +235,7 @@ for (const fixture of fixtures) {
     test(`DOM fixture: ${fixture.id}`, t => {
         const { report, rendered, restore } = evaluate(fixture, expression);
         if (fixture.dom === "blocked") {
-            assert.deepEqual(Object.keys(report), ["ok"]);
-            assert.equal(report.ok, false);
+            assert.deepEqual({ ...report }, { ok: false, reason: "rendered_text_match" });
             if (fixture.parts) {
                 const original = fixture.parts.join(fixture.separator ?? "");
                 assert.equal(rendered(), original, "rollback restores the page");

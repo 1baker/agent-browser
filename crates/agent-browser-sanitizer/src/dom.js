@@ -91,7 +91,7 @@
         clearTimeout(timer);
         delete globalThis[key];
         // A mask that changed during capture makes the capture unsafe.
-        const intact = checks.map(check => attempt(check)).every(Boolean);
+        const intact = checks.map(([, check]) => attempt(check)).every(Boolean);
         const restored = undo.reverse().map(action => attempt(action)).every(Boolean);
         return intact && restored;
     };
@@ -136,7 +136,7 @@
         });
         parent.appendChild(node);
     };
-    const paintMediaMask = node => {
+    const paintMediaMask = (node, kind) => {
         const rect = node.getBoundingClientRect();
         // Round outwards so fractional CSS pixels cannot leave exposed edges.
         const left = Math.floor(rect.left);
@@ -156,7 +156,7 @@
             overlay.style.setProperty(name, value, "important");
         }
         appendTemporary(node.ownerDocument.documentElement, overlay);
-        checks.push(() => {
+        checks.push([`mask_check_failed:${kind}`, () => {
             const style = computed(node);
             const paint = computed(overlay);
             const box = overlay.getBoundingClientRect();
@@ -170,7 +170,7 @@
                 && source.left >= box.left && source.top >= box.top
                 && source.left + source.width <= box.left + box.width
                 && source.top + source.height <= box.top + box.height;
-        });
+        }]);
     };
     const imageSources = style => imageProperties.filter(name => {
         const value = style.getPropertyValue(name);
@@ -200,7 +200,8 @@
             root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
             pseudoRoots.add(root);
         }
-        checks.push(() => pseudos.every(pseudo => computed(node, pseudo).content === "none"));
+        checks.push(["mask_check_failed:pseudo", () =>
+            pseudos.every(pseudo => computed(node, pseudo).content === "none")]);
     };
     const consider = (node, property) => {
         const previous = node[property];
@@ -218,9 +219,10 @@
         const style = element.ownerDocument.defaultView.getComputedStyle(element);
         return element.getClientRects().length !== 0 && style.visibility === "visible";
     };
+    let reason = "traversal_error";
     try {
         for (const root of roots) {
-            if (root.nodeType === 9 && !root.body) return { ok: false };
+            if (root.nodeType === 9 && !root.body) return { ok: false, reason: "document_without_body" };
             const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
             for (let node = walker.nextNode(); node; node = walker.nextNode()) {
                 if (node.nodeType === Node.TEXT_NODE) {
@@ -241,33 +243,39 @@
                 const protectedControl = (tag === "textarea" || (tag === "input" && node.type !== "password"))
                     && [node.value, node.placeholder].some(hasMatch);
                 if (opaque || protectedControl) {
-                    masks.push(() => suppressStyle(node, {
+                    const kind = protectedControl ? "control" : frame ? "frame" : "media";
+                    masks.push([kind, () => suppressStyle(node, {
                         transition: "none", visibility: "hidden", opacity: "0",
-                    }));
-                    paintMasks.push(() => paintMediaMask(node));
+                    })]);
+                    paintMasks.push([kind, () => paintMediaMask(node, kind)]);
                     continue;
                 }
                 if (child) roots.push(child);
                 if (node.shadowRoot) roots.push(node.shadowRoot);
                 const images = imageSources(computed(node));
                 if (images.length) {
-                    masks.push(() => {
+                    masks.push(["css_image", () => {
                         suppressStyle(node, Object.fromEntries([
                             ["transition", "none"], ...images.map(name => [name, "none"]),
                         ]));
-                        checks.push(() => imageSources(computed(node)).length === 0);
-                    });
+                        checks.push(["mask_check_failed:css_image", () => imageSources(computed(node)).length === 0]);
+                    }]);
                 }
                 const pseudos = ["::before", "::after"]
                     .filter(pseudo => generated(computed(node, pseudo).content));
-                if (pseudos.length) masks.push(() => suppressPseudo(node, pseudos));
+                if (pseudos.length) masks.push(["pseudo", () => suppressPseudo(node, pseudos)]);
             }
         }
+        reason = "key_unset";
         globalThis[key] = restore;
-        if (globalThis[key] !== restore) return { ok: false };
+        if (globalThis[key] !== restore) return { ok: false, reason };
         // Backstop restoration if cancellation discards a pending transport call.
         timer = setTimeout(restore, 45000);
-        for (const apply of masks) apply();
+        for (const [kind, apply] of masks) {
+            reason = `mask_apply_error:${kind}`;
+            apply();
+        }
+        reason = "text_apply_error";
         for (const { node, property, previous, next } of changes) {
             undo.push(() => {
                 if (node[property] !== next) return node[property] === previous;
@@ -275,14 +283,21 @@
                 return node[property] === previous;
             });
             node[property] = next;
-            checks.push(() => node[property] === next);
+            checks.push(["text_check_failed", () => node[property] === next]);
         }
         // Measure the masks after redaction and pseudo suppression settle layout.
-        for (const paint of paintMasks) paint();
-        if (!checks.every(check => check())) {
-            restore();
-            return { ok: false };
+        for (const [kind, paint] of paintMasks) {
+            reason = `mask_apply_error:${kind}`;
+            paint();
         }
+        for (const [failure, check] of checks) {
+            reason = failure;
+            if (!check()) {
+                restore();
+                return { ok: false, reason };
+            }
+        }
+        reason = "traversal_error";
         const rendered = roots.filter(root => root.nodeType === 9).map(root => root.body.innerText);
         // Per-node edits miss values split across adjacent elements or lines.
         // Re-check the rendered, concatenated text, also with line breaks next
@@ -291,12 +306,12 @@
             value.replace(/\s*\n\s*([@.])/g, "$1").replace(/([@.])\s*\n\s*/g, "$1");
         if (rendered.flatMap(value => [value, joinSplitLines(value)]).some(hasMatch)) {
             restore();
-            return { ok: false };
+            return { ok: false, reason: "rendered_text_match" };
         }
         const text = rendered.concat(visibleText.map(node => node.data)).join("\n");
         return { ok: true, expected: [...expected], originals: [...originals], text };
     } catch (_) {
         restore();
-        return { ok: false };
+        return { ok: false, reason };
     }
 })
