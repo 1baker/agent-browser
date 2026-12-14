@@ -1,11 +1,15 @@
 import io
 import json
 import os
+import socket
+import subprocess
+import sys
+import time
 import unittest
 from contextlib import contextmanager, redirect_stderr
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Thread
+from threading import Event, Thread
 
 import site_detector
 
@@ -35,11 +39,13 @@ def detect(port, text):
         connection.close()
 
 
-def fake_ollama(entities):
+def fake_ollama(entities, before_reply=None):
     class Stub(BaseHTTPRequestHandler):
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             self.server.requests.append((self.path, payload))
+            if before_reply is not None:
+                before_reply()
             content = json.dumps({"entities": entities}) if entities is not None else "{"
             body = json.dumps({"message": {"content": content}}).encode()
             self.send_response(200)
@@ -56,6 +62,64 @@ def fake_ollama(entities):
 
 
 class DetectorTests(unittest.TestCase):
+    def test_cli_warms_before_binding_and_keeps_model_resident(self):
+        for flags, keep_alive in (([], -1), (["--keep-alive", "5m"], "5m")):
+            with self.subTest(flags=flags):
+                self.check_cli_startup(flags, keep_alive)
+
+    def check_cli_startup(self, flags, keep_alive):
+        warm_requested = Event()
+        release_warm = Event()
+
+        def hold_warm_reply():
+            warm_requested.set()
+            release_warm.wait(5)
+
+        stub = fake_ollama([], hold_warm_reply)
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        with running(stub) as upstream:
+            command = [
+                sys.executable, site_detector.__file__, "--port", str(port),
+                "--ollama-url", f"http://127.0.0.1:{upstream}/api/chat", *flags,
+            ]
+            with subprocess.Popen(command, stderr=subprocess.PIPE) as process:
+                try:
+                    self.assertTrue(warm_requested.wait(3), "startup missed Ollama warm-up")
+                    self.assertEqual(stub.requests[0][1]["keep_alive"], keep_alive)
+                    with self.assertRaises(ConnectionRefusedError):
+                        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                    release_warm.set()
+                    deadline = time.monotonic() + 3
+                    while True:
+                        try:
+                            result = detect(port, "[publication site]")
+                            break
+                        except ConnectionRefusedError:
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.01)
+                    self.assertEqual(result, (200, b'{"spans":[]}', None))
+                    self.assertEqual([payload["keep_alive"] for _, payload in stub.requests],
+                                     [keep_alive, keep_alive])
+                finally:
+                    release_warm.set()
+                    process.terminate()
+
+    def test_cli_exits_with_fixed_error_when_warm_reply_is_malformed(self):
+        stub = fake_ollama(None)
+        with running(stub) as upstream:
+            result = subprocess.run(
+                [sys.executable, site_detector.__file__, "--port", "0",
+                 "--ollama-url", f"http://127.0.0.1:{upstream}/api/chat"],
+                capture_output=True, timeout=3, check=False,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr, b"error=warmup_failed\n")
+        self.assertEqual(len(stub.requests), 1)
+
     def test_http_returns_sorted_byte_ranges_for_repeats_and_overlaps(self):
         fixture = "é[org][place] [org] [publication site]"
         stub = fake_ollama([
