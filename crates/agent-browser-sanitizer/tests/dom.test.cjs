@@ -109,8 +109,8 @@ const failFixture = () => { throw new Error("synthetic private payload"); };
 
 for (const [reason, configure] of [
     ["document_without_body", ({ document }) => { document.body = null; }],
-    ["traversal_error", ({ document }) => { document.createTreeWalker = failFixture; }],
-    ["traversal_error", ({ document }) => {
+    ["traversal_error:walk_element:other", ({ document }) => { document.createTreeWalker = failFixture; }],
+    ["traversal_error:rendered_recheck:other", ({ document }) => {
         Object.defineProperty(document.body, "innerText", { get: failFixture });
     }],
     ["key_unset", ({ context }) => {
@@ -142,6 +142,147 @@ const rules = require("./legacy-config.json").rules.flatMap(({ replacement, patt
     ]),
 ]);
 const expression = `${script.trim()}(${JSON.stringify(rules)}, "restoreFixture")`;
+
+test("refuses when a frame loses its body before rendered text can be checked", () => {
+    const page = evaluate({ tag: "iframe", text: "fixture@example.test" }, expression, undefined,
+        ({ document, elements: [frame] }) => {
+            const child = frame.contentDocument;
+            child.documentElement = { textContent: "fixture@example.test" };
+            const walk = document.createTreeWalker;
+            document.createTreeWalker = root => {
+                const walker = walk(root);
+                return {
+                    nextNode() {
+                        const node = walker.nextNode();
+                        if (!node && root === child) child.body = null;
+                        return node;
+                    },
+                };
+            };
+        });
+    assert.deepEqual({ ...page.report }, {
+        ok: false, reason: "traversal_error:rendered_recheck:TypeError",
+    });
+    assert.equal(page.rendered(), "fixture@example.test");
+});
+
+for (const [phase, name, failAt] of [
+    ["walk_text", "TypeError", ({ nodes }, fail) => {
+        Object.defineProperty(nodes[0], "data", { get: fail });
+    }],
+    ["walk_element", "RangeError", ({ document }, fail) => {
+        document.defaultView.getComputedStyle = fail;
+    }],
+    ["walk_frame", "SecurityError", ({ document }, fail) => {
+        Object.defineProperty(document.nodes[0], "contentDocument", { get: fail });
+    }],
+    ["walk_shadow", "InvalidStateError", ({ document }, fail) => {
+        Object.defineProperty(document.nodes[0], "shadowRoot", { get: fail });
+    }],
+    ["walk_style", "NotSupportedError", ({ document }, fail) => {
+        const computed = document.defaultView.getComputedStyle;
+        document.defaultView.getComputedStyle = (node, pseudo) =>
+            pseudo ? fail() : computed(node);
+    }],
+    ["rendered_recheck", "synthetic page text", ({ document }, fail) => {
+        Object.defineProperty(document.body, "innerText", { get: fail });
+    }],
+    ["rendered_recheck", null, ({ document }, fail) => {
+        Object.defineProperty(document.body, "innerText", { get: fail });
+    }],
+]) {
+    test(`classifies throws in ${phase} with a bounded name (${name})`, () => {
+        const page = evaluate({ tag: "iframe", text: "fixture@example.test" }, expression,
+            undefined, state => failAt({ ...state, nodes: state.elements[0].contentDocument.nodes.filter(
+                node => node.nodeType === 3,
+            ) }, () => {
+                if (name === null) throw { get name() { throw new Error("fixture payload"); } };
+                throw Object.assign(new Error("fixture payload"), { name });
+            }));
+        const errorClass = !name || name === "synthetic page text" ? "other" : name;
+        assert.deepEqual({ ...page.report }, {
+            ok: false, reason: `traversal_error:${phase}:${errorClass}`,
+        });
+    });
+}
+
+for (const detachedDuringWalk of [false, true]) {
+    test(detachedDuringWalk ? "masks a frame removed during traversal"
+        : "masks a srcdoc frame with a null document view", () => {
+        const page = evaluate({ tag: "iframe", text: "fixture@example.test" }, expression,
+            ({ elements: [frame], overlays }) => {
+                assert.equal(frame.style.getPropertyValue("visibility"), "hidden");
+                assert.equal(overlays.size, 1);
+            }, ({ document, elements: [frame] }) => {
+                const child = frame.contentDocument;
+                frame.srcdoc = "<p>fixture@example.test</p>";
+                if (!detachedDuringWalk) {
+                    child.defaultView = null;
+                    return;
+                }
+                const walk = document.createTreeWalker;
+                document.createTreeWalker = root => {
+                    if (root === child) {
+                        frame.isConnected = false;
+                        frame.contentDocument = null;
+                        frame.getClientRects = () => [];
+                        frame.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+                        child.defaultView = null;
+                    }
+                    return walk(root);
+                };
+            });
+        assert.equal(page.report.ok, true);
+        assert.doesNotMatch(page.report.text, /fixture@example\.test/);
+        page.restore();
+        assert.equal(page.elements[0].style.getPropertyValue("visibility"), "");
+        assert.equal(page.overlays.size, 0);
+    });
+}
+
+test("accepts a frame whose body and document element are removed before recheck", () => {
+    const page = evaluate({ tag: "iframe", text: "fixture@example.test" }, expression, undefined,
+        ({ document, elements: [frame] }) => {
+            const child = frame.contentDocument;
+            const walk = document.createTreeWalker;
+            document.createTreeWalker = root => {
+                const walker = walk(root);
+                return { nextNode() {
+                    const node = walker.nextNode();
+                    if (!node && root === child) {
+                        child.body = null;
+                        child.documentElement = null;
+                    }
+                    return node;
+                } };
+            };
+        });
+    assert.equal(page.report.ok, true);
+    assert.doesNotMatch(page.report.text, /fixture@example\.test/);
+});
+
+// Regression-only: the baseline already traverses deep trees and foreign namespaces.
+test("redacts through a deep TreeWalker path with SVG foreignObject and MathML", () => {
+    const page = evaluate({ text: "fixture@example.test" }, expression, undefined, ({ document }) => {
+        const [leaf, text] = document.nodes;
+        const prefix = Array.from({ length: 20_000 }, () => ({ ...leaf, localName: "div" }));
+        prefix.push(
+            { ...leaf, localName: "svg", namespaceURI: "http://www.w3.org/2000/svg" },
+            { ...leaf, localName: "foreignObject", namespaceURI: "http://www.w3.org/2000/svg" },
+            { ...leaf, localName: "math", namespaceURI: "http://www.w3.org/1998/Math/MathML" },
+        );
+        leaf.localName = "mtext";
+        leaf.namespaceURI = "http://www.w3.org/1998/Math/MathML";
+        for (const [index, node] of [...prefix, leaf].entries()) {
+            node.parentElement = prefix[index - 1] ?? null;
+        }
+        document.nodes = [...prefix, leaf, text];
+    });
+    assert.equal(page.report.ok, true);
+    assert.equal(page.rendered(), "[email]");
+    page.restore();
+    assert.equal(page.rendered(), "fixture@example.test");
+});
 
 const mixedPage = {
     text: "Call +1 202-555-0142",

@@ -137,9 +137,13 @@ function makePage(fixture) {
     if (tag === "iframe") {
         element.contentDocument = {
             nodeType: 9,
+            defaultView: document.defaultView,
             body: { get innerText() { return rendered(); } },
             nodes,
         };
+        for (const node of nodes) {
+            if (node.nodeType === 1) node.ownerDocument = element.contentDocument;
+        }
         document.nodes = [element];
     } else {
         document.nodes = nodes;
@@ -148,8 +152,9 @@ function makePage(fixture) {
     return { document, rendered, elements: [element, ...extra], overlays };
 }
 
-function evaluate(fixture, expression, duringCapture) {
+function evaluate(fixture, expression, duringCapture, configure) {
     const page = makePage(fixture);
+    configure?.(page);
     let restore;
     const context = vm.createContext({
         document: page.document,
