@@ -549,12 +549,33 @@ fn is_script_dom_reason(reason: &str) -> bool {
             "document_without_body"
                 | "key_unset"
                 | "rendered_text_match"
-                | "traversal_error"
                 | "text_apply_error"
                 | "text_check_failed"
         ),
         Some(("mask_apply_error" | "mask_check_failed", kind)) => {
             matches!(kind, "media" | "frame" | "css_image" | "pseudo" | "control")
+        }
+        Some(("traversal_error", location)) => {
+            let Some((phase, class)) = location.split_once(':') else {
+                return false;
+            };
+            matches!(
+                phase,
+                "walk_text"
+                    | "walk_element"
+                    | "walk_frame"
+                    | "walk_shadow"
+                    | "walk_style"
+                    | "rendered_recheck"
+            ) && matches!(
+                class,
+                "TypeError"
+                    | "SecurityError"
+                    | "InvalidStateError"
+                    | "NotSupportedError"
+                    | "RangeError"
+                    | "other"
+            )
         }
         _ => false,
     }
@@ -1234,7 +1255,6 @@ mod tests {
             "document_without_body",
             "key_unset",
             "rendered_text_match",
-            "traversal_error",
             "text_apply_error",
             "text_check_failed",
             "mask_apply_error:media",
@@ -1251,6 +1271,44 @@ mod tests {
         cases.extend(
             script_reasons.map(|reason| (reason, Ok(json!({"ok": false, "reason": reason})))),
         );
+        let mut cases: Vec<_> = cases
+            .into_iter()
+            .map(|(reason, observation)| (reason.to_owned(), observation))
+            .collect();
+        for phase in [
+            "walk_text",
+            "walk_element",
+            "walk_frame",
+            "walk_shadow",
+            "walk_style",
+            "rendered_recheck",
+        ] {
+            for class in [
+                "TypeError",
+                "SecurityError",
+                "InvalidStateError",
+                "NotSupportedError",
+                "RangeError",
+                "other",
+            ] {
+                let reason = format!("traversal_error:{phase}:{class}");
+                let report = json!({"ok": false, "reason": reason});
+                cases.push((reason, Ok(report)));
+            }
+        }
+        for reason in [
+            "traversal_error",
+            "traversal_error:walk_text",
+            "traversal_error:walk_text:",
+            "traversal_error:synthetic:TypeError",
+            "traversal_error:walk_text:Error",
+            "traversal_error:walk_text:TypeError:payload",
+        ] {
+            cases.push((
+                "observation_invalid".to_owned(),
+                Ok(json!({"ok": false, "reason": reason})),
+            ));
+        }
         let mut actual = Vec::new();
         let mut expected = Vec::new();
         for (reason, observation) in cases {
@@ -1299,6 +1357,7 @@ mod tests {
     fn screenshot_dom_detail_rejects_unlisted_values() {
         for error in [
             "sanitize_failed:dom_redaction:rendered_text_match:payload",
+            "sanitize_failed:dom_redaction:traversal_error:walk_text:TypeError:payload",
             "sanitize_failed:dom_redaction:mask_apply_error:unknown",
             "sanitize_failed:dom_redaction:mask_apply_error",
             "sanitize_failed:dom_redaction:[email]",

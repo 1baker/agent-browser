@@ -220,12 +220,38 @@
         const style = element.ownerDocument.defaultView.getComputedStyle(element);
         return element.getClientRects().length !== 0 && style.visibility === "visible";
     };
-    let reason = "traversal_error";
+    const frameOwners = new Map();
+    const maskedDocuments = new Set();
+    const maskElement = (node, kind) => {
+        masks.push([kind, () => suppressStyle(node, {
+            transition: "none", visibility: "hidden", opacity: "0",
+        })]);
+        paintMasks.push([kind, () => paintMediaMask(node, kind)]);
+    };
+    const maskUnavailableFrame = (root, frame) => {
+        if (frame.isConnected !== false && frame.contentDocument === root && root.defaultView) return false;
+        maskElement(frame, "frame");
+        maskedDocuments.add(root);
+        return true;
+    };
+    const traversalClasses = ["TypeError", "SecurityError", "InvalidStateError", "NotSupportedError", "RangeError"];
+    let reason;
+    let phase;
     try {
         for (const root of roots) {
+            const frameOwner = frameOwners.get(root);
+            phase = "walk_frame";
+            if (frameOwner && maskUnavailableFrame(root, frameOwner)) continue;
+            phase = "walk_element";
             if (root.nodeType === 9 && !root.body) return { ok: false, reason: "document_without_body" };
             const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
-            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            for (;;) {
+                phase = "walk_element";
+                const node = walker.nextNode();
+                phase = "walk_frame";
+                if (frameOwner && maskUnavailableFrame(root, frameOwner)) break;
+                if (!node) break;
+                phase = "walk_text";
                 if (node.nodeType === Node.TEXT_NODE) {
                     const parent = node.parentElement;
                     if (parent && !parent.closest("script,style,noscript,template") && visible(parent)) {
@@ -235,25 +261,34 @@
                     }
                     continue;
                 }
+                phase = "walk_element";
                 if (!visible(node)) continue;
                 const tag = node.localName;
                 const frame = tag === "iframe" || tag === "frame";
+                phase = "walk_frame";
                 const child = frame ? node.contentDocument : null;
+                if (frame && (!child || !child.defaultView || node.isConnected === false)) {
+                    maskElement(node, "frame");
+                    continue;
+                }
+                phase = "walk_element";
                 const opaque = ["canvas", "img", "image", "video", "object", "embed"].includes(tag)
-                    || (tag === "input" && node.type === "image") || (frame && !child);
+                    || (tag === "input" && node.type === "image");
                 // Avoid mutating form values or dispatching input events.
                 const protectedControl = (tag === "textarea" || (tag === "input" && node.type !== "password"))
                     && [node.value, node.placeholder].some(hasMatch);
                 if (opaque || protectedControl) {
-                    const kind = protectedControl ? "control" : frame ? "frame" : "media";
-                    masks.push([kind, () => suppressStyle(node, {
-                        transition: "none", visibility: "hidden", opacity: "0",
-                    })]);
-                    paintMasks.push([kind, () => paintMediaMask(node, kind)]);
+                    maskElement(node, protectedControl ? "control" : "media");
                     continue;
                 }
-                if (child) roots.push(child);
-                if (node.shadowRoot) roots.push(node.shadowRoot);
+                if (child) {
+                    frameOwners.set(child, node);
+                    roots.push(child);
+                }
+                phase = "walk_shadow";
+                const shadow = node.shadowRoot;
+                if (shadow) roots.push(shadow);
+                phase = "walk_style";
                 const images = imageSources(computed(node));
                 if (images.length) {
                     masks.push(["css_image", () => {
@@ -268,6 +303,7 @@
                 if (pseudos.length) masks.push(["pseudo", () => suppressPseudo(node, pseudos)]);
             }
         }
+        phase = undefined;
         reason = "key_unset";
         globalThis[key] = restore;
         if (globalThis[key] !== restore) return { ok: false, reason };
@@ -299,8 +335,20 @@
                 return { ok: false, reason };
             }
         }
-        reason = "traversal_error";
-        const rendered = roots.filter(root => root.nodeType === 9).map(root => root.body.innerText);
+        phase = "rendered_recheck";
+        const rendered = [];
+        for (const root of roots) {
+            if (root.nodeType !== 9 || maskedDocuments.has(root)) continue;
+            const body = root.body;
+            // A bodyless document can still paint through a remaining document element.
+            if (!body && root.documentElement === null) {
+                checks.push(["text_check_failed", () => !root.body && root.documentElement === null]);
+                continue;
+            }
+            const text = body.innerText;
+            if (typeof text !== "string") throw new TypeError();
+            rendered.push(text);
+        }
         // Per-node edits miss values split across adjacent elements or lines.
         // Re-check the rendered, concatenated text, also with line breaks next
         // to '@' or '.' removed, and fail closed if any rule still matches.
@@ -354,8 +402,14 @@
         }
         const text = rendered.concat(visibleText.map(node => node.data)).join("\n");
         return { ok: true, expected: [...expected], originals: [...originals], text };
-    } catch (_) {
+    } catch (error) {
         restore();
+        if (phase) {
+            let name;
+            try { name = error?.name; } catch (_) { /* A thrown object can have a getter. */ }
+            const errorClass = traversalClasses.includes(name) ? name : "other";
+            return { ok: false, reason: `traversal_error:${phase}:${errorClass}` };
+        }
         return { ok: false, reason };
     }
 })
