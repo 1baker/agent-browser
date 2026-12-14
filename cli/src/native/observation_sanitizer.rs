@@ -477,12 +477,12 @@ where
     let captured = timeout(Duration::from_secs(20), capture).await;
     let restored = evaluate(Sanitizer::restore_dom(&key)).await;
     drop(capture_lock);
-    let encoded = captured
-        .map_err(|_| CaptureFailure::new(INCONCLUSIVE, "verify_error"))?
-        .map_err(|error| CaptureFailure::new(error, "verify_error"))?;
     if restored.ok() != Some(Value::Bool(true)) {
         return Err(CaptureFailure::new(FAILED, "dom_redaction"));
     }
+    let encoded = captured
+        .map_err(|_| CaptureFailure::new(INCONCLUSIVE, "verify_error"))?
+        .map_err(|error| CaptureFailure::new(error, "verify_error"))?;
     verify_image(sanitizer, &encoded, &observation).await?;
     Ok((encoded, observation.originals.len()))
 }
@@ -682,6 +682,40 @@ mod tests {
         );
         assert!(!response.to_string().contains("555-0142"));
         assert!(!refusals.to_string().contains("555-0142"));
+    }
+
+    #[tokio::test]
+    async fn screenshot_refuses_mask_apply_and_restore_failures() {
+        use std::cell::Cell;
+
+        let config = TestConfig::new();
+        let stats = StatsStore::default();
+        for apply_succeeded in [false, true] {
+            let capture_started = Cell::new(false);
+            let restore_attempted = Cell::new(false);
+            let evaluate = |expression: String| {
+                std::future::ready(Ok(if expression.starts_with("(() => { const restore =") {
+                    restore_attempted.set(true);
+                    json!(false)
+                } else if apply_succeeded {
+                    json!({"ok": true, "expected": [], "originals": [], "text": "fixture"})
+                } else {
+                    json!({"ok": false})
+                }))
+            };
+            let error = stats
+                .capture(config.directory(), evaluate, async {
+                    capture_started.set(true);
+                    // Restore failure must win even if capture also failed.
+                    Err("fixture capture error".into())
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.error, FAILED);
+            assert_eq!(error.detail, "dom_redaction");
+            assert_eq!(capture_started.get(), apply_succeeded);
+            assert!(restore_attempted.get());
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,14 @@
 ((patterns, key, placeholders = "(?!)", phoneFormat = "(?!)") => {
     const changes = [];
+    const masks = [];
+    const paintMasks = [];
+    const pseudoRoots = new Set();
+    const undo = [];
+    const checks = [];
+    const imageProperties = [
+        "background-image", "mask-image", "border-image-source", "list-style-image",
+        "-webkit-mask-box-image-source",
+    ];
     const expected = new Set();
     const originals = new Set();
     const visibleText = [];
@@ -69,13 +78,129 @@
         return found;
     });
     let pending = true;
-    const restore = () => {
-        if (!pending) return;
-        pending = false;
-        delete globalThis[key];
-        for (const { node, property, previous, next } of changes) {
-            if (node[property] === next) node[property] = previous;
+    const attempt = action => {
+        try {
+            return action();
+        } catch (_) {
+            return false;
         }
+    };
+    const restore = () => {
+        if (!pending) return false;
+        pending = false;
+        clearTimeout(timer);
+        delete globalThis[key];
+        // A mask that changed during capture makes the capture unsafe.
+        const intact = checks.map(check => attempt(check)).every(Boolean);
+        const restored = undo.reverse().map(action => attempt(action)).every(Boolean);
+        return intact && restored;
+    };
+    let timer;
+    const computed = (node, pseudo) => node.ownerDocument.defaultView.getComputedStyle(node, pseudo);
+    const suppressStyle = (node, declarations) => {
+        const previous = node.getAttribute("style");
+        const originalCss = node.style.cssText;
+        const properties = Object.keys(declarations).map(name => [
+            name, node.style.getPropertyValue(name), node.style.getPropertyPriority(name),
+        ]);
+        let applied = previous;
+        undo.push(() => {
+            if (node.getAttribute("style") !== applied) {
+                // Preserve page edits to unrelated declarations, but refuse the capture.
+                for (const [name, value, priority] of properties) {
+                    if (node.style.getPropertyValue(name) !== declarations[name]
+                        || node.style.getPropertyPriority(name) !== "important") continue;
+                    if (value) node.style.setProperty(name, value, priority);
+                    else node.style.removeProperty(name);
+                }
+                return false;
+            }
+            // Restore the CSSOM too. A page policy can block style attribute parsing.
+            node.style.cssText = originalCss;
+            if (previous === null) node.removeAttribute("style");
+            else node.setAttribute("style", previous);
+            return node.getAttribute("style") === previous && node.style.cssText === originalCss;
+        });
+        try {
+            for (const [name, value] of Object.entries(declarations)) {
+                node.style.setProperty(name, value, "important");
+            }
+        } finally {
+            applied = node.getAttribute("style");
+        }
+    };
+    const appendTemporary = (parent, node) => {
+        undo.push(() => {
+            node.remove();
+            return node.parentNode === null;
+        });
+        parent.appendChild(node);
+    };
+    const paintMediaMask = node => {
+        const rect = node.getBoundingClientRect();
+        // Round outwards so fractional CSS pixels cannot leave exposed edges.
+        const left = Math.floor(rect.left);
+        const top = Math.floor(rect.top);
+        const width = Math.ceil(rect.left + rect.width) - left;
+        const height = Math.ceil(rect.top + rect.height) - top;
+        const overlay = node.ownerDocument.createElement("div");
+        const color = "rgb(128, 128, 128)";
+        const properties = {
+            all: "initial", display: "block", position: "fixed",
+            left: `${left}px`, top: `${top}px`,
+            width: `${width}px`, height: `${height}px`,
+            "z-index": "2147483647", "pointer-events": "none",
+            "background-color": color,
+        };
+        for (const [name, value] of Object.entries(properties)) {
+            overlay.style.setProperty(name, value, "important");
+        }
+        appendTemporary(node.ownerDocument.documentElement, overlay);
+        checks.push(() => {
+            const style = computed(node);
+            const paint = computed(overlay);
+            const box = overlay.getBoundingClientRect();
+            const source = node.getBoundingClientRect();
+            return style.visibility === "hidden" && style.opacity === "0"
+                && paint.visibility === "visible" && paint.opacity === "1"
+                && paint.backgroundColor === color && paint.backgroundImage === "none"
+                && !["::before", "::after"].some(pseudo => generated(computed(overlay, pseudo).content))
+                && overlay.parentNode === node.ownerDocument.documentElement
+                && box.left === left && box.top === top && box.width === width && box.height === height
+                && source.left >= box.left && source.top >= box.top
+                && source.left + source.width <= box.left + box.width
+                && source.top + source.height <= box.top + box.height;
+        });
+    };
+    const imageSources = style => imageProperties.filter(name => {
+        const value = style.getPropertyValue(name);
+        return value && value !== "none";
+    });
+    // Empty generated boxes can still paint their own CSS images.
+    const generated = content => content && content !== "none" && content !== "normal";
+    const suppressPseudo = (node, pseudos) => {
+        const attribute = "data-ab-" + key.toLowerCase();
+        if (node.hasAttribute(attribute)) throw new Error("mask attribute already present");
+        undo.push(() => {
+            node.removeAttribute(attribute);
+            return !node.hasAttribute(attribute);
+        });
+        node.setAttribute(attribute, pseudos.map(pseudo => pseudo.slice(2)).join(" "));
+        const root = node.getRootNode();
+        if (!pseudoRoots.has(root)) {
+            // A constructed sheet is scoped to its document or shadow root.
+            const sheet = new node.ownerDocument.defaultView.CSSStyleSheet();
+            sheet.replaceSync(["before", "after"].map(pseudo =>
+                `[${attribute}~="${pseudo}"]::${pseudo} { transition: none !important; content: none !important; }`
+            ).join("\n"));
+            undo.push(() => {
+                root.adoptedStyleSheets = root.adoptedStyleSheets.filter(current => current !== sheet);
+                return !root.adoptedStyleSheets.includes(sheet);
+            });
+            root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+            pseudoRoots.add(root);
+        }
+        checks.push(() => pseudos.every(pseudo => computed(node, pseudo).content === "none"));
     };
     const consider = (node, property) => {
         const previous = node[property];
@@ -108,34 +233,56 @@
                 }
                 if (!visible(node)) continue;
                 const tag = node.localName;
-                if (["canvas", "img", "image", "video", "object", "embed"].includes(tag)
-                    || (tag === "input" && node.type === "image")) return { ok: false };
-                if (["iframe", "frame"].includes(tag)) {
-                    if (!node.contentDocument) return { ok: false };
-                    roots.push(node.contentDocument);
+                const frame = tag === "iframe" || tag === "frame";
+                const child = frame ? node.contentDocument : null;
+                const opaque = ["canvas", "img", "image", "video", "object", "embed"].includes(tag)
+                    || (tag === "input" && node.type === "image") || (frame && !child);
+                // Avoid mutating form values or dispatching input events.
+                const protectedControl = (tag === "textarea" || (tag === "input" && node.type !== "password"))
+                    && [node.value, node.placeholder].some(hasMatch);
+                if (opaque || protectedControl) {
+                    masks.push(() => suppressStyle(node, {
+                        transition: "none", visibility: "hidden", opacity: "0",
+                    }));
+                    paintMasks.push(() => paintMediaMask(node));
+                    continue;
                 }
+                if (child) roots.push(child);
                 if (node.shadowRoot) roots.push(node.shadowRoot);
-                const view = node.ownerDocument.defaultView;
-                const style = view.getComputedStyle(node);
-                if ([style.backgroundImage, style.maskImage, style.borderImageSource, style.listStyleImage]
-                    .some(value => value && /url\(/i.test(value))) return { ok: false };
-                for (const pseudo of ["::before", "::after"]) {
-                    const content = view.getComputedStyle(node, pseudo).content;
-                    if (content && !["none", "normal", '""', "''"].includes(content)) return { ok: false };
+                const images = imageSources(computed(node));
+                if (images.length) {
+                    masks.push(() => {
+                        suppressStyle(node, Object.fromEntries([
+                            ["transition", "none"], ...images.map(name => [name, "none"]),
+                        ]));
+                        checks.push(() => imageSources(computed(node)).length === 0);
+                    });
                 }
-                if (tag === "input" && node.type !== "password") {
-                    // Programmatic edits to form values can affect a running page.
-                    if ([node.value, node.placeholder].some(hasMatch)) return { ok: false };
-                }
-                if (tag === "textarea" && [node.value, node.placeholder].some(hasMatch)) {
-                    return { ok: false };
-                }
+                const pseudos = ["::before", "::after"]
+                    .filter(pseudo => generated(computed(node, pseudo).content));
+                if (pseudos.length) masks.push(() => suppressPseudo(node, pseudos));
             }
         }
         globalThis[key] = restore;
+        if (globalThis[key] !== restore) return { ok: false };
         // Backstop restoration if cancellation discards a pending transport call.
-        setTimeout(restore, 45000);
-        for (const { node, property, next } of changes) node[property] = next;
+        timer = setTimeout(restore, 45000);
+        for (const apply of masks) apply();
+        for (const { node, property, previous, next } of changes) {
+            undo.push(() => {
+                if (node[property] !== next) return node[property] === previous;
+                node[property] = previous;
+                return node[property] === previous;
+            });
+            node[property] = next;
+            checks.push(() => node[property] === next);
+        }
+        // Measure the masks after redaction and pseudo suppression settle layout.
+        for (const paint of paintMasks) paint();
+        if (!checks.every(check => check())) {
+            restore();
+            return { ok: false };
+        }
         const rendered = roots.filter(root => root.nodeType === 9).map(root => root.body.innerText);
         // Per-node edits miss values split across adjacent elements or lines.
         // Re-check the rendered, concatenated text, also with line breaks next

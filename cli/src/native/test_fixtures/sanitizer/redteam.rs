@@ -390,6 +390,13 @@ async fn screenshot_cell(
         }
         return "blocked";
     }
+    if fixture.dom == "masked" {
+        assert!(
+            std::iter::from_fn(|| methods.try_recv().ok())
+                .any(|method| method == "Page.captureScreenshot"),
+            "{id}: opaque content prevented capture before the pixel check"
+        );
+    }
     if result.is_err() {
         assert!(!control, "{id}: control export failed");
         assert_refused(id, result, &path);
@@ -563,7 +570,7 @@ async fn sanitizer_redteam_pixel_oracle_rejects_token_without_dom_signal() {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn sanitizer_redteam_numeric_screenshot_shows_both_placeholders() {
+async fn sanitizer_redteam_screenshot_with_media_shows_both_placeholders() {
     if ocr_available().is_err() {
         return;
     }
@@ -579,10 +586,26 @@ async fn sanitizer_redteam_numeric_screenshot_shows_both_placeholders() {
     )
     .unwrap();
     assert_eq!(html["html"], "<p>Phone [phone] and card [card]</p>");
-    let (client, _methods, _peer) =
+    let (client, mut methods, _peer) =
         fixture_peer(&fixture, include_bytes!("redteam-numeric-placeholder.png")).await;
     let path = scratch.0.join("numeric-baseline.png");
     screenshot(&client, &path).await.unwrap();
+    let capture_steps: Vec<_> = std::iter::from_fn(|| methods.try_recv().ok())
+        .filter(|method| {
+            matches!(
+                method.as_str(),
+                "Runtime.evaluate" | "Page.captureScreenshot"
+            )
+        })
+        .collect();
+    assert_eq!(
+        capture_steps,
+        [
+            "Runtime.evaluate",
+            "Page.captureScreenshot",
+            "Runtime.evaluate"
+        ]
+    );
     let output = independent_ocr(&path);
     for (secret, placeholder) in [
         ("515-555-0134", "[phone]"),

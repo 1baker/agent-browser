@@ -8155,6 +8155,7 @@ Configuration:
 
   Browser observation exports always redact emails, tokens, phones, and card numbers.
   Use ~/.agent-browser/sanitizer.json to add rules or adjust OCR confidence.
+  Screenshots mask opaque media and matching form fields before OCR verification.
   Local Tesseract checks uncertain near-matches to protected text at confidence 80.
   Images with no recognized words pass the OCR check.
   A blocked screenshot returns sanitize_failed or sanitize_inconclusive.

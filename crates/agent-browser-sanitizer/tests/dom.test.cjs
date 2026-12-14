@@ -10,8 +10,8 @@ const legacyEmailPatterns = require("./legacy-config.json").rules
     .filter(rule => rule.replacement === "[email]")
     .flatMap(rule => rule.patterns.map(pattern => [rule.replacement, pattern, false]));
 
-function fixture(opaqueTag, parts = ["fixture@example.test and ACS"]) {
-    const style = { visibility: "visible", content: "none" };
+function fixture(parts = ["fixture@example.test and ACS"]) {
+    const style = { visibility: "visible", content: "none", getPropertyValue: () => "" };
     const paragraph = {
         nodeType: 1,
         localName: "p",
@@ -31,7 +31,6 @@ function fixture(opaqueTag, parts = ["fixture@example.test and ACS"]) {
         defaultView: { getComputedStyle: () => style },
         createTreeWalker() {
             const tree = [paragraph, ...nodes.flatMap(node => [node.parentElement, node])];
-            if (opaqueTag) tree.push({ ...paragraph, localName: opaqueTag, ownerDocument: document });
             return { nextNode: () => tree.shift() };
         },
     };
@@ -43,6 +42,7 @@ function fixture(opaqueTag, parts = ["fixture@example.test and ACS"]) {
         Node: { TEXT_NODE: 3 },
         NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4 },
         setTimeout: callback => { timer = callback; },
+        clearTimeout: () => {},
     });
     const patterns = legacyEmailPatterns;
     const report = vm.runInContext(`${script.trim()}(${JSON.stringify(patterns)}, "restoreFixture")`, context);
@@ -64,23 +64,10 @@ test("redacts the same node observed by capture and restores it afterwards", () 
     assert.equal(text.data, "[email] and ACS");
 });
 
-test("refuses opaque content before modifying any text", () => {
-    const { report, text, original } = fixture("canvas");
-    assert.equal(report.ok, false);
-    assert.equal(text.data, original);
-});
-
-
-test("refuses an inaccessible frame", () => {
-    const { report, text, original } = fixture("iframe");
-    assert.equal(report.ok, false);
-    assert.equal(text.data, original);
-});
-
 // Approved disposition (PM, #2057): a split value is blocked, not redacted.
 // The original red version of this test is preserved in c3d4d81e.
 test("refuses a rendered email split across adjacent elements", () => {
-    const { report, rendered, original } = fixture(undefined, ["split@", "example.org"]);
+    const { report, rendered, original } = fixture(["split@", "example.org"]);
     assert.deepEqual(Object.keys(report), ["ok"], "LEAK: split email reached the DOM observation");
     assert.equal(report.ok, false);
     assert.equal(rendered(), original, "page left unchanged after refusal");
@@ -88,7 +75,7 @@ test("refuses a rendered email split across adjacent elements", () => {
 
 test("rolls back node edits when a split email remains after redaction", () => {
     const parts = ["whole@example.org and ", "split@", "example.org"];
-    const { report, rendered, original } = fixture(undefined, parts);
+    const { report, rendered, original } = fixture(parts);
     assert.deepEqual(Object.keys(report), ["ok"], "LEAK: split email reached the DOM observation");
     assert.equal(report.ok, false);
     assert.equal(rendered(), original, "per-node redaction rolled back");
@@ -104,6 +91,90 @@ const rules = require("./legacy-config.json").rules.flatMap(({ replacement, patt
     ]),
 ]);
 const expression = `${script.trim()}(${JSON.stringify(rules)}, "restoreFixture")`;
+
+const mixedPage = {
+    text: "Call +1 202-555-0142",
+    elements: [
+        { localName: "img" },
+        { localName: "iframe", contentDocument: null, rect: { left: 0, top: 65.5, width: 77, height: 60 } },
+        { localName: "div", backgroundImage: 'url("fixture.png")', "::before": '"fixture label"' },
+        { localName: "input", type: "text", value: "mock@example.test", placeholder: "" },
+        { localName: "textarea", value: "", placeholder: "mock@example.test" },
+    ],
+};
+const mixedExpression = `${script.trim()}(${JSON.stringify([
+    ...rules, ["[phone]", "\\+1 202-555-0142", false],
+])}, "restoreFixture")`;
+
+test("captures redacted text with opaque media and controls, then restores the page", () => {
+    let captures = 0;
+    const page = evaluate(mixedPage, mixedExpression, ({ document, rendered, elements, overlays }) => {
+        captures++;
+        assert.equal(rendered(), "Call [phone]");
+        const style = document.defaultView.getComputedStyle;
+        const [, image, frame, decorated, input, textarea] = elements;
+        for (const node of [image, frame, input, textarea]) {
+            assert.equal(style(node).visibility, "hidden");
+            assert.equal(style(node).opacity, "0");
+        }
+        assert.equal(overlays.size, 4);
+        const expectedRects = [
+            image.getBoundingClientRect(), { left: 0, top: 65, width: 77, height: 61 },
+            input.getBoundingClientRect(), textarea.getBoundingClientRect(),
+        ];
+        for (const [index, overlay] of [...overlays].entries()) {
+            assert.equal(style(overlay).opacity, "1");
+            assert.equal(style(overlay).backgroundColor, "rgb(128, 128, 128)");
+            assert.deepEqual(overlay.getBoundingClientRect(), expectedRects[index]);
+        }
+        assert.equal(style(decorated).backgroundImage, "none");
+        assert.equal(style(decorated, "::before").content, "none");
+        assert.equal(input.value, "mock@example.test");
+        assert.equal(textarea.placeholder, "mock@example.test");
+    });
+    assert.equal(page.report.ok, true, "DOM redaction must permit the capture");
+    assert.equal(captures, 1);
+    assert.equal(page.restore(), true);
+    assert.equal(page.rendered(), mixedPage.text);
+    assert.equal(page.overlays.size, 0);
+    assert.equal(page.document.adoptedStyleSheets.length, 0);
+    const style = page.document.defaultView.getComputedStyle;
+    for (const node of page.elements) {
+        assert.equal(style(node).visibility, "visible");
+        assert.equal(style(node).opacity, "1");
+        assert.equal(node.attributes.size, 0);
+    }
+    assert.equal(style(page.elements[3]).backgroundImage, 'url("fixture.png")');
+    assert.equal(style(page.elements[3], "::before").content, '"fixture label"');
+});
+
+test("rolls back applied masks when a later mask cannot be installed", () => {
+    const elements = [{ ...mixedPage.elements[0], initialColor: "blue" }, ...mixedPage.elements.slice(1)];
+    const page = evaluate({ ...mixedPage, elements, failSheet: true }, mixedExpression, () => {
+        assert.fail("capture ran after a partial masking failure");
+    });
+    assert.equal(page.report.ok, false);
+    assert.equal(page.overlays.size, 0);
+    assert.equal(page.document.adoptedStyleSheets.length, 0);
+    assert.equal(page.rendered(), mixedPage.text);
+    assert.equal(page.elements[1].getAttribute("style"), '[["color",["blue","important"]]]');
+    assert.equal(page.elements[2].getAttribute("style"), null);
+    assert.equal(page.elements[3].attributes.size, 0);
+});
+
+test("reports changed masks as a restore failure and preserves unrelated page edits", () => {
+    const page = evaluate(mixedPage, mixedExpression, ({ elements }) => {
+        elements[1].style.setProperty("color", "red", "");
+        elements[1].style.setProperty("opacity", "1", "");
+    });
+    assert.equal(page.report.ok, true);
+    assert.equal(page.restore(), false);
+    assert.equal(page.overlays.size, 0);
+    assert.equal(page.document.adoptedStyleSheets.length, 0);
+    assert.equal(page.rendered(), mixedPage.text);
+    assert.equal(page.elements[1].style.getPropertyValue("visibility"), "");
+    assert.equal(page.elements[1].style.getPropertyValue("color"), "red");
+});
 
 for (const fixture of fixtures) {
     test(`DOM fixture: ${fixture.id}`, t => {
