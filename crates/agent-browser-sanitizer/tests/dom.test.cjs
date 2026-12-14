@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const { domRealm, evaluate, fixtures } = require("./dom-fixture.cjs");
 
 const script = fs.readFileSync(path.join(__dirname, "../src/dom.js"), "utf8");
 
@@ -35,13 +36,16 @@ function fixture(parts = ["fixture@example.test and ACS"], configure = () => {},
             return { nextNode: () => tree.shift() };
         },
     };
-    paragraph.ownerDocument = document;
-    for (const node of nodes) node.parentElement.ownerDocument = document;
+    const realm = domRealm();
+    realm.back(document);
+    realm.back(Object.assign(paragraph, { ownerDocument: document }));
+    for (const node of nodes) realm.back(Object.assign(node.parentElement, { ownerDocument: document }));
     let timer;
     const context = vm.createContext({
         document,
         location: { href: "https://archive-fixture.example/page" },
-        Node: { TEXT_NODE: 3 },
+        ...realm,
+        getComputedStyle: document.defaultView.getComputedStyle,
         NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4 },
         setTimeout: callback => { timer = callback; },
         clearTimeout: () => {},
@@ -109,7 +113,7 @@ const failFixture = () => { throw new Error("synthetic private payload"); };
 
 for (const [reason, configure] of [
     ["document_without_body", ({ document }) => { document.body = null; }],
-    ["traversal_error:walk_element:other", ({ document }) => { document.createTreeWalker = failFixture; }],
+    ["traversal_error:walk_next:other", ({ document }) => { document.createTreeWalker = failFixture; }],
     ["traversal_error:rendered_recheck:other", ({ document }) => {
         Object.defineProperty(document.body, "innerText", { get: failFixture });
     }],
@@ -132,7 +136,6 @@ for (const [reason, configure] of [
     });
 }
 
-const { evaluate, fixtures } = require("./dom-fixture.cjs");
 const rules = require("./legacy-config.json").rules.flatMap(({ replacement, patterns = [], domains = [] }) => [
     ...patterns.map(pattern => [replacement, pattern, false]),
     ...domains.map(domain => [
@@ -142,6 +145,18 @@ const rules = require("./legacy-config.json").rules.flatMap(({ replacement, patt
     ]),
 ]);
 const expression = `${script.trim()}(${JSON.stringify(rules)}, "restoreFixture")`;
+
+test("refuses when visibility methods were overridden before script entry", () => {
+    const page = evaluate({ text: "fixture@example.test" }, expression,
+        () => assert.fail("capture must not run"), ({ document, elements, realm }) => {
+            const fail = () => { throw new TypeError("fixture payload"); };
+            document.defaultView.getComputedStyle = fail;
+            realm.Element.prototype.getClientRects = fail;
+            elements[0].getClientRects = fail;
+        });
+    assert.deepEqual({ ...page.report }, { ok: false, reason: "traversal_error:walk_visible:TypeError" });
+    assert.equal(page.rendered(), "fixture@example.test");
+});
 
 test("refuses when a frame loses its body before rendered text can be checked", () => {
     const page = evaluate({ tag: "iframe", text: "fixture@example.test" }, expression, undefined,
@@ -166,11 +181,72 @@ test("refuses when a frame loses its body before rendered text can be checked", 
     assert.equal(page.rendered(), "fixture@example.test");
 });
 
+test("keeps visibility natives captured before later overrides", () => {
+    const page = evaluate({ text: "fixture@example.test" }, expression, undefined,
+        ({ document, context, realm, elements }) => {
+            const walk = document.createTreeWalker;
+            const fail = () => { throw new TypeError("fixture payload"); };
+            document.createTreeWalker = root => {
+                context.getComputedStyle = fail;
+                document.defaultView.getComputedStyle = fail;
+                realm.Element.prototype.getClientRects = fail;
+                elements[0].getClientRects = fail;
+                return walk(root);
+            };
+        });
+    assert.equal(page.report.ok, true);
+    assert.equal(page.rendered(), "[email]");
+    assert.equal(page.restore(), true);
+});
+
+test("ignores named form controls shadowing DOM properties", () => {
+    const page = evaluate({ tag: "form", text: "fixture@example.test" }, expression, undefined,
+        ({ elements: [form] }) => {
+            const control = { localName: "input", name: "ownerDocument" };
+            Object.defineProperty(form, "ownerDocument", { value: control });
+            Object.defineProperty(form, "type", { value: { localName: "input", name: "type" } });
+        });
+    assert.equal(page.report.ok, true);
+    assert.equal(page.rendered(), "[email]");
+    assert.equal(page.restore(), true);
+});
+
+test("masks an element when its owner document loses its view mid-walk", () => {
+    const page = evaluate({ tag: "img", text: "" }, expression, ({ elements: [image], overlays }) => {
+        assert.equal(image.style.getPropertyValue("visibility"), "hidden");
+        assert.equal(overlays.size, 1);
+    }, ({ document, elements: [image], realm }) => {
+        const walk = document.createTreeWalker;
+        const owner = realm.back({ defaultView: document.defaultView });
+        image.ownerDocument = owner;
+        document.createTreeWalker = root => {
+            const walker = walk(root);
+            return { nextNode() {
+                const node = walker.nextNode();
+                if (node === image) owner.defaultView = null;
+                return node;
+            } };
+        };
+    });
+    assert.equal(page.report.ok, true);
+    assert.equal(page.restore(), true);
+});
+
+test("fails closed when the captured control getter returns a non-string", () => {
+    const page = evaluate({ tag: "input", text: "fixture@example.test" }, expression,
+        () => assert.fail("capture must not run"), ({ realm, elements: [input] }) => {
+            const get = () => ({ payload: "fixture payload" });
+            Object.defineProperty(input, "value", { get });
+            Object.defineProperty(realm.HTMLInputElement.prototype, "value", { get });
+        });
+    assert.deepEqual({ ...page.report }, { ok: false, reason: "traversal_error:walk_control:TypeError" });
+});
+
 for (const [phase, name, failAt] of [
     ["walk_text", "TypeError", ({ nodes }, fail) => {
         Object.defineProperty(nodes[0], "data", { get: fail });
     }],
-    ["walk_element", "RangeError", ({ document }, fail) => {
+    ["walk_visible", "RangeError", ({ document }, fail) => {
         document.defaultView.getComputedStyle = fail;
     }],
     ["walk_frame", "SecurityError", ({ document }, fail) => {
@@ -263,7 +339,7 @@ test("accepts a frame whose body and document element are removed before recheck
 
 // Regression-only: the baseline already traverses deep trees and foreign namespaces.
 test("redacts through a deep TreeWalker path with SVG foreignObject and MathML", () => {
-    const page = evaluate({ text: "fixture@example.test" }, expression, undefined, ({ document }) => {
+    const page = evaluate({ text: "fixture@example.test" }, expression, undefined, ({ document, realm }) => {
         const [leaf, text] = document.nodes;
         const prefix = Array.from({ length: 20_000 }, () => ({ ...leaf, localName: "div" }));
         prefix.push(
@@ -276,7 +352,7 @@ test("redacts through a deep TreeWalker path with SVG foreignObject and MathML",
         for (const [index, node] of [...prefix, leaf].entries()) {
             node.parentElement = prefix[index - 1] ?? null;
         }
-        document.nodes = [...prefix, leaf, text];
+        document.nodes = [...prefix.map(realm.back), leaf, text];
     });
     assert.equal(page.report.ok, true);
     assert.equal(page.rendered(), "[email]");
