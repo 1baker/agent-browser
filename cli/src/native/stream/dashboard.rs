@@ -1953,6 +1953,7 @@ fn dashboard_http_route_class(path: &str) -> &'static str {
         "/json/list" => "cdp_target_list",
         "/api/service/status" => "service_status",
         "/api/service/resources" => "service_resources",
+        "/api/service/sanitizer" => "sanitizer_stats",
         "/api/service/contracts" => "service_contracts",
         "/api/service/browser-capability-registry" => "browser_capability_registry",
         "/api/service/request" => "service_request",
@@ -4958,6 +4959,149 @@ mod tests {
                 path: "/api/service/status?full-tab-history=false".to_string(),
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sanitizer_dashboard_route_requires_auth_and_reads_host_stats() {
+        let _guard = dashboard_status_cache_test_guard().await;
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("s1-{}", uuid::Uuid::new_v4().simple())));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let env = EnvGuard::new(&[
+            "AGENT_BROWSER_DASHBOARD_AUTH_DIR",
+            "AGENT_BROWSER_DASHBOARD_AUTH_FILE",
+            "AGENT_BROWSER_DASHBOARD_BACKEND_PORT",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_HOME",
+        ]);
+        env.set(
+            "AGENT_BROWSER_DASHBOARD_AUTH_DIR",
+            scratch.0.join("auth").to_str().unwrap(),
+        );
+        env.remove("AGENT_BROWSER_DASHBOARD_AUTH_FILE");
+        env.set("AGENT_BROWSER_SOCKET_DIR", scratch.0.to_str().unwrap());
+        env.set("AGENT_BROWSER_HOME", scratch.0.to_str().unwrap());
+
+        let session = DASHBOARD_SERVICE_BACKEND_SESSION;
+        crate::connection::write_daemon_auth_token(session, "synthetic-route-fixture").unwrap();
+        let daemon =
+            tokio::net::UnixListener::bind(crate::connection::get_socket_path(session)).unwrap();
+        let stream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        env.set(
+            "AGENT_BROWSER_DASHBOARD_BACKEND_PORT",
+            &stream.local_addr().unwrap().port().to_string(),
+        );
+
+        async fn exchange(request: String) -> Vec<u8> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let task = tokio::spawn(handle_dashboard_connection(server));
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            timeout(Duration::from_secs(20), client.read_to_end(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            task.await.unwrap();
+            response
+        }
+        let get = |path: &str, headers: &str| {
+            format!("GET {path} HTTP/1.1\r\nHost: synthetic.example\r\n{headers}Connection: close\r\n\r\n")
+        };
+        let resources = exchange(get("/api/service/resources", "")).await;
+        let sanitizer = exchange(get("/api/service/sanitizer", "")).await;
+        assert_eq!(http_response_status(&sanitizer), Some(401));
+        assert_eq!(
+            http_response_status(&sanitizer),
+            http_response_status(&resources)
+        );
+        assert_eq!(
+            http_response_body(&sanitizer),
+            http_response_body(&resources)
+        );
+
+        let auth = dashboard_auth::ensure_dashboard_auth_config().unwrap();
+        let credentials = std::fs::read_to_string(auth.bootstrap_credential_file).unwrap();
+        let password = credentials
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("AGENT_BROWSER_DASHBOARD_ADMIN_PASSWORD=\"")
+                    .and_then(|value| value.strip_suffix('"'))
+            })
+            .unwrap();
+        let body = json!({"username":"admin","password":password}).to_string();
+        let login = exchange(format!(
+            "POST /api/dashboard-auth/login HTTP/1.1\r\nHost: synthetic.example\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        )).await;
+        assert_eq!(http_response_status(&login), Some(200));
+        let login = std::str::from_utf8(&login).unwrap();
+        let cookie = login
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Set-Cookie: ")
+                    .and_then(|value| value.split(';').next())
+            })
+            .unwrap();
+
+        let stream_task = tokio::spawn(async move {
+            let (connection, _) = stream.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let length = connection.peek(&mut request).await.unwrap();
+            super::super::http::handle_http_request(
+                connection,
+                &request[..length],
+                &Arc::default(),
+                &Arc::default(),
+                session,
+            )
+            .await;
+        });
+        let daemon_task = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let (mut connection, _) = daemon.accept().await.unwrap();
+            let mut line = String::new();
+            tokio::io::BufReader::new(&mut connection)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let command: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(command["action"], "sanitizer_stats");
+            let mut state = crate::native::action_runtime::DaemonState::new();
+            let result = crate::native::actions::execute_command(&command, &mut state).await;
+            connection
+                .write_all(format!("{result}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let response = exchange(get(
+            "/api/service/sanitizer",
+            &format!("Cookie: {cookie}\r\n"),
+        ))
+        .await;
+        assert_eq!(http_response_status(&response), Some(200));
+        let result: Value = serde_json::from_slice(http_response_body(&response).unwrap()).unwrap();
+        assert_eq!(result["success"], true);
+        let data = &result["data"];
+        assert!(data["since_unix_ms"].is_u64());
+        assert!(data["unattributed"].is_u64());
+        assert!(data["refusals"].is_array());
+        assert_eq!(
+            data["rules"].as_array().unwrap().len(),
+            data["counts"].as_array().unwrap().len()
+        );
+        stream_task.await.unwrap();
+        daemon_task.await.unwrap();
     }
 
     #[tokio::test]

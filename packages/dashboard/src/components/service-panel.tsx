@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -8788,6 +8790,9 @@ export function ServicePanel({
           <p className="text-xs leading-5 text-muted-foreground">
             Start or select a browser session to inspect service health, events, and reconciliation state.
           </p>
+          <Link href="/sanitizer" className="text-sm underline underline-offset-4">
+            Sanitizer statistics
+          </Link>
         </div>
       </div>
     );
@@ -8795,6 +8800,9 @@ export function ServicePanel({
 
   return (
     <div className="flex h-full flex-col">
+      <div className="px-4 pt-3 text-sm">
+        <Link href="/sanitizer" className="underline underline-offset-4">Sanitizer statistics</Link>
+      </div>
       <EventDetailDialog
         event={selectedEvent}
         onOpenChange={(open) => {
