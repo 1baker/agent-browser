@@ -2,33 +2,18 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
+import { SanitizerTables, Timestamp, type Refusal, type SanitizerStats } from "./sanitizer-tables";
 import { Button } from "@/components/ui/button";
 import { fetchSanitizerStats } from "@/lib/dashboard-api";
-
-type Refusal = {
-  unix_ms: number;
-  reason: "load_failed" | "inconclusive" | "failed";
-  detail?: string;
-};
-
-type SanitizerStats = {
-  since_unix_ms: number;
-  rules: { index: number; placeholder: string; pattern_count: number; scope: string }[];
-  counts: number[];
-  unattributed: number;
-  refusals: Refusal[];
-};
 
 const refusalLabels: Record<Refusal["reason"], string> = {
   load_failed: "Sanitizer configuration could not be loaded",
   inconclusive: "Verification was inconclusive",
   failed: "Sanitization or verification failed",
+  detector_unavailable: "Site detector unavailable",
+  detector_unmaskable: "A detected value could not be masked",
+  suggestion_queue_error: "Suggested rule could not be recorded",
 };
-
-function Timestamp({ value }: { value: number }) {
-  const date = new Date(value);
-  return <time dateTime={date.toISOString()}>{date.toLocaleString()}</time>;
-}
 
 export default function SanitizerPage() {
   const [stats, setStats] = useState<SanitizerStats | null>(null);
@@ -80,44 +65,7 @@ export default function SanitizerPage() {
       {loading && !stats && <p role="status" className="text-sm text-muted-foreground">Loading statistics…</p>}
       {stats && (
         <>
-          <section className="grid gap-3" aria-labelledby="redactions-heading">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <h2 id="redactions-heading" className="font-semibold">Redactions</h2>
-              {stats.since_unix_ms > 0 && (
-                <p className="text-sm text-muted-foreground">Since <Timestamp value={stats.since_unix_ms} /></p>
-              )}
-            </div>
-            <div className="overflow-x-auto rounded-lg border border-border">
-              <table className="w-full text-left text-sm" aria-labelledby="redactions-heading">
-                <thead className="border-b border-border bg-muted/40 text-muted-foreground">
-                  <tr>
-                    <th scope="col" className="px-4 py-3">Placeholder</th>
-                    <th scope="col" className="px-4 py-3">Patterns</th>
-                    <th scope="col" className="px-4 py-3">Scope</th>
-                    <th scope="col" className="px-4 py-3 text-right">Redactions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {stats.rules.map((rule) => (
-                    <tr key={rule.index}>
-                      <th scope="row" className="px-4 py-3 font-mono font-medium">{rule.placeholder}</th>
-                      <td className="px-4 py-3 tabular-nums">{rule.pattern_count}</td>
-                      <td className="px-4 py-3">{rule.scope}</td>
-                      <td className="px-4 py-3 text-right tabular-nums">{stats.counts[rule.index]}</td>
-                    </tr>
-                  ))}
-                  <tr>
-                    <th scope="row" className="px-4 py-3 font-medium">Unattributed</th>
-                    <td colSpan={2} className="px-4 py-3 text-muted-foreground">Screenshot captures</td>
-                    <td className="px-4 py-3 text-right tabular-nums">{stats.unattributed}</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-            {stats.rules.length === 0 && (
-              <p className="text-sm text-muted-foreground">No sanitizer configuration has loaded yet.</p>
-            )}
-          </section>
+          <SanitizerTables stats={stats} />
 
           <section className="grid gap-3" aria-labelledby="blocked-heading">
             <h2 id="blocked-heading" className="font-semibold">Blocked outputs</h2>

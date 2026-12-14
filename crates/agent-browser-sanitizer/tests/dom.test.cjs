@@ -10,7 +10,7 @@ const legacyEmailPatterns = require("./legacy-config.json").rules
     .filter(rule => rule.replacement === "[email]")
     .flatMap(rule => rule.patterns.map(pattern => [rule.replacement, pattern, false]));
 
-function fixture(parts = ["fixture@example.test and ACS"], configure = () => {}) {
+function fixture(parts = ["fixture@example.test and ACS"], configure = () => {}, detect = false) {
     const style = { visibility: "visible", content: "none", getPropertyValue: () => "" };
     const paragraph = {
         nodeType: 1,
@@ -22,6 +22,7 @@ function fixture(parts = ["fixture@example.test and ACS"], configure = () => {})
     const nodes = parts.map(data => ({
         nodeType: 3,
         data,
+        isConnected: true,
         parentElement: { ...paragraph, localName: "span" },
     }));
     const rendered = () => nodes.map(node => node.data).join("");
@@ -39,6 +40,7 @@ function fixture(parts = ["fixture@example.test and ACS"], configure = () => {})
     let timer;
     const context = vm.createContext({
         document,
+        location: { href: "https://archive-fixture.example/page" },
         Node: { TEXT_NODE: 3 },
         NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4 },
         setTimeout: callback => { timer = callback; },
@@ -46,8 +48,8 @@ function fixture(parts = ["fixture@example.test and ACS"], configure = () => {})
     });
     configure({ document, nodes, context });
     const patterns = legacyEmailPatterns;
-    const report = vm.runInContext(`${script.trim()}(${JSON.stringify(patterns)}, "restoreFixture")`, context);
-    return { report, text: nodes[0], rendered, original, restore: () => timer?.() };
+    const report = vm.runInContext(`${script.trim()}(${JSON.stringify(patterns)}, "restoreFixture", "(?!)", "(?!)", ${detect})`, context);
+    return { report, text: nodes[0], rendered, original, context, restore: () => timer?.() };
 }
 
 test("redacts the same node observed by capture and restores it afterwards", () => {
@@ -63,6 +65,29 @@ test("redacts the same node observed by capture and restores it afterwards", () 
     text.data = "[email] and ACS";
     restore();
     assert.equal(text.data, "[email] and ACS");
+});
+
+test("applies detector edits to the post-rule screenshot DOM and restores both passes", () => {
+    const { report, context, rendered, restore } = fixture(
+        ["fixture@example.test and Editorial Fixture"], undefined, true,
+    );
+    assert.equal(report.ok, true);
+    assert.deepEqual(Array.from(report.nodes), ["[email] and Editorial Fixture"]);
+    assert.equal(report.origin, "https://archive-fixture.example/page");
+    assert.match(context.restoreFixture.applyDetector(["[email] and [pending]"]), /\[pending\]/);
+    assert.equal(context.restoreFixture.checkDetector(), true);
+    assert.equal(rendered(), "[email] and [pending]");
+    restore();
+    assert.equal(rendered(), "fixture@example.test and Editorial Fixture");
+});
+
+test("refuses detector edits if screenshot text changes between passes", () => {
+    const { report, context, text, rendered, restore } = fixture(["Editorial Fixture"], undefined, true);
+    assert.equal(report.ok, true);
+    text.data = "Different Fixture";
+    assert.equal(context.restoreFixture.applyDetector(["[pending]"]), null);
+    restore();
+    assert.equal(rendered(), "Different Fixture");
 });
 
 // Approved disposition (PM, #2057): a split value is blocked, not redacted.

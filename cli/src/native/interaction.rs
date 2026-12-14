@@ -1858,7 +1858,8 @@ pub(crate) mod action_commands {
         )
         .await?;
         let url = mgr.get_url().await.unwrap_or_default();
-        crate::native::observation_sanitizer::sanitize_json(
+        crate::native::observation_sanitizer::sanitize_json_at(
+            Some(&url),
             json!({ "text" : text, "origin" : url }),
         )
     }
@@ -1886,7 +1887,8 @@ pub(crate) mod action_commands {
         )
         .await?;
         let url = mgr.get_url().await.unwrap_or_default();
-        crate::native::observation_sanitizer::sanitize_json(
+        crate::native::observation_sanitizer::sanitize_json_at(
+            Some(&url),
             json!({ "value" : value, "origin" : url }),
         )
     }

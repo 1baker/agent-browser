@@ -8155,6 +8155,8 @@ Configuration:
 
   Browser observation exports always redact emails, tokens, phones, and card numbers.
   Use ~/.agent-browser/sanitizer.json to add rules or adjust OCR confidence.
+  Set AGENT_BROWSER_DETECTOR_URL on the runtime host to a literal loopback endpoint
+  to mask detected site-specific values. Detector or queue failures refuse output.
   Screenshots mask opaque media and matching form fields before OCR verification.
   Local Tesseract checks uncertain near-matches to protected text at confidence 80.
   Images with no recognized words pass the OCR check.

@@ -1,3 +1,11 @@
+mod html_detector;
+mod site_detector;
+mod suggestion_queue;
+
+use site_detector::site_for_url;
+use site_detector::{HttpDetector, SiteDetector, PENDING, UNAVAILABLE, UNMASKABLE};
+use suggestion_queue::{Finding, QUEUE_ERROR};
+
 use agent_browser_cdp::{
     client::CdpClient,
     types::{EvaluateParams, EvaluateResult},
@@ -55,6 +63,9 @@ enum RefusalReason {
     LoadFailed,
     Inconclusive,
     Failed,
+    DetectorUnavailable,
+    DetectorUnmaskable,
+    SuggestionQueueError,
 }
 
 impl SanitizerStats {
@@ -134,10 +145,12 @@ impl StatsStore {
                     stats.unattributed = stats.unattributed.saturating_add(*unattributed as u64);
                 }
                 Err(error) => stats.refuse(
-                    if error == INCONCLUSIVE {
-                        RefusalReason::Inconclusive
-                    } else {
-                        RefusalReason::Failed
+                    match error.as_str() {
+                        INCONCLUSIVE => RefusalReason::Inconclusive,
+                        UNAVAILABLE => RefusalReason::DetectorUnavailable,
+                        UNMASKABLE => RefusalReason::DetectorUnmaskable,
+                        QUEUE_ERROR => RefusalReason::SuggestionQueueError,
+                        _ => RefusalReason::Failed,
                     },
                     detail,
                 ),
@@ -146,6 +159,7 @@ impl StatsStore {
         result.map(|(value, _, _)| value)
     }
 
+    #[cfg(test)]
     fn observe(
         &self,
         directory: Option<&Path>,
@@ -156,6 +170,35 @@ impl StatsStore {
             .map(|(value, counts)| (value, counts, 0))
             .map_err(str::to_owned);
         self.finish(&generation, result, None)
+    }
+
+    fn observe_batch<T>(
+        &self,
+        directory: Option<&Path>,
+        site: String,
+        detector: Result<Option<&dyn SiteDetector>, &'static str>,
+        observe: impl FnOnce(&mut Observation<'_>) -> Result<T, &'static str>,
+    ) -> Result<T, String> {
+        let generation = self.load(directory)?;
+        let result = (|| {
+            let mut observation = Observation {
+                sanitizer: &generation.sanitizer,
+                counts: vec![0; generation.rules.len()],
+                detector: detector?,
+                site,
+                findings: Vec::new(),
+            };
+            let value = observe(&mut observation)?;
+            if !observation.findings.is_empty() {
+                suggestion_queue::record(
+                    directory.ok_or(QUEUE_ERROR)?,
+                    &observation.site,
+                    &observation.findings,
+                )?;
+            }
+            Ok((value, observation.counts, 0))
+        })();
+        self.finish(&generation, result.map_err(str::to_owned), None)
     }
 
     fn response(&self, directory: Option<&Path>) -> Value {
@@ -170,7 +213,11 @@ impl StatsStore {
             .as_ref()
             .map_or(&[][..], |current| current.rules.as_slice());
         let stats = &state.stats;
+        let suggestions = directory
+            .and_then(|directory| suggestion_queue::rows(directory).ok())
+            .unwrap_or_default();
         json!({
+            "suggestions": suggestions,
             "since_unix_ms": stats.since_unix_ms,
             "rules": rules,
             "counts": stats.counts,
@@ -198,24 +245,114 @@ pub(crate) fn load() -> Result<Arc<Sanitizer>, String> {
     Sanitizer::load(&directory).map_err(str::to_owned)
 }
 
+pub(super) fn detector_configured() -> bool {
+    std::env::var_os("AGENT_BROWSER_DETECTOR_URL").is_some()
+}
+
+pub(super) async fn document_origin(client: &CdpClient, session: &str) -> Option<String> {
+    if !detector_configured() {
+        return None;
+    }
+    let tree = client
+        .send_command_no_params("Page.getFrameTree", Some(session))
+        .await;
+    Some(
+        tree.ok()
+            .and_then(|tree| {
+                tree.pointer("/frameTree/frame/url")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default(),
+    )
+}
+
+fn configured_detector() -> Result<Option<&'static HttpDetector>, &'static str> {
+    static DETECTOR: std::sync::LazyLock<Result<Option<HttpDetector>, &'static str>> =
+        std::sync::LazyLock::new(|| {
+            std::env::var_os("AGENT_BROWSER_DETECTOR_URL")
+                .map(|raw| HttpDetector::from_url(raw.to_str().ok_or(UNAVAILABLE)?))
+                .transpose()
+        });
+    DETECTOR
+        .as_ref()
+        .map(Option::as_ref)
+        .map_err(|error| *error)
+}
+
+fn mask_text(
+    detector: &dyn SiteDetector,
+    site: &str,
+    text: &str,
+    findings: &mut Vec<Finding>,
+) -> Result<String, &'static str> {
+    let spans = detector.detect(site, text)?;
+    site_detector::validate_spans(text, &spans)?;
+    Ok(mask_spans(text, spans, findings))
+}
+
+fn mask_spans(text: &str, spans: Vec<site_detector::Span>, findings: &mut Vec<Finding>) -> String {
+    let mut masked = text.to_owned();
+    for span in spans.into_iter().rev() {
+        findings.push(Finding {
+            kind: span.kind,
+            value: text[span.start..span.end].to_owned(),
+        });
+        masked.replace_range(span.start..span.end, PENDING);
+    }
+    masked
+}
+
+fn mask_json(
+    detector: &dyn SiteDetector,
+    site: &str,
+    value: &mut Value,
+    findings: &mut Vec<Finding>,
+) -> Result<(), &'static str> {
+    match value {
+        Value::String(text) => *text = mask_text(detector, site, text, findings)?,
+        Value::Array(entries) => {
+            for entry in entries {
+                mask_json(detector, site, entry, findings)?;
+            }
+        }
+        Value::Object(entries) => {
+            for entry in entries.values_mut() {
+                mask_json(detector, site, entry, findings)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// A counted output and all its verification share one sanitizer generation.
 pub(super) fn observe_batch<T>(
     observe: impl FnOnce(&mut Observation<'_>) -> Result<T, &'static str>,
 ) -> Result<T, String> {
-    let generation = STATS.load(config_directory().as_deref())?;
-    let mut observation = Observation {
-        sanitizer: &generation.sanitizer,
-        counts: vec![0; generation.rules.len()],
-    };
-    let result = observe(&mut observation)
-        .map(|value| (value, observation.counts, 0))
-        .map_err(str::to_owned);
-    STATS.finish(&generation, result, None)
+    observe_batch_at(None, observe)
+}
+
+pub(super) fn observe_batch_at<T>(
+    origin: Option<&str>,
+    observe: impl FnOnce(&mut Observation<'_>) -> Result<T, &'static str>,
+) -> Result<T, String> {
+    let detector =
+        configured_detector().map(|detector| detector.map(|client| client as &dyn SiteDetector));
+    STATS.observe_batch(
+        config_directory().as_deref(),
+        site_for_url(origin),
+        detector,
+        observe,
+    )
 }
 
 pub(super) struct Observation<'a> {
     sanitizer: &'a Sanitizer,
     counts: Vec<u32>,
+    detector: Option<&'a dyn SiteDetector>,
+    site: String,
+    findings: Vec<Finding>,
 }
 
 impl Observation<'_> {
@@ -223,16 +360,27 @@ impl Observation<'_> {
         let (text, counts) = self.sanitizer.sanitize_text_counted(text);
         self.sanitizer.verify_text(&text, &[])?;
         self.add_counts(counts);
-        Ok(text)
+        match self.detector {
+            Some(detector) => mask_text(detector, &self.site, &text, &mut self.findings),
+            None => Ok(text),
+        }
     }
 
     pub(super) fn verify_joined(&self, text: &str) -> Result<(), &'static str> {
-        self.sanitizer.verify_joined(text)
+        self.sanitizer.verify_joined(text)?;
+        if let Some(detector) = self.detector {
+            let post_rule = self.sanitizer.sanitize_text(text);
+            confirm_joined_is_masked(detector, &self.site, &post_rule, &self.findings)?;
+        }
+        Ok(())
     }
 
     pub(super) fn json(&mut self, value: Value) -> Result<Value, &'static str> {
-        let (value, counts) = self.sanitizer.sanitize_json_counted(value)?;
+        let (mut value, counts) = self.sanitizer.sanitize_json_counted(value)?;
         self.add_counts(counts);
+        if let Some(detector) = self.detector {
+            mask_json(detector, &self.site, &mut value, &mut self.findings)?;
+        }
         Ok(value)
     }
 
@@ -253,18 +401,44 @@ pub(crate) fn sanitizer_stats() -> Value {
 }
 
 pub(crate) fn sanitize_json(value: Value) -> Result<Value, String> {
-    STATS.observe(config_directory().as_deref(), |sanitizer| {
-        sanitizer.sanitize_json_counted(value)
-    })
+    sanitize_json_at(None, value)
+}
+
+pub(crate) fn sanitize_json_at(origin: Option<&str>, value: Value) -> Result<Value, String> {
+    observe_batch_at(origin, |observation| observation.json(value))
 }
 
 /// Redact page HTML and refuse values that still match across markup boundaries.
 pub(crate) fn sanitize_html(html: String, origin: String) -> Result<Value, String> {
-    STATS.observe(config_directory().as_deref(), |sanitizer| {
-        redact_html(sanitizer, html, origin)
+    let context = origin.clone();
+    observe_batch_at(Some(&context), |observation| {
+        let (mut value, counts) = observation
+            .sanitizer
+            .sanitize_json_counted(json!({ "html": html, "origin": origin }))?;
+        if let Some(detector) = observation.detector {
+            let html = value["html"].as_str().ok_or(UNMASKABLE)?;
+            value["html"] = Value::String(html_detector::mask_html(
+                detector,
+                &observation.site,
+                html,
+                &mut observation.findings,
+            )?);
+            mask_json(
+                detector,
+                &observation.site,
+                &mut value["origin"],
+                &mut observation.findings,
+            )?;
+        }
+        observation
+            .sanitizer
+            .verify_markup(value["html"].as_str().ok_or(UNMASKABLE)?)?;
+        observation.add_counts(counts);
+        Ok(value)
     })
 }
 
+#[cfg(test)]
 fn redact_html(
     sanitizer: &Sanitizer,
     html: String,
@@ -281,6 +455,9 @@ struct DomObservation {
     expected: Vec<String>,
     originals: Vec<String>,
     text: String,
+    nodes: Option<Vec<String>>,
+    rendered: Option<String>,
+    origin: Option<String>,
 }
 
 impl DomObservation {
@@ -440,6 +617,7 @@ pub(crate) async fn capture_cdp(
         |expression| evaluate(client, session, expression),
         capture,
         include_detail,
+        None,
     )
     .await
 }
@@ -448,17 +626,19 @@ pub(super) async fn capture_with_dom<F>(
     evaluate: impl Fn(String) -> F,
     capture: impl Future<Output = Result<String, String>>,
     include_detail: bool,
+    origin: Option<&str>,
 ) -> Result<String, String>
 where
     F: Future<Output = Result<Value, String>>,
 {
     STATS
-        .capture(config_directory().as_deref(), evaluate, capture)
+        .capture_at(config_directory().as_deref(), evaluate, capture, origin)
         .await
         .map_err(|failure| failure.response_error(include_detail))
 }
 
 impl StatsStore {
+    #[cfg(test)]
     async fn capture<F>(
         &self,
         directory: Option<&Path>,
@@ -468,10 +648,23 @@ impl StatsStore {
     where
         F: Future<Output = Result<Value, String>>,
     {
+        self.capture_at(directory, evaluate, capture, None).await
+    }
+
+    async fn capture_at<F>(
+        &self,
+        directory: Option<&Path>,
+        evaluate: impl Fn(String) -> F,
+        capture: impl Future<Output = Result<String, String>>,
+        origin: Option<&str>,
+    ) -> Result<String, CaptureFailure>
+    where
+        F: Future<Output = Result<Value, String>>,
+    {
         let generation = self
             .load_with_detail(directory, Some("verify_error"))
             .map_err(|error| CaptureFailure::new(error, "verify_error"))?;
-        match capture_verified(&generation.sanitizer, evaluate, capture).await {
+        match capture_verified(&generation.sanitizer, directory, &evaluate, capture, origin).await {
             Ok((encoded, originals)) => self
                 .finish(&generation, Ok((encoded, Vec::new(), originals)), None)
                 .map_err(|error| CaptureFailure::new(error, "verify_error")),
@@ -489,15 +682,24 @@ impl StatsStore {
 
 async fn capture_verified<F>(
     sanitizer: &Sanitizer,
-    evaluate: impl Fn(String) -> F,
+    directory: Option<&Path>,
+    evaluate: &impl Fn(String) -> F,
     capture: impl Future<Output = Result<String, String>>,
+    origin: Option<&str>,
 ) -> Result<(String, usize), CaptureFailure>
 where
     F: Future<Output = Result<Value, String>>,
 {
+    let detector = configured_detector().map_err(|error| CaptureFailure::new(error, "detector"))?;
     let key = format!("__agent_browser_redact_{}", uuid::Uuid::new_v4().simple());
     let capture_lock = DOM_CAPTURE.lock().await;
-    let observation = match evaluate(sanitizer.sanitize_dom(&key)).await {
+    let started = std::time::Instant::now();
+    let expression = if detector.is_some() {
+        sanitizer.sanitize_dom_with_detector(&key, true)
+    } else {
+        sanitizer.sanitize_dom(&key)
+    };
+    let observation = match evaluate(expression).await {
         Ok(observed) => DomObservation::parse(observed),
         Err(error) if super::action_runtime::runtime::is_stale_page_session_error(&error) => Err(
             CaptureFailure::new("No session with given id", "dom_redaction:evaluate_error"),
@@ -515,9 +717,44 @@ where
         let _ = evaluate(Sanitizer::restore_dom(&key)).await;
         return Err(error.into());
     }
+    let detector_result = if let Some(detector) = detector {
+        let site = site_for_url(Some(
+            origin.or(observation.origin.as_deref()).unwrap_or_default(),
+        ));
+        apply_dom_detector(
+            detector,
+            directory,
+            &key,
+            &observation,
+            evaluate,
+            started,
+            &site,
+        )
+        .await
+    } else {
+        Ok(())
+    };
+    if let Err(error) = detector_result {
+        let _ = evaluate(Sanitizer::restore_dom(&key)).await;
+        return Err(CaptureFailure::new(error, "detector"));
+    }
     let captured = timeout(Duration::from_secs(20), capture).await;
+    let checked = if detector.is_some() {
+        evaluate(format!(
+            "globalThis[{}]?.checkDetector?.() === true",
+            json!(key),
+        ))
+        .await
+        .ok()
+            == Some(Value::Bool(true))
+    } else {
+        true
+    };
     let restored = evaluate(Sanitizer::restore_dom(&key)).await;
     drop(capture_lock);
+    if !checked {
+        return Err(CaptureFailure::new(UNMASKABLE, "detector"));
+    }
     if restored.ok() != Some(Value::Bool(true)) {
         return Err(CaptureFailure::dom("restore_failed"));
     }
@@ -526,6 +763,76 @@ where
         .map_err(|error| CaptureFailure::new(error, "verify_error"))?;
     verify_image(sanitizer, &encoded, &observation).await?;
     Ok((encoded, observation.originals.len()))
+}
+
+async fn apply_dom_detector<F>(
+    detector: &dyn SiteDetector,
+    directory: Option<&Path>,
+    key: &str,
+    observation: &DomObservation,
+    evaluate: &impl Fn(String) -> F,
+    started: std::time::Instant,
+    site: &str,
+) -> Result<(), &'static str>
+where
+    F: Future<Output = Result<Value, String>>,
+{
+    let nodes = observation.nodes.as_ref().ok_or(UNMASKABLE)?;
+    let original_rendered = observation.rendered.as_deref().ok_or(UNMASKABLE)?;
+    let mut findings = Vec::new();
+    let mut edits = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        if started.elapsed() >= Duration::from_secs(17) {
+            return Err(UNAVAILABLE);
+        }
+        let masked = mask_text(detector, site, node, &mut findings)?;
+        edits.push((masked != *node).then_some(masked));
+    }
+    confirm_joined_is_masked(detector, site, original_rendered, &findings)?;
+    let checked = evaluate(format!(
+        "globalThis[{}]?.applyDetector?.({})",
+        json!(key),
+        json!(edits),
+    ))
+    .await
+    .map_err(|_| UNMASKABLE)?;
+    let joined = checked.as_str().ok_or(UNMASKABLE)?;
+    let spans = detector.detect(site, joined)?;
+    site_detector::validate_spans(joined, &spans)?;
+    if !spans.is_empty() || started.elapsed() >= Duration::from_secs(22) {
+        return Err(UNMASKABLE);
+    }
+    if !findings.is_empty() {
+        suggestion_queue::record(directory.ok_or(QUEUE_ERROR)?, site, &findings)?;
+    }
+    if started.elapsed() >= Duration::from_secs(22) {
+        return Err(UNMASKABLE);
+    }
+    Ok(())
+}
+
+// A span in joined text must match a whole-node edit. A partial edit can
+// otherwise keep the model from recognizing a split value in the final view.
+fn confirm_joined_is_masked(
+    detector: &dyn SiteDetector,
+    site: &str,
+    text: &str,
+    findings: &[Finding],
+) -> Result<(), &'static str> {
+    let spans = detector.detect(site, text)?;
+    site_detector::validate_spans(text, &spans)?;
+    let mut remaining: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for finding in findings {
+        *remaining.entry(finding.value.as_str()).or_default() += 1;
+    }
+    for span in spans {
+        let hits = remaining
+            .get_mut(&text[span.start..span.end])
+            .filter(|hits| **hits > 0)
+            .ok_or(UNMASKABLE)?;
+        *hits -= 1;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -548,7 +855,7 @@ mod tests {
         let padding = " ".repeat(TEST_GENERATION.fetch_add(1, Ordering::Relaxed));
         home.write(&format!("{DEFAULT_CONFIG}{padding}"));
         env.set("AGENT_BROWSER_HOME", home.path().to_str().unwrap());
-        sanitize_json(Value::Null).unwrap();
+        sanitize_json_at(None, Value::Null).unwrap();
         home
     }
 
@@ -576,6 +883,181 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn sanitizer_detector_masks_json_before_export() {
+        let config = TestConfig::new();
+        let stats = StatsStore::default();
+        let detector = |_: &str, text: &str| {
+            assert_eq!(text, "Editorial Fixture");
+            Ok(vec![site_detector::Span {
+                start: 0,
+                end: text.len(),
+                kind: site_detector::Kind::Person,
+            }])
+        };
+        let value = stats
+            .observe_batch(
+                config.directory(),
+                "fixture.example".into(),
+                Ok(Some(&detector)),
+                |observation| observation.json(json!({"text": "Editorial Fixture"})),
+            )
+            .unwrap();
+        assert_eq!(value, json!({"text": "[pending]"}));
+        stats
+            .observe_batch(
+                config.directory(),
+                "fixture.example".into(),
+                Ok(Some(&detector)),
+                |observation| observation.json(json!({"text": "Editorial Fixture"})),
+            )
+            .unwrap();
+        let rows =
+            std::fs::read_to_string(config.path().join("sanitizer-suggestions.jsonl")).unwrap();
+        assert!(!rows.contains("Editorial Fixture"));
+        let row: Value = serde_json::from_str(&rows).unwrap();
+        assert_eq!(row["count"], 2);
+    }
+
+    #[test]
+    fn sanitizer_detector_errors_and_queue_errors_refuse_json() {
+        let config = TestConfig::new();
+        let stats = StatsStore::default();
+        let redact = |observation: &mut Observation<'_>| {
+            observation.json(json!({"text": "Editorial Fixture"}))
+        };
+        let timeout = |_: &str, _: &str| Err(UNAVAILABLE);
+        assert_eq!(
+            stats.observe_batch(
+                config.directory(),
+                "(none)".into(),
+                Ok(Some(&timeout)),
+                redact
+            ),
+            Err(UNAVAILABLE.into()),
+        );
+
+        std::fs::create_dir(config.path().join(".sanitizer-suggestions.lock")).unwrap();
+        let flagged = |_: &str, text: &str| {
+            Ok(vec![site_detector::Span {
+                start: 0,
+                end: text.len(),
+                kind: site_detector::Kind::Person,
+            }])
+        };
+        assert_eq!(
+            stats.observe_batch(
+                config.directory(),
+                "(none)".into(),
+                Ok(Some(&flagged)),
+                redact
+            ),
+            Err(QUEUE_ERROR.into()),
+        );
+        let snapshot = stats.response(config.directory());
+        assert_eq!(snapshot["refusals"][0]["reason"], UNAVAILABLE);
+        assert_eq!(snapshot["refusals"][1]["reason"], QUEUE_ERROR);
+    }
+
+    #[test]
+    fn sanitizer_detector_masks_html_text_and_refuses_split_values() {
+        let detector = |site: &str, text: &str| {
+            assert_eq!(site, "archive-fixture.example");
+            Ok(text
+                .find("Editorial Fixture")
+                .map(|start| site_detector::Span {
+                    start,
+                    end: start + "Editorial Fixture".len(),
+                    kind: site_detector::Kind::Person,
+                })
+                .into_iter()
+                .collect())
+        };
+        let mut findings = Vec::new();
+        let html = html_detector::mask_html(
+            &detector,
+            "archive-fixture.example",
+            "<p>Editorial&#32;Fixture</p>",
+            &mut findings,
+        )
+        .unwrap();
+        assert_eq!(html, "<p>[pending]</p>");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].value, "Editorial Fixture");
+        assert_eq!(
+            html_detector::mask_html(
+                &detector,
+                "archive-fixture.example",
+                "<p>Editorial <b>Fixture</b></p>",
+                &mut Vec::new(),
+            ),
+            Err(UNMASKABLE),
+        );
+    }
+
+    #[tokio::test]
+    async fn sanitizer_detector_refuses_a_screenshot_span_split_across_nodes() {
+        let config = TestConfig::new();
+        let observation = DomObservation {
+            expected: Vec::new(),
+            originals: Vec::new(),
+            text: "Editorial Fixture".into(),
+            nodes: Some(vec!["Editorial ".into(), "Fixture".into()]),
+            rendered: Some("Editorial Fixture".into()),
+            origin: Some("https://archive-fixture.example".into()),
+        };
+        let detector = |_: &str, text: &str| {
+            Ok((text == "Editorial Fixture")
+                .then_some(site_detector::Span {
+                    start: 0,
+                    end: text.len(),
+                    kind: site_detector::Kind::Person,
+                })
+                .into_iter()
+                .collect())
+        };
+        let evaluate = |_: String| async { panic!("split observation must not reach DOM edit") };
+        let result = apply_dom_detector(
+            &detector,
+            config.directory(),
+            "fixture",
+            &observation,
+            &evaluate,
+            std::time::Instant::now(),
+            "archive-fixture.example",
+        )
+        .await;
+        assert_eq!(result, Err(UNMASKABLE));
+        assert!(!config.path().join("sanitizer-suggestions.jsonl").exists());
+    }
+
+    #[test]
+    fn sanitizer_detector_unset_preserves_json_observation_bytes() {
+        let config = TestConfig::new();
+        let stats = StatsStore::default();
+        let fixture = json!({"nested": ["Editorial Fixture", "fixture@example.test"], "id": 7});
+        let baseline = stats
+            .observe(config.directory(), |sanitizer| {
+                sanitizer.sanitize_json_counted(fixture.clone())
+            })
+            .unwrap();
+
+        let generation = stats.load(config.directory()).unwrap();
+        let mut observation = Observation {
+            sanitizer: &generation.sanitizer,
+            counts: vec![0; generation.rules.len()],
+            detector: None,
+            site: "(none)".into(),
+            findings: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_vec(&observation.json(fixture).unwrap()).unwrap(),
+            serde_json::to_vec(&baseline).unwrap(),
+        );
+        assert!(observation.findings.is_empty());
+        assert!(!config.path().join("sanitizer-suggestions.jsonl").exists());
     }
 
     #[test]
@@ -631,7 +1113,7 @@ mod tests {
         assert_eq!(
             snapshot["rules"][4],
             json!({
-                "index": 4, "placeholder": "[host]", "pattern_count": 1, "scope": "1 domains"
+                "index": 4, "placeholder": "[host]", "pattern_count": 1, "scope": "1 domains", "source": "operator"
             })
         );
         let response = snapshot.to_string();

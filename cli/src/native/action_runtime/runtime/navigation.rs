@@ -2602,7 +2602,8 @@ pub(crate) async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Res
             (ref_id, Value::Object(obj))
         })
         .collect();
-    crate::native::observation_sanitizer::sanitize_json(
+    crate::native::observation_sanitizer::sanitize_json_at(
+        Some(&url),
         json!({ "snapshot" : tree, "origin" : url, "refs" : refs }),
     )
 }

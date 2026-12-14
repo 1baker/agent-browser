@@ -569,7 +569,8 @@ pub async fn take_snapshot(
         return Ok("(empty page)".to_string());
     }
 
-    super::observation_sanitizer::observe_batch(|observation| {
+    let origin = super::observation_sanitizer::document_origin(client, session_id).await;
+    super::observation_sanitizer::observe_batch_at(origin.as_deref(), |observation| {
         let sanitized = observation.text(&trimmed)?;
         // Adjacent text nodes, one per line, so a value split across lines is rejoined.
         let names: Vec<&str> = tree_nodes
