@@ -833,8 +833,8 @@ mod tests {
             "../../../crates/agent-browser-sanitizer/sanitizer.json"
         ))
         .unwrap();
-        config["rules"][2]["domains"] = serde_json::json!(["example.internal"]);
-        config["rules"][3]["domains"] = serde_json::json!(["example-library.test"]);
+        config["rules"][0]["domains"] = serde_json::json!(["example.internal"]);
+        config["rules"][1]["domains"] = serde_json::json!(["example-library.test"]);
         let sanitizer =
             agent_browser_sanitizer::Sanitizer::from_config(&config.to_string()).unwrap();
         let expected = ["[email]", "[token]", "[host]", "[publication site]"].map(str::to_owned);

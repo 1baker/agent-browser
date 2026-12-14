@@ -396,7 +396,7 @@ mod tests {
         });
         assert_eq!(refused.unwrap_err(), FAILED);
         let snapshot = stats.response(directory());
-        assert_eq!(snapshot["counts"], json!([0, 1, 0, 0]));
+        assert_eq!(snapshot["counts"], json!([1, 0, 0, 0, 0, 0]));
         assert_eq!(snapshot["refusals"].as_array().unwrap().len(), 1);
         assert_eq!(snapshot["refusals"][0]["reason"], "failed");
     }
@@ -405,12 +405,21 @@ mod tests {
         let config = TestConfig::new();
         let stats = StatsStore::default();
         let initial = stats.response(config.directory());
-        assert_eq!(initial["rules"].as_array().unwrap().len(), 4);
-        assert_eq!(initial["counts"], json!([0, 0, 0, 0]));
+        let rules = initial["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 6);
+        for (index, placeholder) in ["[email]", "[token]", "[phone]", "[card]"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(rules[index]["index"], index);
+            assert_eq!(rules[index]["placeholder"], placeholder);
+            assert_eq!(rules[index]["scope"], "all sites");
+        }
+        assert_eq!(initial["counts"], json!([0, 0, 0, 0, 0, 0]));
 
         let mut rules: Value = serde_json::from_str(DEFAULT_CONFIG).unwrap();
-        rules["rules"][2]["domains"] = json!(["archive-fixture.example"]);
-        rules["rules"][2]["patterns"] = json!([r"\bEditorial Fixture\b"]);
+        rules["rules"][0]["domains"] = json!(["archive-fixture.example"]);
+        rules["rules"][0]["patterns"] = json!([r"\bEditorial Fixture\b"]);
         config.write(&rules.to_string());
         let output = stats
             .observe(config.directory(), |sanitizer| {
@@ -421,11 +430,11 @@ mod tests {
         assert_eq!(output, "[host] [host]");
 
         let snapshot = stats.response(config.directory());
-        assert_eq!(snapshot["counts"], json!([0, 0, 2, 0]));
+        assert_eq!(snapshot["counts"], json!([0, 0, 0, 0, 2, 0]));
         assert_eq!(
-            snapshot["rules"][2],
+            snapshot["rules"][4],
             json!({
-                "index": 2, "placeholder": "[host]", "pattern_count": 1, "scope": "1 domains"
+                "index": 4, "placeholder": "[host]", "pattern_count": 1, "scope": "1 domains"
             })
         );
         let response = snapshot.to_string();
@@ -455,7 +464,7 @@ mod tests {
             })
             .unwrap();
         let reset = stats.response(config.directory());
-        assert_eq!(reset["counts"], json!([0, 0, 0, 0]));
+        assert_eq!(reset["counts"], json!([0, 0, 0, 0, 0, 0]));
         assert_eq!(reset["refusals"], json!([]));
         assert!(reset["since_unix_ms"].as_u64() >= snapshot["since_unix_ms"].as_u64());
     }
@@ -479,7 +488,7 @@ mod tests {
             .iter()
             .all(|entry| entry["reason"] == "failed"));
         assert_eq!(refusals[49]["reason"], "inconclusive");
-        assert_eq!(snapshot["counts"], json!([0, 0, 0, 0]));
+        assert_eq!(snapshot["counts"], json!([0, 0, 0, 0, 0, 0]));
     }
 
     #[tokio::test]
@@ -517,7 +526,7 @@ mod tests {
             .await;
         assert_eq!(result.unwrap(), pixels);
         let current = stats.response(config.directory());
-        assert_eq!(current["counts"], json!([0, 1, 0, 0]));
+        assert_eq!(current["counts"], json!([1, 0, 0, 0, 0, 0]));
         assert_eq!(current["unattributed"], 0);
         assert_eq!(current["refusals"], json!([]));
     }

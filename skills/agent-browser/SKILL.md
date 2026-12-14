@@ -32,9 +32,9 @@ hostname, such as `example.org`.
 
 ## Observation exports
 
-Browser screenshots and DOM text exports use the observation sanitizer. Agent Browser
-loads the shipped rule table by default. To customize the patterns or OCR confidence
-threshold, copy the shipped `sanitizer.json` to `~/.agent-browser/sanitizer.json`
+Browser observation exports automatically redact email addresses, tokens, phone
+numbers, and Luhn-valid card numbers on every site. To add rules or change the
+OCR confidence threshold, copy the shipped `sanitizer.json` to `~/.agent-browser/sanitizer.json`
 (or to the directory set by `AGENT_BROWSER_HOME`). The screenshot check uses local
 Tesseract and English language data. The default confidence threshold is 80.
 The threshold applies to OCR words that closely resemble a protected original.

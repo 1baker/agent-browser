@@ -16,7 +16,10 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 mod literals;
+mod numeric;
 mod ocr;
+
+use numeric::Validator;
 
 pub const FAILED: &str = "sanitize_failed";
 
@@ -36,7 +39,48 @@ fn join_split_lines(text: &str) -> String {
 pub const INCONCLUSIVE: &str = "sanitize_inconclusive";
 const DEFAULT_CONFIG: &str = include_str!("../sanitizer.json");
 static DEFAULT_SANITIZER: OnceLock<Result<Arc<Sanitizer>, &'static str>> = OnceLock::new();
-const PLACEHOLDERS: [&str; 4] = ["[token]", "[email]", "[host]", "[publication site]"];
+const PLACEHOLDERS: [&str; 6] = [
+    "[email]",
+    "[token]",
+    "[phone]",
+    "[card]",
+    "[host]",
+    "[publication site]",
+];
+const BASELINE_RULES: [(&str, &[&str], Validator); 4] = [
+    (
+        "[email]",
+        &[r#"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"#],
+        Validator::Text,
+    ),
+    (
+        "[token]",
+        &[
+            r#"https?://[^\s<>"']*[?&](?:access_token|id_token|refresh_token|session_token|token|api[_-]?key|code|SAMLRequest|SAMLResponse|RelayState)=[^\s<>"']+"#,
+            r#"\b(?:Bearer[ \t]+|(?:access[_-]?token|id[_-]?token|refresh[_-]?token|session[_-]?token|token|api[_-]?key)[\s"']*[:=][\s"']*)[A-Za-z0-9._~+/%=-]+"#,
+            r#"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#,
+            r#"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,})"#,
+        ],
+        Validator::Text,
+    ),
+    ("[phone]", &[numeric::CANDIDATE], Validator::Phone),
+    ("[card]", &[numeric::CANDIDATE], Validator::Card),
+];
+
+// Keep token URLs whole and give valid card numbers priority over phones.
+// Public rule indexes still follow BASELINE_RULES order.
+const BASELINE_ORDER: [usize; 4] = [1, 0, 3, 2];
+
+fn placeholder_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        let alternatives = PLACEHOLDERS.map(regex::escape).join("|");
+        regex::RegexBuilder::new(&alternatives)
+            .case_insensitive(true)
+            .build()
+            .expect("escaped placeholders")
+    })
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +104,7 @@ struct Rule {
     patterns: Vec<Regex>,
     domains: Vec<Regex>,
     dom_patterns: Vec<(String, bool)>,
+    validator: Validator,
 }
 
 pub struct Sanitizer {
@@ -200,19 +245,33 @@ impl Sanitizer {
             .collect()
     }
 
+    /// Compile the built-in baseline, then append rules from the selected config.
     pub fn from_config(contents: &str) -> Result<Self, &'static str> {
         let config: Config = serde_json::from_str(contents).map_err(|_| FAILED)?;
-        if !(0.0..=100.0).contains(&config.minimum_ocr_confidence)
-            || config.rules.len() != PLACEHOLDERS.len()
-        {
+        if !(0.0..=100.0).contains(&config.minimum_ocr_confidence) {
             return Err(FAILED);
         }
         let mut rules = Vec::new();
         let mut original_tokens = HashSet::new();
-        for (rule, placeholder) in config.rules.into_iter().zip(PLACEHOLDERS) {
-            if rule.replacement != placeholder
-                // Host and publication-site rules opt in through the local config.
-                || (!matches!(placeholder, "[host]" | "[publication site]") && rule.patterns.is_empty() && rule.domains.is_empty())
+        let baseline = BASELINE_RULES
+            .into_iter()
+            .map(|(replacement, patterns, validator)| {
+                (
+                    RuleConfig {
+                        replacement: replacement.into(),
+                        patterns: patterns.iter().map(|pattern| (*pattern).into()).collect(),
+                        domains: Vec::new(),
+                    },
+                    validator,
+                )
+            });
+        let operator = config.rules.into_iter().map(|rule| (rule, Validator::Text));
+        for (rule, validator) in baseline.chain(operator) {
+            let placeholder = rule.replacement.as_str();
+            if !PLACEHOLDERS.contains(&placeholder)
+                || (!matches!(placeholder, "[host]" | "[publication site]")
+                    && rule.patterns.is_empty()
+                    && rule.domains.is_empty())
             {
                 return Err(FAILED);
             }
@@ -220,9 +279,11 @@ impl Sanitizer {
                 original_tokens.extend(ocr::tokens(domain));
                 original_tokens.extend(domain.split('.').flat_map(ocr::tokens));
             }
-            for pattern in &rule.patterns {
-                for literal in literals::pattern_literals(pattern) {
-                    original_tokens.extend(ocr::tokens(&literal));
+            if validator == Validator::Text {
+                for pattern in &rule.patterns {
+                    for literal in literals::pattern_literals(pattern) {
+                        original_tokens.extend(ocr::tokens(&literal));
+                    }
                 }
             }
             let mut dom_patterns: Vec<_> = rule
@@ -235,9 +296,7 @@ impl Sanitizer {
                 .into_iter()
                 .map(|pattern| {
                     let compiled = Regex::new(&format!("(?i:{pattern})")).map_err(|_| FAILED)?;
-                    if compiled.is_match("")
-                        || PLACEHOLDERS.iter().any(|value| compiled.is_match(value))
-                    {
+                    if compiled.is_match("") {
                         return Err(FAILED);
                     }
                     Ok(compiled)
@@ -263,6 +322,7 @@ impl Sanitizer {
                 patterns,
                 domains,
                 dom_patterns,
+                validator,
             });
         }
         Ok(Self {
@@ -275,20 +335,34 @@ impl Sanitizer {
     /// Build a page script that redacts visible DOM text and installs a restore callback.
     pub fn sanitize_dom(&self, restore_key: &str) -> String {
         let patterns: Vec<_> = self
-            .rules
-            .iter()
-            .flat_map(|rule| {
-                rule.dom_patterns
-                    .iter()
-                    .map(|(source, domain)| (&rule.replacement, source, domain))
+            .redaction_order()
+            .flat_map(|(index, rule)| {
+                rule.dom_patterns.iter().map(move |(source, domain)| {
+                    (
+                        &rule.replacement,
+                        source,
+                        domain,
+                        rule.validator,
+                        index >= BASELINE_RULES.len(),
+                    )
+                })
             })
             .collect();
         format!(
-            "{}({}, {})",
+            "{}({}, {}, {}, {})",
             include_str!("dom.js").trim(),
             serde_json::json!(patterns),
-            serde_json::json!(restore_key)
+            serde_json::json!(restore_key),
+            serde_json::json!(placeholder_pattern().as_str()),
+            serde_json::json!(numeric::PHONE_FORMAT),
         )
+    }
+
+    fn redaction_order(&self) -> impl Iterator<Item = (usize, &Rule)> {
+        BASELINE_ORDER
+            .into_iter()
+            .chain(BASELINE_RULES.len()..self.rules.len())
+            .map(|index| (index, &self.rules[index]))
     }
 
     pub fn restore_dom(restore_key: &str) -> String {
@@ -329,44 +403,41 @@ impl Sanitizer {
         mut audit: Option<&mut TextAudit>,
     ) -> String {
         let mut output = text.to_owned();
-        for (index, rule) in self.rules.iter().enumerate() {
+        for (index, rule) in self.redaction_order() {
+            let operator = index >= BASELINE_RULES.len();
             for pattern in &rule.patterns {
-                output = pattern
-                    .replace_all(&output, |captures: &regex::Captures<'_>| {
-                        let found = captures.get(0).expect("whole regex match");
-                        replaced(index, found.as_str());
-                        if let Some(audit) = audit.as_deref_mut() {
-                            audit.record_pattern(found.range(), &rule.replacement);
-                        }
-                        rule.replacement.as_str()
-                    })
-                    .into_owned();
-                if let Some(audit) = audit.as_deref_mut() {
-                    audit.finish_pattern();
+                let matches = pattern
+                    .find_iter(&output)
+                    .filter(|found| rule.validator.accepts(&output, found.range()));
+                if let Some(next) = replace_matches(
+                    &output,
+                    matches,
+                    &rule.replacement,
+                    operator,
+                    |original| replaced(index, original),
+                    audit.as_deref_mut(),
+                ) {
+                    output = next;
                 }
             }
             for domain in &rule.domains {
                 // The whole match includes delimiters. Re-scan from immediately
                 // after each host so the delimiter can be shared by adjacent hosts.
                 let mut offset = 0;
-                while let Some(found) = domain
-                    .captures_at(&output, offset)
-                    .and_then(|captures| captures.get(1))
-                {
-                    let start = found.start();
-                    replaced(index, found.as_str());
-                    if let Some(audit) = audit.as_deref_mut() {
-                        // Translate the current match back to the start of this
-                        // pass. Earlier replacements only shifted its offset.
-                        let source_start = audit.copied_through + (start - offset);
-                        let source_end = source_start + found.as_str().len();
-                        audit.record_pattern(source_start..source_end, &rule.replacement);
-                    }
-                    output.replace_range(found.range(), &rule.replacement);
-                    offset = start + rule.replacement.len();
-                }
-                if let Some(audit) = audit.as_deref_mut() {
-                    audit.finish_pattern();
+                let matches = std::iter::from_fn(|| {
+                    let found = domain.captures_at(&output, offset)?.get(1)?;
+                    offset = found.end();
+                    Some(found)
+                });
+                if let Some(next) = replace_matches(
+                    &output,
+                    matches,
+                    &rule.replacement,
+                    operator,
+                    |original| replaced(index, original),
+                    audit.as_deref_mut(),
+                ) {
+                    output = next;
                 }
             }
         }
@@ -574,6 +645,58 @@ impl Sanitizer {
     }
 }
 
+fn replace_matches<'text>(
+    text: &'text str,
+    matches: impl Iterator<Item = regex::Match<'text>>,
+    replacement: &str,
+    operator: bool,
+    mut replaced: impl FnMut(&str),
+    mut audit: Option<&mut TextAudit>,
+) -> Option<String> {
+    let mut next = String::new();
+    let mut copied = 0;
+    let mut protected =
+        (operator && text.contains('[')).then(|| placeholder_pattern().find_iter(text).peekable());
+    let mut emit = |start, end| {
+        if start < end {
+            replaced(&text[start..end]);
+            if let Some(audit) = audit.as_deref_mut() {
+                audit.record_pattern(start..end, replacement);
+            }
+            next.push_str(&text[copied..start]);
+            next.push_str(replacement);
+            copied = end;
+        }
+    };
+    for found in matches {
+        let mut start = found.start();
+        if let Some(protected) = protected.as_mut() {
+            while let Some(item) = protected.peek() {
+                if item.start() >= found.end() {
+                    break;
+                }
+                if item.end() > start {
+                    emit(start, item.start());
+                    start = item.end();
+                }
+                if item.end() > found.end() {
+                    break;
+                }
+                protected.next();
+            }
+        }
+        emit(start, found.end());
+    }
+    if copied == 0 {
+        return None;
+    }
+    if let Some(audit) = audit {
+        audit.finish_pattern();
+    }
+    next.push_str(&text[copied..]);
+    Some(next)
+}
+
 async fn local_ocr(screenshot: &[u8]) -> Result<String, &'static str> {
     let mut child = Command::new("tesseract")
         .args(["stdin", "stdout", "-l", "eng", "tsv"])
@@ -610,6 +733,183 @@ mod tests {
     }
 
     #[test]
+    fn baseline_survives_operator_only_config() {
+        let config = serde_json::json!({
+            "minimum_ocr_confidence": 80,
+            "rules": [{"replacement": "[publication site]", "patterns": ["Fixture Archive"]}]
+        });
+        let sanitizer = Sanitizer::from_config(&config.to_string()).unwrap();
+        assert_eq!(
+            sanitizer.sanitize_text("home@example.test and Bearer fixture-only at Fixture Archive"),
+            "[email] and [token] at [publication site]"
+        );
+    }
+
+    #[test]
+    fn legacy_operator_rows_follow_the_baseline() {
+        let config = serde_json::json!({
+            "minimum_ocr_confidence": 80,
+            "rules": [
+                {"replacement": "[token]", "patterns": ["FixtureSecret"]},
+                {"replacement": "[email]", "patterns": ["FixtureMailbox"]},
+                {"replacement": "[host]", "domains": ["private.example.test"]},
+                {"replacement": "[publication site]", "patterns": ["Fixture Archive"]}
+            ]
+        });
+        let sanitizer = Sanitizer::from_config(&config.to_string()).unwrap();
+        let (output, counts) = sanitizer
+            .sanitize_json_counted(serde_json::json!(
+                "FixtureSecret FixtureMailbox private.example.test Fixture Archive user@example.test"
+            ))
+            .unwrap();
+        assert_eq!(output, "[token] [email] [host] [publication site] [email]");
+        assert_eq!(counts, [1, 0, 0, 0, 1, 1, 1, 1]);
+        let placeholders: Vec<_> = sanitizer
+            .rule_summaries()
+            .into_iter()
+            .map(|rule| rule.placeholder)
+            .collect();
+        assert_eq!(
+            placeholders,
+            [
+                "[email]",
+                "[token]",
+                "[phone]",
+                "[card]",
+                "[token]",
+                "[email]",
+                "[host]",
+                "[publication site]"
+            ]
+        );
+    }
+
+    #[test]
+    fn operator_patterns_cannot_replace_baseline_placeholders() {
+        let config = serde_json::json!({
+            "minimum_ocr_confidence": 80,
+            "rules": [{"replacement": "[host]", "patterns": [r"\[email\] FixtureSecret", r"\[email\]", "user@example.test"]}]
+        });
+        let sanitizer = Sanitizer::from_config(&config.to_string()).unwrap();
+        let input = "user@example.test";
+        assert_eq!(sanitizer.sanitize_text(input), "[email]");
+        let combined = "user@example.test FixtureSecret";
+        assert_eq!(sanitizer.sanitize_text(combined), "[email][host]");
+        let report = dom_report(&sanitizer, &[input, combined]);
+        assert_eq!(report[0]["rendered"], "[email]");
+        assert_eq!(report[1]["rendered"], "[email][host]");
+    }
+
+    fn dom_report(sanitizer: &Sanitizer, inputs: &[&str]) -> Value {
+        use std::io::Write;
+        let mut child = std::process::Command::new("node")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/dom-fixture.cjs"
+            ))
+            .arg("--vectors")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("Node is required for the synthetic DOM fixture");
+        let payload = serde_json::json!({
+            "expression": sanitizer.sanitize_dom("restoreFixture"),
+            "inputs": inputs
+        });
+        write!(child.stdin.take().unwrap(), "{payload}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    #[test]
+    fn numeric_baseline_agrees_in_rust_and_dom() {
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let vectors = [
+            ("+1 (515) 555-0134", "[phone]"),
+            ("(515) 555-0134", "[phone]"),
+            ("Phone:515-555-0134", "Phone:[phone]"),
+            ("515-555-0134", "[phone]"),
+            ("515.555.0134", "[phone]"),
+            ("+44 20 7946 0958", "[phone]"),
+            ("+442079460958", "[phone]"),
+            ("2026-12-14", "2026-12-14"),
+            ("06:20:31", "06:20:31"),
+            (
+                "10.1021/acs.macromol.5b01234",
+                "10.1021/acs.macromol.5b01234",
+            ),
+            ("978-0-306-40615-7", "978-0-306-40615-7"),
+            ("2401.12345", "2401.12345"),
+            ("0.28.0-58a3ca48", "0.28.0-58a3ca48"),
+            ("41.5868, -93.6250", "41.5868, -93.6250"),
+            ("$1,234,567.89", "$1,234,567.89"),
+            ("62aff56c9906da4e", "62aff56c9906da4e"),
+            ("4410293847", "4410293847"),
+            ("a515-555-0134", "a515-555-0134"),
+            ("é515-555-0134", "é515-555-0134"),
+            ("515-555-0134/path", "515-555-0134/path"),
+            ("4111 1111 1111 1111", "[card]"),
+            ("4111 1111 1111 1112", "4111 1111 1111 1112"),
+            ("4111111111111111", "[card]"),
+            ("(4111111111111111)", "([card])"),
+            ("4111-1111-1111-1111", "[card]"),
+            ("3782-8224-6310-005", "[card]"),
+            ("3782-8224-6310-006", "[phone]"),
+            (
+                "Phone 515-555-0134 and card 4111 1111 1111 1111.",
+                "Phone [phone] and card [card].",
+            ),
+        ];
+        let inputs: Vec<_> = vectors.iter().map(|&(input, _)| input).collect();
+        let report = dom_report(&sanitizer, &inputs);
+        for (index, (input, expected)) in vectors.into_iter().enumerate() {
+            assert_eq!(sanitizer.sanitize_text(input), expected, "Rust: {input}");
+            assert_eq!(report[index]["report"]["ok"], true, "DOM: {input}");
+            assert_eq!(report[index]["rendered"], expected, "DOM: {input}");
+            assert_eq!(report[index]["restored"], input, "restore: {input}");
+        }
+    }
+
+    #[test]
+    fn numeric_ocr_requires_expected_placeholders_and_refuses_residuals() {
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let expected = ["[phone]".into(), "[card]".into()];
+        let clean = tsv(&[("[phone]", 95.0), ("[card]", 95.0)]);
+        assert_eq!(sanitizer.verify_ocr(&clean, &expected, &[]), Ok(()));
+        let incomplete = tsv(&[("[phone]", 95.0)]);
+        assert_eq!(
+            sanitizer.verify_ocr(&incomplete, &expected, &[]),
+            Err(INCONCLUSIVE)
+        );
+        for words in [&["515-555-0134"][..], &["4111", "1111", "1111", "1111"]] {
+            let words: Vec<_> = words.iter().map(|word| (*word, 95.0)).collect();
+            assert_eq!(sanitizer.verify_ocr(&tsv(&words), &[], &[]), Err(FAILED));
+        }
+    }
+
+    #[test]
+    fn operator_rules_use_the_extended_placeholder_allowlist() {
+        let mut config = serde_json::json!({
+            "minimum_ocr_confidence": 80,
+            "rules": [
+                {"replacement": "[phone]", "patterns": ["FixtureLine"]},
+                {"replacement": "[card]", "patterns": ["FixtureCard"]}
+            ]
+        });
+        let sanitizer = Sanitizer::from_config(&config.to_string()).unwrap();
+        assert_eq!(
+            sanitizer.sanitize_text("FixtureLine FixtureCard"),
+            "[phone] [card]"
+        );
+        config["rules"][1]["replacement"] = serde_json::json!("[other]");
+        assert_eq!(
+            Sanitizer::from_config(&config.to_string()).err(),
+            Some(FAILED)
+        );
+    }
+
+    #[test]
     fn counted_json_tracks_decoded_keys_and_values() {
         let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
         let input =
@@ -620,7 +920,7 @@ mod tests {
             output,
             serde_json::json!({"key [email]": ["[email]", "[email]", 42]})
         );
-        assert_eq!(counts, vec![0, 3, 0, 0]);
+        assert_eq!(counts, vec![3, 0, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -674,7 +974,7 @@ mod tests {
     #[test]
     fn audit_text_reports_the_replacements_redaction_makes() {
         let mut config: Value = serde_json::from_str(DEFAULT_CONFIG).unwrap();
-        config["rules"][3]["domains"] = serde_json::json!(["publication.example.test"]);
+        config["rules"][1]["domains"] = serde_json::json!(["publication.example.test"]);
         let sanitizer = Sanitizer::from_config(&config.to_string()).unwrap();
 
         for text in [
@@ -764,8 +1064,8 @@ mod tests {
         std::fs::create_dir(&config_dir).unwrap();
         let fallback = Sanitizer::load(&config_dir).unwrap();
         let mut config: Value = serde_json::from_str(DEFAULT_CONFIG).unwrap();
-        config["rules"][3]["domains"] = serde_json::json!(["example-library.test"]);
-        config["rules"][3]["patterns"] = serde_json::json!([r"\bExample Archive\b"]);
+        config["rules"][1]["domains"] = serde_json::json!(["example-library.test"]);
+        config["rules"][1]["patterns"] = serde_json::json!([r"\bExample Archive\b"]);
         std::fs::write(config_dir.join("sanitizer.json"), config.to_string()).unwrap();
         let configured = Sanitizer::load(&config_dir).unwrap();
         std::fs::remove_dir_all(config_dir).unwrap();
@@ -787,7 +1087,7 @@ mod tests {
             );
         }
         assert_eq!(
-            serde_json::from_str::<Value>(DEFAULT_CONFIG).unwrap()["rules"][3],
+            serde_json::from_str::<Value>(DEFAULT_CONFIG).unwrap()["rules"][1],
             serde_json::json!({"replacement": "[publication site]"})
         );
     }
@@ -799,7 +1099,7 @@ mod tests {
         std::fs::create_dir(&config_dir).unwrap();
         let fallback = Sanitizer::load(&config_dir).unwrap();
         let mut config: Value = serde_json::from_str(DEFAULT_CONFIG).unwrap();
-        config["rules"][2]["domains"] = serde_json::json!(["example.internal"]);
+        config["rules"][0]["domains"] = serde_json::json!(["example.internal"]);
         std::fs::write(config_dir.join("sanitizer.json"), config.to_string()).unwrap();
         let configured = Sanitizer::load(&config_dir).unwrap();
         std::fs::remove_dir_all(config_dir).unwrap();

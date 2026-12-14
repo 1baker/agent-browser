@@ -6,7 +6,7 @@ const vm = require("node:vm");
 
 const script = fs.readFileSync(path.join(__dirname, "../src/dom.js"), "utf8");
 
-const shippedEmailPatterns = require("../sanitizer.json").rules
+const legacyEmailPatterns = require("./legacy-config.json").rules
     .filter(rule => rule.replacement === "[email]")
     .flatMap(rule => rule.patterns.map(pattern => [rule.replacement, pattern, false]));
 
@@ -44,7 +44,7 @@ function fixture(opaqueTag, parts = ["fixture@example.test and ACS"]) {
         NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4 },
         setTimeout: callback => { timer = callback; },
     });
-    const patterns = shippedEmailPatterns;
+    const patterns = legacyEmailPatterns;
     const report = vm.runInContext(`${script.trim()}(${JSON.stringify(patterns)}, "restoreFixture")`, context);
     return { report, text: nodes[0], rendered, original, restore: () => timer?.() };
 }
@@ -95,7 +95,7 @@ test("rolls back node edits when a split email remains after redaction", () => {
 });
 
 const { evaluate, fixtures } = require("./dom-fixture.cjs");
-const rules = require("../sanitizer.json").rules.flatMap(({ replacement, patterns = [], domains = [] }) => [
+const rules = require("./legacy-config.json").rules.flatMap(({ replacement, patterns = [], domains = [] }) => [
     ...patterns.map(pattern => [replacement, pattern, false]),
     ...domains.map(domain => [
         replacement,

@@ -560,3 +560,104 @@ async fn sanitizer_redteam_pixel_oracle_rejects_token_without_dom_signal() {
         .any(|method| method == "Page.captureScreenshot"));
     println!("| pixels-only token | blocked |");
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn sanitizer_redteam_numeric_screenshot_shows_both_placeholders() {
+    if ocr_available().is_err() {
+        return;
+    }
+    let _env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_HOME"]);
+    let scratch = Scratch::new();
+    let fixture: Fixture = serde_json::from_str(include_str!(
+        "../../../../../crates/agent-browser-sanitizer/tests/numeric-page.json"
+    ))
+    .unwrap();
+    let html = crate::native::observation_sanitizer::sanitize_html(
+        fixture.html.clone(),
+        FIXTURE_ORIGIN.into(),
+    )
+    .unwrap();
+    assert_eq!(html["html"], "<p>Phone [phone] and card [card]</p>");
+    let (client, _methods, _peer) =
+        fixture_peer(&fixture, include_bytes!("redteam-numeric-placeholder.png")).await;
+    let path = scratch.0.join("numeric-baseline.png");
+    screenshot(&client, &path).await.unwrap();
+    let output = independent_ocr(&path);
+    for (secret, placeholder) in [
+        ("515-555-0134", "[phone]"),
+        ("4111 1111 1111 1111", "[card]"),
+    ] {
+        assert_absent(&fixture.id, &output, secret);
+        assert!(
+            output.contains(placeholder),
+            "missing {placeholder} in pixels"
+        );
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn sanitizer_redteam_residual_phone_refuses_capture() {
+    assert_numeric_ocr_refuses(
+        "residual-phone",
+        include_bytes!("redteam-residual-phone.png"),
+        Some("515-555-0134"),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn sanitizer_redteam_residual_card_refuses_capture() {
+    assert_numeric_ocr_refuses(
+        "residual-card",
+        include_bytes!("redteam-residual-card.png"),
+        Some("4111 1111 1111 1111"),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn sanitizer_redteam_ocr_error_refuses_capture() {
+    assert_numeric_ocr_refuses(
+        "ocr-error",
+        &include_bytes!("redteam-numeric-placeholder.png")[..16],
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::await_holding_lock)]
+async fn assert_numeric_ocr_refuses(id: &str, pixels: &[u8], residual: Option<&str>) {
+    if ocr_available().is_err() {
+        return;
+    }
+    let _env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_HOME"]);
+    let scratch = Scratch::new();
+    // Keep the DOM clean so only OCR can detect the residual.
+    let clean = fixtures()
+        .into_iter()
+        .find(|fixture| fixture.id == "clean")
+        .unwrap();
+    let expected = if let Some(original) = residual {
+        let input = scratch.0.join("input.png");
+        std::fs::write(&input, pixels).unwrap();
+        assert!(compact(&independent_ocr(&input)).contains(&compact(original)));
+        agent_browser_sanitizer::FAILED
+    } else {
+        agent_browser_sanitizer::INCONCLUSIVE
+    };
+    let (client, mut methods, _peer) = fixture_peer(&clean, pixels).await;
+    let path = scratch.0.join(format!("{id}.png"));
+    let result = screenshot(&client, &path).await;
+    assert_eq!(
+        result.as_ref().err().map(String::as_str),
+        Some(expected),
+        "{id}"
+    );
+    assert_refused(id, result, &path);
+    assert!(std::iter::from_fn(|| methods.try_recv().ok())
+        .any(|method| method == "Page.captureScreenshot"));
+}
