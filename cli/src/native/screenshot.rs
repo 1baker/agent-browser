@@ -157,7 +157,8 @@ pub async fn take_screenshot(
     };
 
     if !annotations.is_empty() {
-        super::observation_sanitizer::observe_batch(|observation| {
+        let origin = super::observation_sanitizer::document_origin(client, session_id).await;
+        super::observation_sanitizer::observe_batch_at(origin.as_deref(), |observation| {
             for annotation in &mut annotations {
                 if let Some(name) = &mut annotation.name {
                     *name = observation.text(name)?;
@@ -873,6 +874,7 @@ mod tests {
             |_| async { Err("script unavailable".into()) },
             async { panic!("capture must stay uncalled without DOM access") },
             false,
+            None,
         )
         .await;
         assert_eq!(result.unwrap_err(), "sanitize_failed");

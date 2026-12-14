@@ -1312,7 +1312,10 @@ pub(crate) mod action_commands {
             &state.iframe_sessions,
         )
         .await?;
-        crate::native::observation_sanitizer::sanitize_json(json!({ "text" : text }))
+        crate::native::observation_sanitizer::sanitize_json_at(
+            Some(mgr.active_page_url().unwrap_or_default()),
+            json!({ "text" : text }),
+        )
     }
     pub(crate) async fn handle_innerhtml(
         cmd: &Value,
@@ -1332,7 +1335,10 @@ pub(crate) mod action_commands {
             &state.iframe_sessions,
         )
         .await?;
-        crate::native::observation_sanitizer::sanitize_json(json!({ "html" : html }))
+        crate::native::observation_sanitizer::sanitize_json_at(
+            Some(mgr.active_page_url().unwrap_or_default()),
+            json!({ "html" : html }),
+        )
     }
     pub(crate) async fn handle_inputvalue(
         cmd: &Value,
@@ -1352,7 +1358,10 @@ pub(crate) mod action_commands {
             &state.iframe_sessions,
         )
         .await?;
-        crate::native::observation_sanitizer::sanitize_json(json!({ "value" : value }))
+        crate::native::observation_sanitizer::sanitize_json_at(
+            Some(mgr.active_page_url().unwrap_or_default()),
+            json!({ "value" : value }),
+        )
     }
     pub(crate) async fn handle_setvalue(
         cmd: &Value,

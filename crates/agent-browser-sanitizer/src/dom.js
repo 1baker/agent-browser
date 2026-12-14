@@ -1,4 +1,4 @@
-((patterns, key, placeholders = "(?!)", phoneFormat = "(?!)") => {
+((patterns, key, placeholders = "(?!)", phoneFormat = "(?!)", detect = false) => {
     const changes = [];
     const masks = [];
     const paintMasks = [];
@@ -12,6 +12,7 @@
     const expected = new Set();
     const originals = new Set();
     const visibleText = [];
+    const detectorNodes = [];
     const roots = [document];
     const expressions = patterns.map(([replacement, source, domain, validator, operator]) =>
         [replacement, new RegExp(source, "gi"), domain, validator, operator]
@@ -230,6 +231,7 @@
                     if (parent && !parent.closest("script,style,noscript,template") && visible(parent)) {
                         visibleText.push(node);
                         consider(node, "data");
+                        if (detect) detectorNodes.push([node, "data"]);
                     }
                     continue;
                 }
@@ -307,6 +309,48 @@
         if (rendered.flatMap(value => [value, joinSplitLines(value)]).some(hasMatch)) {
             restore();
             return { ok: false, reason: "rendered_text_match" };
+        }
+        if (detect) {
+            const before = detectorNodes.map(([node, property]) => node[property]);
+            let applied = false;
+            const valid = () => globalThis[key] === restore
+                && checks.every(([, check]) => check());
+            restore.applyDetector = edits => {
+                if (applied || !valid() || detectorNodes.some(([node, property], index) =>
+                    !node.isConnected || node[property] !== before[index])) return null;
+                if (!Array.isArray(edits) || edits.length !== before.length) return null;
+                applied = true;
+                for (let index = 0; index < edits.length; index++) {
+                    const next = edits[index];
+                    if (next === null) continue;
+                    const [node, property] = detectorNodes[index];
+                    const previous = before[index];
+                    // Existing baseline checks refer to the pre-detector state.
+                    // Verify the effective state directly before and after capture.
+                    undo.push(() => {
+                        if (node[property] !== next) return node[property] === previous;
+                        node[property] = previous;
+                        return node[property] === previous;
+                    });
+                    node[property] = next;
+                }
+                const effective = before.map((value, index) => edits[index] ?? value);
+                const renderedNow = () => roots.filter(root => root.nodeType === 9).map(root => root.body.innerText);
+                const after = renderedNow();
+                restore.checkDetector = () => globalThis[key] === restore
+                    && checks.every(([reason, check]) => reason === "text_check_failed" || check())
+                    && detectorNodes.every(([node, property], index) =>
+                        node.isConnected && node[property] === effective[index])
+                    && JSON.stringify(renderedNow()) === JSON.stringify(after);
+                return restore.checkDetector()
+                    ? after.concat(detectorNodes.map(([node, property]) => node[property])).join("\n")
+                    : null;
+            };
+            return {
+                ok: true, expected: [...expected], originals: [...originals],
+                text: rendered.concat(visibleText.map(node => node.data)).join("\n"),
+                nodes: before, rendered: rendered.join("\n"), origin: globalThis.location.href,
+            };
         }
         const text = rendered.concat(visibleText.map(node => node.data)).join("\n");
         return { ok: true, expected: [...expected], originals: [...originals], text };

@@ -143,6 +143,7 @@ pub struct RuleSummary {
     placeholder: String,
     pattern_count: usize,
     scope: String,
+    source: &'static str,
 }
 
 /// A replacement reported against the original text, with one-based line and
@@ -259,6 +260,11 @@ impl Sanitizer {
                 index,
                 placeholder: rule.replacement.clone(),
                 pattern_count: rule.patterns.len(),
+                source: if index < BASELINE_RULES.len() {
+                    "baseline"
+                } else {
+                    "operator"
+                },
                 scope: if rule.domains.is_empty() {
                     "all sites".into()
                 } else {
@@ -375,6 +381,10 @@ impl Sanitizer {
 
     /// Build a page script that redacts visible DOM text and installs a restore callback.
     pub fn sanitize_dom(&self, restore_key: &str) -> String {
+        self.sanitize_dom_with_detector(restore_key, false)
+    }
+
+    pub fn sanitize_dom_with_detector(&self, restore_key: &str, detect: bool) -> String {
         let patterns: Vec<_> = self
             .redaction_order()
             .flat_map(|(index, rule)| {
@@ -390,12 +400,13 @@ impl Sanitizer {
             })
             .collect();
         format!(
-            "{}({}, {}, {}, {})",
+            "{}({}, {}, {}, {}, {})",
             include_str!("dom.js").trim(),
             serde_json::json!(patterns),
             serde_json::json!(restore_key),
             serde_json::json!(placeholder_pattern().as_str()),
             serde_json::json!(numeric::PHONE_FORMAT),
+            detect,
         )
     }
 

@@ -86,7 +86,10 @@ pub(crate) mod action_commands {
                     &state.iframe_sessions,
                 )
                 .await?;
-                crate::native::observation_sanitizer::sanitize_json(json!({ "text" : text }))
+                crate::native::observation_sanitizer::sanitize_json_at(
+                    Some(mgr.active_page_url().unwrap_or_default()),
+                    json!({ "text" : text }),
+                )
             }
             _ => Err(format!("Unknown subaction: {}", subaction)),
         }

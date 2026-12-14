@@ -46,6 +46,13 @@ A screenshot that cannot be sanitized or verified returns `sanitize_failed` or
 `sanitize_inconclusive` without publishing an image.
 The JSON failure can include `failure.sanitizerReason` with the stage and any
 matched placeholder. The Sanitizer dashboard shows the same redacted detail.
+
+Set `AGENT_BROWSER_DETECTOR_URL` in the runtime host environment to enable
+site-specific detection. The endpoint must use the literal loopback host
+`127.0.0.1` or `[::1]`. The host sends text after rule redaction and masks
+detected spans with `[pending]`. If detection, masking, or suggestion storage
+fails, the host refuses the observation. Leave the variable unset to use the
+existing rules alone. The Sanitizer dashboard shows suggestion metadata.
 Page PDFs are unavailable while sanitizing until the Sanitizer can verify them.
 
 Use `agent-browser sanitize audit [--rules <file>] [--json] <path>...` to

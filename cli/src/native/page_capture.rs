@@ -35,10 +35,16 @@ pub(crate) mod action_commands {
                             .to_string(),
                     );
                 }
+                let origin = if crate::native::observation_sanitizer::detector_configured() {
+                    Some(wb.get_url().await.unwrap_or_default())
+                } else {
+                    None
+                };
                 let base64_data = crate::native::observation_sanitizer::capture_with_dom(
                     |expression| async move { wb.evaluate(&format!("return {expression};")).await },
                     cancellable(wb.screenshot(), cancellation.clone()),
                     true,
+                    origin.as_deref(),
                 )
                 .await?;
                 let path = cmd.get("path").and_then(|v| v.as_str());

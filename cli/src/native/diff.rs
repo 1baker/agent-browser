@@ -288,7 +288,7 @@ pub(crate) mod action_commands {
         ProcessExitObservation, WaitUntil,
     };
     use crate::native::diff;
-    use crate::native::observation_sanitizer::{load, sanitize_json};
+    use crate::native::observation_sanitizer::{load, sanitize_json_at};
     use crate::native::screenshot::{self, ScreenshotOptions};
     use crate::native::service_diagnostics::truncate_utf8;
     use crate::native::snapshot::{self, SnapshotOptions};
@@ -338,24 +338,35 @@ pub(crate) mod action_commands {
             Some(b) => b.to_string(),
             None => String::new(),
         };
-        snapshot_diff_response(&baseline_text, &current)
+        snapshot_diff_response(
+            &baseline_text,
+            &current,
+            Some(mgr.active_page_url().unwrap_or_default()),
+        )
     }
-    pub(super) fn snapshot_diff_response(baseline: &str, current: &str) -> Result<Value, String> {
+    pub(super) fn snapshot_diff_response(
+        baseline: &str,
+        current: &str,
+        origin: Option<&str>,
+    ) -> Result<Value, String> {
         let baseline = load()?.sanitize_text(baseline);
         let result = diff::diff_snapshots(&baseline, current);
-        sanitize_json(json!({
-            "diff": result.diff,
-            "additions": result.additions,
-            "removals": result.removals,
-            "unchanged": result.unchanged,
-            "changed": result.changed,
-        }))
+        sanitize_json_at(
+            origin,
+            json!({
+                "diff": result.diff,
+                "additions": result.additions,
+                "removals": result.removals,
+                "unchanged": result.unchanged,
+                "changed": result.changed,
+            }),
+        )
     }
 
     #[test]
     fn sanitizer_export_redacts_removed_text_in_snapshot_diff() {
         let response =
-            snapshot_diff_response("- link: fixture@example.test", "- link: ACS").unwrap();
+            snapshot_diff_response("- link: fixture@example.test", "- link: ACS", None).unwrap();
         let diff = response["diff"].as_str().unwrap();
         assert!(diff.contains("[email]"));
         assert!(diff.contains("ACS"));
@@ -404,10 +415,13 @@ pub(crate) mod action_commands {
         )
         .await?;
         let result = diff::diff_text(&snap1, &snap2);
-        sanitize_json(json!(
-            { "diff" : result, "url1" : url1, "url2" : url2, "snapshot1" : snap1,
-            "snapshot2" : snap2, }
-        ))
+        sanitize_json_at(
+            None,
+            json!(
+                { "diff" : result, "url1" : url1, "url2" : url2, "snapshot1" : snap1,
+                "snapshot2" : snap2, }
+            ),
+        )
     }
     pub(crate) async fn handle_diff_screenshot(
         cmd: &Value,
