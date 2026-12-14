@@ -407,7 +407,7 @@ impl Sanitizer {
     }
 
     pub fn restore_dom(restore_key: &str) -> String {
-        format!("(() => {{ const restore = globalThis[{}]; if (typeof restore !== 'function') return false; restore(); return true; }})()", serde_json::json!(restore_key))
+        format!("(() => {{ const restore = globalThis[{}]; if (typeof restore !== 'function') return false; return restore() === true; }})()", serde_json::json!(restore_key))
     }
 
     /// Redact a single browser string, with token URLs handled before emails and hosts.

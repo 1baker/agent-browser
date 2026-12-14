@@ -3275,6 +3275,9 @@ OCR confidence threshold, copy the shipped `sanitizer.json` to `~/.agent-browser
 Tesseract and English language data. The default confidence threshold is 80.
 The threshold applies to OCR words that closely resemble a protected original.
 An image with no recognized words passes the OCR check.
+During screenshot capture, the sanitizer masks media, cross-origin frames, and
+form fields that match redaction rules. It suppresses CSS images and generated
+content, then restores the page after capture. The image still goes through OCR.
 A screenshot that cannot be sanitized or verified returns `sanitize_failed` or
 `sanitize_inconclusive` without publishing an image.
 The JSON failure can include `failure.sanitizerReason` with the stage and any

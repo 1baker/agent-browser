@@ -2,6 +2,11 @@
   "id": "numeric-baseline",
   "text": "Phone 515-555-0134 and card 4111 1111 1111 1111",
   "html": "<p>Phone 515-555-0134 and card 4111 1111 1111 1111</p>",
+  "elements": [
+    {"localName": "img"},
+    {"localName": "iframe", "contentDocument": null},
+    {"localName": "div", "backgroundImage": "url(fixture.png)", "::before": "generated label"}
+  ],
   "dom": "redacted",
   "pixels": "numeric-placeholder"
 }
