@@ -928,7 +928,7 @@ fn confirm_joined_is_masked(
 }
 
 #[cfg(test)]
-pub(super) use tests::test_override;
+pub(super) use tests::isolated_test_home;
 
 #[cfg(test)]
 mod tests {
@@ -938,17 +938,49 @@ mod tests {
     const DEFAULT_CONFIG: &str =
         include_str!("../../../crates/agent-browser-sanitizer/sanitizer.json");
 
-    pub(in crate::native) struct TestConfig(PathBuf);
+    struct TestConfig(PathBuf);
 
-    pub(in crate::native) fn test_override(env: &crate::test_utils::EnvGuard) -> TestConfig {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static TEST_GENERATION: AtomicUsize = AtomicUsize::new(1);
+    /// The child alone owns the effective config and process-wide statistics.
+    /// The parent keeps the scratch directory alive until the child exits.
+    pub(in crate::native) fn isolated_test_home(
+        test_name: &str,
+        config: Option<&str>,
+    ) -> Option<PathBuf> {
+        const CHILD_TEST: &str = "AGENT_BROWSER_SANITIZER_CHILD_TEST";
+        if std::env::var(CHILD_TEST).as_deref() == Ok(test_name) {
+            return Some(PathBuf::from(
+                std::env::var_os("AGENT_BROWSER_HOME").expect("child sanitizer home"),
+            ));
+        }
+
         let home = TestConfig::new();
-        let padding = " ".repeat(TEST_GENERATION.fetch_add(1, Ordering::Relaxed));
-        home.write(&format!("{DEFAULT_CONFIG}{padding}"));
-        env.set("AGENT_BROWSER_HOME", home.path().to_str().unwrap());
-        sanitize_json_at(None, Value::Null).unwrap();
-        home
+        if let Some(config) = config {
+            home.write(config);
+        }
+        let (_, harness_name) = test_name.split_once("::").expect("qualified test name");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", harness_name])
+            .env_clear()
+            .env(CHILD_TEST, test_name)
+            .env("AGENT_BROWSER_HOME", home.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("XDG_RUNTIME_DIR", home.path());
+        for name in ["PATH", "SystemRoot", "RUST_MIN_STACK"] {
+            if let Some(value) = std::env::var_os(name) {
+                child.env(name, value);
+            }
+        }
+        let output = child.output().expect("run isolated sanitizer fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "isolated sanitizer fixture {test_name} exited with {}\n{stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+        None
     }
 
     impl TestConfig {
@@ -958,7 +990,7 @@ mod tests {
             Self(path)
         }
 
-        pub(in crate::native) fn path(&self) -> &Path {
+        fn path(&self) -> &Path {
             &self.0
         }
 

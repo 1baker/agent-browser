@@ -183,8 +183,8 @@ pub(crate) use action_commands::*;
 #[cfg(test)]
 mod tests {
     use super::handle_pdf;
+    use crate::native::observation_sanitizer::isolated_test_home;
     use crate::native::{action_runtime::runtime::DaemonState, browser::BrowserManager};
-    use crate::test_utils::EnvGuard;
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{json, Value};
     use std::fs;
@@ -193,31 +193,60 @@ mod tests {
 
     #[tokio::test]
     async fn pdf_refuses_valid_sanitizer_override_before_printing() {
-        assert_pdf_refused(
+        let Some(home) = isolated_test_home(
+            concat!(
+                module_path!(),
+                "::pdf_refuses_valid_sanitizer_override_before_printing"
+            ),
             Some(include_str!(
                 "../../../crates/agent-browser-sanitizer/sanitizer.json"
             )),
-            "sanitize_unsupported",
-        )
-        .await;
+        ) else {
+            return;
+        };
+        assert_pdf_refused(&home, "sanitize_unsupported").await;
     }
 
     #[tokio::test]
     async fn sanitizer_redteam_pdf_refuses_shipped_defaults_before_printing() {
-        assert_pdf_refused(None, "sanitize_unsupported").await;
+        let Some(home) = isolated_test_home(
+            concat!(
+                module_path!(),
+                "::sanitizer_redteam_pdf_refuses_shipped_defaults_before_printing"
+            ),
+            None,
+        ) else {
+            return;
+        };
+        assert_pdf_refused(&home, "sanitize_unsupported").await;
     }
 
     #[tokio::test]
     async fn pdf_reports_invalid_sanitizer_override_before_printing() {
-        assert_pdf_refused(Some("{}"), "sanitize_failed").await;
+        let Some(home) = isolated_test_home(
+            concat!(
+                module_path!(),
+                "::pdf_reports_invalid_sanitizer_override_before_printing"
+            ),
+            Some("{}"),
+        ) else {
+            return;
+        };
+        assert_pdf_refused(&home, "sanitize_failed").await;
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn sanitizer_stats_pdf_guard_records_only_load_failure() {
-        use crate::native::observation_sanitizer::{sanitizer_stats, test_override};
-        let guard = EnvGuard::new(&["AGENT_BROWSER_HOME"]);
-        let home = test_override(&guard);
+        use crate::native::observation_sanitizer::sanitizer_stats;
+        let Some(home) = isolated_test_home(
+            concat!(
+                module_path!(),
+                "::sanitizer_stats_pdf_guard_records_only_load_failure"
+            ),
+            None,
+        ) else {
+            return;
+        };
         let state = DaemonState::new();
         let before = sanitizer_stats();
         assert_eq!(
@@ -225,7 +254,7 @@ mod tests {
             "sanitize_unsupported"
         );
         assert_eq!(sanitizer_stats(), before);
-        fs::write(home.path().join("sanitizer.json"), "{}").unwrap();
+        fs::write(home.join("sanitizer.json"), "{}").unwrap();
         assert_eq!(
             handle_pdf(&Value::Null, &state).await.unwrap_err(),
             "sanitize_failed"
@@ -236,16 +265,7 @@ mod tests {
         assert_eq!(after["refusals"][0]["reason"], "load_failed");
     }
 
-    #[allow(clippy::await_holding_lock)]
-    async fn assert_pdf_refused(override_config: Option<&str>, expected_error: &str) {
-        let guard = EnvGuard::new(&["AGENT_BROWSER_HOME"]);
-        let home = std::env::temp_dir().join(format!("page-pdf-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&home).unwrap();
-        guard.set("AGENT_BROWSER_HOME", home.to_str().unwrap());
-        if let Some(config) = override_config {
-            fs::write(home.join("sanitizer.json"), config).unwrap();
-        }
-
+    async fn assert_pdf_refused(home: &std::path::Path, expected_error: &str) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("ws://{}", listener.local_addr().unwrap());
         let (record, mut methods) = tokio::sync::mpsc::unbounded_channel();
@@ -274,7 +294,6 @@ mod tests {
         let output = home.join("page.pdf");
         let result = handle_pdf(&json!({"action": "pdf", "path": output}), &state).await;
         let wrote_pdf = output.exists();
-        fs::remove_dir_all(home).unwrap();
         peer.abort();
         let mut sent_print = false;
         while let Ok(method) = methods.try_recv() {

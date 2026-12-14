@@ -614,10 +614,18 @@ mod tests {
     };
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn sanitizer_stats_count_diagnostics_bundle_values_once() {
-        let env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_HOME"]);
-        let _home = observation_sanitizer::test_override(&env);
+        if observation_sanitizer::isolated_test_home(
+            concat!(
+                module_path!(),
+                "::sanitizer_stats_count_diagnostics_bundle_values_once"
+            ),
+            None,
+        )
+        .is_none()
+        {
+            return;
+        }
         let mut state = DaemonState::new();
         state.tracked_requests.push(TrackedRequest {
             url: "Bearer fixturebody42".into(),

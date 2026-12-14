@@ -731,11 +731,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn sanitizer_stats_count_snapshot_text() {
-        use super::super::observation_sanitizer::{sanitizer_stats, test_override};
-        let env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_HOME"]);
-        let _home = test_override(&env);
+        use super::super::observation_sanitizer::{isolated_test_home, sanitizer_stats};
+        let Some(_home) = isolated_test_home(
+            concat!(module_path!(), "::sanitizer_stats_count_snapshot_text"),
+            None,
+        ) else {
+            return;
+        };
         let before = sanitizer_stats();
         let (client, _, server) =
             observation_fixture_with_names(&[], &["fixture@example.com (202) 555-0101"], None)
@@ -759,11 +762,17 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn sanitizer_stats_record_snapshot_joined_refusal() {
-        use super::super::observation_sanitizer::{sanitizer_stats, test_override};
-        let env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_HOME"]);
-        let _home = test_override(&env);
+        use super::super::observation_sanitizer::{isolated_test_home, sanitizer_stats};
+        let Some(_home) = isolated_test_home(
+            concat!(
+                module_path!(),
+                "::sanitizer_stats_record_snapshot_joined_refusal"
+            ),
+            None,
+        ) else {
+            return;
+        };
         let counted = sanitizer_stats();
         let (client, _, server) =
             observation_fixture_with_names(&[], &["fixture@", "example.com"], None).await;
@@ -791,15 +800,21 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn sanitizer_stats_count_screenshot_annotation_labels() {
-        use super::super::observation_sanitizer::{sanitizer_stats, test_override};
-        let env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_HOME"]);
-        let home = test_override(&env);
+        use super::super::observation_sanitizer::{isolated_test_home, sanitizer_stats};
+        let Some(home) = isolated_test_home(
+            concat!(
+                module_path!(),
+                "::sanitizer_stats_count_screenshot_annotation_labels"
+            ),
+            None,
+        ) else {
+            return;
+        };
         let before = sanitizer_stats();
         let pixels = include_bytes!("test_fixtures/sanitizer/redacted.png");
         let (client, _, server) = observation_fixture(pixels).await;
-        let output = home.path().join("annotation.png");
+        let output = home.join("annotation.png");
         let mut refs = RefMap::new();
         refs.add("e1".into(), Some(1), "button", "label@example.com", None);
         let result = take_screenshot(
