@@ -118,8 +118,19 @@ async fn fixture_peer(
             let method = request["method"].as_str().unwrap();
             let _ = record.send(method.into());
             let value = match method {
+                "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "fixture-frame"}}}),
+                "Page.createIsolatedWorld" => {
+                    assert_eq!(request["params"]["frameId"], "fixture-frame");
+                    assert_eq!(request["params"]["grantUniveralAccess"], false);
+                    json!({"executionContextId": 53})
+                }
                 "Runtime.evaluate" => {
                     let expression = request["params"]["expression"].as_str().unwrap();
+                    if expression.contains("const changes")
+                        || expression.contains("const restore =")
+                    {
+                        assert_eq!(request["params"]["contextId"], 53);
+                    }
                     if expression.contains("const changes") {
                         let fixture_id = id.clone();
                         let expression = expression.to_owned();
@@ -594,13 +605,18 @@ async fn sanitizer_redteam_screenshot_with_media_shows_both_placeholders() {
         .filter(|method| {
             matches!(
                 method.as_str(),
-                "Runtime.evaluate" | "Page.captureScreenshot"
+                "Page.getFrameTree"
+                    | "Page.createIsolatedWorld"
+                    | "Runtime.evaluate"
+                    | "Page.captureScreenshot"
             )
         })
         .collect();
     assert_eq!(
         capture_steps,
         [
+            "Page.getFrameTree",
+            "Page.createIsolatedWorld",
             "Runtime.evaluate",
             "Page.captureScreenshot",
             "Runtime.evaluate"

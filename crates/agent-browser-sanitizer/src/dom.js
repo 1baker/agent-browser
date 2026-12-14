@@ -1,4 +1,15 @@
 ((patterns, key, placeholders = "(?!)", phoneFormat = "(?!)", detect = false) => {
+    const getter = (prototype, property) => Object.getOwnPropertyDescriptor(prototype, property).get;
+    const ownerDocument = getter(Node.prototype, "ownerDocument");
+    const defaultView = getter(Document.prototype, "defaultView");
+    const localName = getter(Element.prototype, "localName");
+    const inputType = getter(HTMLInputElement.prototype, "type");
+    const inputValue = getter(HTMLInputElement.prototype, "value");
+    const inputPlaceholder = getter(HTMLInputElement.prototype, "placeholder");
+    const textareaValue = getter(HTMLTextAreaElement.prototype, "value");
+    const textareaPlaceholder = getter(HTMLTextAreaElement.prototype, "placeholder");
+    const getClientRects = Element.prototype.getClientRects;
+    const getComputedStyle = globalThis.getComputedStyle;
     const changes = [];
     const masks = [];
     const paintMasks = [];
@@ -97,7 +108,8 @@
         return intact && restored;
     };
     let timer;
-    const computed = (node, pseudo) => node.ownerDocument.defaultView.getComputedStyle(node, pseudo);
+    const computed = (node, pseudo) => getComputedStyle.call(globalThis, node, pseudo);
+    const viewOf = node => defaultView.call(ownerDocument.call(node));
     const suppressStyle = (node, declarations) => {
         const previous = node.getAttribute("style");
         const originalCss = node.style.cssText;
@@ -144,7 +156,9 @@
         const top = Math.floor(rect.top);
         const width = Math.ceil(rect.left + rect.width) - left;
         const height = Math.ceil(rect.top + rect.height) - top;
-        const overlay = node.ownerDocument.createElement("div");
+        const owner = ownerDocument.call(node);
+        const paintDocument = defaultView.call(owner) ? owner : document;
+        const overlay = paintDocument.createElement("div");
         const color = "rgb(128, 128, 128)";
         const properties = {
             all: "initial", display: "block", position: "fixed",
@@ -156,7 +170,7 @@
         for (const [name, value] of Object.entries(properties)) {
             overlay.style.setProperty(name, value, "important");
         }
-        appendTemporary(node.ownerDocument.documentElement, overlay);
+        appendTemporary(paintDocument.documentElement, overlay);
         checks.push([`mask_check_failed:${kind}`, () => {
             const style = computed(node);
             const paint = computed(overlay);
@@ -166,7 +180,7 @@
                 && paint.visibility === "visible" && paint.opacity === "1"
                 && paint.backgroundColor === color && paint.backgroundImage === "none"
                 && !["::before", "::after"].some(pseudo => generated(computed(overlay, pseudo).content))
-                && overlay.parentNode === node.ownerDocument.documentElement
+                && overlay.parentNode === paintDocument.documentElement
                 && box.left === left && box.top === top && box.width === width && box.height === height
                 && source.left >= box.left && source.top >= box.top
                 && source.left + source.width <= box.left + box.width
@@ -190,7 +204,7 @@
         const root = node.getRootNode();
         if (!pseudoRoots.has(root)) {
             // A constructed sheet is scoped to its document or shadow root.
-            const sheet = new node.ownerDocument.defaultView.CSSStyleSheet();
+            const sheet = new (viewOf(node).CSSStyleSheet)();
             sheet.replaceSync(["before", "after"].map(pseudo =>
                 `[${attribute}~="${pseudo}"]::${pseudo} { transition: none !important; content: none !important; }`
             ).join("\n"));
@@ -216,10 +230,6 @@
         }
         if (next !== previous) changes.push({ node, property, previous, next });
     };
-    const visible = element => {
-        const style = element.ownerDocument.defaultView.getComputedStyle(element);
-        return element.getClientRects().length !== 0 && style.visibility === "visible";
-    };
     const frameOwners = new Map();
     const maskedDocuments = new Set();
     const maskElement = (node, kind) => {
@@ -228,8 +238,25 @@
         })]);
         paintMasks.push([kind, () => paintMediaMask(node, kind)]);
     };
+    const maskedWithoutView = new Set();
+    const isFrame = tag => tag === "iframe" || tag === "frame";
+    const visible = element => {
+        if (!viewOf(element)) {
+            if (!maskedWithoutView.has(element)) {
+                maskElement(element, isFrame(localName.call(element)) ? "frame" : "media");
+                maskedWithoutView.add(element);
+            }
+            return false;
+        }
+        const style = computed(element);
+        return getClientRects.call(element).length !== 0 && style.visibility === "visible";
+    };
+    const controlMatches = (value, placeholder) => {
+        if (typeof value !== "string" || typeof placeholder !== "string") throw new TypeError();
+        return hasMatch(value) || hasMatch(placeholder);
+    };
     const maskUnavailableFrame = (root, frame) => {
-        if (frame.isConnected !== false && frame.contentDocument === root && root.defaultView) return false;
+        if (frame.isConnected !== false && frame.contentDocument === root && defaultView.call(root)) return false;
         maskElement(frame, "frame");
         maskedDocuments.add(root);
         return true;
@@ -242,11 +269,11 @@
             const frameOwner = frameOwners.get(root);
             phase = "walk_frame";
             if (frameOwner && maskUnavailableFrame(root, frameOwner)) continue;
-            phase = "walk_element";
+            phase = "walk_next";
             if (root.nodeType === 9 && !root.body) return { ok: false, reason: "document_without_body" };
             const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
             for (;;) {
-                phase = "walk_element";
+                phase = "walk_next";
                 const node = walker.nextNode();
                 phase = "walk_frame";
                 if (frameOwner && maskUnavailableFrame(root, frameOwner)) break;
@@ -254,29 +281,37 @@
                 phase = "walk_text";
                 if (node.nodeType === Node.TEXT_NODE) {
                     const parent = node.parentElement;
-                    if (parent && !parent.closest("script,style,noscript,template") && visible(parent)) {
+                    if (parent && !parent.closest("script,style,noscript,template")) {
+                        phase = "walk_visible";
+                        if (!visible(parent)) continue;
+                        phase = "walk_text";
                         visibleText.push(node);
                         consider(node, "data");
                         if (detect) detectorNodes.push([node, "data"]);
                     }
                     continue;
                 }
-                phase = "walk_element";
+                phase = "walk_visible";
                 if (!visible(node)) continue;
-                const tag = node.localName;
-                const frame = tag === "iframe" || tag === "frame";
+                phase = "walk_control";
+                const tag = localName.call(node);
+                const frame = isFrame(tag);
                 phase = "walk_frame";
                 const child = frame ? node.contentDocument : null;
-                if (frame && (!child || !child.defaultView || node.isConnected === false)) {
+                if (frame && (!child || !defaultView.call(child) || node.isConnected === false)) {
                     maskElement(node, "frame");
                     continue;
                 }
-                phase = "walk_element";
+                phase = "walk_control";
+                const type = tag === "input" ? inputType.call(node) : null;
+                if (tag === "input" && typeof type !== "string") throw new TypeError();
                 const opaque = ["canvas", "img", "image", "video", "object", "embed"].includes(tag)
-                    || (tag === "input" && node.type === "image");
+                    || type === "image";
                 // Avoid mutating form values or dispatching input events.
-                const protectedControl = (tag === "textarea" || (tag === "input" && node.type !== "password"))
-                    && [node.value, node.placeholder].some(hasMatch);
+                const protectedControl = tag === "textarea"
+                    ? controlMatches(textareaValue.call(node), textareaPlaceholder.call(node))
+                    : tag === "input" && type !== "password"
+                        && controlMatches(inputValue.call(node), inputPlaceholder.call(node));
                 if (opaque || protectedControl) {
                     maskElement(node, protectedControl ? "control" : "media");
                     continue;

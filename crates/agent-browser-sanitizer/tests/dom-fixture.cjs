@@ -2,10 +2,51 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const fixtures = require("./fixtures.json");
 
+// Model native slots independently of own-property shadows such as named form controls.
+function domRealm(rects = () => [1]) {
+    const Node = { TEXT_NODE: 3, prototype: {} };
+    const Element = { prototype: { getClientRects: rects } };
+    const Document = { prototype: {} };
+    const HTMLInputElement = { prototype: {} };
+    const HTMLTextAreaElement = { prototype: {} };
+    const slots = [
+        [Node.prototype, "ownerDocument"],
+        [Element.prototype, "localName"],
+        [Document.prototype, "defaultView"],
+        [HTMLInputElement.prototype, "type"],
+        [HTMLInputElement.prototype, "value"],
+        [HTMLInputElement.prototype, "placeholder"],
+        [HTMLTextAreaElement.prototype, "value"],
+        [HTMLTextAreaElement.prototype, "placeholder"],
+    ].map(([prototype, key]) => {
+        const slot = Symbol(key);
+        const descriptor = {
+            get() { return this[slot]; },
+            set(value) { this[slot] = value; },
+            enumerable: true,
+            configurable: true,
+        };
+        Object.defineProperty(prototype, key, descriptor);
+        return { prototype, key, descriptor };
+    });
+    const back = node => {
+        for (const { prototype, key, descriptor } of slots) {
+            if (!(key in node)) continue;
+            if (prototype === HTMLInputElement.prototype && node.localName !== "input") continue;
+            if (prototype === HTMLTextAreaElement.prototype && node.localName !== "textarea") continue;
+            descriptor.set.call(node, node[key]);
+            Object.defineProperty(node, key, descriptor);
+        }
+        return node;
+    };
+    return { Node, Element, Document, HTMLInputElement, HTMLTextAreaElement, back };
+}
+
 function makePage(fixture) {
+    const realm = domRealm(() => fixture.displayNone ? [] : [1]);
     const overlays = new Set();
     let sheets = [];
-    const document = {
+    const document = realm.back({
         nodeType: 9,
         get adoptedStyleSheets() { return sheets; },
         set adoptedStyleSheets(value) {
@@ -38,7 +79,7 @@ function makePage(fixture) {
             let index = 0;
             return { nextNode: () => root.nodes[index++] };
         },
-    };
+    });
     const makeElement = localName => {
         const attributes = new Map();
         const properties = new Map();
@@ -104,7 +145,7 @@ function makePage(fixture) {
                 };
             };
         }
-        return node;
+        return realm.back(node);
     };
     document.createElement = makeElement;
     document.documentElement = makeElement("html");
@@ -117,7 +158,7 @@ function makePage(fixture) {
         parentElement: index === 0 && tag !== "iframe" ? element : makeElement("span"),
     }));
     if (tag === "input" || tag === "textarea") {
-        Object.assign(element, { type: "text", value: fixture.text, placeholder: "" });
+        realm.back(Object.assign(element, { type: "text", value: fixture.text, placeholder: "" }));
     }
     if (fixture.attribute) element[fixture.attribute] = fixture.text;
 
@@ -128,19 +169,23 @@ function makePage(fixture) {
         : [element];
     const rendered = () => rendersText ? textNodes.map(node => node.data).join(fixture.separator ?? "") : "";
     const extra = (fixture.elements ?? []).map(spec => {
-        const node = Object.assign(makeElement(spec.localName), spec);
+        const node = makeElement(spec.localName);
+        if (spec.localName === "input" || spec.localName === "textarea") {
+            Object.assign(node, { type: "text", value: "", placeholder: "" });
+        }
+        Object.assign(node, spec);
         if (spec.rect) node.getBoundingClientRect = () => spec.rect;
         if (spec.initialColor) node.style.setProperty("color", spec.initialColor, "important");
-        return node;
+        return realm.back(node);
     });
     nodes.push(...extra);
     if (tag === "iframe") {
-        element.contentDocument = {
+        element.contentDocument = realm.back({
             nodeType: 9,
             defaultView: document.defaultView,
             body: { get innerText() { return rendered(); } },
             nodes,
-        };
+        });
         for (const node of nodes) {
             if (node.nodeType === 1) node.ownerDocument = element.contentDocument;
         }
@@ -149,20 +194,21 @@ function makePage(fixture) {
         document.nodes = nodes;
     }
     document.body = { get innerText() { return tag === "iframe" ? "" : rendered(); } };
-    return { document, rendered, elements: [element, ...extra], overlays };
+    return { document, rendered, elements: [element, ...extra], overlays, realm };
 }
 
 function evaluate(fixture, expression, duringCapture, configure) {
     const page = makePage(fixture);
-    configure?.(page);
     let restore;
     const context = vm.createContext({
         document: page.document,
-        Node: { TEXT_NODE: 3 },
+        ...page.realm,
         NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4 },
         setTimeout: callback => { restore = callback; },
         clearTimeout: () => {},
     });
+    configure?.({ ...page, context });
+    context.getComputedStyle ??= page.document.defaultView.getComputedStyle;
     const report = vm.runInContext(expression, context);
     if (report.ok) duringCapture?.(page);
     return { ...page, report, restore: () => restore?.() };
@@ -189,4 +235,4 @@ if (require.main === module) {
     }
 }
 
-module.exports = { evaluate, fixtures };
+module.exports = { domRealm, evaluate, fixtures };

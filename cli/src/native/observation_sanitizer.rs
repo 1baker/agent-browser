@@ -6,10 +6,7 @@ use site_detector::site_for_url;
 use site_detector::{HttpDetector, SiteDetector, PENDING, UNAVAILABLE, UNMASKABLE};
 use suggestion_queue::{Finding, QUEUE_ERROR};
 
-use agent_browser_cdp::{
-    client::CdpClient,
-    types::{EvaluateParams, EvaluateResult},
-};
+use agent_browser_cdp::{client::CdpClient, types::EvaluateResult};
 use agent_browser_sanitizer::{RuleSummary, Sanitizer, FAILED, INCONCLUSIVE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -21,6 +18,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::timeout;
+
+const ISOLATED_WORLD_UNAVAILABLE: &str = "isolated_world_unavailable";
 
 static DOM_CAPTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static STATS: std::sync::LazyLock<StatsStore> = std::sync::LazyLock::new(StatsStore::default);
@@ -479,26 +478,65 @@ impl DomObservation {
     }
 }
 
+async fn create_isolated_world(
+    client: &CdpClient,
+    session: Option<&str>,
+) -> Result<i64, &'static str> {
+    let tree = client
+        .send_command_no_params("Page.getFrameTree", session)
+        .await
+        .map_err(|_| ISOLATED_WORLD_UNAVAILABLE)?;
+    let frame_id = tree
+        .pointer("/frameTree/frame/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or(ISOLATED_WORLD_UNAVAILABLE)?;
+    let world = client
+        .send_command(
+            "Page.createIsolatedWorld",
+            Some(json!({
+                "frameId": frame_id,
+                "worldName": format!("agent-browser-sanitizer-{}", uuid::Uuid::new_v4()),
+                "grantUniveralAccess": false,
+            })),
+            session,
+        )
+        .await
+        .map_err(|_| ISOLATED_WORLD_UNAVAILABLE)?;
+    world["executionContextId"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .ok_or(ISOLATED_WORLD_UNAVAILABLE)
+}
+
 async fn evaluate(
     client: &CdpClient,
     session: Option<&str>,
+    context_id: i64,
     expression: String,
 ) -> Result<Value, String> {
-    let result: EvaluateResult = client
-        .send_command_typed(
+    let result = client
+        .send_command(
             "Runtime.evaluate",
-            &EvaluateParams {
-                expression,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
+            Some(json!({
+                "expression": expression,
+                "contextId": context_id,
+                "returnByValue": true,
+                "awaitPromise": false,
+            })),
             session,
         )
-        .await?;
+        .await
+        .map_err(|_| ISOLATED_WORLD_UNAVAILABLE)?;
+    let result: EvaluateResult =
+        serde_json::from_value(result).map_err(|_| ISOLATED_WORLD_UNAVAILABLE)?;
     if result.exception_details.is_some() {
-        return Err(FAILED.into());
+        return Err(ISOLATED_WORLD_UNAVAILABLE.into());
     }
-    result.result.value.ok_or_else(|| FAILED.into())
+    result
+        .result
+        .value
+        .ok_or_else(|| ISOLATED_WORLD_UNAVAILABLE.into())
 }
 
 #[derive(Debug)]
@@ -562,7 +600,9 @@ fn is_script_dom_reason(reason: &str) -> bool {
             matches!(
                 phase,
                 "walk_text"
-                    | "walk_element"
+                    | "walk_next"
+                    | "walk_visible"
+                    | "walk_control"
                     | "walk_frame"
                     | "walk_shadow"
                     | "walk_style"
@@ -590,7 +630,10 @@ pub(super) fn screenshot_error_detail(error: &str) -> Option<(&str, &str)> {
         return (code == FAILED
             && (matches!(
                 reason,
-                "evaluate_error" | "observation_invalid" | "restore_failed"
+                "evaluate_error"
+                    | "observation_invalid"
+                    | "restore_failed"
+                    | ISOLATED_WORLD_UNAVAILABLE
             ) || is_script_dom_reason(reason)))
         .then_some((code, detail));
     }
@@ -634,8 +677,19 @@ pub(crate) async fn capture_cdp(
     capture: impl Future<Output = Result<String, String>>,
     include_detail: bool,
 ) -> Result<String, String> {
+    // Keep edits, checks and restoration in the same per-capture realm.
+    // Cache creation failure too, so cleanup cannot create a different world.
+    let world = tokio::sync::OnceCell::new();
     capture_with_dom(
-        |expression| evaluate(client, session, expression),
+        |expression| async {
+            let context = world
+                .get_or_init(|| create_isolated_world(client, session))
+                .await;
+            match context {
+                Ok(id) => evaluate(client, session, *id, expression).await,
+                Err(reason) => Err((*reason).into()),
+            }
+        },
         capture,
         include_detail,
         None,
@@ -725,6 +779,9 @@ where
         Err(error) if super::action_runtime::runtime::is_stale_page_session_error(&error) => Err(
             CaptureFailure::new("No session with given id", "dom_redaction:evaluate_error"),
         ),
+        Err(error) if error == ISOLATED_WORLD_UNAVAILABLE => {
+            Err(CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE))
+        }
         Err(_) => Err(CaptureFailure::dom("evaluate_error")),
     };
     let observation = match observation {
@@ -757,7 +814,11 @@ where
     };
     if let Err(error) = detector_result {
         let _ = evaluate(Sanitizer::restore_dom(&key)).await;
-        return Err(CaptureFailure::new(error, "detector"));
+        return Err(if error == ISOLATED_WORLD_UNAVAILABLE {
+            CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE)
+        } else {
+            CaptureFailure::new(error, "detector")
+        });
     }
     let captured = timeout(Duration::from_secs(20), capture).await;
     let checked = if detector.is_some() {
@@ -766,14 +827,18 @@ where
             json!(key),
         ))
         .await
-        .ok()
-            == Some(Value::Bool(true))
     } else {
-        true
+        Ok(Value::Bool(true))
     };
     let restored = evaluate(Sanitizer::restore_dom(&key)).await;
     drop(capture_lock);
-    if !checked {
+    if [&checked, &restored]
+        .iter()
+        .any(|result| result.as_ref().err().map(String::as_str) == Some(ISOLATED_WORLD_UNAVAILABLE))
+    {
+        return Err(CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE));
+    }
+    if checked.ok() != Some(Value::Bool(true)) {
         return Err(CaptureFailure::new(UNMASKABLE, "detector"));
     }
     if restored.ok() != Some(Value::Bool(true)) {
@@ -816,7 +881,13 @@ where
         json!(edits),
     ))
     .await
-    .map_err(|_| UNMASKABLE)?;
+    .map_err(|error| {
+        if error == ISOLATED_WORLD_UNAVAILABLE {
+            ISOLATED_WORLD_UNAVAILABLE
+        } else {
+            UNMASKABLE
+        }
+    })?;
     let joined = checked.as_str().ok_or(UNMASKABLE)?;
     let spans = detector.detect(site, joined)?;
     site_detector::validate_spans(joined, &spans)?;
@@ -1235,6 +1306,14 @@ mod tests {
         let mut cases = vec![
             ("evaluate_error", Err("synthetic transport payload".into())),
             (
+                ISOLATED_WORLD_UNAVAILABLE,
+                Err(ISOLATED_WORLD_UNAVAILABLE.into()),
+            ),
+            (
+                "observation_invalid",
+                Ok(json!({"ok": false, "reason": ISOLATED_WORLD_UNAVAILABLE})),
+            ),
+            (
                 "observation_invalid",
                 Ok(json!({"ok": true, "text": "synthetic payload"})),
             ),
@@ -1277,7 +1356,9 @@ mod tests {
             .collect();
         for phase in [
             "walk_text",
-            "walk_element",
+            "walk_next",
+            "walk_visible",
+            "walk_control",
             "walk_frame",
             "walk_shadow",
             "walk_style",
@@ -1301,6 +1382,7 @@ mod tests {
             "traversal_error:walk_text",
             "traversal_error:walk_text:",
             "traversal_error:synthetic:TypeError",
+            "traversal_error:walk_element:TypeError",
             "traversal_error:walk_text:Error",
             "traversal_error:walk_text:TypeError:payload",
         ] {

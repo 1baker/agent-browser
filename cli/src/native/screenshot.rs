@@ -623,6 +623,7 @@ mod tests {
     async fn observation_fixture_with_names(
         pixels: &[u8],
         names: &[&str],
+        fail_isolation_at: Option<&'static str>,
     ) -> (
         CdpClient,
         tokio::sync::mpsc::UnboundedReceiver<String>,
@@ -657,7 +658,36 @@ mod tests {
                 let command: Value = serde_json::from_str(&message).unwrap();
                 let method = command["method"].as_str().unwrap();
                 let _ = observed.send(method.to_owned());
+                if command["params"]["expression"]
+                    .as_str()
+                    .is_some_and(|expression| {
+                        expression.contains("const changes")
+                            || expression.contains("const restore =")
+                    })
+                {
+                    assert_eq!(command["params"]["contextId"], 37);
+                }
+                if fail_isolation_at == Some(method) {
+                    socket
+                        .send(Message::Text(
+                            json!({
+                                "id": command["id"],
+                                "error": {"code": -32000, "message": "fixture failure"},
+                            })
+                            .to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    continue;
+                }
                 let result = match method {
+                    "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "top-fixture"}}}),
+                    "Page.createIsolatedWorld" => {
+                        assert_eq!(command["params"]["frameId"], "top-fixture");
+                        assert_eq!(command["params"]["grantUniveralAccess"], false);
+                        assert!(!command["params"]["worldName"].as_str().unwrap().is_empty());
+                        json!({"executionContextId": 37})
+                    }
                     "Page.captureScreenshot" => json!({"data": image}),
                     "Accessibility.getFullAXTree" => json!({"nodes": nodes}),
                     "DOM.resolveNode" => json!({"object": {"objectId": "fixture"}}),
@@ -697,7 +727,7 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<String>,
         tokio::task::JoinHandle<()>,
     ) {
-        observation_fixture_with_names(pixels, &["fixture@example.test ACS"]).await
+        observation_fixture_with_names(pixels, &["fixture@example.test ACS"], None).await
     }
 
     #[tokio::test]
@@ -708,7 +738,8 @@ mod tests {
         let _home = test_override(&env);
         let before = sanitizer_stats();
         let (client, _, server) =
-            observation_fixture_with_names(&[], &["fixture@example.com (202) 555-0101"]).await;
+            observation_fixture_with_names(&[], &["fixture@example.com (202) 555-0101"], None)
+                .await;
         let output = super::super::snapshot::take_snapshot(
             &client,
             "page",
@@ -735,7 +766,7 @@ mod tests {
         let _home = test_override(&env);
         let counted = sanitizer_stats();
         let (client, _, server) =
-            observation_fixture_with_names(&[], &["fixture@", "example.com"]).await;
+            observation_fixture_with_names(&[], &["fixture@", "example.com"], None).await;
         let result = super::super::snapshot::take_snapshot(
             &client,
             "page",
@@ -819,11 +850,52 @@ mod tests {
             methods.push(method);
         }
         assert_eq!(
-            &methods[..2.min(methods.len())],
-            ["Runtime.evaluate", "Page.captureScreenshot"]
+            methods,
+            [
+                "Page.getFrameTree",
+                "Page.createIsolatedWorld",
+                "Runtime.evaluate",
+                "Page.captureScreenshot",
+                "Runtime.evaluate",
+            ]
         );
         assert_eq!(result.unwrap_err(), "sanitize_failed");
         assert!(!published);
+    }
+
+    #[tokio::test]
+    async fn screenshot_refuses_when_the_isolated_world_is_unavailable() {
+        for fail_at in [
+            "Page.getFrameTree",
+            "Page.createIsolatedWorld",
+            "Runtime.evaluate",
+        ] {
+            let (client, mut events, server) =
+                observation_fixture_with_names(&[], &["fixture@example.test ACS"], Some(fail_at))
+                    .await;
+            let error = super::super::observation_sanitizer::capture_cdp(
+                &client,
+                Some("page"),
+                async { panic!("capture ran without an isolated sanitizer") },
+                true,
+            )
+            .await
+            .unwrap_err();
+            server.abort();
+            assert_eq!(
+                error,
+                "sanitize_failed:dom_redaction:isolated_world_unavailable"
+            );
+            let methods: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            assert_eq!(
+                methods.first().map(String::as_str),
+                Some("Page.getFrameTree")
+            );
+            assert_eq!(methods.last().map(String::as_str), Some(fail_at));
+            assert!(!methods
+                .iter()
+                .any(|method| method == "Page.captureScreenshot"));
+        }
     }
 
     #[tokio::test]
