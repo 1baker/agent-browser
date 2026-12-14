@@ -37,6 +37,29 @@ fn join_split_lines(text: &str) -> String {
     after.replace_all(&text, "$1").into_owned()
 }
 pub const INCONCLUSIVE: &str = "sanitize_inconclusive";
+/// A screenshot verification refusal with fixed, safe-to-display metadata.
+#[derive(Debug)]
+pub struct ScreenshotVerificationError {
+    pub code: &'static str,
+    pub reason: &'static str,
+    pub placeholder: Option<&'static str>,
+}
+
+impl ScreenshotVerificationError {
+    fn new(code: &'static str, reason: &'static str, placeholder: Option<&'static str>) -> Self {
+        Self {
+            code,
+            reason,
+            placeholder,
+        }
+    }
+}
+
+/// Return whether a string is one of the sanitizer's public placeholder labels.
+pub fn is_placeholder(text: &str) -> bool {
+    PLACEHOLDERS.contains(&text)
+}
+
 const DEFAULT_CONFIG: &str = include_str!("../sanitizer.json");
 static DEFAULT_SANITIZER: OnceLock<Result<Arc<Sanitizer>, &'static str>> = OnceLock::new();
 const PLACEHOLDERS: [&str; 6] = [
@@ -276,8 +299,26 @@ impl Sanitizer {
                 return Err(FAILED);
             }
             for domain in &rule.domains {
-                original_tokens.extend(ocr::tokens(domain));
-                original_tokens.extend(domain.split('.').flat_map(ocr::tokens));
+                let distinctive = |label: &str| {
+                    ![
+                        "test", "com", "org", "net", "invalid", "example", "local", "internal",
+                        "www",
+                    ]
+                    .iter()
+                    .any(|generic| label.eq_ignore_ascii_case(generic))
+                };
+                if distinctive(domain) {
+                    original_tokens.extend(ocr::tokens(domain));
+                }
+                // A suffix carries meaning in the whole hostname. As a standalone
+                // fuzzy token it can reject unrelated words such as "best".
+                if let Some((host, _suffix)) = domain.rsplit_once('.') {
+                    original_tokens.extend(
+                        host.split('.')
+                            .filter(|label| distinctive(label))
+                            .flat_map(ocr::tokens),
+                    );
+                }
             }
             if validator == Validator::Text {
                 for pattern in &rule.patterns {
@@ -575,42 +616,104 @@ impl Sanitizer {
         expected: &[String],
         originals: &[String],
     ) -> Result<(), &'static str> {
-        self.verify_text(text, expected)?;
-        Self::verify_originals_absent(text, originals)?;
-        let tsv = timeout(Duration::from_secs(15), local_ocr(screenshot))
+        self.verify_screenshot(screenshot, text, expected, originals)
             .await
-            .map_err(|_| INCONCLUSIVE)??;
-        self.verify_ocr(&tsv, expected, originals)
+            .map_err(|error| error.code)
     }
 
-    fn verify_originals_absent(text: &str, originals: &[String]) -> Result<(), &'static str> {
+    /// Verify the capture with the same gate and return only redacted error metadata.
+    pub async fn verify_screenshot(
+        &self,
+        screenshot: &[u8],
+        text: &str,
+        expected: &[String],
+        originals: &[String],
+    ) -> Result<(), ScreenshotVerificationError> {
+        self.verify_screenshot_text(text, expected)?;
+        if let Some(original) = Self::visible_original(text, originals) {
+            return Err(ScreenshotVerificationError::new(
+                FAILED,
+                "verify_error",
+                self.matched_placeholder(original),
+            ));
+        }
+        let inconclusive = |code| ScreenshotVerificationError::new(code, "ocr_inconclusive", None);
+        let tsv = timeout(Duration::from_secs(15), local_ocr(screenshot))
+            .await
+            .map_err(|_| inconclusive(INCONCLUSIVE))?
+            .map_err(inconclusive)?;
+        self.verify_ocr_detailed(&tsv, expected, originals)
+    }
+
+    /// Check screenshot text before pixel capture and report only a matched label.
+    pub fn verify_screenshot_text(
+        &self,
+        text: &str,
+        expected: &[String],
+    ) -> Result<(), ScreenshotVerificationError> {
+        self.verify_text(text, expected).map_err(|code| {
+            ScreenshotVerificationError::new(code, "verify_error", self.matched_placeholder(text))
+        })
+    }
+
+    fn visible_original<'a>(text: &str, originals: &'a [String]) -> Option<&'a str> {
         if originals.is_empty() {
-            return Ok(());
+            return None;
         }
         let text = text.to_lowercase();
-        for original in originals {
+        originals.iter().map(String::as_str).find(|original| {
             let original = original.to_lowercase();
-            if !original.is_empty()
+            !original.is_empty()
                 && text.match_indices(&original).any(|(index, matched)| {
                     let left = text[..index].chars().next_back();
                     let right = text[index + matched.len()..].chars().next();
                     !left.is_some_and(char::is_alphanumeric)
                         && !right.is_some_and(char::is_alphanumeric)
                 })
-            {
-                return Err(FAILED);
-            }
-        }
-        Ok(())
+        })
     }
 
+    fn matched_placeholder(&self, text: &str) -> Option<&'static str> {
+        let mut placeholder = None;
+        self.redact_text(
+            text,
+            |index, _| {
+                let replacement = self.rules[index].replacement.as_str();
+                if placeholder.is_none() {
+                    placeholder = PLACEHOLDERS.into_iter().find(|label| *label == replacement);
+                }
+            },
+            None,
+        );
+        placeholder
+    }
+
+    #[cfg(test)]
     fn verify_ocr(
         &self,
         tsv: &str,
         expected: &[String],
         originals: &[String],
     ) -> Result<(), &'static str> {
-        let words = ocr::parse_tsv(tsv)?;
+        self.verify_ocr_detailed(tsv, expected, originals)
+            .map_err(|error| error.code)
+    }
+
+    fn verify_ocr_detailed(
+        &self,
+        tsv: &str,
+        expected: &[String],
+        originals: &[String],
+    ) -> Result<(), ScreenshotVerificationError> {
+        let inconclusive = |code| ScreenshotVerificationError::new(code, "ocr_inconclusive", None);
+        let visible = |code, text: &str| {
+            ScreenshotVerificationError::new(
+                code,
+                "ocr_original_visible",
+                self.matched_placeholder(text),
+            )
+        };
+        let words = ocr::parse_tsv(tsv).map_err(inconclusive)?;
         if words.is_empty() {
             return Ok(());
         }
@@ -619,7 +722,8 @@ impl Sanitizer {
             .map(|word| word.text)
             .collect::<Vec<_>>()
             .join(" ");
-        self.verify_text(&recognized, &[])?;
+        self.verify_text(&recognized, &[])
+            .map_err(|code| visible(code, &recognized))?;
         let mut lines = String::new();
         for (index, word) in words.iter().enumerate() {
             if index > 0 {
@@ -631,9 +735,12 @@ impl Sanitizer {
             }
             lines.push_str(word.text);
         }
-        self.verify_joined(&lines)?;
-        Self::verify_originals_absent(&recognized, originals)?;
-        Self::verify_expected(&recognized, expected)?;
+        self.verify_joined(&lines)
+            .map_err(|code| visible(code, &join_split_lines(&self.sanitize_text(&lines))))?;
+        if let Some(original) = Self::visible_original(&recognized, originals) {
+            return Err(visible(FAILED, original));
+        }
+        Self::verify_expected(&recognized, expected).map_err(inconclusive)?;
 
         let capture_tokens: HashSet<_> = originals
             .iter()
@@ -650,7 +757,7 @@ impl Sanitizer {
                     .any(|original| ocr::within_two_edits(&token, original))
             });
         if uncertain {
-            return Err(INCONCLUSIVE);
+            return Err(inconclusive(INCONCLUSIVE));
         }
         Ok(())
     }
@@ -1063,6 +1170,25 @@ mod tests {
         assert_eq!(
             sanitizer.verify_ocr("not a TSV response", &[], &[]),
             Err(INCONCLUSIVE)
+        );
+    }
+
+    #[tokio::test]
+    async fn screenshot_ocr_ignores_generic_domain_suffixes() {
+        let config = serde_json::json!({
+            "minimum_ocr_confidence": 100,
+            "rules": [{
+                "replacement": "[publication site]",
+                "domains": ["example-library.test", "example-other.com"]
+            }]
+        });
+        let sanitizer = Sanitizer::from_config(&config.to_string()).unwrap();
+        let image = include_bytes!("../tests/fixtures/ordinary-best.png");
+        assert_eq!(
+            sanitizer
+                .verify(image, "[phone]", &["[phone]".into()])
+                .await,
+            Ok(())
         );
     }
 

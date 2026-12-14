@@ -65,6 +65,7 @@ pub(crate) async fn handle_service_diagnostics(
                         format: "png".to_string(),
                         quality: None,
                         annotate: false,
+                        include_sanitizer_detail: false,
                         output_dir: cmd
                             .get("screenshotDir")
                             .and_then(Value::as_str)

@@ -3141,6 +3141,13 @@ pub fn print_response_with_opts(resp: &Response, action: Option<&str>, opts: &Ou
             color::error_indicator(),
             resp.error.as_deref().unwrap_or("Unknown error")
         );
+        if let Some(reason) = resp
+            .failure
+            .as_ref()
+            .and_then(|failure| failure["sanitizerReason"].as_str())
+        {
+            eprintln!("{reason}");
+        }
         // Still print dialog warning after errors, since a pending dialog
         // is the most common cause of commands timing out
         if let Some(ref warning) = resp.warning {
@@ -8151,6 +8158,7 @@ Configuration:
   Local Tesseract checks uncertain near-matches to protected text at confidence 80.
   Images with no recognized words pass the OCR check.
   A blocked screenshot returns sanitize_failed or sanitize_inconclusive.
+  failure.sanitizerReason identifies the stage and any matched placeholder.
 
   Boolean flags accept an optional true/false value to override config:
     --headed           (same as --headed true)

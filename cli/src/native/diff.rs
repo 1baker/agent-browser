@@ -433,6 +433,7 @@ pub(crate) mod action_commands {
             format: "png".to_string(),
             quality: None,
             annotate: false,
+            include_sanitizer_detail: false,
             output_dir: None,
         };
         let result = screenshot::take_screenshot(

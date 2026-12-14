@@ -8,6 +8,7 @@ import { fetchSanitizerStats } from "@/lib/dashboard-api";
 type Refusal = {
   unix_ms: number;
   reason: "load_failed" | "inconclusive" | "failed";
+  detail?: string;
 };
 
 type SanitizerStats = {
@@ -126,7 +127,10 @@ export default function SanitizerPage() {
               <ul className="divide-y divide-border rounded-lg border border-border">
                 {stats.refusals.slice().reverse().map((entry, index) => (
                   <li key={index} className="flex flex-wrap justify-between gap-2 px-4 py-3 text-sm">
-                    <span>{refusalLabels[entry.reason]}</span>
+                    <span>
+                      {refusalLabels[entry.reason]}
+                      {entry.detail && <code className="ml-2">{entry.detail}</code>}
+                    </span>
                     <span className="text-muted-foreground"><Timestamp value={entry.unix_ms} /></span>
                   </li>
                 ))}
