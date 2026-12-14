@@ -1,12 +1,73 @@
-((patterns, key) => {
+((patterns, key, placeholders = "(?!)", phoneFormat = "(?!)") => {
     const changes = [];
     const expected = new Set();
     const originals = new Set();
     const visibleText = [];
     const roots = [document];
-    const expressions = patterns.map(([replacement, source, domain]) =>
-        [replacement, new RegExp(source, "gi"), domain]
+    const expressions = patterns.map(([replacement, source, domain, validator, operator]) =>
+        [replacement, new RegExp(source, "gi"), domain, validator, operator]
     );
+    const protectedPlaceholders = new RegExp(placeholders, "gi");
+    const phone = new RegExp(phoneFormat);
+    const valid = (validator, value, start, text) => {
+        if (validator !== "phone" && validator !== "card") return value.length !== 0;
+        const end = start + value.length;
+        const before = text.slice(0, start);
+        const after = text.slice(end);
+        if (/[\p{Alphabetic}\p{Number}/$+\-]$|[0-9]:$/u.test(before)
+            || /^[\p{Alphabetic}\p{Number}/$+\-]|^:[0-9]/u.test(after)) return false;
+        const digits = value.replace(/[^0-9]/g, "");
+        if (validator === "phone") {
+            return digits.length >= 10 && digits.length <= 15 && phone.test(value);
+        }
+        if (digits.length < 13 || digits.length > 19 || /[^0-9 -]/.test(value)) return false;
+        let sum = 0;
+        for (let index = digits.length - 1; index >= 0; index--) {
+            const digit = Number(digits[index]);
+            const doubled = digit * 2;
+            sum += (digits.length - 1 - index) % 2 === 0
+                ? digit
+                : Math.floor(doubled / 10) + doubled % 10;
+        }
+        return sum % 10 === 0;
+    };
+    const replace = (text, expression, onMatch) => {
+        const [replacement, pattern, domain, validator, operator] = expression;
+        const ranges = operator && text.includes("[") ? text.matchAll(protectedPlaceholders) : [];
+        const protectedMatches = ranges[Symbol.iterator]();
+        let protectedMatch = protectedMatches.next().value;
+        return text.replace(pattern, (match, ...groups) => {
+            const delimiter = domain ? groups[0] : "";
+            let start = groups.at(-2) + delimiter.length;
+            const original = match.slice(delimiter.length);
+            if (!valid(validator, original, start, text)) return match;
+            const end = start + original.length;
+            let output = delimiter;
+            const emit = stop => {
+                if (start < stop) {
+                    onMatch(text.slice(start, stop), replacement);
+                    output += replacement;
+                }
+            };
+            while (protectedMatch && protectedMatch.index < end) {
+                const protectedEnd = protectedMatch.index + protectedMatch[0].length;
+                if (protectedEnd > start) {
+                    emit(protectedMatch.index);
+                    output += text.slice(Math.max(start, protectedMatch.index), Math.min(end, protectedEnd));
+                    start = protectedEnd;
+                }
+                if (protectedEnd > end) break;
+                protectedMatch = protectedMatches.next().value;
+            }
+            emit(end);
+            return output;
+        });
+    };
+    const hasMatch = value => expressions.some(expression => {
+        let found = false;
+        replace(value, expression, () => { found = true; });
+        return found;
+    });
     let pending = true;
     const restore = () => {
         if (!pending) return;
@@ -20,14 +81,11 @@
         const previous = node[property];
         if (typeof previous !== "string") return;
         let next = previous;
-        for (const [replacement, pattern, domain] of expressions) {
-            const replaced = next.replace(pattern, (match, prefix) => {
-                const delimiter = domain ? prefix : "";
-                originals.add(match.slice(delimiter.length));
-                return delimiter + replacement;
+        for (const expression of expressions) {
+            next = replace(next, expression, (original, replacement) => {
+                originals.add(original);
+                expected.add(replacement);
             });
-            if (replaced !== next) expected.add(replacement);
-            next = replaced;
         }
         if (next !== previous) changes.push({ node, property, previous, next });
     };
@@ -67,19 +125,11 @@
                 }
                 if (tag === "input" && node.type !== "password") {
                     // Programmatic edits to form values can affect a running page.
-                    if ([node.value, node.placeholder].some(value =>
-                        expressions.some(([, pattern]) => {
-                            pattern.lastIndex = 0;
-                            return pattern.test(value);
-                        })
-                    )) return { ok: false };
+                    if ([node.value, node.placeholder].some(hasMatch)) return { ok: false };
                 }
-                if (tag === "textarea" && expressions.some(([, pattern]) => {
-                    pattern.lastIndex = 0;
-                    const valueMatches = pattern.test(node.value);
-                    pattern.lastIndex = 0;
-                    return valueMatches || pattern.test(node.placeholder);
-                })) return { ok: false };
+                if (tag === "textarea" && [node.value, node.placeholder].some(hasMatch)) {
+                    return { ok: false };
+                }
             }
         }
         globalThis[key] = restore;
@@ -92,12 +142,7 @@
         // to '@' or '.' removed, and fail closed if any rule still matches.
         const joinSplitLines = value =>
             value.replace(/\s*\n\s*([@.])/g, "$1").replace(/([@.])\s*\n\s*/g, "$1");
-        if (rendered.flatMap(value => [value, joinSplitLines(value)]).some(value =>
-            expressions.some(([, pattern]) => {
-                pattern.lastIndex = 0;
-                return pattern.test(value);
-            })
-        )) {
+        if (rendered.flatMap(value => [value, joinSplitLines(value)]).some(hasMatch)) {
             restore();
             return { ok: false };
         }

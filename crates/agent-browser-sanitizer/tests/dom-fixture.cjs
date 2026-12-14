@@ -67,10 +67,24 @@ function evaluate(fixture, expression) {
 }
 
 if (require.main === module) {
-    const fixture = fixtures.find(fixture => fixture.id === process.argv[2]);
-    if (!fixture) throw new Error("Unknown Sanitizer fixture");
-    const { report } = evaluate(fixture, fs.readFileSync(0, "utf8"));
-    process.stdout.write(JSON.stringify(report));
+    const input = fs.readFileSync(0, "utf8");
+    if (process.argv[2] === "--vectors") {
+        const { expression, inputs } = JSON.parse(input);
+        const results = inputs.map(text => {
+            const page = evaluate({ text }, expression);
+            const rendered = page.rendered();
+            page.restore();
+            return { report: page.report, rendered, restored: page.rendered() };
+        });
+        process.stdout.write(JSON.stringify(results));
+    } else {
+        const fixture = process.argv[2] === "numeric-baseline"
+            ? require("./numeric-page.json")
+            : fixtures.find(fixture => fixture.id === process.argv[2]);
+        if (!fixture) throw new Error("Unknown Sanitizer fixture");
+        const { report } = evaluate(fixture, input);
+        process.stdout.write(JSON.stringify(report));
+    }
 }
 
 module.exports = { evaluate, fixtures };

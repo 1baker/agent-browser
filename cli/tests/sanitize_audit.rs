@@ -42,7 +42,7 @@ fn sanitize_audit_directory_reports_positions_and_skips_without_leaking() {
     fs::create_dir_all(fixture.0.join("inputs/nested")).unwrap();
     let rules = include_str!("../../crates/agent-browser-sanitizer/sanitizer.json");
     let mut rules: Value = serde_json::from_str(rules).unwrap();
-    rules["rules"][3]["domains"] = serde_json::json!([SITE]);
+    rules["rules"][1]["domains"] = serde_json::json!([SITE]);
     fs::write(fixture.0.join("rules.json"), rules.to_string()).unwrap();
     let markdown = format!("é {EMAIL}\nkey {TOKEN}\nsite ({SITE})\nclean line\n");
     let files = [
@@ -174,7 +174,7 @@ fn sanitize_audit_loads_configured_default_rules() {
     let fixture = Fixture::new();
     let rules = include_str!("../../crates/agent-browser-sanitizer/sanitizer.json");
     let mut rules: Value = serde_json::from_str(rules).unwrap();
-    rules["rules"][3]["domains"] = serde_json::json!([SITE]);
+    rules["rules"][1]["domains"] = serde_json::json!([SITE]);
     fs::create_dir(fixture.0.join("config")).unwrap();
     fs::write(fixture.0.join("config/sanitizer.json"), rules.to_string()).unwrap();
     fs::write(fixture.0.join("notes.md"), SITE).unwrap();
