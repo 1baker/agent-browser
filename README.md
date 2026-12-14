@@ -3289,6 +3289,7 @@ site-specific detection. The endpoint must use the literal loopback host
 detected spans with `[pending]`. If detection, masking, or suggestion storage
 fails, the host refuses the observation. Leave the variable unset to use the
 existing rules alone. The Sanitizer dashboard shows suggestion metadata.
+See [Local site detector](#local-site-detector) for the standalone Ollama adapter.
 
 Create an `agent-browser.json` file to set persistent defaults instead of repeating flags on every command.
 
@@ -7414,3 +7415,38 @@ For an expired **completed** admission only, the operator may explicitly select 
 After one expired **COMPLETED continuation**, the local owner may explicitly select one `service owner-admission successor <private-request.json>` on the same exact `--session`. The closed `agent-browser.retained-owner-admission-successor-request.v1` retains the continuation's 18 fields and original-root links, and adds `successor: { parentAdmissionId, parentTerminalSha256, nextUseId }`. The parent must be that completed continuation with its exact terminal digest and consumed continuation marker. The private owner invocation and current policy remain mandatory; `nextUseId` binds one receiving use for audit, and cannot assert approval, assurance or Send authority. Physical identity, unchanged native/Service parent lease, target, subject and current permission bounds are revalidated. A fixed same-resource successor-once record is consumed before effects, independent of request/use IDs. No recursive successors, automatic renewal or refund are supported. The new `agent-browser.retained-owner-admission-successor-result.v1` preserves the original links and adds `parentAdmissionId`, `parentTerminalSha256` and `nextUseId`; strict receivers must explicitly support this new 11-field result. Native and Service finite deadlines advance together through the existing durable operation; partial publication stays consumed/inspect-only. All original and continuation claims/terminals and caller UNKNOWN history remain unchanged. Application retries, receiver arming and Send require their separate actual authorization.
 
 Continuation rechecks the same physical owner/target, exact published records and current profile policy without broader permissions or stronger assurance. It advances only the selected native finite expiry/activity bookkeeping and the expired ServiceState lease to the same deadline within the existing finite policy. IDs, profile, conversation/history, unrelated native fields and all original receipts remain unchanged. Native persistence and currentness checks precede service publication; failed or partial publication stays consumed and inspect-only, never COMPLETED. The broker still rejects expired native and service leases. Root's unused original request and an already-waiting receiver remain external operational release gates; this native operation does not prove global provider non-use or authorize Send. No automatic continuation occurs.
+
+### Local site detector
+
+The standalone Python standard-library service in `tools/site-detector/`
+accepts sanitizer requests at `http://127.0.0.1:8765/detect`. It asks local
+Ollama for entity substrings and returns sorted, disjoint UTF-8 byte ranges
+with exclusive ends. It finds each verbatim occurrence in the input and
+merges overlaps. Mixed-kind overlaps become `other` and adjacent ranges stay
+separate. Responses contain only ranges and kinds. The detector logs span
+counts, latency and fixed error codes.
+
+The detector binds to `127.0.0.1` and calls Ollama directly over loopback
+without proxy or redirect handling. Its defaults are
+`http://127.0.0.1:11434/api/chat` and `qwen2.5:14b`. The operator can change
+the listener port with `--port`, the model with `--model`, and the literal
+loopback Ollama endpoint with `--ollama-url`. The user unit template requires
+substituting `@SITE_DETECTOR_SCRIPT@` with the absolute script path. Connect an
+installed service by setting `AGENT_BROWSER_DETECTOR_URL` to its `/detect` URL.
+
+The sanitizer gives the entire detector request two seconds and blocks the
+observation on errors or timeout. The adapter gives Ollama socket operations
+a 1.75-second timeout and returns an empty HTTP error with a fixed error code
+when upstream fails. It sends one request for the full text. Serial chunks
+would spend the same client deadline on multiple inferences, and splitting
+the input could miss names that cross chunk boundaries. Model throughput and
+queueing determine whether long requests meet the deadline. A warm
+1,000-character p95 over 1.5 seconds warrants testing a smaller local model
+such as `qwen2.5:3b` before enabling the detector.
+
+Use `python3 -m unittest discover tools/site-detector` for synthetic fixture
+tests. For an authorized check with an existing local model, set
+`SITE_DETECTOR_LIVE=1` to include the synthetic Ollama round trip or run
+`python3 tools/site-detector/site_detector.py --bench` to measure p50, p95 and
+errors at 200, 1,000 and 4,000 characters. The benchmark makes one unmeasured
+warm-up call per size and measures the Ollama request and offset mapping.
