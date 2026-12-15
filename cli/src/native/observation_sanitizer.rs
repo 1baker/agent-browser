@@ -578,6 +578,7 @@ async fn evaluate(
 struct CaptureFailure {
     error: String,
     detail: String,
+    retry_capture: bool,
 }
 
 impl CaptureFailure {
@@ -585,14 +586,12 @@ impl CaptureFailure {
         Self {
             error: error.into(),
             detail: stage.into(),
+            retry_capture: false,
         }
     }
 
     fn dom(reason: &str) -> Self {
-        Self {
-            error: FAILED.into(),
-            detail: format!("dom_redaction:{reason}"),
-        }
+        Self::new(FAILED, &format!("dom_redaction:{reason}"))
     }
 
     fn response_error(self, include_detail: bool) -> String {
@@ -927,56 +926,82 @@ async fn capture_with_detector<F>(
 where
     F: Future<Output = Result<Value, String>>,
 {
-    let key = format!("__agent_browser_redact_{}", uuid::Uuid::new_v4().simple());
     let capture_lock = DOM_CAPTURE.lock().await;
     let started = std::time::Instant::now();
-    let expression = sanitizer.sanitize_screenshot_dom(&key, detector.is_some(), viewport_only);
-    let observation = match evaluate(expression).await {
-        Ok(observed) => DomObservation::parse(observed),
-        Err(error) if super::action_runtime::runtime::is_stale_page_session_error(&error) => Err(
-            CaptureFailure::new("No session with given id", "dom_redaction:evaluate_error"),
-        ),
-        Err(error) if error == ISOLATED_WORLD_UNAVAILABLE => {
-            Err(CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE))
-        }
-        Err(_) => Err(CaptureFailure::dom("evaluate_error")),
-    };
-    let observation = match observation {
-        Ok(observation) => observation,
-        Err(error) => {
+    let mut retries = 0;
+    let (key, observation) = loop {
+        let key = format!("__agent_browser_redact_{}", uuid::Uuid::new_v4().simple());
+        let expression = sanitizer.sanitize_screenshot_dom(&key, detector.is_some(), viewport_only);
+        let observation = match evaluate(expression).await {
+            Ok(observed) => DomObservation::parse(observed),
+            Err(error) if super::action_runtime::runtime::is_stale_page_session_error(&error) => {
+                Err(CaptureFailure::new(
+                    "No session with given id",
+                    "dom_redaction:evaluate_error",
+                ))
+            }
+            Err(error) if error == ISOLATED_WORLD_UNAVAILABLE => {
+                Err(CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE))
+            }
+            Err(_) => Err(CaptureFailure::dom("evaluate_error")),
+        };
+        let observation = match observation {
+            Ok(observation) => observation,
+            Err(error) => {
+                let _ = evaluate(Sanitizer::restore_dom(&key)).await;
+                return Err(error);
+            }
+        };
+        if let Err(error) =
+            sanitizer.verify_screenshot_text(&observation.text, &observation.expected)
+        {
             let _ = evaluate(Sanitizer::restore_dom(&key)).await;
-            return Err(error);
+            return Err(error.into());
+        }
+        let detector_result = if let Some(detector) = detector {
+            let site = site_for_url(Some(
+                origin.or(observation.origin.as_deref()).unwrap_or_default(),
+            ));
+            apply_dom_detector(
+                detector,
+                directory,
+                DetectorCapture {
+                    key: &key,
+                    viewport_only,
+                    started,
+                    report: &report_detector_request,
+                },
+                &observation,
+                evaluate,
+                &site,
+            )
+            .await
+        } else {
+            Ok(())
+        };
+        match detector_result {
+            Ok(()) => break (key, observation),
+            Err(error) => {
+                if !error.retry_capture
+                    || retries == DETECTOR_CAPTURE_RETRIES
+                    || started.elapsed() >= DETECTOR_NODE_BUDGET
+                {
+                    let _ = evaluate(Sanitizer::restore_dom(&key)).await;
+                    return Err(error);
+                }
+                let cleanup = format!(
+                    "(() => {{ const restore = globalThis[{}]; return restore?.beforeDetectorRetry?.() === true; }})()",
+                    json!(key),
+                );
+                if evaluate(cleanup).await.ok() != Some(Value::Bool(true))
+                    || started.elapsed() >= DETECTOR_NODE_BUDGET
+                {
+                    return Err(error);
+                }
+                retries += 1;
+            }
         }
     };
-    if let Err(error) = sanitizer.verify_screenshot_text(&observation.text, &observation.expected) {
-        let _ = evaluate(Sanitizer::restore_dom(&key)).await;
-        return Err(error.into());
-    }
-    let detector_result = if let Some(detector) = detector {
-        let site = site_for_url(Some(
-            origin.or(observation.origin.as_deref()).unwrap_or_default(),
-        ));
-        apply_dom_detector(
-            detector,
-            directory,
-            DetectorCapture {
-                key: &key,
-                viewport_only,
-                started,
-                report: &report_detector_request,
-            },
-            &observation,
-            evaluate,
-            &site,
-        )
-        .await
-    } else {
-        Ok(())
-    };
-    if let Err(error) = detector_result {
-        let _ = evaluate(Sanitizer::restore_dom(&key)).await;
-        return Err(error);
-    }
     let captured = timeout(Duration::from_secs(20), capture).await;
     let checked = if detector.is_some() {
         evaluate(format!("globalThis[{}]?.checkDetector?.()", json!(key),)).await
@@ -1005,6 +1030,9 @@ where
     Ok((encoded, observation.originals.len()))
 }
 
+const DETECTOR_CAPTURE_RETRIES: usize = 2;
+const DETECTOR_NODE_BUDGET: Duration = Duration::from_secs(17);
+const DETECTOR_TOTAL_BUDGET: Duration = Duration::from_secs(22);
 const DETECTOR_EXTRA_ROUNDS: usize = 2;
 const FINAL_GROWTH_PER_SPAN: usize = 16;
 
@@ -1019,6 +1047,29 @@ fn detector_dom_detail(reason: Option<&str>) -> &'static str {
         Some(DETECTOR_SCOPE_CHANGED) => DETECTOR_SCOPE_CHANGED,
         _ => DETECTOR_APPLY_REFUSED,
     }
+}
+
+fn detector_apply_guard(result: &Value) -> Option<&'static str> {
+    if result.get("reason")?.as_str()? != DETECTOR_APPLY_REFUSED {
+        return None;
+    }
+    let guard = result.get("guard")?.as_str()?;
+    // These are the literal check names emitted by dom.js. Page-provided
+    // strings cannot enter the diagnostic log or grant a new capture.
+    [
+        "edits_length",
+        "edits_not_intact",
+        "post_apply_mismatch",
+        "check:text_check_failed",
+        "check:viewport_check_failed",
+        "check:mask_check_failed:media",
+        "check:mask_check_failed:frame",
+        "check:mask_check_failed:css_image",
+        "check:mask_check_failed:pseudo",
+        "check:mask_check_failed:control",
+    ]
+    .into_iter()
+    .find(|name| *name == guard)
 }
 
 fn detector_failure(code: &'static str, stage: &'static str) -> CaptureFailure {
@@ -1207,13 +1258,16 @@ struct DetectorRequestDiagnostic<'a> {
 
 fn report_detector_request(diagnostic: DetectorRequestDiagnostic<'_>) {
     if let Ok(record) = serde_json::to_string(&diagnostic) {
-        let line = format!("sanitizer_detector_request {record}");
-        #[cfg(unix)]
-        if append_detector_diagnostic(&line).is_ok() {
-            return;
-        }
-        eprintln!("{line}");
+        write_detector_diagnostic(&format!("sanitizer_detector_request {record}"));
     }
+}
+
+fn write_detector_diagnostic(line: &str) {
+    #[cfg(unix)]
+    if append_detector_diagnostic(line).is_ok() {
+        return;
+    }
+    eprintln!("{line}");
 }
 
 #[cfg(unix)]
@@ -1321,11 +1375,11 @@ where
         result
     };
     let node_detector =
-        |site: &str, text: &str| detect_before(Duration::from_secs(17), "node", site, text);
+        |site: &str, text: &str| detect_before(DETECTOR_NODE_BUDGET, "node", site, text);
     let confirm_detector =
-        |site: &str, text: &str| detect_before(Duration::from_secs(22), "confirm", site, text);
+        |site: &str, text: &str| detect_before(DETECTOR_TOTAL_BUDGET, "confirm", site, text);
     let final_detector =
-        |site: &str, text: &str| detect_before(Duration::from_secs(22), "final", site, text);
+        |site: &str, text: &str| detect_before(DETECTOR_TOTAL_BUDGET, "final", site, text);
     let mut by_node = HashMap::new();
     for (chunk, plan) in chunks.iter().zip(&node_plans) {
         let spans =
@@ -1398,6 +1452,18 @@ where
             detector_failure(code, DETECTOR_APPLY_REFUSED)
         })?;
         let detail = detector_dom_detail(checked.get("reason").and_then(Value::as_str));
+        if let Some(guard) = detector_apply_guard(&checked) {
+            let record = json!({
+                "captureId": capture.key,
+                "phase": "apply",
+                "guard": guard,
+            });
+            write_detector_diagnostic(&format!("sanitizer_detector_guard {record}"));
+            let mut failure = detector_failure(UNMASKABLE, detail);
+            failure.retry_capture =
+                round == 0 && (guard.starts_with("check:") || guard == "edits_not_intact");
+            return Err(failure);
+        }
         let projection: DetectorProjection =
             serde_json::from_value(checked).map_err(|_| detector_failure(UNMASKABLE, detail))?;
         let mut ranges = projection_ranges(
@@ -1419,7 +1485,7 @@ where
         used += plan.len();
         prior_chars = joined.chars().count();
         let spans = detect_chunks(&final_detector, site, &joined, &plan).map_err(final_error)?;
-        if capture.started.elapsed() >= Duration::from_secs(22) {
+        if capture.started.elapsed() >= DETECTOR_TOTAL_BUDGET {
             return Err(detector_failure(UNAVAILABLE, UNAVAILABLE));
         }
         if spans.is_empty() {
@@ -1427,7 +1493,7 @@ where
                 let directory = directory.ok_or_else(|| final_error(QUEUE_ERROR))?;
                 suggestion_queue::record(directory, site, &findings).map_err(final_error)?;
             }
-            if capture.started.elapsed() >= Duration::from_secs(22) {
+            if capture.started.elapsed() >= DETECTOR_TOTAL_BUDGET {
                 return Err(detector_failure(UNAVAILABLE, UNAVAILABLE));
             }
             return Ok(());
@@ -2181,6 +2247,170 @@ mod tests {
         }
         #[cfg(not(unix))]
         let _ = config_home;
+    }
+
+    #[tokio::test]
+    async fn sanitizer_detector_recaptures_after_pre_edit_text_drift() {
+        use base64::Engine;
+        use std::cell::{Cell, RefCell};
+
+        if isolated_test_home(
+            concat!(
+                module_path!(),
+                "::sanitizer_detector_recaptures_after_pre_edit_text_drift"
+            ),
+            None,
+        )
+        .is_none()
+        {
+            return;
+        }
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let collected = RefCell::new(Vec::new());
+        let restored = Cell::new(0);
+        let requests = Mutex::new(Vec::new());
+        let detector = |_: &str, text: &str| {
+            requests.lock().unwrap().push(text.to_owned());
+            Ok(Vec::new())
+        };
+        let evaluate = |expression: String| {
+            let attempt = collected.borrow().len();
+            let value = if expression.starts_with("(() => { const restore =") {
+                assert_eq!(
+                    expression.contains("?.beforeDetectorRetry?.()"),
+                    attempt == 1
+                );
+                restored.set(restored.get() + 1);
+                json!(true)
+            } else if expression.ends_with("?.checkDetector?.()") {
+                json!(true)
+            } else if expression.contains("?.applyDetector?.(") {
+                if attempt == 1 {
+                    json!({"reason": DETECTOR_APPLY_REFUSED, "guard": "check:text_check_failed"})
+                } else {
+                    json!({"rendered": "Updated fixture", "positions": [[0, 0]]})
+                }
+            } else {
+                assert_eq!(restored.get(), attempt);
+                collected.borrow_mut().push(expression);
+                let text = if attempt == 0 {
+                    "Initial fixture"
+                } else {
+                    "Updated fixture"
+                };
+                json!({
+                    "ok": true, "expected": [], "originals": [], "text": text,
+                    "rendered": text, "nodes": [text], "positions": [[0, 0]],
+                })
+            };
+            std::future::ready(Ok(value))
+        };
+        let pixels = base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!("test_fixtures/sanitizer/blank.png"));
+        let result = capture_with_detector(
+            &sanitizer,
+            None,
+            &evaluate,
+            async { Ok(pixels.clone()) },
+            None,
+            true,
+            Some(&detector),
+        )
+        .await;
+        assert_eq!(result.unwrap().0, pixels);
+        assert_eq!(restored.get(), 2);
+        let collected = collected.into_inner();
+        assert_eq!(collected.len(), 2);
+        assert_ne!(collected[0], collected[1]);
+        let requests = requests.into_inner().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(requests[..2]
+            .iter()
+            .all(|text| text.contains("Initial fixture")));
+        assert!(requests[2..]
+            .iter()
+            .all(|text| text.contains("Updated fixture")));
+    }
+
+    #[tokio::test]
+    async fn sanitizer_detector_recapture_limits_and_diagnostics() {
+        use std::cell::Cell;
+
+        let Some(home) = isolated_test_home(
+            concat!(
+                module_path!(),
+                "::sanitizer_detector_recapture_limits_and_diagnostics"
+            ),
+            None,
+        ) else {
+            return;
+        };
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let diagnostic = home.join(".local/state/agent-browser/sanitizer-detector.log");
+        for (guard, cleanup_ok, attempts, retry_cleanups, logged) in [
+            ("check:text_check_failed", true, 3, 2, true),
+            ("edits_not_intact", false, 1, 1, true),
+            ("edits_length", true, 1, 0, true),
+            ("post_apply_mismatch", true, 1, 0, true),
+            ("check:unexpected_fixture_value", true, 1, 0, false),
+        ] {
+            let collections = Cell::new(0);
+            let cleanups = Cell::new(0);
+            let strict_restores = Cell::new(0);
+            let evaluate = |expression: String| {
+                let result = if expression.contains("?.beforeDetectorRetry?.()") {
+                    cleanups.set(cleanups.get() + 1);
+                    json!(cleanup_ok)
+                } else if expression.starts_with("(() => { const restore =") {
+                    strict_restores.set(strict_restores.get() + 1);
+                    json!(true)
+                } else if expression.contains("?.applyDetector?.(") {
+                    json!({"reason": DETECTOR_APPLY_REFUSED, "guard": guard})
+                } else {
+                    collections.set(collections.get() + 1);
+                    let text = format!("Unstable fixture {}", collections.get());
+                    json!({
+                        "ok": true, "expected": [], "originals": [], "text": text,
+                        "rendered": text, "nodes": [text], "positions": [[0, 0]],
+                    })
+                };
+                std::future::ready(Ok(result))
+            };
+            let error = capture_with_detector(
+                &sanitizer,
+                None,
+                &evaluate,
+                async { panic!("refused DOM must never be captured") },
+                None,
+                true,
+                Some(&|_: &str, _: &str| Ok(Vec::new())),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.error, UNMASKABLE);
+            assert_eq!(error.detail, DETECTOR_APPLY_REFUSED);
+            assert_eq!(collections.get(), attempts, "{guard}");
+            assert_eq!(cleanups.get(), retry_cleanups, "{guard}");
+            assert_eq!(strict_restores.get(), usize::from(cleanup_ok), "{guard}");
+            #[cfg(unix)]
+            {
+                let log = std::fs::read_to_string(&diagnostic).unwrap();
+                let refusals = log
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("sanitizer_detector_guard "))
+                    .map(|record| serde_json::from_str::<Value>(record).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(refusals.len(), if logged { attempts } else { 0 });
+                assert!(refusals
+                    .iter()
+                    .all(|row| row["guard"] == guard && row["phase"] == "apply"));
+                assert!(!log.contains("Unstable fixture"));
+                assert!(!log.contains("unexpected_fixture_value"));
+                std::fs::remove_file(&diagnostic).unwrap();
+            }
+            #[cfg(not(unix))]
+            let _ = (&diagnostic, logged);
+        }
     }
 
     #[tokio::test]

@@ -142,9 +142,58 @@ test("refuses detector edits if screenshot text changes between passes", () => {
     const { report, context, text, rendered, restore } = fixture(["Editorial Fixture"], undefined, true);
     assert.equal(report.ok, true);
     text.data = "Different Fixture";
-    assert.equal(context.restoreFixture.applyDetector(["[pending]"]).reason, "detector_apply_refused");
-    restore();
+    const refusal = context.restoreFixture.applyDetector(["[pending]"]);
+    assert.equal(refusal.reason, "detector_apply_refused");
+    assert.equal(refusal.guard, "edits_not_intact");
+    assert.equal(context.restoreFixture.beforeDetectorRetry(), true);
+    assert.equal(context.restoreFixture, undefined);
+    assert.equal(restore(), false);
     assert.equal(rendered(), "Different Fixture");
+});
+
+test("reports detector edit length without enabling retry cleanup", () => {
+    const { context, rendered } = fixture(["Editorial Fixture"], undefined, true);
+    const restore = context.restoreFixture;
+    assert.equal(restore.applyDetector([]).guard, "edits_length");
+    assert.equal(restore.beforeDetectorRetry(), false);
+    assert.equal(restore(), true);
+    assert.equal(rendered(), "Editorial Fixture");
+});
+
+test("reports a pre-edit text check and requires successful undo for retry cleanup", () => {
+    const { context, text, rendered } = fixture(["fixture@example.test"], undefined, true);
+    const restore = context.restoreFixture;
+    text.data = "Different Fixture";
+    const refusal = restore.applyDetector(["[pending]"]);
+    assert.equal(refusal.guard, "check:text_check_failed");
+    assert.equal(restore.beforeDetectorRetry(), false);
+    assert.equal(context.restoreFixture, undefined);
+    assert.equal(rendered(), "Different Fixture");
+});
+
+test("reports a pre-edit text check and confirms cleanup if the original is already restored", () => {
+    const { context, text, original } = fixture(["fixture@example.test"], undefined, true);
+    const restore = context.restoreFixture;
+    text.data = original;
+    assert.equal(restore.applyDetector(["[pending]"]).guard, "check:text_check_failed");
+    assert.equal(restore.beforeDetectorRetry(), true);
+    assert.equal(context.restoreFixture, undefined);
+    assert.equal(text.data, original);
+});
+
+test("a failed post-apply check on the first apply cannot request recapture", () => {
+    const { context, rendered } = fixture(["Editorial Fixture"], ({ nodes }) => {
+        const node = nodes[0];
+        Object.defineProperty(node, "data", {
+            get: () => "Editorial Fixture",
+            set: () => {},
+        });
+    }, true);
+    const restore = context.restoreFixture;
+    assert.equal(restore.applyDetector(["[pending]"]).guard, "post_apply_mismatch");
+    assert.equal(restore.beforeDetectorRetry(), false);
+    assert.equal(restore(), true);
+    assert.equal(rendered(), "Editorial Fixture");
 });
 
 // Approved disposition (PM, #2057): a split value is blocked, not redacted.
@@ -665,6 +714,8 @@ test("successive detector edits are checked and restored in reverse order", () =
     assert.equal(context.restoreFixture.checkDetector(), true);
     text.data = "Unscanned fixture";
     assert.equal(context.restoreFixture.checkDetector(), "detector_apply_refused");
+    assert.equal(context.restoreFixture.applyDetector([null]).guard, "post_apply_mismatch");
+    assert.equal(context.restoreFixture.beforeDetectorRetry(), false);
     text.data = "[pending] and [pending]";
     assert.equal(context.restoreFixture(), true);
     assert.equal(rendered(), "Tiv and Nel");
