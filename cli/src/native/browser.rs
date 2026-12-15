@@ -4058,7 +4058,8 @@ mod tests {
     #[ignore = "Measures OCR time with local Tesseract and English language data"]
     async fn screenshot_ocr_synthetic_benchmark() {
         use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
-        use std::io::Cursor;
+        use std::{io::Cursor, process::Stdio};
+        use tokio::io::AsyncWriteExt;
 
         let text_row =
             image::load_from_memory(include_bytes!("test_fixtures/sanitizer/redacted.png"))
@@ -4068,10 +4069,56 @@ mod tests {
         for y in [30, 165, 300, 435, 570] {
             image::imageops::replace(&mut canvas, &text_row, 90, y);
         }
+        for y in 75..88 {
+            for x in 650..663 {
+                canvas.put_pixel(x, y, Rgb([0, 0, 0]));
+            }
+        }
+        for y in 89..91 {
+            for x in 100..801 {
+                canvas.put_pixel(x, y, Rgb([0, 0, 0]));
+            }
+        }
         let mut png = Cursor::new(Vec::new());
         DynamicImage::ImageRgb8(canvas)
             .write_to(&mut png, ImageFormat::Png)
             .unwrap();
+
+        let mut ocr = tokio::process::Command::new("tesseract")
+            .args(["stdin", "stdout", "-l", "eng", "tsv"])
+            .env("OMP_THREAD_LIMIT", "1")
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = ocr.stdin.take().unwrap();
+        let (_, output) = tokio::try_join!(
+            async {
+                input.write_all(png.get_ref()).await?;
+                drop(input);
+                Ok(())
+            },
+            ocr.wait_with_output(),
+        )
+        .unwrap();
+        assert!(output.status.success());
+        let tsv = String::from_utf8(output.stdout).unwrap();
+        let blank_rows = tsv
+            .lines()
+            .filter(|line| {
+                line.starts_with("5\t")
+                    && line
+                        .splitn(12, '\t')
+                        .nth(11)
+                        .is_some_and(|text| text.trim().is_empty())
+            })
+            .count();
+        println!("Synthetic screenshot blank level-5 OCR rows: {blank_rows}");
+        assert!(
+            blank_rows > 0,
+            "benchmark must exercise a blank level-5 row"
+        );
 
         let sanitizer = agent_browser_sanitizer::Sanitizer::from_config(
             r#"{"minimum_ocr_confidence":80,"rules":[]}"#,

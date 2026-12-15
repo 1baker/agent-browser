@@ -16,6 +16,7 @@ pub(super) fn parse_tsv(tsv: &str) -> Result<Vec<Word<'_>>, &'static str> {
         return Err(INCONCLUSIVE);
     }
     let mut words = Vec::new();
+    let mut saw_blank_word_row = false;
     for line in lines {
         let fields: Vec<_> = line.splitn(12, '\t').collect();
         let [level, coordinates @ .., confidence, word] = fields.as_slice() else {
@@ -32,8 +33,13 @@ pub(super) fn parse_tsv(tsv: &str) -> Result<Vec<Word<'_>>, &'static str> {
             "5" => {
                 let confidence = confidence.parse::<f64>().map_err(|_| INCONCLUSIVE)?;
                 let text = word.trim();
-                if !(0.0..=100.0).contains(&confidence) || text.is_empty() {
+                let minimum_confidence = if text.is_empty() { -1.0 } else { 0.0 };
+                if !(minimum_confidence..=100.0).contains(&confidence) {
                     return Err(INCONCLUSIVE);
+                }
+                if text.is_empty() {
+                    saw_blank_word_row = true;
+                    continue;
                 }
                 let line = [
                     coordinates[0],
@@ -50,6 +56,9 @@ pub(super) fn parse_tsv(tsv: &str) -> Result<Vec<Word<'_>>, &'static str> {
             "1" | "2" | "3" | "4" if *confidence == "-1" && word.is_empty() => {}
             _ => return Err(INCONCLUSIVE),
         }
+    }
+    if saw_blank_word_row && words.is_empty() {
+        return Err(INCONCLUSIVE);
     }
     Ok(words)
 }
@@ -92,4 +101,41 @@ pub(super) fn within_two_edits(left: &[char], right: &[char]) -> bool {
         std::mem::swap(&mut previous, &mut current);
     }
     previous[right.len()] <= LIMIT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORD: &str = "5\t1\t1\t1\t1\t1\t90\t30\t60\t20\t99\tExample";
+    const BLANK: &str = "5\t1\t4\t1\t1\t1\t1091\t127\t13\t13\t95.000000\t ";
+
+    #[test]
+    fn skips_valid_blank_rows_alongside_words() {
+        let tsv = format!("{HEADER}\n{WORD}\n{BLANK}");
+        let words = parse_tsv(&tsv).unwrap();
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].text, "Example");
+    }
+
+    #[test]
+    fn rejects_malformed_rows_even_when_a_valid_word_is_present() {
+        for row in [
+            "5\t1\t4\t1\t1\t1\t1091\t127\t13\t13\tnan?\t ",
+            "5\t1\t4\t1\t1\t1\t1091\t127\t13\t13\t101\t ",
+            "5\t1\t4\t1\t1\t1\tbad\t127\t13\t13\t95\t ",
+            "5\t1\t4\t1\t1\t1\t1091\t127\t13\t13\t-1\tExample",
+            "4\t1\t4\t1\t1\t0\t1091\t127\t13\t13\t-1\tExample",
+        ] {
+            let tsv = format!("{HEADER}\n{WORD}\n{row}");
+            assert_eq!(parse_tsv(&tsv).err(), Some(INCONCLUSIVE), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_blank_only_word_rows_and_preserves_header_only_input() {
+        let tsv = format!("{HEADER}\n{BLANK}\n{BLANK}");
+        assert_eq!(parse_tsv(&tsv).err(), Some(INCONCLUSIVE));
+        assert!(parse_tsv(HEADER).unwrap().is_empty());
+    }
 }
