@@ -54,6 +54,8 @@ function makePage(fixture) {
             if (fixture.failSheet && sheets.length) throw new Error("fixture sheet adoption failure");
         },
         defaultView: {
+            innerWidth: 800,
+            innerHeight: 600,
             CSSStyleSheet: class {
                 replaceSync(text) { this.text = text; }
             },
@@ -74,6 +76,17 @@ function makePage(fixture) {
                     content: pseudo && !suppressed ? node[pseudo] || "none" : "none",
                 };
             },
+        },
+        createRange() {
+            let textNode;
+            return {
+                setStart(node) { textNode = node; },
+                setEnd() {},
+                getClientRects() {
+                    const { left, top, width, height } = textNode.parentElement.getBoundingClientRect();
+                    return [{ left, top, right: left + width, bottom: top + height }];
+                },
+            };
         },
         createTreeWalker(root) {
             let index = 0;
