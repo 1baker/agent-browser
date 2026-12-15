@@ -3594,6 +3594,16 @@ mod tests {
 
     #[tokio::test]
     async fn fixed_input_harness_crosses_real_status_entries_and_transports() {
+        // Lock diagnostics reflect process-wide telemetry from unrelated fixtures.
+        let emit = std::env::var("AGENT_BROWSER_EMIT_FIXED_STATUS_HARNESS").unwrap_or_default();
+        if crate::test_utils::run_in_isolated_process(
+            module_path!(),
+            "fixed_input_harness_crosses_real_status_entries_and_transports",
+            &[("AGENT_BROWSER_EMIT_FIXED_STATUS_HARNESS", emit.as_str())],
+        ) {
+            return;
+        }
+
         let repository = InMemoryStatusRepository::default();
         let preparer = FixedStatusAuthorityPreparer;
         let browser_authority = FixedBrowserAuthority;

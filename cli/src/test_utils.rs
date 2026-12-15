@@ -50,6 +50,48 @@ impl Drop for EnvGuard<'_> {
     }
 }
 
+/// Run a fixture with its own environment and process-local state. The parent
+/// reports the child result and returns; the child runs the original assertions.
+pub(crate) fn run_in_isolated_process(
+    module: &str,
+    name: &str,
+    environment: &[(&str, &str)],
+) -> bool {
+    const CHILD: &str = "AGENT_BROWSER_ISOLATED_TEST";
+    let (_, module) = module.split_once("::").expect("test module path");
+    let test = format!("{module}::{name}");
+    if std::env::var(CHILD).as_deref() == Ok(test.as_str()) {
+        return false;
+    }
+
+    let home = std::env::temp_dir().join(format!("ab-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&home).expect("create isolated test home");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--nocapture"])
+        .env_clear()
+        .envs(environment.iter().copied())
+        .env(CHILD, &test)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env("RUST_MIN_STACK", "16777216")
+        .output();
+    let cleanup = std::fs::remove_dir_all(&home);
+    let output = output.expect("run isolated fixture");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("running 1 test"),
+        "isolated fixture {test} failed: {stdout}{stderr}"
+    );
+    cleanup.expect("remove isolated test home");
+    print!("{stdout}");
+    true
+}
+
 pub(crate) struct CommandGate {
     pub entered: tokio::sync::oneshot::Sender<()>,
     pub release: tokio::sync::oneshot::Receiver<()>,

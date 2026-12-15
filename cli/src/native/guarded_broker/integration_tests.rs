@@ -1112,6 +1112,15 @@ async fn native_broker_cache_only_failed_and_unknown_prepare_never_reconnect() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_broker_cache_only_socket_delivery_fences_cache_publication() {
+    // The socket handler consults process-wide environment and service-store locks.
+    if crate::test_utils::run_in_isolated_process(
+        module_path!(),
+        "native_broker_cache_only_socket_delivery_fences_cache_publication",
+        &[],
+    ) {
+        return;
+    }
+
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     // EOF during preparation, failed response write without caller EOF, then
     // successful response delivery. All enter the authenticated socket handler.
