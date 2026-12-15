@@ -23,7 +23,6 @@
     const expected = new Set();
     const originals = new Set();
     const visibleText = [];
-    const detectorNodes = [];
     const roots = [document];
     const expressions = patterns.map(([replacement, source, domain, validator, operator]) => {
         // Approved literals carry Rust's leading case-insensitive flag. The DOM
@@ -256,7 +255,7 @@
         const style = computed(element);
         return getClientRects.call(element).length !== 0 && style.visibility === "visible";
     };
-    const intersectsViewport = (rect, view) => {
+    const intersectsViewport = (rect, view, withMargin = false) => {
         const width = view?.innerWidth;
         const height = view?.innerHeight;
         const { left, top, right, bottom } = rect;
@@ -270,9 +269,10 @@
             .every(Number.isFinite)) return true;
         // Keep the obligation if either viewport could contain the label.
         const minX = Math.min(0, x);
-        const minY = Math.min(0, y);
+        const margin = withMargin ? Math.max(height, visualHeight) : 0;
+        const minY = Math.min(0, y) - margin;
         const maxX = Math.max(width, x + visualWidth);
-        const maxY = Math.max(height, y + visualHeight);
+        const maxY = Math.max(height, y + visualHeight) + margin;
         return right > left && bottom > top
             && right > minX && bottom > minY && left < maxX && top < maxY;
     };
@@ -306,6 +306,66 @@
             if (Array.from(range.getClientRects()).some(rect => intersectsViewport(rect, view))) return true;
         }
         return false;
+    };
+    const detectorTextMayPaint = node => {
+        const parent = node.parentElement;
+        const owner = ownerDocument.call(parent);
+        for (let root = owner; root;) {
+            if (maskedDocuments.has(root)) return false;
+            const frame = frameOwners.get(root);
+            if (!frame) break;
+            if (!intersectsViewport(frame.getBoundingClientRect(), viewOf(frame), true)) return false;
+            root = ownerDocument.call(frame);
+        }
+        const range = owner.createRange();
+        range.selectNodeContents(node);
+        return Array.from(range.getClientRects()).some(rect =>
+            intersectsViewport(rect, defaultView.call(owner), true));
+    };
+    const detectorViewport = () => {
+        const nodes = [];
+        const rendered = [];
+        const blockContainers = new Map();
+        const isBlock = display => display && !display.startsWith("inline")
+            && display !== "contents" && display !== "none";
+        const blockContainer = element => {
+            if (!blockContainers.has(element)) {
+                let block = element;
+                while (block && !isBlock(computed(block).display)) block = block.parentElement;
+                blockContainers.set(element, block);
+            }
+            return blockContainers.get(element);
+        };
+        for (const root of roots) {
+            if (maskedDocuments.has(root)) continue;
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+            let line = "";
+            let previousBlock;
+            const breakLine = () => {
+                if (line) rendered.push(line);
+                line = "";
+            };
+            for (let node; (node = walker.nextNode());) {
+                if (node.nodeType !== Node.TEXT_NODE) {
+                    if (line && (localName.call(node) === "br" || isBlock(computed(node).display))) breakLine();
+                    continue;
+                }
+                const parent = node.parentElement;
+                if (!parent || parent.closest("script,style,noscript,template")
+                    || computed(parent).visibility !== "visible") continue;
+                if (!detectorTextMayPaint(node)) {
+                    if (node.data.trim()) breakLine();
+                    continue;
+                }
+                const block = blockContainer(parent);
+                if (block !== previousBlock) breakLine();
+                previousBlock = block;
+                nodes.push(node);
+                line += node.data;
+            }
+            breakLine();
+        }
+        return { nodes, rendered: rendered.join("\n") };
     };
     const viewportLabels = () => {
         const labels = new Set();
@@ -352,7 +412,6 @@
                         phase = "walk_text";
                         visibleText.push(node);
                         consider(node, "data");
-                        if (detect) detectorNodes.push([node, "data"]);
                     }
                     continue;
                 }
@@ -466,45 +525,65 @@
                 JSON.stringify(viewportLabels()) === JSON.stringify(viewportExpected)]);
         }
         if (detect) {
-            const before = detectorNodes.map(([node, property]) => node[property]);
+            const scoped = viewportOnly ? detectorViewport() : null;
+            const detectorNodes = scoped?.nodes ?? visibleText;
+            const joinedBefore = scoped?.rendered ?? rendered.join("\n");
+            const before = detectorNodes.map(node => node.data);
+            const sameNodes = (left, right) => left.length === right.length
+                && left.every((node, index) => node === right[index]);
             let applied = false;
             const valid = () => globalThis[key] === restore
                 && checks.every(([, check]) => check());
             restore.applyDetector = edits => {
-                if (applied || !valid() || detectorNodes.some(([node, property], index) =>
-                    !node.isConnected || node[property] !== before[index])) return null;
+                if (applied || !valid() || detectorNodes.some((node, index) =>
+                    !node.isConnected || node.data !== before[index])) return null;
                 if (!Array.isArray(edits) || edits.length !== before.length) return null;
+                if (viewportOnly) {
+                    const current = detectorViewport();
+                    if (!sameNodes(current.nodes, detectorNodes)
+                        || current.rendered !== joinedBefore) return null;
+                }
                 applied = true;
                 for (let index = 0; index < edits.length; index++) {
                     const next = edits[index];
                     if (next === null) continue;
-                    const [node, property] = detectorNodes[index];
+                    const node = detectorNodes[index];
                     const previous = before[index];
                     // Existing baseline checks refer to the pre-detector state.
                     // Verify the effective state directly before and after capture.
                     undo.push(() => {
-                        if (node[property] !== next) return node[property] === previous;
-                        node[property] = previous;
-                        return node[property] === previous;
+                        if (node.data !== next) return node.data === previous;
+                        node.data = previous;
+                        return node.data === previous;
                     });
-                    node[property] = next;
+                    node.data = next;
                 }
                 const effective = before.map((value, index) => edits[index] ?? value);
-                const renderedNow = () => roots.filter(root => root.nodeType === 9).map(root => root.body.innerText);
+                const renderedNow = () => roots.filter(root => root.nodeType === 9)
+                    .map(root => root.body.innerText);
+                const scopedStillMatches = () => {
+                    if (!scopedAfter) return true;
+                    const current = detectorViewport();
+                    return sameNodes(current.nodes, detectorNodes)
+                        && current.rendered === scopedAfter.rendered;
+                };
+                const scopedAfter = viewportOnly ? detectorViewport() : null;
+                if (scopedAfter && !sameNodes(scopedAfter.nodes, detectorNodes)) return null;
                 const after = renderedNow();
                 restore.checkDetector = () => globalThis[key] === restore
                     && checks.every(([reason, check]) => reason === "text_check_failed" || check())
-                    && detectorNodes.every(([node, property], index) =>
-                        node.isConnected && node[property] === effective[index])
+                    && detectorNodes.every((node, index) =>
+                        node.isConnected && node.data === effective[index])
+                    && scopedStillMatches()
                     && JSON.stringify(renderedNow()) === JSON.stringify(after);
                 return restore.checkDetector()
-                    ? after.concat(detectorNodes.map(([node, property]) => node[property])).join("\n")
+                    ? (scopedAfter ? [scopedAfter.rendered] : after).concat(effective).join("\n")
                     : null;
             };
             return {
                 ok: true, expected: [...expected], viewportExpected, originals: [...originals],
                 text: rendered.concat(visibleText.map(node => node.data)).join("\n"),
-                nodes: before, rendered: rendered.join("\n"), origin: globalThis.location.href,
+                nodes: before, rendered: joinedBefore, origin: globalThis.location.href,
             };
         }
         const text = rendered.concat(visibleText.map(node => node.data)).join("\n");

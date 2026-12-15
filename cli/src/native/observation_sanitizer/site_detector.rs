@@ -2,6 +2,7 @@ use reqwest::{header::CONTENT_TYPE, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
+    ops::Range,
     sync::{mpsc, LazyLock},
     time::Duration,
 };
@@ -10,6 +11,9 @@ pub(super) const UNAVAILABLE: &str = "detector_unavailable";
 pub(super) const UNMASKABLE: &str = "detector_unmaskable";
 pub(super) const BUDGET: &str = "detector_budget";
 pub(super) const PENDING: &str = "[pending]";
+pub(super) const CHUNK_CHARS: usize = 3_500;
+pub(super) const CHUNK_LIMIT: usize = 24;
+const CHUNK_OVERLAP: usize = 200;
 const BODY_LIMIT: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -50,11 +54,6 @@ struct Reply {
 struct Request<'a> {
     site: &'a str,
     text: &'a str,
-}
-
-pub(super) fn request_fits_body_limit(site: &str, text: &str) -> bool {
-    text.len() <= BODY_LIMIT
-        && serde_json::to_vec(&Request { site, text }).is_ok_and(|body| body.len() <= BODY_LIMIT)
 }
 
 pub(super) trait SiteDetector: Sync {
@@ -151,6 +150,9 @@ impl HttpDetector {
 
 impl SiteDetector for HttpDetector {
     fn detect(&self, site: &str, text: &str) -> Result<Vec<Span>, &'static str> {
+        if text.chars().take(CHUNK_CHARS + 1).count() > CHUNK_CHARS {
+            return Err(BUDGET);
+        }
         let runtime = RUNTIME.as_ref().map_err(|_| UNAVAILABLE)?;
         let (sender, receiver) = mpsc::sync_channel(1);
         let task = Self::request(
@@ -214,6 +216,64 @@ pub(super) fn validate_spans(text: &str, spans: &[Span]) -> Result<(), &'static 
         previous_end = span.end;
     }
     Ok(())
+}
+
+pub(super) fn chunk_count(chars: usize) -> usize {
+    1 + chars
+        .saturating_sub(CHUNK_CHARS)
+        .div_ceil(CHUNK_CHARS - CHUNK_OVERLAP)
+}
+
+pub(super) fn plan_chunks(text: &str) -> Result<Vec<Range<usize>>, &'static str> {
+    let mut start = 0;
+    let mut chunks = Vec::new();
+    loop {
+        if chunks.len() == CHUNK_LIMIT {
+            return Err(BUDGET);
+        }
+        let rest = &text[start..];
+        let Some((end, _)) = rest.char_indices().nth(CHUNK_CHARS) else {
+            chunks.push(start..text.len());
+            return Ok(chunks);
+        };
+        chunks.push(start..start + end);
+        let (step, _) = rest
+            .char_indices()
+            .nth(CHUNK_CHARS - CHUNK_OVERLAP)
+            .ok_or(UNMASKABLE)?;
+        start += step;
+    }
+}
+
+pub(super) fn detect_chunked(
+    detector: &dyn SiteDetector,
+    site: &str,
+    text: &str,
+) -> Result<Vec<Span>, &'static str> {
+    detect_chunks(detector, site, text, &plan_chunks(text)?)
+}
+
+pub(super) fn detect_chunks(
+    detector: &dyn SiteDetector,
+    site: &str,
+    text: &str,
+    chunks: &[Range<usize>],
+) -> Result<Vec<Span>, &'static str> {
+    let mut found = Vec::new();
+    for chunk in chunks {
+        let input = &text[chunk.clone()];
+        let spans = detector.detect(site, input)?;
+        validate_spans(input, &spans)?;
+        found.extend(spans.into_iter().map(|mut span| {
+            span.start += chunk.start;
+            span.end += chunk.start;
+            span
+        }));
+    }
+    found.sort_by_key(|span| (span.start, span.end, span.kind.as_str()));
+    found.dedup_by_key(|span| (span.start, span.end));
+    validate_spans(text, &found).map_err(|_| UNMASKABLE)?;
+    Ok(found)
 }
 
 pub(crate) fn site_for_url(origin: Option<&str>) -> String {

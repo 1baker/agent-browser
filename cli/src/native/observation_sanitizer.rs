@@ -3,7 +3,10 @@ mod site_detector;
 mod suggestion_queue;
 
 use site_detector::site_for_url;
-use site_detector::{HttpDetector, SiteDetector, BUDGET, PENDING, UNAVAILABLE, UNMASKABLE};
+use site_detector::{
+    chunk_count, detect_chunks, plan_chunks, HttpDetector, SiteDetector, BUDGET, CHUNK_CHARS,
+    CHUNK_LIMIT, PENDING, UNAVAILABLE, UNMASKABLE,
+};
 pub(crate) use suggestion_queue::{Decision, DecisionError};
 use suggestion_queue::{Finding, QUEUE_ERROR};
 
@@ -287,8 +290,7 @@ fn mask_text(
     text: &str,
     findings: &mut Vec<Finding>,
 ) -> Result<String, &'static str> {
-    let spans = detector.detect(site, text)?;
-    site_detector::validate_spans(text, &spans)?;
+    let spans = site_detector::detect_chunked(detector, site, text)?;
     Ok(mask_spans(text, spans, findings))
 }
 
@@ -943,8 +945,7 @@ where
     Ok((encoded, observation.originals.len()))
 }
 
-const DETECTOR_CHUNK_CHARS: usize = 4_000;
-const DETECTOR_CHUNK_LIMIT: usize = 16;
+const FINAL_GROWTH_PER_SPAN: usize = 16;
 
 #[derive(Default)]
 struct DetectorChunk {
@@ -952,7 +953,7 @@ struct DetectorChunk {
     nodes: Vec<Range<usize>>,
 }
 
-fn plan_detector_chunks(nodes: &[String], site: &str) -> Result<Vec<DetectorChunk>, &'static str> {
+fn plan_detector_chunks(nodes: &[String]) -> Result<Vec<DetectorChunk>, &'static str> {
     let separator = ['\n', '\u{2028}', '\u{2029}']
         .into_iter()
         .find(|&candidate| nodes.iter().all(|node| !node.contains(candidate)))
@@ -967,14 +968,13 @@ fn plan_detector_chunks(nodes: &[String], site: &str) -> Result<Vec<DetectorChun
         .filter(|node| seen.insert(*node))
     {
         let node_chars = node.chars().count();
-        if node_chars > DETECTOR_CHUNK_CHARS && !site_detector::request_fits_body_limit(site, node)
-        {
+        if chunk_count(node_chars) > CHUNK_LIMIT {
             return Err(BUDGET);
         }
-        // An oversized node occupies a chunk by itself.
-        if !chunk.nodes.is_empty() && chunk_chars + 1 + node_chars > DETECTOR_CHUNK_CHARS {
+        // Isolate oversized nodes, then apply the same overlapping plan used for joined text.
+        if !chunk.nodes.is_empty() && chunk_chars + 1 + node_chars > CHUNK_CHARS {
             chunks.push(std::mem::take(&mut chunk));
-            if chunks.len() == DETECTOR_CHUNK_LIMIT {
+            if chunks.len() == CHUNK_LIMIT {
                 return Err(BUDGET);
             }
             chunk_chars = 0;
@@ -1008,14 +1008,35 @@ where
 {
     let nodes = observation.nodes.as_ref().ok_or(UNMASKABLE)?;
     let original_rendered = observation.rendered.as_deref().ok_or(UNMASKABLE)?;
-    let chunks = plan_detector_chunks(nodes, site)?;
-    let mut by_node = HashMap::new();
-    for chunk in &chunks {
-        if started.elapsed() >= Duration::from_secs(17) {
+    let chunks = plan_detector_chunks(nodes)?;
+    let node_plans = chunks
+        .iter()
+        .map(|chunk| plan_chunks(&chunk.text))
+        .collect::<Result<Vec<_>, _>>()?;
+    let confirm_plan = plan_chunks(original_rendered)?;
+    let initial_calls = node_plans.iter().map(Vec::len).sum::<usize>() + confirm_plan.len();
+    let final_base_chars = original_rendered.chars().count().saturating_add(
+        nodes
+            .iter()
+            .map(|node| node.chars().count() + 1)
+            .sum::<usize>(),
+    );
+    if initial_calls + chunk_count(final_base_chars) > CHUNK_LIMIT {
+        return Err(BUDGET);
+    }
+
+    let detect_before = |limit: Duration, site: &str, text: &str| {
+        if started.elapsed() >= limit {
             return Err(UNAVAILABLE);
         }
-        let spans = detector.detect(site, &chunk.text)?;
-        site_detector::validate_spans(&chunk.text, &spans)?;
+        detector.detect(site, text)
+    };
+    let node_detector = |site: &str, text: &str| detect_before(Duration::from_secs(17), site, text);
+    let joined_detector =
+        |site: &str, text: &str| detect_before(Duration::from_secs(22), site, text);
+    let mut by_node = HashMap::new();
+    for (chunk, plan) in chunks.iter().zip(&node_plans) {
+        let spans = detect_chunks(&node_detector, site, &chunk.text, plan)?;
         let mut spans = spans.into_iter().peekable();
         for range in &chunk.nodes {
             let mut node_spans = Vec::new();
@@ -1044,7 +1065,16 @@ where
             (masked != *node).then_some(masked)
         })
         .collect();
-    confirm_joined_is_masked(detector, site, original_rendered, &findings)?;
+    // The pending label can add up to eight bytes per occurrence per copy.
+    // Count each edited occurrence, including duplicate nodes, for both joined copies.
+    let reserved = chunk_count(
+        final_base_chars.saturating_add(findings.len().saturating_mul(FINAL_GROWTH_PER_SPAN)),
+    );
+    if initial_calls + reserved > CHUNK_LIMIT {
+        return Err(BUDGET);
+    }
+    let spans = detect_chunks(&joined_detector, site, original_rendered, &confirm_plan)?;
+    confirm_spans_are_masked(original_rendered, &spans, &findings)?;
     let checked = evaluate(format!(
         "globalThis[{}]?.applyDetector?.({})",
         json!(key),
@@ -1059,8 +1089,11 @@ where
         }
     })?;
     let joined = checked.as_str().ok_or(UNMASKABLE)?;
-    let spans = detector.detect(site, joined)?;
-    site_detector::validate_spans(joined, &spans)?;
+    let final_plan = plan_chunks(joined).map_err(|_| UNMASKABLE)?;
+    if final_plan.len() > reserved {
+        return Err(UNMASKABLE);
+    }
+    let spans = detect_chunks(&joined_detector, site, joined, &final_plan)?;
     if !spans.is_empty() || started.elapsed() >= Duration::from_secs(22) {
         return Err(UNMASKABLE);
     }
@@ -1081,8 +1114,15 @@ fn confirm_joined_is_masked(
     text: &str,
     findings: &[Finding],
 ) -> Result<(), &'static str> {
-    let spans = detector.detect(site, text)?;
-    site_detector::validate_spans(text, &spans)?;
+    let spans = site_detector::detect_chunked(detector, site, text)?;
+    confirm_spans_are_masked(text, &spans, findings)
+}
+
+fn confirm_spans_are_masked(
+    text: &str,
+    spans: &[site_detector::Span],
+    findings: &[Finding],
+) -> Result<(), &'static str> {
     let mut remaining: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for finding in findings {
         *remaining.entry(finding.value.as_str()).or_default() += 1;
@@ -1107,6 +1147,28 @@ mod tests {
 
     const DEFAULT_CONFIG: &str =
         include_str!("../../../crates/agent-browser-sanitizer/sanitizer.json");
+
+    #[tokio::test]
+    async fn dom_detector_bounds_both_joined_checks() {
+        let joined = "x".repeat(20_000);
+        let mut observation = detector_dom_fixture(vec!["fixture".into()]);
+        observation.rendered = Some(joined.clone());
+        let detector = |_: &str, text: &str| {
+            assert!(text.chars().count() <= 3_500, "oversize detector request");
+            Ok(Vec::new())
+        };
+        apply_dom_detector(
+            &detector,
+            None,
+            "fixture",
+            &observation,
+            &|_| std::future::ready(Ok(json!(joined))),
+            std::time::Instant::now(),
+            "fixture.example",
+        )
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn dom_detector_batches_500_short_nodes() {
@@ -1189,7 +1251,13 @@ mod tests {
         .await
         .unwrap();
         let mut expected_calls = chunks;
-        expected_calls.push(observation.rendered.unwrap());
+        let rendered = observation.rendered.unwrap();
+        expected_calls.extend(
+            plan_chunks(&rendered)
+                .unwrap()
+                .into_iter()
+                .map(|range| rendered[range].to_owned()),
+        );
         expected_calls.push("masked fixture".into());
         assert_eq!(calls.into_inner().unwrap(), expected_calls);
     }
@@ -1219,18 +1287,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dom_detector_sends_a_6000_character_node_in_its_own_chunk() {
-        let prefix = "é".repeat(5986);
+    async fn dom_detector_chunks_an_oversized_node_without_missing_a_boundary_span() {
+        let prefix = "é".repeat(3494);
+        let suffix = "é".repeat(1000);
         assert_dom_detector_edits(
             vec![
                 "first".into(),
                 "second".into(),
-                format!("{prefix}Fixture Person"),
+                format!("{prefix}Fixture Person{suffix}"),
             ],
-            vec!["first\nsecond".into(), format!("{prefix}Fixture Person")],
-            vec![None, None, Some(format!("{prefix}[pending]"))],
+            vec![
+                "first\nsecond".into(),
+                format!("{prefix}Fixtur"),
+                format!("{}Fixture Person{suffix}", "é".repeat(194)),
+            ],
+            vec![None, None, Some(format!("{prefix}[pending]{suffix}"))],
         )
         .await;
+    }
+
+    #[test]
+    fn overlapping_chunks_keep_distinct_positions_and_dedupe_repeated_hits() {
+        let text = format!(
+            "{}[publication site] [publication site]{}",
+            "é".repeat(3310),
+            "x".repeat(300)
+        );
+        let detector = |_: &str, text: &str| {
+            Ok(text
+                .match_indices("[publication site]")
+                .map(|(start, label)| site_detector::Span {
+                    start,
+                    end: start + label.len(),
+                    kind: site_detector::Kind::Other,
+                })
+                .collect())
+        };
+        let spans = site_detector::detect_chunked(&detector, "fixture.example", &text).unwrap();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].start, 6620);
+        assert_eq!(spans[1].start, 6639);
+    }
+
+    #[tokio::test]
+    async fn dom_detector_refuses_final_text_outside_the_reserved_budget() {
+        let observation = detector_dom_fixture(vec!["fixture".into()]);
+        let detector = |_: &str, text: &str| {
+            assert_eq!(text, "fixture", "final text exceeded its reservation");
+            Ok(Vec::new())
+        };
+        assert_eq!(
+            apply_dom_detector(
+                &detector,
+                None,
+                "fixture",
+                &observation,
+                &|_| std::future::ready(Ok(json!("x".repeat(CHUNK_CHARS + 1)))),
+                std::time::Instant::now(),
+                "fixture.example",
+            )
+            .await,
+            Err(UNMASKABLE)
+        );
     }
 
     #[tokio::test]
@@ -1262,14 +1380,16 @@ mod tests {
 
     #[tokio::test]
     async fn dom_detector_rejects_plans_over_budget_before_any_detector_call() {
-        let over_chunk_limit = (0..17)
-            .map(|index| format!("{index:02}{}", "x".repeat(3998)))
+        // Seven node calls and seven confirmation calls fit separately, but
+        // the additional final pass over both copies takes the total past 24.
+        let over_total_limit = (0..7)
+            .map(|index| format!("{index:02}{}", "x".repeat(3498)))
             .collect();
         let over_body_limit = vec!["\n".repeat(512 * 1024)];
         let detector = |_: &str, _: &str| panic!("over-budget observation must not call detector");
         let evaluate =
             |_: String| async { panic!("over-budget observation must not reach DOM edit") };
-        for nodes in [over_chunk_limit, over_body_limit] {
+        for nodes in [over_total_limit, over_body_limit] {
             assert_eq!(
                 apply_dom_detector(
                     &detector,

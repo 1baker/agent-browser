@@ -1,6 +1,6 @@
 use super::{
     mask_spans,
-    site_detector::{validate_spans, SiteDetector, Span, UNMASKABLE},
+    site_detector::{detect_chunked, validate_spans, SiteDetector, Span, UNMASKABLE},
     suggestion_queue::Finding,
 };
 use lol_html::{
@@ -58,8 +58,7 @@ pub(super) fn mask_html(
         Ok(None)
     })?;
 
-    let spans = detector.detect(site, &joined)?;
-    validate_spans(&joined, &spans)?;
+    let spans = detect_chunked(detector, site, &joined)?;
     let mut node_spans: Vec<Vec<Span>> = (0..node_ends.len()).map(|_| Vec::new()).collect();
     for span in spans {
         let index = node_ends.partition_point(|end| *end <= span.start);
@@ -77,8 +76,7 @@ pub(super) fn mask_html(
     let mut contextual = node_spans.into_iter();
     rewrite_nodes(html, |text| {
         let mut spans = contextual.next().ok_or(UNMASKABLE)?;
-        let local = detector.detect(site, text)?;
-        validate_spans(text, &local)?;
+        let local = detect_chunked(detector, site, text)?;
         spans.extend(local);
         spans.sort_by_key(|span| (span.start, span.end, span.kind.as_str()));
         spans.dedup_by(|a, b| {
