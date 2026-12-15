@@ -182,22 +182,44 @@ test("reports a pre-edit text check and confirms cleanup if the original is alre
 });
 
 test("a failed post-apply check on the first apply cannot request recapture", () => {
-    const { context, rendered } = fixture(["Editorial Fixture"], ({ nodes }) => {
+    const { context, rendered } = fixture(["[publication site]"], ({ nodes }) => {
         const node = nodes[0];
         Object.defineProperty(node, "data", {
-            get: () => "Editorial Fixture",
+            get: () => "[publication site]",
             set: () => {},
         });
     }, true);
     const restore = context.restoreFixture;
-    assert.equal(restore.applyDetector(["[pending]"]).guard, "post_apply_mismatch");
+    assert.equal(restore.applyDetector(["[pending]"]).guard, "post_apply_edit_mismatch");
     assert.equal(restore.beforeDetectorRetry(), false);
     assert.equal(restore(), true);
-    assert.equal(rendered(), "Editorial Fixture");
+    assert.equal(rendered(), "[publication site]");
 });
 
 // Approved disposition (PM, #2057): a split value is blocked, not redacted.
 // The original red version of this test is preserved in c3d4d81e.
+test("reports rendered-text drift with intact detector edits and refuses recapture", () => {
+    let renderedReadsAfterApply = 0;
+    const { context, text } = fixture(["[publication site]"], ({ document, nodes }) => {
+        Object.defineProperty(document.body, "innerText", {
+            get() {
+                const value = nodes[0].data;
+                return value === "[pending]" && ++renderedReadsAfterApply > 1
+                    ? value + " changed"
+                    : value;
+            },
+        });
+    }, true);
+    const restore = context.restoreFixture;
+    const refusal = restore.applyDetector(["[pending]"]);
+    assert.equal(refusal.reason, "detector_apply_refused");
+    assert.equal(refusal.guard, "post_apply_rendered_text_changed");
+    assert.equal(text.data, "[pending]");
+    assert.equal(restore.beforeDetectorRetry(), false);
+    assert.equal(restore(), true);
+    assert.equal(text.data, "[publication site]");
+});
+
 test("refuses a rendered email split across adjacent elements", () => {
     const { report, rendered, original } = fixture(["split@", "example.org"]);
     assert.deepEqual({ ...report }, { ok: false, reason: "rendered_text_match" });
@@ -714,7 +736,7 @@ test("successive detector edits are checked and restored in reverse order", () =
     assert.equal(context.restoreFixture.checkDetector(), true);
     text.data = "Unscanned fixture";
     assert.equal(context.restoreFixture.checkDetector(), "detector_apply_refused");
-    assert.equal(context.restoreFixture.applyDetector([null]).guard, "post_apply_mismatch");
+    assert.equal(context.restoreFixture.applyDetector([null]).guard, "post_apply_edit_mismatch");
     assert.equal(context.restoreFixture.beforeDetectorRetry(), false);
     text.data = "[pending] and [pending]";
     assert.equal(context.restoreFixture(), true);
