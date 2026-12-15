@@ -3,7 +3,7 @@ mod site_detector;
 mod suggestion_queue;
 
 use site_detector::site_for_url;
-use site_detector::{HttpDetector, SiteDetector, PENDING, UNAVAILABLE, UNMASKABLE};
+use site_detector::{HttpDetector, SiteDetector, BUDGET, PENDING, UNAVAILABLE, UNMASKABLE};
 pub(crate) use suggestion_queue::{Decision, DecisionError};
 use suggestion_queue::{Finding, QUEUE_ERROR};
 
@@ -12,8 +12,9 @@ use agent_browser_sanitizer::{RuleSummary, Sanitizer, FAILED, INCONCLUSIVE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -291,9 +292,13 @@ fn mask_text(
     Ok(mask_spans(text, spans, findings))
 }
 
-fn mask_spans(text: &str, spans: Vec<site_detector::Span>, findings: &mut Vec<Finding>) -> String {
+fn mask_spans(
+    text: &str,
+    spans: impl AsRef<[site_detector::Span]>,
+    findings: &mut Vec<Finding>,
+) -> String {
     let mut masked = text.to_owned();
-    for span in spans.into_iter().rev() {
+    for span in spans.as_ref().iter().rev() {
         findings.push(Finding {
             kind: span.kind,
             value: text[span.start..span.end].to_owned(),
@@ -938,6 +943,57 @@ where
     Ok((encoded, observation.originals.len()))
 }
 
+const DETECTOR_CHUNK_CHARS: usize = 4_000;
+const DETECTOR_CHUNK_LIMIT: usize = 16;
+
+#[derive(Default)]
+struct DetectorChunk {
+    text: String,
+    nodes: Vec<Range<usize>>,
+}
+
+fn plan_detector_chunks(nodes: &[String], site: &str) -> Result<Vec<DetectorChunk>, &'static str> {
+    let separator = ['\n', '\u{2028}', '\u{2029}']
+        .into_iter()
+        .find(|&candidate| nodes.iter().all(|node| !node.contains(candidate)))
+        .ok_or(UNMASKABLE)?;
+    let mut seen = HashSet::new();
+    let mut chunks = Vec::new();
+    let mut chunk = DetectorChunk::default();
+    let mut chunk_chars = 0;
+    for node in nodes
+        .iter()
+        .map(String::as_str)
+        .filter(|node| seen.insert(*node))
+    {
+        let node_chars = node.chars().count();
+        if node_chars > DETECTOR_CHUNK_CHARS && !site_detector::request_fits_body_limit(site, node)
+        {
+            return Err(BUDGET);
+        }
+        // An oversized node occupies a chunk by itself.
+        if !chunk.nodes.is_empty() && chunk_chars + 1 + node_chars > DETECTOR_CHUNK_CHARS {
+            chunks.push(std::mem::take(&mut chunk));
+            if chunks.len() == DETECTOR_CHUNK_LIMIT {
+                return Err(BUDGET);
+            }
+            chunk_chars = 0;
+        }
+        if !chunk.nodes.is_empty() {
+            chunk.text.push(separator);
+            chunk_chars += 1;
+        }
+        let start = chunk.text.len();
+        chunk.text.push_str(node);
+        chunk.nodes.push(start..chunk.text.len());
+        chunk_chars += node_chars;
+    }
+    if !chunk.nodes.is_empty() {
+        chunks.push(chunk);
+    }
+    Ok(chunks)
+}
+
 async fn apply_dom_detector<F>(
     detector: &dyn SiteDetector,
     directory: Option<&Path>,
@@ -952,15 +1008,42 @@ where
 {
     let nodes = observation.nodes.as_ref().ok_or(UNMASKABLE)?;
     let original_rendered = observation.rendered.as_deref().ok_or(UNMASKABLE)?;
-    let mut findings = Vec::new();
-    let mut edits = Vec::with_capacity(nodes.len());
-    for node in nodes {
+    let chunks = plan_detector_chunks(nodes, site)?;
+    let mut by_node = HashMap::new();
+    for chunk in &chunks {
         if started.elapsed() >= Duration::from_secs(17) {
             return Err(UNAVAILABLE);
         }
-        let masked = mask_text(detector, site, node, &mut findings)?;
-        edits.push((masked != *node).then_some(masked));
+        let spans = detector.detect(site, &chunk.text)?;
+        site_detector::validate_spans(&chunk.text, &spans)?;
+        let mut spans = spans.into_iter().peekable();
+        for range in &chunk.nodes {
+            let mut node_spans = Vec::new();
+            while let Some(mut span) = spans.next_if(|span| span.start < range.end) {
+                if span.start < range.start || span.end > range.end {
+                    return Err(UNMASKABLE);
+                }
+                span.start -= range.start;
+                span.end -= range.start;
+                node_spans.push(span);
+            }
+            if !node_spans.is_empty() {
+                by_node.insert(&chunk.text[range.clone()], node_spans);
+            }
+        }
+        if spans.peek().is_some() {
+            return Err(UNMASKABLE);
+        }
     }
+    let mut findings = Vec::new();
+    let edits: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            let spans = by_node.get(node.as_str())?;
+            let masked = mask_spans(node, spans, &mut findings);
+            (masked != *node).then_some(masked)
+        })
+        .collect();
     confirm_joined_is_masked(detector, site, original_rendered, &findings)?;
     let checked = evaluate(format!(
         "globalThis[{}]?.applyDetector?.({})",
@@ -1024,6 +1107,184 @@ mod tests {
 
     const DEFAULT_CONFIG: &str =
         include_str!("../../../crates/agent-browser-sanitizer/sanitizer.json");
+
+    #[tokio::test]
+    async fn dom_detector_batches_500_short_nodes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = AtomicUsize::new(0);
+        let detector = |_: &str, _: &str| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Vec::new())
+        };
+        let observation =
+            detector_dom_fixture((0..500).map(|index| format!("fixture {index}")).collect());
+
+        apply_dom_detector(
+            &detector,
+            None,
+            "fixture",
+            &observation,
+            &|_| std::future::ready(Ok(json!("fixture"))),
+            std::time::Instant::now(),
+            "fixture.example",
+        )
+        .await
+        .unwrap();
+
+        let calls = calls.load(Ordering::Relaxed);
+        assert!(
+            calls <= 18,
+            "expected at most 18 detector calls, got {calls}"
+        );
+    }
+
+    fn detector_dom_fixture(nodes: Vec<String>) -> DomObservation {
+        DomObservation {
+            rendered: Some(nodes.join("\n")),
+            nodes: Some(nodes),
+            expected: Vec::new(),
+            viewport_expected: None,
+            originals: Vec::new(),
+            text: String::new(),
+            origin: None,
+        }
+    }
+
+    async fn assert_dom_detector_edits(
+        nodes: Vec<String>,
+        chunks: Vec<String>,
+        expected_edits: Vec<Option<String>>,
+    ) {
+        let config = TestConfig::new();
+        let observation = detector_dom_fixture(nodes);
+        let calls = Mutex::new(Vec::new());
+        let detector = |_: &str, text: &str| {
+            calls.lock().unwrap().push(text.to_owned());
+            Ok(text
+                .match_indices("Fixture Person")
+                .map(|(start, name)| site_detector::Span {
+                    start,
+                    end: start + name.len(),
+                    kind: site_detector::Kind::Person,
+                })
+                .collect())
+        };
+        let evaluate = |script: String| {
+            let (_, edits) = script.split_once("?.applyDetector?.(").unwrap();
+            let edits: Vec<Option<String>> =
+                serde_json::from_str(edits.strip_suffix(')').unwrap()).unwrap();
+            assert_eq!(edits, expected_edits);
+            std::future::ready(Ok(json!("masked fixture")))
+        };
+        apply_dom_detector(
+            &detector,
+            config.directory(),
+            "fixture",
+            &observation,
+            &evaluate,
+            std::time::Instant::now(),
+            "fixture.example",
+        )
+        .await
+        .unwrap();
+        let mut expected_calls = chunks;
+        expected_calls.push(observation.rendered.unwrap());
+        expected_calls.push("masked fixture".into());
+        assert_eq!(calls.into_inner().unwrap(), expected_calls);
+    }
+
+    #[tokio::test]
+    async fn dom_detector_maps_third_node_and_reuses_duplicate_spans() {
+        assert_dom_detector_edits(
+            [
+                "first\nline",
+                "second",
+                "é Fixture Person",
+                "é Fixture Person",
+                "last",
+            ]
+            .map(String::from)
+            .to_vec(),
+            vec!["first\nline\u{2028}second\u{2028}é Fixture Person\u{2028}last".into()],
+            vec![
+                None,
+                None,
+                Some("é [pending]".into()),
+                Some("é [pending]".into()),
+                None,
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn dom_detector_sends_a_6000_character_node_in_its_own_chunk() {
+        let prefix = "é".repeat(5986);
+        assert_dom_detector_edits(
+            vec![
+                "first".into(),
+                "second".into(),
+                format!("{prefix}Fixture Person"),
+            ],
+            vec!["first\nsecond".into(), format!("{prefix}Fixture Person")],
+            vec![None, None, Some(format!("{prefix}[pending]"))],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn dom_detector_rejects_a_span_crossing_a_chunk_separator() {
+        let observation = detector_dom_fixture(vec!["Fixture".into(), "Person".into()]);
+        let detector = |_: &str, text: &str| {
+            assert_eq!(text, "Fixture\nPerson");
+            Ok(vec![site_detector::Span {
+                start: 0,
+                end: text.len(),
+                kind: site_detector::Kind::Person,
+            }])
+        };
+        let evaluate = |_: String| async { panic!("cross-separator span must not reach DOM edit") };
+        assert_eq!(
+            apply_dom_detector(
+                &detector,
+                None,
+                "fixture",
+                &observation,
+                &evaluate,
+                std::time::Instant::now(),
+                "fixture.example",
+            )
+            .await,
+            Err(UNMASKABLE)
+        );
+    }
+
+    #[tokio::test]
+    async fn dom_detector_rejects_plans_over_budget_before_any_detector_call() {
+        let over_chunk_limit = (0..17)
+            .map(|index| format!("{index:02}{}", "x".repeat(3998)))
+            .collect();
+        let over_body_limit = vec!["\n".repeat(512 * 1024)];
+        let detector = |_: &str, _: &str| panic!("over-budget observation must not call detector");
+        let evaluate =
+            |_: String| async { panic!("over-budget observation must not reach DOM edit") };
+        for nodes in [over_chunk_limit, over_body_limit] {
+            assert_eq!(
+                apply_dom_detector(
+                    &detector,
+                    None,
+                    "fixture",
+                    &detector_dom_fixture(nodes),
+                    &evaluate,
+                    std::time::Instant::now(),
+                    "fixture.example",
+                )
+                .await,
+                Err(BUDGET)
+            );
+        }
+    }
 
     struct TestConfig(PathBuf);
 

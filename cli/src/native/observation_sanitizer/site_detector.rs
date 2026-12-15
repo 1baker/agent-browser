@@ -8,6 +8,7 @@ use std::{
 
 pub(super) const UNAVAILABLE: &str = "detector_unavailable";
 pub(super) const UNMASKABLE: &str = "detector_unmaskable";
+pub(super) const BUDGET: &str = "detector_budget";
 pub(super) const PENDING: &str = "[pending]";
 const BODY_LIMIT: usize = 1024 * 1024;
 
@@ -49,6 +50,11 @@ struct Reply {
 struct Request<'a> {
     site: &'a str,
     text: &'a str,
+}
+
+pub(super) fn request_fits_body_limit(site: &str, text: &str) -> bool {
+    text.len() <= BODY_LIMIT
+        && serde_json::to_vec(&Request { site, text }).is_ok_and(|body| body.len() <= BODY_LIMIT)
 }
 
 pub(super) trait SiteDetector: Sync {
