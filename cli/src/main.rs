@@ -2872,6 +2872,18 @@ fn main() {
     }
     apply_browser_session_manager_route(&mut cmd, &flags);
 
+    if cmd["action"] == "tab_new" {
+        let name = native::browser_session_host::managed_command_session_name(&flags.session, &cmd);
+        if let Err(error) = native::browser_session_host::admit_tab_new_fallback(&name) {
+            if flags.json {
+                print_json_error(&error);
+            } else {
+                eprintln!("{} {}", color::error_indicator(), error);
+            }
+            exit(1);
+        }
+    }
+
     if cmd["action"] == "retained_manager_effect_policy" {
         let result =
             connection::inspect_manager_effect_policy(&cmd, &flags.session).and_then(|response| {

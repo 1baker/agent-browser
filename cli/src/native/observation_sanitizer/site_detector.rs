@@ -8,6 +8,7 @@ use std::{
 };
 
 pub(super) const UNAVAILABLE: &str = "detector_unavailable";
+pub(super) const UPSTREAM_TIMEOUT: &str = "upstream_timeout";
 pub(super) const UNMASKABLE: &str = "detector_unmaskable";
 pub(super) const BUDGET: &str = "detector_budget";
 pub(super) const PENDING: &str = "[pending]";
@@ -136,7 +137,16 @@ impl HttpDetector {
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok());
-        validate_envelope(response.status(), content_type, response.content_length())?;
+        let detector_error = response
+            .headers()
+            .get("x-detector-error")
+            .and_then(|value| value.to_str().ok());
+        validate_envelope(
+            response.status(),
+            content_type,
+            response.content_length(),
+            detector_error,
+        )?;
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| UNAVAILABLE)? {
             if chunk.len() > BODY_LIMIT - body.len() {
@@ -178,7 +188,11 @@ fn validate_envelope(
     status: StatusCode,
     content_type: Option<&str>,
     content_length: Option<u64>,
+    detector_error: Option<&str>,
 ) -> Result<(), &'static str> {
+    if status == StatusCode::GATEWAY_TIMEOUT && detector_error == Some(UPSTREAM_TIMEOUT) {
+        return Err(UPSTREAM_TIMEOUT);
+    }
     let json = content_type.is_some_and(|value| {
         value
             .split(';')
@@ -219,12 +233,18 @@ pub(super) fn validate_spans(text: &str, spans: &[Span]) -> Result<(), &'static 
 }
 
 pub(super) fn chunk_count(chars: usize) -> usize {
+    if chars == 0 {
+        return 0;
+    }
     1 + chars
         .saturating_sub(CHUNK_CHARS)
         .div_ceil(CHUNK_CHARS - CHUNK_OVERLAP)
 }
 
 pub(super) fn plan_chunks(text: &str) -> Result<Vec<Range<usize>>, &'static str> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut start = 0;
     let mut chunks = Vec::new();
     loop {
@@ -262,7 +282,15 @@ pub(super) fn detect_chunks(
     let mut found = Vec::new();
     for chunk in chunks {
         let input = &text[chunk.clone()];
-        let spans = detector.detect(site, input)?;
+        let spans = detector.detect(site, input).map_err(|error| {
+            // Keep the existing public refusal while letting request diagnostics
+            // observe the allowlisted adapter response.
+            if error == UPSTREAM_TIMEOUT {
+                UNAVAILABLE
+            } else {
+                error
+            }
+        })?;
         validate_spans(input, &spans)?;
         found.extend(spans.into_iter().map(|mut span| {
             span.start += chunk.start;
@@ -337,18 +365,48 @@ mod tests {
                 Some(BODY_LIMIT as u64 + 1),
             ),
         ] {
-            assert_eq!(validate_envelope(status, mime, length), Err(UNAVAILABLE));
+            assert_eq!(
+                validate_envelope(status, mime, length, None),
+                Err(UNAVAILABLE)
+            );
         }
         assert!(validate_envelope(
             StatusCode::OK,
             Some("application/json; charset=utf-8"),
-            None
+            None,
+            None,
         )
         .is_ok());
         assert!(matches!(
             parse_reply("", &vec![b' '; BODY_LIMIT + 1]),
             Err(UNAVAILABLE)
         ));
+    }
+
+    #[test]
+    fn sanitizer_detector_recognizes_only_the_adapter_timeout_response() {
+        assert_eq!(
+            validate_envelope(
+                StatusCode::GATEWAY_TIMEOUT,
+                None,
+                Some(0),
+                Some(UPSTREAM_TIMEOUT)
+            ),
+            Err(UPSTREAM_TIMEOUT),
+        );
+        for (status, error) in [
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Some("arbitrary fixture response"),
+            ),
+            (StatusCode::BAD_GATEWAY, Some(UPSTREAM_TIMEOUT)),
+            (StatusCode::GATEWAY_TIMEOUT, None),
+        ] {
+            assert_eq!(
+                validate_envelope(status, None, Some(0), error),
+                Err(UNAVAILABLE)
+            );
+        }
     }
 
     #[test]

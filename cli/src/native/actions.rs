@@ -1447,6 +1447,15 @@ async fn execute_command_after_navigation_admission(
             if state.browser_session_manager_owned {
                 return error_response(&id, "browser_session_managed_browser_unavailable");
             }
+            if action == "tab_new" {
+                let name = super::browser_session_host::managed_command_session_name(
+                    &state.session_id,
+                    cmd,
+                );
+                if let Err(error) = super::browser_session_host::admit_tab_new_fallback(&name) {
+                    return error_response(&id, &error);
+                }
+            }
             let mut recovery_persistence = BrowserRecoveryPersistence::NotRecorded;
             if state.browser.is_some() {
                 if let (Some(health), Some(reason_kind), Some(message)) = (

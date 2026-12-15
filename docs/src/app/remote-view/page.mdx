@@ -1007,6 +1007,9 @@ reports both generations and the host PID. Have the operator stop that host,
 then retry. The new host recreates the browserless entry lane. It can reuse the
 verified registered browser and its handoff, and `tab new` can open a tab in
 that same browser after verifying the retained process, endpoint and target.
+When closing a task's last tab ends its session, a subsequent `tab new` for
+that session can return `chromiumq_attachment_unresolved`. Select the
+registered chromiumQ session to open the tab.
 Page actions still require explicit admission.
 
 Run `agent-browser chromiumq --check` to validate the native Remote View
