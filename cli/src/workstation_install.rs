@@ -27291,6 +27291,7 @@ exit 83
         let protected_pid = protected_child
             .as_ref()
             .map_or(std::process::id(), |child| child.0.id());
+        let _cgroup = cold.then(|| exited_cold::fixture_runtime_cgroup(protected_pid));
         let protected_process = crate::process_identity::observe_process(protected_pid);
         let socket = socket_dir.join("runtime-host.sock");
 
@@ -27508,10 +27509,22 @@ serve(unix)
         }
         let manifest_path = supervisor_root.join("manifests/production-fixture.json");
         write_private_json_atomic(&manifest_path, &lane_manifest).unwrap();
+        if cold {
+            fs::write(root.join("forbid-unit-stop"), "").unwrap();
+        }
         fs::write(&systemctl, r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
 case "$2" in
   show)
+    if test "$4" = --property=KillMode; then
+      test ! -f show-fails || exit 1
+      if test -f mode; then printf 'KillMode=%s\n' "$(cat mode)"
+      else printf 'KillMode=process\n'; fi
+      if test -f main-override; then printf 'MainPID=%s\n' "$(cat main-override)"
+      elif test -s unit-pid; then printf 'MainPID=%s\n' "$(cat unit-pid)"
+      else printf 'MainPID=0\n'; fi
+      exit 0
+    fi
     if test -s unit-pid; then
       printf 'LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\nMainPID=%s\n' "$(cat unit-pid)"
     else
@@ -27519,7 +27532,9 @@ case "$2" in
     fi
     ;;
   start) touch start-requested ;;
-  stop|daemon-reload|enable) ;;
+  stop|kill|restart)
+    if test -f forbid-unit-stop; then touch unexpected-unit-action; exit 1; fi ;;
+  daemon-reload|enable) ;;
   *) exit 1 ;;
 esac
 "#).unwrap();
@@ -27671,6 +27686,39 @@ esac
                     assert!(report["checks"].as_array().unwrap().iter().any(|item|
                     item["name"] == "protected_browser" && item["code"] == code), "{report}");
                 };
+            let mode = root.join("mode");
+            for value in ["control-group", "mixed", "none"] {
+                fs::write(&mode, value).unwrap();
+                browser_failure(
+                    pin.as_ref().unwrap(),
+                    "protected_browser_pin_runtime_kill_mode_unsafe",
+                );
+            }
+            fs::write(&mode, "").unwrap();
+            browser_failure(
+                pin.as_ref().unwrap(),
+                "protected_browser_pin_runtime_kill_mode_unavailable",
+            );
+            fs::remove_file(mode).unwrap();
+            let failed_show = root.join("show-fails");
+            fs::write(&failed_show, "").unwrap();
+            browser_failure(
+                pin.as_ref().unwrap(),
+                "protected_browser_pin_runtime_unit_unavailable",
+            );
+            fs::remove_file(failed_show).unwrap();
+            let main_override = root.join("main-override");
+            fs::write(&main_override, protected_pid.to_string()).unwrap();
+            browser_failure(
+                pin.as_ref().unwrap(),
+                "protected_browser_pin_is_runtime_main_pid",
+            );
+            fs::write(&main_override, "unknown").unwrap();
+            browser_failure(
+                pin.as_ref().unwrap(),
+                "protected_browser_pin_runtime_main_pid_unavailable",
+            );
+            fs::remove_file(main_override).unwrap();
             let other_port = TcpListener::bind("127.0.0.1:0").unwrap();
             for (field, value, code) in [
                 (
@@ -27826,6 +27874,7 @@ esac
             cold_forward::listener_paths(socket_dir.parent().unwrap()).unwrap(),
             vec![socket]
         );
+        assert!(!root.join("unexpected-unit-action").exists());
         assert!(TcpStream::connect(protected_endpoint).is_ok());
         let after = crate::process_identity::observe_process(protected_pid);
         match (protected_process, after) {

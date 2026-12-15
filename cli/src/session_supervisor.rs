@@ -1475,6 +1475,42 @@ fn observe_systemd_unit_named(unit: &str) -> Result<SystemdUnitObservation, Stri
     })
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn runtime_host_process_mode_main_pid() -> Result<u32, String> {
+    let unavailable = "protected_browser_pin_runtime_unit_unavailable";
+    let output = run_systemctl_output(&[
+        "--user",
+        "show",
+        SUPERVISOR_UNIT_NAME,
+        "--property=KillMode",
+        "--property=MainPID",
+    ])
+    .map_err(|_| unavailable)?;
+    if !output.status.success() {
+        return Err(unavailable.into());
+    }
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| unavailable)?;
+    let property = |name: &str| {
+        let mut matches = text.lines().filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key == name).then_some(value)
+        });
+        let value = matches.next()?;
+        matches.next().is_none().then_some(value)
+    };
+    match property("KillMode") {
+        Some("process") => {}
+        Some(mode) if !mode.is_empty() => {
+            return Err("protected_browser_pin_runtime_kill_mode_unsafe".into());
+        }
+        _ => return Err("protected_browser_pin_runtime_kill_mode_unavailable".into()),
+    }
+    property("MainPID")
+        .filter(|pid| pid.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|pid| pid.parse().ok())
+        .ok_or_else(|| "protected_browser_pin_runtime_main_pid_unavailable".into())
+}
+
 fn parse_systemd_properties(text: &str) -> std::collections::BTreeMap<String, String> {
     text.lines()
         .filter_map(|line| line.split_once('='))

@@ -110,40 +110,91 @@ fn qualify_pinned_process(
     {
         return Err("protected_browser_pin_user_data_dir_changed".into());
     }
-    let cgroups = fs::read_to_string(proc_dir.join("cgroup"))
-        .map_err(|_| "protected_browser_pin_cgroup_unavailable")?;
-    require_outside_recovery_units(&cgroups)?;
+    let cgroups =
+        read_pin_cgroups(pin.pid).map_err(|_| "protected_browser_pin_cgroup_unavailable")?;
+    require_safe_recovery_cgroups(
+        &cgroups,
+        pin.pid,
+        session_supervisor::runtime_host_process_mode_main_pid,
+    )?;
     if pin.cdp_port == 0 || pin.cdp_port == stream_port {
         return Err("protected_browser_pin_cdp_port_invalid".into());
     }
     let listeners = takeover::verify_ipv4_loopback_listener_owner(pin.pid, pin.cdp_port)
         .map_err(|_| "protected_browser_pin_cdp_listener_unproven")?;
     if observe_process(pin.pid) != ProcessObservation::Observed(before)
-        || fs::read_to_string(proc_dir.join("cgroup")).as_deref().ok() != Some(&cgroups)
+        || read_pin_cgroups(pin.pid).as_deref().ok() != Some(&cgroups)
     {
         return Err("protected_browser_pin_observation_changed".into());
     }
     Ok(listeners)
 }
 
-fn require_outside_recovery_units(cgroups: &str) -> Result<(), String> {
+fn read_pin_cgroups(pid: u32) -> std::io::Result<String> {
+    #[cfg(test)]
+    if let Some(cgroups) = FIXTURE_CGROUP.with(|entry| {
+        entry
+            .get()
+            .filter(|(fixture_pid, _)| *fixture_pid == pid)
+            .map(|(_, cgroup)| cgroup)
+    }) {
+        return Ok(cgroups.into());
+    }
+    fs::read_to_string(format!("/proc/{pid}/cgroup"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIXTURE_CGROUP: std::cell::Cell<Option<(u32, &'static str)>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(super) fn fixture_runtime_cgroup(pid: u32) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FIXTURE_CGROUP.with(|entry| entry.set(None));
+        }
+    }
+    FIXTURE_CGROUP.with(|entry| {
+        let old = entry.replace(Some((
+            pid,
+            "0::/user.slice/user@1000.service/app.slice/agent-browser-runtime-host.service",
+        )));
+        assert!(old.is_none());
+    });
+    Restore
+}
+
+fn require_safe_recovery_cgroups(
+    cgroups: &str,
+    pin_pid: u32,
+    observe_runtime_main_pid: impl FnOnce() -> Result<u32, String>,
+) -> Result<(), String> {
     if cgroups.is_empty() {
         return Err("protected_browser_pin_cgroup_unavailable".into());
     }
+    let mut in_runtime_host = false;
     for row in cgroups.lines() {
         let path = row
             .splitn(3, ':')
             .nth(2)
             .filter(|path| path.starts_with('/'))
             .ok_or("protected_browser_pin_cgroup_unavailable")?;
-        if path.split('/').any(|name| {
-            matches!(
-                name,
-                "agent-browser-runtime-host.service" | "agent-browser-dashboard.service"
-            )
-        }) {
-            return Err("protected_browser_pin_in_recovery_cgroup".into());
+        for name in path.split('/') {
+            match name {
+                "agent-browser-dashboard.service" => {
+                    return Err("protected_browser_pin_in_recovery_cgroup".into());
+                }
+                "agent-browser-runtime-host.service" => in_runtime_host = true,
+                _ => {}
+            }
         }
+    }
+    if in_runtime_host && observe_runtime_main_pid()? == pin_pid {
+        return Err("protected_browser_pin_is_runtime_main_pid".into());
     }
     Ok(())
 }
@@ -662,21 +713,44 @@ fn wait_for_unit(
 
 #[cfg(test)]
 mod tests {
-    use super::require_outside_recovery_units;
+    use super::require_safe_recovery_cgroups;
+
+    const RUNTIME: &str =
+        "0::/user.slice/user@1000.service/app.slice/agent-browser-runtime-host.service";
+    const DASHBOARD: &str =
+        "0::/user.slice/user@1000.service/app.slice/agent-browser-dashboard.service";
 
     #[test]
-    fn exited_cold_pin_refuses_both_recovery_unit_cgroups() {
-        for name in [
-            "agent-browser-runtime-host.service",
-            "agent-browser-dashboard.service",
-        ] {
-            let observed = format!("0::/user.slice/user@1000.service/app.slice/{name}/child");
-            assert_eq!(
-                require_outside_recovery_units(&observed).unwrap_err(),
-                "protected_browser_pin_in_recovery_cgroup"
-            );
-        }
-        assert!(require_outside_recovery_units("0::/user.slice/browser.scope").is_ok());
-        assert!(require_outside_recovery_units("").is_err());
+    fn exited_cold_pin_allows_non_main_browser_in_process_mode_runtime_cgroup() {
+        assert_eq!(require_safe_recovery_cgroups(RUNTIME, 10, || Ok(0)), Ok(()));
+        assert_eq!(
+            require_safe_recovery_cgroups(RUNTIME, 10, || Ok(11)),
+            Ok(())
+        );
+        assert_eq!(
+            require_safe_recovery_cgroups(RUNTIME, 10, || Ok(10)).unwrap_err(),
+            "protected_browser_pin_is_runtime_main_pid"
+        );
+        assert_eq!(
+            require_safe_recovery_cgroups(RUNTIME, 10, || Err("unreadable".into())).unwrap_err(),
+            "unreadable"
+        );
+    }
+
+    #[test]
+    fn exited_cold_pin_refuses_dashboard_cgroup_even_with_runtime_membership() {
+        let never_query_unit = || panic!("the runtime-host properties are irrelevant");
+        assert_eq!(
+            require_safe_recovery_cgroups(&format!("{RUNTIME}\n{DASHBOARD}"), 10, never_query_unit)
+                .unwrap_err(),
+            "protected_browser_pin_in_recovery_cgroup"
+        );
+        assert!(require_safe_recovery_cgroups(
+            "0::/user.slice/browser.scope",
+            10,
+            never_query_unit
+        )
+        .is_ok());
+        assert!(require_safe_recovery_cgroups("", 10, never_query_unit).is_err());
     }
 }
