@@ -375,9 +375,9 @@ pub fn run_install_transactions_command(args: &[String]) {
             "resume" if args.iter().any(|arg| arg == "--exited-cold-recovery") => {
                 #[cfg(target_os = "linux")]
                 {
-                    let guard = exited_cold::parse(args, false)?;
+                    let (guard, pin) = exited_cold::parse(args, false)?;
                     let _lock = WorkstationLock::acquire(&root)?;
-                    exited_cold::resume(&root, &guard)
+                    exited_cold::resume(&root, &guard, pin.as_ref())
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -14356,7 +14356,7 @@ fn parse_port(value: Option<&String>, flag: &str) -> Result<u16, String> {
 }
 
 fn workstation_usage() -> &'static str {
-    "Usage: agent-browser install workstation <--dry-run|--apply> [--remote-view-settings <file>] [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]\n       agent-browser install workstation status [--json]\n       agent-browser install workstation recover --transaction-id <id> [--json]\n       agent-browser install workstation finalize [--json]\n       agent-browser install workstation gc <--dry-run|--apply> [--json]\n       agent-browser install transactions list [--json]\n       agent-browser install transactions inspect --transaction-id <id> [--json]\n       agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json\n       agent-browser install transactions <resume|rollback|close|recover-cold-host> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]\n       agent-browser install transactions resume --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> --exited-cold-recovery [--qualify-only] [--json]\n       agent-browser install transactions adopt-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --new-candidate-generation <generation> --census-digest <sha256|none> [--remote-view-settings <file>] [--json]"
+    "Usage: agent-browser install workstation <--dry-run|--apply> [--remote-view-settings <file>] [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]\n       agent-browser install workstation status [--json]\n       agent-browser install workstation recover --transaction-id <id> [--json]\n       agent-browser install workstation finalize [--json]\n       agent-browser install workstation gc <--dry-run|--apply> [--json]\n       agent-browser install transactions list [--json]\n       agent-browser install transactions inspect --transaction-id <id> [--json]\n       agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json\n       agent-browser install transactions <resume|rollback|close|recover-cold-host> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]\n       agent-browser install transactions resume --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> --exited-cold-recovery [--protected-browser <json>] [--qualify-only] [--json]\n       agent-browser install transactions adopt-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --new-candidate-generation <generation> --census-digest <sha256|none> [--remote-view-settings <file>] [--json]"
 }
 
 #[derive(Debug)]
@@ -27254,7 +27254,44 @@ exit 83
         drop(lane);
         let protected = TcpListener::bind("127.0.0.1:0").unwrap();
         let protected_endpoint = protected.local_addr().unwrap();
-        let protected_process = crate::process_identity::observe_process(std::process::id());
+        let mut pin = None;
+        let mut protected_child = None;
+        let mut protected_listener = Some(protected);
+        let protected_dir = root.join("legacy-profile");
+        if cold {
+            drop(protected_listener.take());
+            fs::create_dir(&protected_dir).unwrap();
+            let child = SocketOwner(Command::new(&interpreter)
+                .args(["-c", "import socket, sys, time; s=socket.socket(); s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(); time.sleep(120)", &protected_endpoint.port().to_string()])
+                .arg(format!("--user-data-dir={}", protected_dir.display()))
+                .spawn().unwrap());
+            let ready = std::time::Instant::now() + Duration::from_secs(5);
+            while TcpStream::connect(protected_endpoint).is_err() {
+                assert!(
+                    std::time::Instant::now() < ready,
+                    "protected listener did not start"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let pid = child.0.id();
+            let crate::process_identity::ProcessObservation::Observed(identity) =
+                crate::process_identity::observe_process(pid)
+            else {
+                panic!("protected fixture process unavailable")
+            };
+            pin = Some(serde_json::json!({
+                "pid": pid,
+                "startToken": identity.start_token.unwrap(),
+                "executableSha256": staged.binary_sha256,
+                "userDataDir": protected_dir,
+                "cdpPort": protected_endpoint.port(),
+            }));
+            protected_child = Some(child);
+        }
+        let protected_pid = protected_child
+            .as_ref()
+            .map_or(std::process::id(), |child| child.0.id());
+        let protected_process = crate::process_identity::observe_process(protected_pid);
         let socket = socket_dir.join("runtime-host.sock");
 
         let spawn_host =
@@ -27424,6 +27461,8 @@ serve(unix)
             socket_identity: "unix:1:100".into(),
             ..backend.clone()
         };
+        let prior_backend = serde_json::to_value(prior_backend).unwrap();
+        assert!(prior_backend["startToken"].is_null());
         write_private_json_atomic(&takeover_path, &serde_json::json!({
             "schemaVersion": "agent-browser.runtime-host-supervisor-takeover.v1",
             "transactionId": format!("runtime-host-takeover-{prior_id}"),
@@ -27452,18 +27491,23 @@ serve(unix)
             "a".repeat(64),
         ))
         .unwrap();
-        write_private_json_atomic(
-            &supervisor_root.join("manifests/production-fixture.json"),
-            &serde_json::json!({
-                "schemaVersion": "agent-browser.session-supervisor.v1",
-                "session": "production-fixture",
-                "executablePath": executable,
-                "executableSha256": staged.binary_sha256,
-                "streamPort": lane_port,
-                "runtimeProfile": "protected-fixture",
-                "provenance": {"packageVersion": "test", "installedAt": "test", "installedBy": "test"},
-            }),
-        ).unwrap();
+        let mut lane_manifest = serde_json::json!({
+            "schemaVersion": "agent-browser.session-supervisor.v1",
+            "session": "production-fixture",
+            "executablePath": executable,
+            "executableSha256": staged.binary_sha256,
+            "streamPort": lane_port,
+            "runtimeProfile": "protected-fixture",
+            "provenance": {"packageVersion": "test", "installedAt": "test", "installedBy": "test"},
+        });
+        if cold {
+            lane_manifest
+                .as_object_mut()
+                .unwrap()
+                .remove("runtimeProfile");
+        }
+        let manifest_path = supervisor_root.join("manifests/production-fixture.json");
+        write_private_json_atomic(&manifest_path, &lane_manifest).unwrap();
         fs::write(&systemctl, r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
 case "$2" in
@@ -27487,33 +27531,41 @@ esac
             candidate_generation_id: staged.generation_id.clone(),
             census_digest: transaction.runtime_census_digest.clone(),
         };
-        let qualify = || {
-            exited_cold::qualification(
-                &[
-                    "install",
-                    "transactions",
-                    "resume",
-                    "--exited-cold-recovery",
-                    "--qualify-only",
-                    "--transaction-id",
-                    &guard.transaction_id,
-                    "--expected-revision",
-                    "18",
-                    "--candidate-generation",
-                    &guard.candidate_generation_id,
-                    "--census-digest",
-                    guard.census_digest.as_deref().unwrap(),
-                ]
-                .map(str::to_string),
-            )
+        let request_args = |pin: Option<&Value>| {
+            let mut args = [
+                "install",
+                "transactions",
+                "resume",
+                "--exited-cold-recovery",
+                "--transaction-id",
+                &guard.transaction_id,
+                "--expected-revision",
+                "18",
+                "--candidate-generation",
+                &guard.candidate_generation_id,
+                "--census-digest",
+                guard.census_digest.as_deref().unwrap(),
+            ]
+            .map(str::to_string)
+            .to_vec();
+            if let Some(pin) = pin {
+                args.extend(["--protected-browser".into(), pin.to_string()]);
+            }
+            args
         };
+        let qualify_with = |pin: Option<&Value>| {
+            let mut args = request_args(pin);
+            args.push("--qualify-only".into());
+            exited_cold::qualification(&args)
+        };
+        let qualify = || qualify_with(pin.as_ref());
         let protected_files = || {
             [&fixture.ledger, &fixture.drain, &ingress, &takeover_path]
                 .map(|path| fs::read(path).unwrap())
         };
         let before = protected_files();
         if cold {
-            let (passed, report) = qualify();
+            let (passed, report) = qualify_with(None);
             assert!(!passed);
             assert_eq!(
                 report["checks"]
@@ -27523,6 +27575,13 @@ esac
                     .find(|check| check["status"] == "fail")
                     .unwrap()["code"],
                 "exited_cold_stray_alive_or_unknown"
+            );
+            let checks = report["checks"].as_array().unwrap();
+            let check = |name: &str| checks.iter().find(|entry| entry["name"] == name).unwrap();
+            assert_eq!(check("prior_takeover")["status"], "pass", "{report}");
+            assert_eq!(
+                check("protected_browser")["code"],
+                "runtime_host_takeover_recovery_profile_unproven"
             );
             assert!(dashboard_host.0.try_wait().unwrap().is_none());
         } else {
@@ -27551,19 +27610,21 @@ esac
                 ..Default::default()
             },
         );
-        state.browser_process_identities.insert(
-            "protected-fixture".into(),
-            crate::native::service_model::ServiceBrowserProcessIdentity {
-                runtime_profile: Some("protected-fixture".into()),
-                user_data_dir: None,
-                process_identity: crate::process_identity::RecordedProcessIdentity {
-                    pid: protected_identity.pid,
-                    start_token: protected_identity.start_token.clone().unwrap(),
-                    executable_path: protected_identity.executable_path.clone(),
-                    browser_family: None,
+        if !cold {
+            state.browser_process_identities.insert(
+                "protected-fixture".into(),
+                crate::native::service_model::ServiceBrowserProcessIdentity {
+                    runtime_profile: Some("protected-fixture".into()),
+                    user_data_dir: None,
+                    process_identity: crate::process_identity::RecordedProcessIdentity {
+                        pid: protected_identity.pid,
+                        start_token: protected_identity.start_token.clone().unwrap(),
+                        executable_path: protected_identity.executable_path.clone(),
+                        browser_family: None,
+                    },
                 },
-            },
-        );
+            );
+        }
         write_private_json_atomic(&fixture.state, &state).unwrap();
         if cold {
             dashboard_host.0.kill().unwrap();
@@ -27596,9 +27657,83 @@ esac
             );
             drop(other_socket);
             assert_eq!(protected_files(), before);
+            let state_before = fs::read(&fixture.state).unwrap();
+            let manifest_before = fs::read(&manifest_path).unwrap();
+            assert!(state_before
+                .windows(b"browserProcessIdentities".len())
+                .all(|window| window != b"browserProcessIdentities"));
             let (passed, report) = qualify();
             assert!(passed, "{report}");
+            let browser_failure =
+                |fixture_pin: &Value, code: &str| {
+                    let (passed, report) = qualify_with(Some(fixture_pin));
+                    assert!(!passed, "{report}");
+                    assert!(report["checks"].as_array().unwrap().iter().any(|item|
+                    item["name"] == "protected_browser" && item["code"] == code), "{report}");
+                };
+            let other_port = TcpListener::bind("127.0.0.1:0").unwrap();
+            for (field, value, code) in [
+                (
+                    "pid",
+                    serde_json::json!(i32::MAX),
+                    "protected_browser_pin_process_unavailable",
+                ),
+                (
+                    "startToken",
+                    serde_json::json!("wrong:1"),
+                    "protected_browser_pin_start_token_changed",
+                ),
+                (
+                    "executableSha256",
+                    serde_json::json!("0".repeat(64)),
+                    "protected_browser_pin_executable_changed",
+                ),
+                (
+                    "userDataDir",
+                    serde_json::json!("/wrong"),
+                    "protected_browser_pin_user_data_dir_changed",
+                ),
+                (
+                    "cdpPort",
+                    serde_json::json!(other_port.local_addr().unwrap().port()),
+                    "protected_browser_pin_cdp_listener_unproven",
+                ),
+            ] {
+                let mut changed = pin.clone().unwrap();
+                changed[field] = value;
+                browser_failure(&changed, code);
+            }
+            let mut strict_manifest = lane_manifest.clone();
+            strict_manifest["runtimeProfile"] = serde_json::json!("protected-fixture");
+            write_private_json_atomic(&manifest_path, &strict_manifest).unwrap();
+            browser_failure(
+                pin.as_ref().unwrap(),
+                "protected_browser_pin_not_applicable",
+            );
+            write_private_json_atomic(&manifest_path, &lane_manifest).unwrap();
+            let mut registered = state.clone();
+            registered.browser_process_identities.insert(
+                "protected-fixture".into(),
+                crate::native::service_model::ServiceBrowserProcessIdentity {
+                    runtime_profile: None,
+                    user_data_dir: None,
+                    process_identity: crate::process_identity::RecordedProcessIdentity {
+                        pid: protected_identity.pid,
+                        start_token: protected_identity.start_token.clone().unwrap(),
+                        executable_path: protected_identity.executable_path.clone(),
+                        browser_family: None,
+                    },
+                },
+            );
+            write_private_json_atomic(&fixture.state, &registered).unwrap();
+            browser_failure(
+                pin.as_ref().unwrap(),
+                "protected_browser_pin_not_applicable",
+            );
+            write_private_json_atomic(&fixture.state, &state).unwrap();
             assert_eq!(protected_files(), before);
+            assert_eq!(fs::read(&fixture.state).unwrap(), state_before);
+            assert_eq!(fs::read(&manifest_path).unwrap(), manifest_before);
             assert!(!root
                 .join(".agent-browser/convergence/workstation.lock")
                 .exists());
@@ -27656,7 +27791,8 @@ esac
                 Some(child)
             });
             let result = if cold {
-                exited_cold::resume(root, &guard)
+                let (guard, pin) = exited_cold::parse(&request_args(pin.as_ref()), false).unwrap();
+                exited_cold::resume(root, &guard, pin.as_ref())
             } else {
                 resume_install_transaction(root, &guard)
             };
@@ -27691,7 +27827,7 @@ esac
             vec![socket]
         );
         assert!(TcpStream::connect(protected_endpoint).is_ok());
-        let after = crate::process_identity::observe_process(std::process::id());
+        let after = crate::process_identity::observe_process(protected_pid);
         match (protected_process, after) {
             (
                 crate::process_identity::ProcessObservation::Observed(before),

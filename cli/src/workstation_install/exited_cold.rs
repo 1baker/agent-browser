@@ -3,6 +3,7 @@ use super::*;
 use crate::runtime_adoption::{RuntimeAdmissionDrain, UpgradeTransaction, UpgradeTransactionState};
 use crate::runtime_host_supervisor_takeover as takeover;
 use crate::session_supervisor::{self, RuntimeHostSupervisorObservation};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 pub(super) const FLAG: &str = "--exited-cold-recovery";
@@ -13,26 +14,179 @@ struct Evidence {
     transaction: UpgradeTransaction,
     ingress: RuntimeHostIngressRegistry,
     supervisor: RuntimeHostSupervisorObservation,
-    protection: takeover::RecoveryLaneProtection,
+    protection: BrowserProtection,
+}
+
+#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ProtectedBrowserPin {
+    pid: u32,
+    start_token: String,
+    executable_sha256: String,
+    user_data_dir: PathBuf,
+    cdp_port: u16,
+}
+
+#[derive(PartialEq, Eq)]
+enum BrowserProtection {
+    Strict(takeover::RecoveryLaneProtection),
+    Legacy {
+        session: String,
+        stream_port: u16,
+        listener_inodes: BTreeSet<String>,
+    },
+}
+
+fn qualify_browser(
+    lane: &session_supervisor::SessionSupervisorManifest,
+    runtime_pid: u32,
+    pin: Option<&ProtectedBrowserPin>,
+) -> Result<BrowserProtection, String> {
+    let Some(pin) = pin else {
+        return takeover::qualify_protected_lane(lane, runtime_pid).map(BrowserProtection::Strict);
+    };
+    use crate::native::service_store::{JsonServiceStateStore, ServiceStateStore};
+    let store = JsonServiceStateStore::new(JsonServiceStateStore::default_path()?);
+    if lane.runtime_profile.is_some() {
+        return Err("protected_browser_pin_not_applicable".into());
+    }
+    if store.recovery_required() {
+        return Err("runtime_host_takeover_recovery_service_state_unstable".into());
+    }
+    let state = store.load_without_recovery()?;
+    if !state.browser_process_identities.is_empty() {
+        return Err("protected_browser_pin_not_applicable".into());
+    }
+
+    let listener_inodes = qualify_pinned_process(pin, runtime_pid, lane.stream_port)?;
+    if store.recovery_required() {
+        return Err("runtime_host_takeover_recovery_service_state_unstable".into());
+    }
+    Ok(BrowserProtection::Legacy {
+        session: lane.session.clone(),
+        stream_port: lane.stream_port,
+        listener_inodes,
+    })
+}
+
+fn qualify_pinned_process(
+    pin: &ProtectedBrowserPin,
+    runtime_pid: u32,
+    stream_port: u16,
+) -> Result<BTreeSet<String>, String> {
+    use crate::process_identity::{current_boot_epoch, observe_process, ProcessObservation};
+    if pin.pid == 0 || pin.pid == runtime_pid {
+        return Err("protected_browser_pin_pid_invalid".into());
+    }
+    let ProcessObservation::Observed(before) = observe_process(pin.pid) else {
+        return Err("protected_browser_pin_process_unavailable".into());
+    };
+    if before.start_token.as_deref() != Some(&pin.start_token)
+        || !current_boot_epoch().is_some_and(|boot| {
+            pin.start_token
+                .strip_prefix(&boot)
+                .and_then(|ticks| ticks.strip_prefix(':'))
+                .is_some_and(|ticks| ticks.parse::<u64>().is_ok())
+        })
+    {
+        return Err("protected_browser_pin_start_token_changed".into());
+    }
+    let proc_dir = PathBuf::from(format!("/proc/{}", pin.pid));
+    if workstation_file_sha256(&proc_dir.join("exe")).as_deref()
+        != Ok(pin.executable_sha256.as_str())
+    {
+        return Err("protected_browser_pin_executable_changed".into());
+    }
+    let command = before.command_line.as_deref().unwrap_or_default();
+    let mut data_dirs = command.iter().enumerate().filter_map(|(index, arg)| {
+        if arg == "--user-data-dir" {
+            return Some(command.get(index + 1).map(String::as_str));
+        }
+        arg.strip_prefix("--user-data-dir=").map(Some)
+    });
+    if !pin.user_data_dir.is_absolute()
+        || data_dirs.next().flatten().map(Path::new) != Some(pin.user_data_dir.as_path())
+        || data_dirs.next().is_some()
+    {
+        return Err("protected_browser_pin_user_data_dir_changed".into());
+    }
+    let cgroups = fs::read_to_string(proc_dir.join("cgroup"))
+        .map_err(|_| "protected_browser_pin_cgroup_unavailable")?;
+    require_outside_recovery_units(&cgroups)?;
+    if pin.cdp_port == 0 || pin.cdp_port == stream_port {
+        return Err("protected_browser_pin_cdp_port_invalid".into());
+    }
+    let listeners = takeover::verify_ipv4_loopback_listener_owner(pin.pid, pin.cdp_port)
+        .map_err(|_| "protected_browser_pin_cdp_listener_unproven")?;
+    if observe_process(pin.pid) != ProcessObservation::Observed(before)
+        || fs::read_to_string(proc_dir.join("cgroup")).as_deref().ok() != Some(&cgroups)
+    {
+        return Err("protected_browser_pin_observation_changed".into());
+    }
+    Ok(listeners)
+}
+
+fn require_outside_recovery_units(cgroups: &str) -> Result<(), String> {
+    if cgroups.is_empty() {
+        return Err("protected_browser_pin_cgroup_unavailable".into());
+    }
+    for row in cgroups.lines() {
+        let path = row
+            .splitn(3, ':')
+            .nth(2)
+            .filter(|path| path.starts_with('/'))
+            .ok_or("protected_browser_pin_cgroup_unavailable")?;
+        if path.split('/').any(|name| {
+            matches!(
+                name,
+                "agent-browser-runtime-host.service" | "agent-browser-dashboard.service"
+            )
+        }) {
+            return Err("protected_browser_pin_in_recovery_cgroup".into());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
-struct Report(Vec<Value>);
+struct Report {
+    checks: Vec<Value>,
+    first_failure: Option<String>,
+}
 
 impl Report {
-    fn check<T>(&mut self, name: &str, result: Result<T, String>) -> Result<T, String> {
-        self.0.push(match &result {
-            Ok(_) => serde_json::json!({"name": name, "status": "pass"}),
-            Err(code) => serde_json::json!({"name": name, "status": "fail", "code": code}),
-        });
-        result
+    fn check<T>(
+        &mut self,
+        name: &str,
+        run: impl FnOnce() -> Option<Result<T, String>>,
+    ) -> Option<T> {
+        let (record, value) = match run() {
+            Some(Ok(value)) => (
+                serde_json::json!({"name": name, "status": "pass"}),
+                Some(value),
+            ),
+            Some(Err(code)) => {
+                let record = serde_json::json!({"name": name, "status": "fail", "code": code});
+                self.first_failure.get_or_insert(code);
+                (record, None)
+            }
+            None => (serde_json::json!({"name": name, "status": "skipped"}), None),
+        };
+        self.checks.push(record);
+        value
+    }
+
+    fn refusal(&self) -> String {
+        self.first_failure
+            .clone()
+            .unwrap_or_else(|| "exited_cold_qualification_incomplete".into())
     }
 }
 
 pub(super) fn parse(
     args: &[String],
     qualification: bool,
-) -> Result<InstallTransactionMutationGuard, String> {
+) -> Result<(InstallTransactionMutationGuard, Option<ProtectedBrowserPin>), String> {
     if !args
         .iter()
         .take(3)
@@ -47,48 +201,35 @@ pub(super) fn parse(
     {
         return Err("exited_cold_invalid_command".into());
     }
-    let args = args
-        .iter()
-        .filter(|arg| !matches!(arg.as_str(), FLAG | "--qualify-only"))
-        .cloned()
-        .collect::<Vec<_>>();
-    parse_install_transaction_mutation_guard(&args, "resume")
+    let mut guard_args = Vec::new();
+    let mut pin = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            FLAG | "--qualify-only" => {}
+            "--protected-browser" if pin.is_none() => {
+                let value = args.next().ok_or("protected_browser_pin_invalid")?;
+                pin =
+                    Some(serde_json::from_str(value).map_err(|_| "protected_browser_pin_invalid")?);
+            }
+            "--protected-browser" => return Err("protected_browser_pin_repeated".into()),
+            _ => guard_args.push(arg.clone()),
+        }
+    }
+    Ok((
+        parse_install_transaction_mutation_guard(&guard_args, "resume")?,
+        pin,
+    ))
 }
 
 pub(super) fn qualification(args: &[String]) -> (bool, Value) {
     let mut report = Report::default();
-    let result = (|| {
-        let guard = report.check("request", parse(args, true))?;
-        let root = report.check("workstation", workstation_root())?;
-        qualify(&root, &guard, &mut report).map(|_| ())
-    })();
-    for name in [
-        "request",
-        "workstation",
-        "transaction",
-        "phase",
-        "payload",
-        "drain",
-        "ledger_hosts",
-        "old_host_exited",
-        "candidate_host_exited",
-        "socket_scope",
-        "ingress",
-        "selected_scope",
-        "selected_host_exited",
-        "unit",
-        "manifest",
-        "listeners_absent",
-        "protected_browser",
-        "prior_takeover",
-    ]
-    .into_iter()
-    .skip(report.0.len())
-    {
-        report
-            .0
-            .push(serde_json::json!({"name": name, "status": "skipped"}));
-    }
+    let request = report.check("request", || Some(parse(args, true)));
+    let root = report.check("workstation", || Some(workstation_root()));
+    let (guard, pin) = request
+        .as_ref()
+        .map_or((None, None), |(guard, pin)| (Some(guard), pin.as_ref()));
+    let result = qualify(root.as_deref(), guard, pin, &mut report);
     (
         result.is_ok(),
         serde_json::json!({
@@ -96,95 +237,132 @@ pub(super) fn qualification(args: &[String]) -> (bool, Value) {
             "mode": "qualify_only",
             "recovery": "exited_cold",
             "result": if result.is_ok() { "pass" } else { "refused" },
-            "checks": report.0,
+            "checks": report.checks,
         }),
     )
 }
 
 fn qualify(
-    root: &Path,
-    guard: &InstallTransactionMutationGuard,
+    root: Option<&Path>,
+    guard: Option<&InstallTransactionMutationGuard>,
+    pin: Option<&ProtectedBrowserPin>,
     report: &mut Report,
 ) -> Result<Evidence, String> {
-    let (path, transaction) =
-        report.check("transaction", load_guarded_install_transaction(root, guard))?;
-    report.check(
-        "phase",
-        if forward_adoption_eligible(&transaction)
-            && interrupted_supervisor_takeover(&transaction)
-            && !transaction.successor_fields.contains_key(RETIRED_CANDIDATE)
-            && crate::runtime_adoption::upgrade_runtime_preservation_proven(&transaction)
-        {
-            Ok(())
-        } else {
-            Err("exited_cold_transaction_not_eligible".into())
-        },
-    )?;
-    let paths = install_paths(root);
-    report.check(
-        "payload",
-        validate_install_transaction_candidate(root, &transaction)
-            .and_then(|()| verify_selector(&paths, &transaction)),
-    )?;
-    report.check("drain", require_exact_drain(root, &transaction))?;
-    let (old, candidate) = report.check("ledger_hosts", ledger_hosts(&transaction))?;
-    for (name, host) in [
-        ("old_host_exited", old),
-        ("candidate_host_exited", candidate),
-    ] {
-        report.check(
-            name,
-            if takeover::recorded_host_exit_proven(host) {
+    let loaded = report.check("transaction", || {
+        Some(load_guarded_install_transaction(root?, guard?))
+    });
+    let transaction = loaded.as_ref().map(|(_, transaction)| transaction);
+    let paths = root.map(install_paths);
+    report.check("phase", || {
+        let transaction = transaction?;
+        Some(
+            if forward_adoption_eligible(transaction)
+                && interrupted_supervisor_takeover(transaction)
+                && !transaction.successor_fields.contains_key(RETIRED_CANDIDATE)
+                && crate::runtime_adoption::upgrade_runtime_preservation_proven(transaction)
+            {
                 Ok(())
             } else {
-                Err(format!("exited_cold_{name}_unproven"))
+                Err("exited_cold_transaction_not_eligible".into())
             },
-        )?;
+        )
+    });
+    report.check("payload", || {
+        let transaction = transaction?;
+        let paths = paths.as_ref()?;
+        Some(
+            validate_install_transaction_candidate(root?, transaction)
+                .and_then(|()| verify_selector(paths, transaction)),
+        )
+    });
+    report.check("drain", || Some(require_exact_drain(root?, transaction?)));
+    let hosts = report.check("ledger_hosts", || Some(ledger_hosts(transaction?)));
+    for (name, index) in [("old_host_exited", 0), ("candidate_host_exited", 1)] {
+        report.check(name, || {
+            let (old, candidate) = hosts?;
+            Some(
+                if takeover::recorded_host_exit_proven([old, candidate][index]) {
+                    Ok(())
+                } else {
+                    Err(format!("exited_cold_{name}_unproven"))
+                },
+            )
+        });
     }
-    let socket = report.check(
-        "socket_scope",
-        candidate_runtime_host_socket_dir(&transaction.transaction_id),
-    )?;
-    let ingress = report.check("ingress", repository().observe())?;
-    let selected = ingress.selected_backend();
-    report.check(
-        "selected_scope",
-        if ingress.boot_epoch_status() == BootEpochStatus::Current
-            && ingress.active_transaction_id.is_none()
-            && ingress.candidate_backend().is_none()
-            && ingress.fallback_backend().is_none()
-            && selected.topology == crate::runtime_host_ingress::RuntimeHostTopology::SingleHost
-            && selected.generation_id == candidate.generation_id
-            && selected.binary_sha256 == candidate.binary_sha256
-            && selected.socket_dir == socket
-        {
-            Ok(())
-        } else {
-            Err("exited_cold_ingress_scope_changed".into())
-        },
-    )?;
-    report.check(
-        "selected_host_exited",
-        verify_selected_exit(selected, candidate),
-    )?;
-    let supervisor = report.check("unit", observe_inactive_unit())?;
-    let lane = report.check(
-        "manifest",
-        verify_manifest(&paths, &transaction, &supervisor),
-    )?;
-    report.check(
-        "listeners_absent",
-        verify_cold_listeners(&socket, &supervisor),
-    )?;
-    let protection = report.check(
-        "protected_browser",
-        takeover::qualify_protected_lane(lane, selected.pid),
-    )?;
-    report.check(
-        "prior_takeover",
-        takeover::qualify_cold_supersession(&transaction, &ingress),
-    )?;
+    let socket = report.check("socket_scope", || {
+        Some(candidate_runtime_host_socket_dir(
+            &transaction?.transaction_id,
+        ))
+    });
+    let ingress = report.check("ingress", || Some(repository().observe()));
+    let selected = ingress
+        .as_ref()
+        .map(RuntimeHostIngressRegistry::selected_backend);
+    report.check("selected_scope", || {
+        let ingress = ingress.as_ref()?;
+        let selected = selected?;
+        let (_, candidate) = hosts?;
+        Some(
+            if ingress.boot_epoch_status() == BootEpochStatus::Current
+                && ingress.active_transaction_id.is_none()
+                && ingress.candidate_backend().is_none()
+                && ingress.fallback_backend().is_none()
+                && selected.topology == crate::runtime_host_ingress::RuntimeHostTopology::SingleHost
+                && selected.generation_id == candidate.generation_id
+                && selected.binary_sha256 == candidate.binary_sha256
+                && &selected.socket_dir == socket.as_ref()?
+            {
+                Ok(())
+            } else {
+                Err("exited_cold_ingress_scope_changed".into())
+            },
+        )
+    });
+    report.check("selected_host_exited", || {
+        Some(verify_selected_exit(selected?, hosts?.1))
+    });
+    let mut observed_unit = None;
+    report.check("unit", || {
+        Some(
+            session_supervisor::runtime_host_supervisor_configuration().and_then(|unit| {
+                let status = require_inactive_unit(&unit);
+                observed_unit = Some(unit);
+                status
+            }),
+        )
+    });
+    let lane = report.check("manifest", || {
+        Some(verify_manifest(
+            paths.as_ref()?,
+            transaction?,
+            observed_unit.as_ref()?,
+        ))
+    });
+    report.check("listeners_absent", || {
+        Some(verify_cold_listeners(
+            socket.as_ref()?,
+            observed_unit.as_ref()?,
+        ))
+    });
+    let protection = report.check("protected_browser", || {
+        Some(qualify_browser(lane?, selected?.pid, pin))
+    });
+    report.check("prior_takeover", || {
+        Some(takeover::qualify_cold_supersession(
+            transaction?,
+            ingress.as_ref()?,
+        ))
+    });
 
+    if report.checks.iter().any(|check| check["status"] != "pass") {
+        return Err(report.refusal());
+    }
+    let ((path, transaction), ingress, supervisor, protection) = loaded
+        .zip(ingress)
+        .zip(observed_unit)
+        .zip(protection)
+        .map(|(((loaded, ingress), unit), protection)| (loaded, ingress, unit, protection))
+        .ok_or_else(|| report.refusal())?;
     Ok(Evidence {
         path,
         transaction,
@@ -262,12 +440,17 @@ fn verify_selected_exit(
 
 fn observe_inactive_unit() -> Result<RuntimeHostSupervisorObservation, String> {
     let supervisor = session_supervisor::runtime_host_supervisor_configuration()?;
+    require_inactive_unit(&supervisor)?;
+    Ok(supervisor)
+}
+
+fn require_inactive_unit(supervisor: &RuntimeHostSupervisorObservation) -> Result<(), String> {
     if supervisor.main_pid.is_some()
         || !matches!(supervisor.active_state.as_str(), "inactive" | "failed")
     {
         return Err("exited_cold_unit_not_inactive".into());
     }
-    Ok(supervisor)
+    Ok(())
 }
 
 fn verify_manifest<'a>(
@@ -303,6 +486,7 @@ fn verify_cold_listeners(
 pub(super) fn resume(
     root: &Path,
     guard: &InstallTransactionMutationGuard,
+    pin: Option<&ProtectedBrowserPin>,
 ) -> Result<Value, String> {
     let Evidence {
         path,
@@ -310,13 +494,13 @@ pub(super) fn resume(
         ingress,
         supervisor,
         protection,
-    } = qualify(root, guard, &mut Report::default())?;
+    } = qualify(Some(root), Some(guard), pin, &mut Report::default())?;
     let paths = install_paths(root);
     with_transaction_candidate_install_custody(&paths, &mut transaction, |_| Ok(()))?;
     let repo = repository();
     let socket = &ingress.selected_backend().socket_dir;
     takeover::archive_cold_supersession(&transaction, &ingress, || {
-        let repeated = qualify(root, guard, &mut Report::default())?;
+        let repeated = qualify(Some(root), Some(guard), pin, &mut Report::default())?;
         if repeated.ingress != ingress
             || repeated.supervisor.manifests != supervisor.manifests
             || repeated.protection != protection
@@ -357,7 +541,7 @@ pub(super) fn resume(
     expected_lane.provenance = lane.provenance.clone();
     if *lane != expected_lane
         || repo.observe()? != fenced
-        || takeover::qualify_protected_lane(lane, ingress.selected_backend().pid)? != protection
+        || qualify_browser(lane, ingress.selected_backend().pid, pin)? != protection
     {
         return Err("exited_cold_qualification_changed".into());
     }
@@ -371,7 +555,7 @@ pub(super) fn resume(
     verify_selected_exit(ingress.selected_backend(), candidate)?;
     verify_cold_listeners(socket, &unit)?;
     session_supervisor::start_runtime_host_supervisor_once()?;
-    let (identity, selected) = wait_for_unit(&transaction, socket, &protection)?;
+    let (identity, selected) = wait_for_unit(&transaction, socket, &protection, pin)?;
     let published = repo.commit_cold_replacement(&fenced, &transaction.transaction_id, selected)?;
     takeover::complete_cold_supersession(&transaction, &published)?;
     let record = transaction
@@ -398,7 +582,7 @@ pub(super) fn resume(
     let validation = validate_post_commit_transaction(root, &paths, &prepared)?;
     let unit = session_supervisor::runtime_host_supervisor_configuration()?;
     if repo.observe()? != published
-        || takeover::qualify_recovery_lane(published.selected_backend())? != protection
+        || qualify_published_browser(published.selected_backend(), pin)? != protection
         || unit.main_pid != Some(published.selected_backend().pid)
         || unit.active_state != "active"
         || unit.sub_state != "running"
@@ -418,10 +602,19 @@ pub(super) fn resume(
     }))
 }
 
+fn qualify_published_browser(
+    selected: &RuntimeHostBackend,
+    pin: Option<&ProtectedBrowserPin>,
+) -> Result<BrowserProtection, String> {
+    let lane = takeover::qualify_runtime_lane(selected)?;
+    qualify_browser(&lane, selected.pid, pin)
+}
+
 fn wait_for_unit(
     transaction: &UpgradeTransaction,
     socket: &Path,
-    protection: &takeover::RecoveryLaneProtection,
+    protection: &BrowserProtection,
+    pin: Option<&ProtectedBrowserPin>,
 ) -> Result<(RuntimeHostIdentityEvidence, RuntimeHostBackend), String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
@@ -448,7 +641,7 @@ fn wait_for_unit(
                     &socket.join("runtime-host.sock"),
                 )?;
                 crate::connection::connect_exact_runtime_peer(socket, &identity)?;
-                if &takeover::qualify_recovery_lane(&backend)? != protection {
+                if &qualify_published_browser(&backend, pin)? != protection {
                     return Err("exited_cold_protected_browser_changed".into());
                 }
                 if cold_forward::listener_paths(
@@ -465,4 +658,25 @@ fn wait_for_unit(
         std::thread::sleep(Duration::from_millis(100));
     }
     Err("exited_cold_supervisor_readiness_timeout".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_outside_recovery_units;
+
+    #[test]
+    fn exited_cold_pin_refuses_both_recovery_unit_cgroups() {
+        for name in [
+            "agent-browser-runtime-host.service",
+            "agent-browser-dashboard.service",
+        ] {
+            let observed = format!("0::/user.slice/user@1000.service/app.slice/{name}/child");
+            assert_eq!(
+                require_outside_recovery_units(&observed).unwrap_err(),
+                "protected_browser_pin_in_recovery_cgroup"
+            );
+        }
+        assert!(require_outside_recovery_units("0::/user.slice/browser.scope").is_ok());
+        assert!(require_outside_recovery_units("").is_err());
+    }
 }

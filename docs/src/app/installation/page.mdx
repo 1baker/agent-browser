@@ -544,7 +544,17 @@ In plain English: Use the guards from transaction inspect. A live unrecorded
 host or remaining listener produces a refusal. If the approved recovery packet
 stops the dashboard service to remove a dashboard-owned host, verify first that
 the protected browser is outside that service's cgroup. Repeat preflight after
-the listener exits.
+the listener exits. The JSON report evaluates independent guards even when
+another guard fails. A skipped guard identifies a missing prerequisite.
+
+For an unregistered browser, the PM-approved packet can supply
+`--protected-browser "$protected_browser_json"` on both invocations. The JSON
+object uses `pid`, `startToken`, `executableSha256`, `userDataDir`, and
+`cdpPort`. This option requires a lane without a runtime profile and Service
+State without a browser process identity. The controller verifies the running
+process, its 127.0.0.1 listener, and its separation from the dashboard and
+runtime-host service cgroups. The pin grants no browser control and adds no
+Service State record.
 
 ```bash
 "$reviewed_controller" install transactions resume --transaction-id "$transaction_id" --expected-revision "$revision" --candidate-generation "$current_candidate" --census-digest "$census_digest" --exited-cold-recovery --json

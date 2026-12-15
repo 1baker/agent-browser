@@ -1443,8 +1443,16 @@ pub(crate) fn require_released_lane_ports(
 }
 
 fn tcp_listener_inodes(port: u16) -> Result<BTreeSet<String>, String> {
+    read_tcp_listener_inodes(port, &["/proc/net/tcp", "/proc/net/tcp6"], None)
+}
+
+fn read_tcp_listener_inodes(
+    port: u16,
+    tables: &[&str],
+    expected_address: Option<&str>,
+) -> Result<BTreeSet<String>, String> {
     let mut inodes = BTreeSet::new();
-    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+    for table in tables {
         let body =
             fs::read_to_string(table).map_err(|_| "runtime_host_takeover_tcp_table_unavailable")?;
         let mut rows = body.lines();
@@ -1456,12 +1464,19 @@ fn tcp_listener_inodes(port: u16) -> Result<BTreeSet<String>, String> {
         }
         for row in rows {
             let fields = row.split_whitespace().collect::<Vec<_>>();
-            let local = fields
+            let (address, local) = fields
                 .get(1)
                 .and_then(|field| field.rsplit_once(':'))
-                .and_then(|(_, number)| u16::from_str_radix(number, 16).ok())
+                .and_then(|(address, number)| {
+                    u16::from_str_radix(number, 16)
+                        .ok()
+                        .map(|port| (address, port))
+                })
                 .ok_or("runtime_host_takeover_tcp_table_invalid")?;
-            if local == port && fields.get(3) == Some(&"0A") {
+            if local == port
+                && fields.get(3) == Some(&"0A")
+                && expected_address.is_none_or(|expected| address == expected)
+            {
                 let inode = fields
                     .get(9)
                     .filter(|value| value.parse::<u64>().is_ok_and(|id| id > 0))
@@ -1471,6 +1486,19 @@ fn tcp_listener_inodes(port: u16) -> Result<BTreeSet<String>, String> {
         }
     }
     Ok(inodes)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_ipv4_loopback_listener_owner(
+    pid: u32,
+    port: u16,
+) -> Result<BTreeSet<String>, String> {
+    let address = format!("{:08X}", u32::from_ne_bytes([127, 0, 0, 1]));
+    let expected = read_tcp_listener_inodes(port, &["/proc/net/tcp"], Some(&address))?;
+    if expected.is_empty() || !expected.is_subset(&socket_inodes_for_pid(pid)?) {
+        return Err("runtime_host_takeover_tcp_listener_owner_unproven".into());
+    }
+    Ok(expected)
 }
 
 fn verify_tcp_listener_owner(pid: u32, port: u16) -> Result<(), String> {
@@ -1493,6 +1521,13 @@ pub(crate) struct RecoveryLaneProtection {
 pub(crate) fn qualify_recovery_lane(
     selected: &RuntimeHostBackend,
 ) -> Result<RecoveryLaneProtection, String> {
+    let lane = qualify_runtime_lane(selected)?;
+    qualify_protected_lane(&lane, selected.pid)
+}
+
+pub(crate) fn qualify_runtime_lane(
+    selected: &RuntimeHostBackend,
+) -> Result<crate::session_supervisor::SessionSupervisorManifest, String> {
     let supervisor = crate::session_supervisor::runtime_host_supervisor_observation()?;
     let [lane] = supervisor.manifests.as_slice() else {
         return Err("runtime_host_takeover_recovery_lane_vector_unproven".into());
@@ -1512,7 +1547,7 @@ pub(crate) fn qualify_recovery_lane(
         return Err("runtime_host_takeover_recovery_lane_stream_changed".into());
     }
     verify_tcp_listener_owner(selected.pid, lane.stream_port)?;
-    qualify_protected_lane(lane, selected.pid)
+    Ok(lane.clone())
 }
 
 pub(crate) fn qualify_protected_lane(
