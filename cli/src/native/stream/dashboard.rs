@@ -512,6 +512,14 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
         return;
     }
 
+    if let ("POST", Some(suggestion)) = (
+        method,
+        path.strip_prefix("/api/service/sanitizer/suggestions/"),
+    ) {
+        handle_sanitizer_suggestion(&mut stream, suggestion, header_str).await;
+        return;
+    }
+
     let authenticated_dashboard_user = if path.starts_with("/api/") {
         match dashboard_auth::authenticate_headers(&headers) {
             Ok(Some(identity)) => Some(identity.username),
@@ -863,6 +871,97 @@ fn stream_api_port(path: &str) -> Option<u16> {
     } else {
         None
     }
+}
+
+async fn handle_sanitizer_suggestion(
+    stream: &mut tokio::net::TcpStream,
+    suggestion: &str,
+    request: &str,
+) {
+    use crate::native::observation_sanitizer::{
+        decide_sanitizer_suggestion, Decision, DecisionError,
+    };
+
+    let (head, body) = request
+        .split_once("\r\n\r\n")
+        .or_else(|| request.split_once("\n\n"))
+        .unwrap_or((request, ""));
+    let headers = dashboard_auth::parse_headers(head);
+    if let Err(response) = dashboard_auth::require_superuser(&headers, false) {
+        let _ = stream.write_all(&response.into_http_bytes()).await;
+        return;
+    }
+
+    if !stream.local_addr().is_ok_and(|address| {
+        address.ip().is_loopback() && sanitizer_mutation_origin(&headers, address.port())
+    }) {
+        write_json_error(stream, "403 Forbidden", "sanitizer_origin_required").await;
+        return;
+    }
+    let mut lengths = headers.iter().filter(|(key, _)| key == "content-length");
+    let empty_body = lengths.next().is_none_or(|(_, value)| value == "0")
+        && lengths.next().is_none()
+        && !headers.iter().any(|(key, _)| key == "transfer-encoding");
+    if head.len() == request.len() || !body.is_empty() || !empty_body {
+        write_json_error(stream, "400 Bad Request", "sanitizer_empty_body_required").await;
+        return;
+    }
+
+    let (id, decision) = match suggestion.split_once('/') {
+        Some((id, "approve")) => (id, Decision::Approve),
+        Some((id, "reject")) => (id, Decision::Reject),
+        _ => {
+            write_json_error(stream, "404 Not Found", "sanitizer_suggestion_not_found").await;
+            return;
+        }
+    };
+    let id = id.to_owned();
+    match tokio::task::spawn_blocking(move || decide_sanitizer_suggestion(&id, decision)).await {
+        Ok(Ok(rules)) => write_json_value(stream, "200 OK", json!({"ok":true,"rules":rules})).await,
+        Ok(Err(DecisionError::Unknown)) => {
+            write_json_error(stream, "404 Not Found", "sanitizer_suggestion_not_found").await;
+        }
+        Ok(Err(DecisionError::Invalid)) => {
+            write_json_error(
+                stream,
+                "422 Unprocessable Content",
+                "sanitizer_config_invalid",
+            )
+            .await;
+        }
+        Ok(Err(DecisionError::Storage)) | Err(_) => {
+            write_json_error(
+                stream,
+                "500 Internal Server Error",
+                "sanitizer_decision_unavailable",
+            )
+            .await;
+        }
+    }
+}
+
+fn sanitizer_mutation_origin(headers: &[(String, String)], port: u16) -> bool {
+    let values = |name: &'static str| {
+        headers
+            .iter()
+            .filter(move |(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let mut origin = values("origin");
+    let mut host = values("host");
+    let mut site = values("sec-fetch-site");
+    let same_origin = matches!(site.next(), None | Some("same-origin")) && site.next().is_none();
+    let (Some(origin_value), Some(host_value)) = (origin.next(), host.next()) else {
+        return false;
+    };
+    same_origin
+        && origin.next().is_none()
+        && host.next().is_none()
+        && ["127.0.0.1", "localhost", "[::1]"].iter().any(|loopback| {
+            let authority = format!("{loopback}:{port}");
+            host_value == authority
+                && origin_value.strip_prefix("http://") == Some(authority.as_str())
+        })
 }
 
 async fn handle_service_api_request(
@@ -4963,6 +5062,245 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn sanitizer_dashboard_approves_seeded_suggestion() {
+        use crate::native::observation_sanitizer::{sanitize_html, sanitizer_stats};
+        use std::io::Write;
+        use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+
+        let _guard = dashboard_status_cache_test_guard().await;
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!("s4a-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let directory = scratch.0.as_path();
+        let env = EnvGuard::new(&[
+            "AGENT_BROWSER_DASHBOARD_AUTH_DIR",
+            "AGENT_BROWSER_DASHBOARD_AUTH_FILE",
+            "AGENT_BROWSER_HOME",
+            "AGENT_BROWSER_DETECTOR_URL",
+            "HOME",
+        ]);
+        env.set(
+            "AGENT_BROWSER_DASHBOARD_AUTH_DIR",
+            directory.join("auth").to_str().unwrap(),
+        );
+        env.remove("AGENT_BROWSER_DASHBOARD_AUTH_FILE");
+        env.set("AGENT_BROWSER_HOME", directory.to_str().unwrap());
+        env.remove("AGENT_BROWSER_DETECTOR_URL");
+        env.set("HOME", directory.to_str().unwrap());
+
+        let id = "a".repeat(64);
+        let value = "Example Person";
+        let initial = br#"{"minimum_ocr_confidence":70,"rules":[]}"#;
+        let config_path = directory.join("sanitizer.json");
+        let backup_path = directory.join("sanitizer.json.bak");
+        let rows_path = directory.join("sanitizer-suggestions.jsonl");
+        let private_path = directory.join("sanitizer-suggestions.private.json");
+        let write_fixture = |path: &std::path::Path, content: &[u8]| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+                .write_all(content)
+                .unwrap();
+        };
+        let seed = || {
+            write_fixture(
+                &rows_path,
+                json!({
+                    "id": id, "first_ts": 1, "last_ts": 1, "site": "example.test",
+                    "kind": "person", "placeholder": "[pending]", "count": 1,
+                })
+                .to_string()
+                .as_bytes(),
+            );
+            write_fixture(
+                &private_path,
+                json!({id.clone(): value}).to_string().as_bytes(),
+            );
+        };
+        let assert_removed = || {
+            assert!(std::fs::read(&rows_path).unwrap().is_empty());
+            assert_eq!(std::fs::read(&private_path).unwrap(), b"{}");
+        };
+        write_fixture(&config_path, initial);
+        write_fixture(&directory.join(".sanitizer-suggestions.lock"), b"");
+        seed();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let exchange = |request: String| {
+            let listener = &listener;
+            async move {
+                let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+                let (server, _) = listener.accept().await.unwrap();
+                let task = tokio::spawn(handle_dashboard_connection(server));
+                client.write_all(request.as_bytes()).await.unwrap();
+                let mut response = Vec::new();
+                timeout(Duration::from_secs(20), client.read_to_end(&mut response))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                task.await.unwrap();
+                assert!(!String::from_utf8_lossy(&response).contains(value));
+                response
+            }
+        };
+
+        let auth = dashboard_auth::ensure_dashboard_auth_config().unwrap();
+        let credentials = std::fs::read_to_string(auth.bootstrap_credential_file).unwrap();
+        let login = |username: &'static str| {
+            let credentials = &credentials;
+            async move {
+                let key = format!(
+                    "AGENT_BROWSER_DASHBOARD_{}_PASSWORD=\"",
+                    username.to_ascii_uppercase()
+                );
+                let password = credentials
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix(&key)
+                            .and_then(|value| value.strip_suffix('"'))
+                    })
+                    .unwrap();
+                let body = json!({"username": username, "password": password}).to_string();
+                let response = exchange(format!("POST /api/dashboard-auth/login HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).await;
+                assert_eq!(http_response_status(&response), Some(200));
+                std::str::from_utf8(&response)
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Set-Cookie: ")
+                            .and_then(|value| value.split(';').next())
+                    })
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+        let admin = login("admin").await;
+        let observer = login("codex").await;
+        let mutate = |id: &str, action: &str, host: &str, headers: &str| {
+            exchange(format!("POST /api/service/sanitizer/suggestions/{id}/{action} HTTP/1.1\r\nHost: {host}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n"))
+        };
+        let host = address.to_string();
+        let same_origin = format!("Origin: http://{address}\r\nSec-Fetch-Site: same-origin\r\n");
+        let admin_headers = format!("{same_origin}Cookie: {admin}\r\n");
+        for (label, request_host, headers, status) in [
+            ("missing cookie", host.clone(), same_origin.clone(), 401),
+            ("observer cookie", host.clone(), format!("{same_origin}Cookie: {observer}\r\n"), 403),
+            ("missing Origin", host.clone(), format!("Cookie: {admin}\r\n"), 403),
+            ("foreign Origin", host.clone(), format!("Cookie: {admin}\r\nOrigin: https://other.test\r\n"), 403),
+            ("wrong dashboard port", "localhost:1".into(), format!("Cookie: {admin}\r\nOrigin: http://localhost:1\r\n"), 403),
+            ("forged forwarding", host.clone(), format!("Cookie: {admin}\r\nOrigin: https://other.test\r\nX-Forwarded-Host: other.test\r\nX-Forwarded-Proto: https\r\n"), 403),
+            ("cross-site signal", host.clone(), format!("Cookie: {admin}\r\nOrigin: http://{address}\r\nSec-Fetch-Site: cross-site\r\n"), 403),
+            ("duplicate Origin", host.clone(), format!("{admin_headers}Origin: http://{address}\r\n"), 403),
+        ] {
+            let response = mutate(&id, "approve", &request_host, &headers).await;
+            assert_eq!(http_response_status(&response), Some(status), "{label}");
+        }
+        let unknown = mutate(&"b".repeat(64), "approve", &host, &admin_headers).await;
+        assert_eq!(http_response_status(&unknown), Some(404));
+        assert_eq!(std::fs::read(&config_path).unwrap(), initial);
+
+        let before = sanitize_html(
+            format!("<p>{value} example.test</p>"),
+            "https://example.test/".into(),
+        )
+        .unwrap();
+        assert_eq!(before["html"], format!("<p>{value} example.test</p>"));
+        let pending_stats = sanitizer_stats();
+        assert_eq!(pending_stats["suggestions"].as_array().unwrap().len(), 1);
+        assert!(!pending_stats.to_string().contains(value));
+
+        let approved = mutate(&id, "approve", &host, &admin_headers).await;
+        assert_eq!(http_response_status(&approved), Some(200));
+        let approval: Value =
+            serde_json::from_slice(http_response_body(&approved).unwrap()).unwrap();
+        let config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            config["rules"],
+            json!([{"replacement":"[person]","patterns":["(?i)Example Person"],"domains":[]}])
+        );
+        for path in [&config_path, &backup_path] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(std::fs::read(&backup_path).unwrap(), initial);
+        assert_removed();
+
+        for site in ["example.test", "other.test"] {
+            let result = sanitize_html(
+                format!("<p>{value} example.test</p>"),
+                format!("https://{site}/"),
+            )
+            .unwrap();
+            assert_eq!(result["html"], "<p>[person] example.test</p>");
+        }
+        let stats = sanitizer_stats();
+        assert_eq!(
+            approval,
+            json!({"ok": true, "rules": stats["rules"].as_array().unwrap().len()})
+        );
+        assert!(!stats.to_string().contains(value));
+        assert_eq!(stats["suggestions"], json!([]));
+
+        let invalid = br#"{"minimum_ocr_confidence":101,"rules":[]}"#;
+        write_fixture(&config_path, invalid);
+        seed();
+        let pending_rows = std::fs::read(&rows_path).unwrap();
+        let pending_values = std::fs::read(&private_path).unwrap();
+        let failure = mutate(&id, "approve", &host, &admin_headers).await;
+        assert_eq!(http_response_status(&failure), Some(422));
+        assert_eq!(std::fs::read(&config_path).unwrap(), invalid);
+        assert_eq!(std::fs::read(&backup_path).unwrap(), initial);
+        assert_eq!(std::fs::read(&rows_path).unwrap(), pending_rows);
+        assert_eq!(std::fs::read(&private_path).unwrap(), pending_values);
+
+        std::fs::remove_file(&config_path).unwrap();
+        let target = directory.join("synthetic-target");
+        write_fixture(&target, initial);
+        symlink(&target, &config_path).unwrap();
+        let refused = mutate(&id, "approve", &host, &admin_headers).await;
+        assert_eq!(http_response_status(&refused), Some(500));
+        assert!(std::fs::symlink_metadata(&config_path)
+            .unwrap()
+            .is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), initial);
+        assert_eq!(std::fs::read(&rows_path).unwrap(), pending_rows);
+        assert_eq!(std::fs::read(&private_path).unwrap(), pending_values);
+
+        let refused_rejection = mutate(&id, "reject", &host, &admin_headers).await;
+        assert_eq!(http_response_status(&refused_rejection), Some(500));
+        assert_eq!(std::fs::read(&private_path).unwrap(), pending_values);
+        std::fs::remove_file(&config_path).unwrap();
+        write_fixture(&config_path, initial);
+
+        let rejected = mutate(&id, "reject", &host, &admin_headers).await;
+        assert_eq!(http_response_status(&rejected), Some(200));
+        assert_removed();
+        assert_eq!(
+            std::fs::read_to_string(directory.join("sanitizer-suggestions.rejected")).unwrap(),
+            id
+        );
+
+        let journal =
+            crate::native::service_failure_journal::default_failure_journal_path().unwrap();
+        if journal.exists() {
+            assert!(!std::fs::read_to_string(journal).unwrap().contains(value));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn sanitizer_dashboard_route_requires_auth_and_reads_host_stats() {
         let _guard = dashboard_status_cache_test_guard().await;
         struct Scratch(std::path::PathBuf);
@@ -4988,6 +5326,34 @@ mod tests {
         env.remove("AGENT_BROWSER_DASHBOARD_AUTH_FILE");
         env.set("AGENT_BROWSER_SOCKET_DIR", scratch.0.to_str().unwrap());
         env.set("AGENT_BROWSER_HOME", scratch.0.to_str().unwrap());
+
+        let value = "Example Person";
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        for (name, contents) in [
+            (".sanitizer-suggestions.lock", String::new()),
+            (
+                "sanitizer-suggestions.jsonl",
+                json!({
+                    "id": "a".repeat(64), "first_ts": 1, "last_ts": 1, "site": "example.test",
+                    "kind": "person", "placeholder": "[pending]", "count": 1,
+                })
+                .to_string(),
+            ),
+            (
+                "sanitizer-suggestions.private.json",
+                json!({"a".repeat(64): value}).to_string(),
+            ),
+        ] {
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(scratch.0.join(name))
+                .unwrap()
+                .write_all(contents.as_bytes())
+                .unwrap();
+        }
 
         let session = DASHBOARD_SERVICE_BACKEND_SESSION;
         crate::connection::write_daemon_auth_token(session, "synthetic-route-fixture").unwrap();
@@ -5095,6 +5461,9 @@ mod tests {
         let data = &result["data"];
         assert!(data["since_unix_ms"].is_u64());
         assert!(data["unattributed"].is_u64());
+        assert!(!String::from_utf8_lossy(&response).contains(value));
+        assert_eq!(data["suggestions"].as_array().unwrap().len(), 1);
+        assert_eq!(data["suggestions"][0]["kind"], "person");
         assert!(data["refusals"].is_array());
         assert_eq!(
             data["rules"].as_array().unwrap().len(),

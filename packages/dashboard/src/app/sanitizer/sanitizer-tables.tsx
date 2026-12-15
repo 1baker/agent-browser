@@ -1,3 +1,5 @@
+import type { ReactNode } from "react";
+
 export type Refusal = {
   unix_ms: number;
   reason: "load_failed" | "inconclusive" | "failed" | "detector_unavailable"
@@ -19,7 +21,10 @@ export function Timestamp({ value }: { value: number }) {
   return <time dateTime={date.toISOString()}>{date.toLocaleString()}</time>;
 }
 
-export function SanitizerTables({ stats }: { stats: SanitizerStats }) {
+export function SanitizerTables({ stats, suggestionActions }: {
+  stats: SanitizerStats;
+  suggestionActions?: (id: string) => ReactNode;
+}) {
   return (
     <>
       <section className="grid gap-3" aria-labelledby="redactions-heading">
@@ -74,6 +79,7 @@ export function SanitizerTables({ stats }: { stats: SanitizerStats }) {
                   <th scope="col" className="px-4 py-3">Kind</th>
                   <th scope="col" className="px-4 py-3">Count</th>
                   <th scope="col" className="px-4 py-3">Last seen</th>
+                  {suggestionActions && <th scope="col" className="px-4 py-3">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
@@ -83,6 +89,7 @@ export function SanitizerTables({ stats }: { stats: SanitizerStats }) {
                     <td className="px-4 py-3">{suggestion.kind}</td>
                     <td className="px-4 py-3 tabular-nums">{suggestion.count}</td>
                     <td className="px-4 py-3"><Timestamp value={suggestion.last_ts} /></td>
+                    {suggestionActions && <td className="px-4 py-3">{suggestionActions(suggestion.id)}</td>}
                   </tr>
                 ))}
               </tbody>

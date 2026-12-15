@@ -54,6 +54,18 @@ export function fetchSanitizerStats(): Promise<Response> {
   });
 }
 
+export type SanitizerSuggestionDecision = "approve" | "reject";
+
+export function decideSanitizerSuggestion(
+  id: string,
+  decision: SanitizerSuggestionDecision,
+): Promise<Response> {
+  return fetch(`${SERVICE_API_BASE}/sanitizer/suggestions/${encodeURIComponent(id)}/${decision}`, {
+    method: "POST",
+    credentials: "same-origin",
+  });
+}
+
 export function fetchSharedServiceContracts(): Promise<Response> {
   return fetchCoordinatedDashboardRead(`${SERVICE_API_BASE}/contracts`, {
     cacheGroup: RUNTIME_STATIC_READ_GROUP,

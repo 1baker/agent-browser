@@ -342,12 +342,19 @@ message and makes no view requests.
 
 ### Dashboard summary diagnostics
 
-The read-only Sanitizer page at `/sanitizer` reports rule totals and the last
+The Sanitizer page at `/sanitizer` reports rule totals and the last
 50 blocked outputs from this Agent Browser runtime host. Counts cover command
 output, page HTML, screenshots, snapshot text, screenshot labels, and
 diagnostics. Totals reset on host restart or when a counted invocation loads changed
 configuration. The page shows placeholders, pattern counts, rule scope, and
 refusal categories and timestamps.
+
+On the loopback dashboard, a superuser can approve or reject a suggestion. The
+page shows suggestion metadata and keeps the value on the runtime host. Approval
+adds a case-insensitive literal rule for all sites. The next observation uses
+the updated configuration and resets the redaction totals when it loads the
+change. Rejection suppresses the same suggestion on that site while its ID is
+among the 500 most recent rejections.
 
 For subsystem health, workspace inventory or embedded-viewer failures, read [Dashboard summary diagnostics](references/cli-and-service.md#dashboard-summary-diagnostics). A prepared handoff or reachable service alone does not prove a connected Native display. For a failed embedded page, read [failure guidance](references/cli-and-service.md#embedded-native-desktop-failure-guidance) before retrying.
 

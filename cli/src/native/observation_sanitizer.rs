@@ -4,6 +4,7 @@ mod suggestion_queue;
 
 use site_detector::site_for_url;
 use site_detector::{HttpDetector, SiteDetector, PENDING, UNAVAILABLE, UNMASKABLE};
+pub(crate) use suggestion_queue::{Decision, DecisionError};
 use suggestion_queue::{Finding, QUEUE_ERROR};
 
 use agent_browser_cdp::{client::CdpClient, types::EvaluateResult};
@@ -393,6 +394,17 @@ impl Observation<'_> {
 /// Record load failures for guards that have no output to redact.
 pub(super) fn check_config() -> Result<(), String> {
     STATS.load(config_directory().as_deref()).map(|_| ())
+}
+
+pub(crate) fn decide_sanitizer_suggestion(
+    id: &str,
+    decision: Decision,
+) -> Result<usize, DecisionError> {
+    if !suggestion_queue::valid_id(id) {
+        return Err(DecisionError::Unknown);
+    }
+    let directory = config_directory().ok_or(DecisionError::Storage)?;
+    suggestion_queue::decide(&directory, id, decision)
 }
 
 pub(crate) fn sanitizer_stats() -> Value {

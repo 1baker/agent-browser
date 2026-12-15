@@ -61,15 +61,19 @@ pub fn is_placeholder(text: &str) -> bool {
     PLACEHOLDERS.contains(&text)
 }
 
-const DEFAULT_CONFIG: &str = include_str!("../sanitizer.json");
+/// Shipped configuration used when the operator has no override.
+pub const DEFAULT_CONFIG: &str = include_str!("../sanitizer.json");
 static DEFAULT_SANITIZER: OnceLock<Result<Arc<Sanitizer>, &'static str>> = OnceLock::new();
-const PLACEHOLDERS: [&str; 6] = [
+const PLACEHOLDERS: [&str; 9] = [
     "[email]",
     "[token]",
     "[phone]",
     "[card]",
     "[host]",
     "[publication site]",
+    "[person]",
+    "[organization]",
+    "[place]",
 ];
 const BASELINE_RULES: [(&str, &[&str], Validator); 4] = [
     (
@@ -106,14 +110,14 @@ fn placeholder_pattern() -> &'static Regex {
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     minimum_ocr_confidence: f64,
     rules: Vec<RuleConfig>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RuleConfig {
     replacement: String,
@@ -273,6 +277,43 @@ impl Sanitizer {
                 },
             })
             .collect()
+    }
+
+    /// Validate an approval candidate and return its replacement bytes if the rule changes.
+    /// Existing rules that redact hostnames retain their own domain lists.
+    pub fn approve_literal(
+        contents: &str,
+        replacement: &str,
+        value: &str,
+    ) -> Result<(Option<Vec<u8>>, usize), &'static str> {
+        let mut config: Config = serde_json::from_str(contents).map_err(|_| FAILED)?;
+        let pattern = format!("(?i){}", regex::escape(value));
+        let changed = match config
+            .rules
+            .iter_mut()
+            .find(|rule| rule.replacement == replacement && rule.domains.is_empty())
+        {
+            Some(rule) if rule.patterns.contains(&pattern) => false,
+            Some(rule) => {
+                rule.patterns.push(pattern);
+                true
+            }
+            None => {
+                config.rules.push(RuleConfig {
+                    replacement: replacement.to_owned(),
+                    patterns: vec![pattern],
+                    domains: Vec::new(),
+                });
+                true
+            }
+        };
+        if !changed {
+            let count = Self::from_config(contents)?.rules.len();
+            return Ok((None, count));
+        }
+        let candidate = serde_json::to_string_pretty(&config).map_err(|_| FAILED)?;
+        let count = Self::from_config(&candidate)?.rules.len();
+        Ok((Some(candidate.into_bytes()), count))
     }
 
     /// Compile the built-in baseline, then append rules from the selected config.

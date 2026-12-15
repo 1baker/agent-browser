@@ -11,7 +11,7 @@ const legacyEmailPatterns = require("./legacy-config.json").rules
     .filter(rule => rule.replacement === "[email]")
     .flatMap(rule => rule.patterns.map(pattern => [rule.replacement, pattern, false]));
 
-function fixture(parts = ["fixture@example.test and ACS"], configure = () => {}, detect = false, viewportOnly = false) {
+function fixture(parts = ["fixture@example.test and ACS"], configure = () => {}, detect = false, viewportOnly = false, patterns = legacyEmailPatterns) {
     const style = { visibility: "visible", content: "none", getPropertyValue: () => "" };
     const paragraph = {
         nodeType: 1,
@@ -51,10 +51,16 @@ function fixture(parts = ["fixture@example.test and ACS"], configure = () => {},
         clearTimeout: () => {},
     });
     configure({ document, nodes, context });
-    const patterns = legacyEmailPatterns;
     const report = vm.runInContext(`${script.trim()}(${JSON.stringify(patterns)}, "restoreFixture", "(?!)", "(?!)", ${detect}, ${viewportOnly})`, context);
     return { report, text: nodes[0], rendered, original, context, restore: () => timer?.() };
 }
+
+test("masks an approved literal in DOM capture", () => {
+    const approved = [["[person]", "(?i)Example Person", false, "text", true]];
+    const { report, rendered } = fixture(["EXAMPLE PERSON at example.test"], () => {}, false, false, approved);
+    assert.equal(report.ok, true);
+    assert.equal(rendered(), "[person] at example.test");
+});
 
 test("redacts the same node observed by capture and restores it afterwards", () => {
     const { report, text, original, restore } = fixture();
