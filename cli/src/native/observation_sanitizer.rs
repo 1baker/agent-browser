@@ -452,6 +452,8 @@ fn redact_html(
 #[derive(Deserialize)]
 struct DomObservation {
     expected: Vec<String>,
+    #[serde(rename = "viewportExpected")]
+    viewport_expected: Option<Vec<String>>,
     originals: Vec<String>,
     text: String,
     nodes: Option<Vec<String>>,
@@ -589,6 +591,7 @@ fn is_script_dom_reason(reason: &str) -> bool {
                 | "rendered_text_match"
                 | "text_apply_error"
                 | "text_check_failed"
+                | "viewport_check_failed"
         ),
         Some(("mask_apply_error" | "mask_check_failed", kind)) => {
             matches!(kind, "media" | "frame" | "css_image" | "pseudo" | "control")
@@ -637,13 +640,23 @@ pub(super) fn screenshot_error_detail(error: &str) -> Option<(&str, &str)> {
             ) || is_script_dom_reason(reason)))
         .then_some((code, detail));
     }
+    if let Some(cause) = detail.strip_prefix("ocr_inconclusive:") {
+        return (code == INCONCLUSIVE
+            && matches!(
+                cause,
+                "timeout"
+                    | "ocr_error"
+                    | "parse"
+                    | "expected_unseen"
+                    | "low_confidence_near_original"
+            ))
+        .then_some((code, detail));
+    }
     let (stage, placeholder) = detail
         .split_once(':')
         .map_or((detail, None), |(stage, label)| (stage, Some(label)));
-    if !matches!(
-        stage,
-        "ocr_original_visible" | "ocr_inconclusive" | "verify_error"
-    ) || placeholder.is_some_and(|label| !agent_browser_sanitizer::is_placeholder(label))
+    if !matches!(stage, "ocr_original_visible" | "verify_error")
+        || placeholder.is_some_and(|label| !agent_browser_sanitizer::is_placeholder(label))
     {
         return None;
     }
@@ -654,18 +667,22 @@ async fn verify_image(
     sanitizer: &Sanitizer,
     encoded: &str,
     observation: &DomObservation,
+    viewport_only: bool,
 ) -> Result<(), CaptureFailure> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|_| CaptureFailure::new(INCONCLUSIVE, "verify_error"))?;
+    let expected = if viewport_only {
+        observation
+            .viewport_expected
+            .as_deref()
+            .unwrap_or(&observation.expected)
+    } else {
+        &observation.expected
+    };
     sanitizer
-        .verify_screenshot(
-            &bytes,
-            &observation.text,
-            &observation.expected,
-            &observation.originals,
-        )
+        .verify_screenshot(&bytes, &observation.text, expected, &observation.originals)
         .await
         .map_err(CaptureFailure::from)
 }
@@ -677,10 +694,40 @@ pub(crate) async fn capture_cdp(
     capture: impl Future<Output = Result<String, String>>,
     include_detail: bool,
 ) -> Result<String, String> {
+    capture_cdp_with_viewport(client, session, capture, include_detail, false).await
+}
+
+fn uses_viewport_expectations(options: &super::screenshot::ScreenshotOptions) -> bool {
+    !options.full_page && options.selector.is_none()
+}
+
+pub(super) async fn capture_screenshot_cdp(
+    client: &CdpClient,
+    session: Option<&str>,
+    capture: impl Future<Output = Result<String, String>>,
+    options: &super::screenshot::ScreenshotOptions,
+) -> Result<String, String> {
+    capture_cdp_with_viewport(
+        client,
+        session,
+        capture,
+        options.include_sanitizer_detail,
+        uses_viewport_expectations(options),
+    )
+    .await
+}
+
+async fn capture_cdp_with_viewport(
+    client: &CdpClient,
+    session: Option<&str>,
+    capture: impl Future<Output = Result<String, String>>,
+    include_detail: bool,
+    viewport_only: bool,
+) -> Result<String, String> {
     // Keep edits, checks and restoration in the same per-capture realm.
     // Cache creation failure too, so cleanup cannot create a different world.
     let world = tokio::sync::OnceCell::new();
-    capture_with_dom(
+    capture_with_dom_scope(
         |expression| async {
             let context = world
                 .get_or_init(|| create_isolated_world(client, session))
@@ -693,6 +740,7 @@ pub(crate) async fn capture_cdp(
         capture,
         include_detail,
         None,
+        viewport_only,
     )
     .await
 }
@@ -706,8 +754,27 @@ pub(super) async fn capture_with_dom<F>(
 where
     F: Future<Output = Result<Value, String>>,
 {
+    capture_with_dom_scope(evaluate, capture, include_detail, origin, false).await
+}
+
+async fn capture_with_dom_scope<F>(
+    evaluate: impl Fn(String) -> F,
+    capture: impl Future<Output = Result<String, String>>,
+    include_detail: bool,
+    origin: Option<&str>,
+    viewport_only: bool,
+) -> Result<String, String>
+where
+    F: Future<Output = Result<Value, String>>,
+{
     STATS
-        .capture_at(config_directory().as_deref(), evaluate, capture, origin)
+        .capture_at(
+            config_directory().as_deref(),
+            evaluate,
+            capture,
+            origin,
+            viewport_only,
+        )
         .await
         .map_err(|failure| failure.response_error(include_detail))
 }
@@ -723,7 +790,8 @@ impl StatsStore {
     where
         F: Future<Output = Result<Value, String>>,
     {
-        self.capture_at(directory, evaluate, capture, None).await
+        self.capture_at(directory, evaluate, capture, None, false)
+            .await
     }
 
     async fn capture_at<F>(
@@ -732,6 +800,7 @@ impl StatsStore {
         evaluate: impl Fn(String) -> F,
         capture: impl Future<Output = Result<String, String>>,
         origin: Option<&str>,
+        viewport_only: bool,
     ) -> Result<String, CaptureFailure>
     where
         F: Future<Output = Result<Value, String>>,
@@ -739,7 +808,16 @@ impl StatsStore {
         let generation = self
             .load_with_detail(directory, Some("verify_error"))
             .map_err(|error| CaptureFailure::new(error, "verify_error"))?;
-        match capture_verified(&generation.sanitizer, directory, &evaluate, capture, origin).await {
+        match capture_verified(
+            &generation.sanitizer,
+            directory,
+            &evaluate,
+            capture,
+            origin,
+            viewport_only,
+        )
+        .await
+        {
             Ok((encoded, originals)) => self
                 .finish(&generation, Ok((encoded, Vec::new(), originals)), None)
                 .map_err(|error| CaptureFailure::new(error, "verify_error")),
@@ -761,6 +839,7 @@ async fn capture_verified<F>(
     evaluate: &impl Fn(String) -> F,
     capture: impl Future<Output = Result<String, String>>,
     origin: Option<&str>,
+    viewport_only: bool,
 ) -> Result<(String, usize), CaptureFailure>
 where
     F: Future<Output = Result<Value, String>>,
@@ -769,11 +848,7 @@ where
     let key = format!("__agent_browser_redact_{}", uuid::Uuid::new_v4().simple());
     let capture_lock = DOM_CAPTURE.lock().await;
     let started = std::time::Instant::now();
-    let expression = if detector.is_some() {
-        sanitizer.sanitize_dom_with_detector(&key, true)
-    } else {
-        sanitizer.sanitize_dom(&key)
-    };
+    let expression = sanitizer.sanitize_screenshot_dom(&key, detector.is_some(), viewport_only);
     let observation = match evaluate(expression).await {
         Ok(observed) => DomObservation::parse(observed),
         Err(error) if super::action_runtime::runtime::is_stale_page_session_error(&error) => Err(
@@ -847,7 +922,7 @@ where
     let encoded = captured
         .map_err(|_| CaptureFailure::new(INCONCLUSIVE, "verify_error"))?
         .map_err(|error| CaptureFailure::new(error, "verify_error"))?;
-    verify_image(sanitizer, &encoded, &observation).await?;
+    verify_image(sanitizer, &encoded, &observation, viewport_only).await?;
     Ok((encoded, observation.originals.len()))
 }
 
@@ -1126,6 +1201,7 @@ mod tests {
         let config = TestConfig::new();
         let observation = DomObservation {
             expected: Vec::new(),
+            viewport_expected: None,
             originals: Vec::new(),
             text: "Editorial Fixture".into(),
             nodes: Some(vec!["Editorial ".into(), "Fixture".into()]),
@@ -1368,6 +1444,7 @@ mod tests {
             "rendered_text_match",
             "text_apply_error",
             "text_check_failed",
+            "viewport_check_failed",
             "mask_apply_error:media",
             "mask_apply_error:frame",
             "mask_apply_error:css_image",
@@ -1467,6 +1544,100 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    #[tokio::test]
+    async fn screenshot_ocr_requirements_follow_capture_mode() {
+        use super::super::screenshot::ScreenshotOptions;
+        use base64::Engine;
+
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let missing_label = base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!("test_fixtures/sanitizer/blank.png"));
+        let below_fold = DomObservation::parse(json!({
+            "ok": true,
+            "expected": ["[publication site]"],
+            "viewportExpected": [],
+            "originals": ["fixture-archive.example"],
+            "text": "[publication site]"
+        }))
+        .unwrap();
+        for (mode, options, should_pass) in [
+            ("viewport below fold", ScreenshotOptions::default(), true),
+            (
+                "full page containing the below-fold label",
+                ScreenshotOptions {
+                    full_page: true,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "selector containing the below-fold label",
+                ScreenshotOptions {
+                    selector: Some("#fixture".into()),
+                    ..Default::default()
+                },
+                false,
+            ),
+        ] {
+            let result = verify_image(
+                &sanitizer,
+                &missing_label,
+                &below_fold,
+                uses_viewport_expectations(&options),
+            )
+            .await;
+            if should_pass {
+                assert!(result.is_ok(), "{mode}");
+            } else {
+                assert_eq!(
+                    result.unwrap_err().response_error(true),
+                    "sanitize_inconclusive:ocr_inconclusive:expected_unseen",
+                    "{mode}"
+                );
+            }
+        }
+
+        let tiny = DomObservation {
+            viewport_expected: Some(below_fold.expected.clone()),
+            ..below_fold
+        };
+        let refusal = verify_image(&sanitizer, &missing_label, &tiny, true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal.response_error(true),
+            "sanitize_inconclusive:ocr_inconclusive:expected_unseen"
+        );
+    }
+
+    #[test]
+    fn screenshot_ocr_detail_only_exposes_closed_causes() {
+        for cause in [
+            "timeout",
+            "ocr_error",
+            "parse",
+            "expected_unseen",
+            "low_confidence_near_original",
+        ] {
+            let detail = format!("ocr_inconclusive:{cause}");
+            assert_eq!(
+                screenshot_error_detail(&format!("{INCONCLUSIVE}:{detail}")),
+                Some((INCONCLUSIVE, detail.as_str()))
+            );
+        }
+        for detail in [
+            "ocr_inconclusive",
+            "ocr_inconclusive:unknown",
+            "ocr_inconclusive:timeout:payload",
+            "ocr_inconclusive:[email]",
+        ] {
+            assert_eq!(
+                screenshot_error_detail(&format!("{INCONCLUSIVE}:{detail}")),
+                None
+            );
+        }
+    }
+
     #[test]
     fn screenshot_dom_detail_rejects_unlisted_values() {
         for error in [
@@ -1488,7 +1659,7 @@ mod tests {
         let config = TestConfig::new();
         let stats = StatsStore::default();
         let pixels = base64::engine::general_purpose::STANDARD
-            .encode(include_bytes!("test_fixtures/sanitizer/blank.png"));
+            .encode(include_bytes!("test_fixtures/sanitizer/redacted.png"));
         let evaluate = |expression: String| async move {
             if expression.starts_with("(() => { const restore =") {
                 Ok(json!(true))

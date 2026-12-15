@@ -132,11 +132,11 @@ pub async fn take_screenshot(
         false
     };
 
-    let base64 = super::observation_sanitizer::capture_cdp(
+    let base64 = super::observation_sanitizer::capture_screenshot_cdp(
         client,
         Some(session_id),
         capture_screenshot_base64(client, session_id, ref_map, options, iframe_sessions),
-        options.include_sanitizer_detail,
+        options,
     )
     .await;
 

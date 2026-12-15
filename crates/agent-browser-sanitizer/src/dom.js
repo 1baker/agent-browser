@@ -1,4 +1,4 @@
-((patterns, key, placeholders = "(?!)", phoneFormat = "(?!)", detect = false) => {
+((patterns, key, placeholders = "(?!)", phoneFormat = "(?!)", detect = false, viewportOnly = false) => {
     const getter = (prototype, property) => Object.getOwnPropertyDescriptor(prototype, property).get;
     const ownerDocument = getter(Node.prototype, "ownerDocument");
     const defaultView = getter(Document.prototype, "defaultView");
@@ -222,13 +222,15 @@
         const previous = node[property];
         if (typeof previous !== "string") return;
         let next = previous;
+        const replacements = new Set();
         for (const expression of expressions) {
             next = replace(next, expression, (original, replacement) => {
                 originals.add(original);
                 expected.add(replacement);
+                replacements.add(replacement);
             });
         }
-        if (next !== previous) changes.push({ node, property, previous, next });
+        if (next !== previous) changes.push({ node, property, previous, next, replacements });
     };
     const frameOwners = new Map();
     const maskedDocuments = new Set();
@@ -250,6 +252,66 @@
         }
         const style = computed(element);
         return getClientRects.call(element).length !== 0 && style.visibility === "visible";
+    };
+    const intersectsViewport = (rect, view) => {
+        const width = view?.innerWidth;
+        const height = view?.innerHeight;
+        const { left, top, right, bottom } = rect;
+        // Uncertain geometry must keep the OCR expectation.
+        const visual = view?.visualViewport;
+        const x = visual?.offsetLeft ?? 0;
+        const y = visual?.offsetTop ?? 0;
+        const visualWidth = visual?.width ?? width;
+        const visualHeight = visual?.height ?? height;
+        if (![width, height, left, top, right, bottom, x, y, visualWidth, visualHeight]
+            .every(Number.isFinite)) return true;
+        // Keep the obligation if either viewport could contain the label.
+        const minX = Math.min(0, x);
+        const minY = Math.min(0, y);
+        const maxX = Math.max(width, x + visualWidth);
+        const maxY = Math.max(height, y + visualHeight);
+        return right > left && bottom > top
+            && right > minX && bottom > minY && left < maxX && top < maxY;
+    };
+    const hiddenFromPaint = element => {
+        if (computed(element).visibility !== "visible") return true;
+        for (let ancestor = element; ancestor; ancestor = ancestor.assignedSlot
+            ?? ancestor.parentElement ?? ancestor.getRootNode?.().host) {
+            if (computed(ancestor).opacity === "0") return true;
+        }
+        return false;
+    };
+    const labelMayPaintInViewport = (node, label) => {
+        if (!node.parentElement) return true;
+        if (hiddenFromPaint(node.parentElement)) return false;
+        const owner = ownerDocument.call(node.parentElement);
+        for (let root = owner; root;) {
+            if (maskedDocuments.has(root)) return false;
+            const frame = frameOwners.get(root);
+            if (!frame) break;
+            if (hiddenFromPaint(frame)
+                || !intersectsViewport(frame.getBoundingClientRect(), viewOf(frame))) return false;
+            root = ownerDocument.call(frame);
+        }
+        const range = owner.createRange();
+        const view = defaultView.call(owner);
+        // Measure the label itself, since a text node can span the viewport edge.
+        for (let index = node.data.indexOf(label); index !== -1;
+            index = node.data.indexOf(label, index + label.length)) {
+            range.setStart(node, index);
+            range.setEnd(node, index + label.length);
+            if (Array.from(range.getClientRects()).some(rect => intersectsViewport(rect, view))) return true;
+        }
+        return false;
+    };
+    const viewportLabels = () => {
+        const labels = new Set();
+        for (const { node, replacements } of changes) {
+            for (const label of replacements) {
+                if (!labels.has(label) && labelMayPaintInViewport(node, label)) labels.add(label);
+            }
+        }
+        return [...labels].sort();
     };
     const controlMatches = (value, placeholder) => {
         if (typeof value !== "string" || typeof placeholder !== "string") throw new TypeError();
@@ -393,6 +455,13 @@
             restore();
             return { ok: false, reason: "rendered_text_match" };
         }
+        phase = undefined;
+        reason = "viewport_check_failed";
+        const viewportExpected = viewportOnly ? viewportLabels() : undefined;
+        if (viewportOnly) {
+            checks.push(["viewport_check_failed", () =>
+                JSON.stringify(viewportLabels()) === JSON.stringify(viewportExpected)]);
+        }
         if (detect) {
             const before = detectorNodes.map(([node, property]) => node[property]);
             let applied = false;
@@ -430,13 +499,13 @@
                     : null;
             };
             return {
-                ok: true, expected: [...expected], originals: [...originals],
+                ok: true, expected: [...expected], viewportExpected, originals: [...originals],
                 text: rendered.concat(visibleText.map(node => node.data)).join("\n"),
                 nodes: before, rendered: rendered.join("\n"), origin: globalThis.location.href,
             };
         }
         const text = rendered.concat(visibleText.map(node => node.data)).join("\n");
-        return { ok: true, expected: [...expected], originals: [...originals], text };
+        return { ok: true, expected: [...expected], viewportExpected, originals: [...originals], text };
     } catch (error) {
         restore();
         if (phase) {

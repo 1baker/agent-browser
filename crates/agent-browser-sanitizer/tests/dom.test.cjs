@@ -11,7 +11,7 @@ const legacyEmailPatterns = require("./legacy-config.json").rules
     .filter(rule => rule.replacement === "[email]")
     .flatMap(rule => rule.patterns.map(pattern => [rule.replacement, pattern, false]));
 
-function fixture(parts = ["fixture@example.test and ACS"], configure = () => {}, detect = false) {
+function fixture(parts = ["fixture@example.test and ACS"], configure = () => {}, detect = false, viewportOnly = false) {
     const style = { visibility: "visible", content: "none", getPropertyValue: () => "" };
     const paragraph = {
         nodeType: 1,
@@ -52,7 +52,7 @@ function fixture(parts = ["fixture@example.test and ACS"], configure = () => {},
     });
     configure({ document, nodes, context });
     const patterns = legacyEmailPatterns;
-    const report = vm.runInContext(`${script.trim()}(${JSON.stringify(patterns)}, "restoreFixture", "(?!)", "(?!)", ${detect})`, context);
+    const report = vm.runInContext(`${script.trim()}(${JSON.stringify(patterns)}, "restoreFixture", "(?!)", "(?!)", ${detect}, ${viewportOnly})`, context);
     return { report, text: nodes[0], rendered, original, context, restore: () => timer?.() };
 }
 
@@ -69,6 +69,53 @@ test("redacts the same node observed by capture and restores it afterwards", () 
     text.data = "[email] and ACS";
     restore();
     assert.equal(text.data, "[email] and ACS");
+});
+
+function viewportFixture(rect, opacity = "1") {
+    return fixture(["fixture@example.test"], ({ context, document, nodes }) => {
+        document.defaultView.innerWidth = 800;
+        document.defaultView.innerHeight = 600;
+        context.getComputedStyle = () => ({ visibility: "visible", opacity, getPropertyValue: () => "", content: "none" });
+        document.createRange = () => ({
+            setStart(node, start) { assert.equal(node, nodes[0]); assert.equal(start, 0); },
+            setEnd(node, end) { assert.equal(node, nodes[0]); assert.equal(end, "[email]".length); },
+            getClientRects: () => [rect],
+        });
+    }, false, true);
+}
+
+test("keeps below-fold replacements in the DOM check but outside the viewport OCR expectation", () => {
+    const { report, restore } = viewportFixture({ left: 5, right: 45, top: 601, bottom: 615 });
+    assert.equal(report.ok, true);
+    assert.equal(report.expected.join(","), "[email]");
+    assert.equal((report.viewportExpected ?? report.expected).join(","), "");
+    assert.match(report.text, /\[email\]/);
+    restore();
+});
+
+test("keeps tiny painted replacements in the viewport OCR expectation", () => {
+    const { report, restore } = viewportFixture({ left: 5, right: 8, top: 20, bottom: 21 });
+    assert.equal(report.ok, true);
+    assert.equal(report.viewportExpected?.join(","), "[email]");
+    restore();
+});
+
+test("does not require an OCR label for text under a paint mask", () => {
+    const { report, restore } = viewportFixture({ left: 5, right: 45, top: 20, bottom: 35 }, "0");
+    assert.equal(report.ok, true);
+    assert.equal(report.expected.join(","), "[email]");
+    assert.equal((report.viewportExpected ?? report.expected).join(","), "");
+    restore();
+});
+
+test("refuses a capture when a below-fold replacement moves into the viewport", () => {
+    const rect = { left: 5, right: 45, top: 601, bottom: 615 };
+    const { report, context, text, original } = viewportFixture(rect);
+    assert.equal(report.viewportExpected?.join(","), "");
+    rect.top = 20;
+    rect.bottom = 34;
+    assert.equal(context.restoreFixture(), false);
+    assert.equal(text.data, original);
 });
 
 test("applies detector edits to the post-rule screenshot DOM and restores both passes", () => {

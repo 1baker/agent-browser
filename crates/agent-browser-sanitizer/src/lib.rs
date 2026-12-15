@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::{
     borrow::Cow,
     collections::HashSet,
+    future::Future,
     io,
     ops::Range,
     path::Path,
@@ -385,6 +386,15 @@ impl Sanitizer {
     }
 
     pub fn sanitize_dom_with_detector(&self, restore_key: &str, detect: bool) -> String {
+        self.sanitize_screenshot_dom(restore_key, detect, false)
+    }
+
+    pub fn sanitize_screenshot_dom(
+        &self,
+        restore_key: &str,
+        detect: bool,
+        viewport_only: bool,
+    ) -> String {
         let patterns: Vec<_> = self
             .redaction_order()
             .flat_map(|(index, rule)| {
@@ -400,13 +410,14 @@ impl Sanitizer {
             })
             .collect();
         format!(
-            "{}({}, {}, {}, {}, {})",
+            "{}({}, {}, {}, {}, {}, {})",
             include_str!("dom.js").trim(),
             serde_json::json!(patterns),
             serde_json::json!(restore_key),
             serde_json::json!(placeholder_pattern().as_str()),
             serde_json::json!(numeric::PHONE_FORMAT),
             detect,
+            viewport_only,
         )
     }
 
@@ -648,11 +659,30 @@ impl Sanitizer {
                 self.matched_placeholder(original),
             ));
         }
-        let inconclusive = |code| ScreenshotVerificationError::new(code, "ocr_inconclusive", None);
-        let tsv = timeout(Duration::from_secs(15), local_ocr(screenshot))
+        self.verify_pixels(
+            local_ocr(screenshot),
+            Duration::from_secs(15),
+            expected,
+            originals,
+        )
+        .await
+    }
+
+    async fn verify_pixels(
+        &self,
+        ocr: impl Future<Output = Result<String, &'static str>>,
+        deadline: Duration,
+        expected: &[String],
+        originals: &[String],
+    ) -> Result<(), ScreenshotVerificationError> {
+        let tsv = timeout(deadline, ocr)
             .await
-            .map_err(|_| inconclusive(INCONCLUSIVE))?
-            .map_err(inconclusive)?;
+            .map_err(|_| {
+                ScreenshotVerificationError::new(INCONCLUSIVE, "ocr_inconclusive:timeout", None)
+            })?
+            .map_err(|code| {
+                ScreenshotVerificationError::new(code, "ocr_inconclusive:ocr_error", None)
+            })?;
         self.verify_ocr_detailed(&tsv, expected, originals)
     }
 
@@ -716,7 +746,6 @@ impl Sanitizer {
         expected: &[String],
         originals: &[String],
     ) -> Result<(), ScreenshotVerificationError> {
-        let inconclusive = |code| ScreenshotVerificationError::new(code, "ocr_inconclusive", None);
         let visible = |code, text: &str| {
             ScreenshotVerificationError::new(
                 code,
@@ -724,10 +753,9 @@ impl Sanitizer {
                 self.matched_placeholder(text),
             )
         };
-        let words = ocr::parse_tsv(tsv).map_err(inconclusive)?;
-        if words.is_empty() {
-            return Ok(());
-        }
+        let words = ocr::parse_tsv(tsv).map_err(|code| {
+            ScreenshotVerificationError::new(code, "ocr_inconclusive:parse", None)
+        })?;
         let recognized = words
             .iter()
             .map(|word| word.text)
@@ -751,7 +779,9 @@ impl Sanitizer {
         if let Some(original) = Self::visible_original(&recognized, originals) {
             return Err(visible(FAILED, original));
         }
-        Self::verify_expected(&recognized, expected).map_err(inconclusive)?;
+        Self::verify_expected(&recognized, expected).map_err(|code| {
+            ScreenshotVerificationError::new(code, "ocr_inconclusive:expected_unseen", None)
+        })?;
 
         let capture_tokens: HashSet<_> = originals
             .iter()
@@ -768,7 +798,11 @@ impl Sanitizer {
                     .any(|original| ocr::within_two_edits(&token, original))
             });
         if uncertain {
-            return Err(inconclusive(INCONCLUSIVE));
+            return Err(ScreenshotVerificationError::new(
+                INCONCLUSIVE,
+                "ocr_inconclusive:low_confidence_near_original",
+                None,
+            ));
         }
         Ok(())
     }
@@ -859,6 +893,82 @@ mod tests {
             ));
         }
         result
+    }
+
+    #[tokio::test]
+    async fn screenshot_ocr_timeout_reports_a_closed_reason() {
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let error = sanitizer
+            .verify_pixels(std::future::pending(), Duration::ZERO, &[], &[])
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason, "ocr_inconclusive:timeout");
+        assert_eq!(error.code, INCONCLUSIVE);
+        assert_eq!(error.placeholder, None);
+    }
+
+    #[tokio::test]
+    async fn screenshot_ocr_engine_error_reports_a_closed_reason() {
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let error = sanitizer
+            .verify_pixels(async { Err(INCONCLUSIVE) }, Duration::ZERO, &[], &[])
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason, "ocr_inconclusive:ocr_error");
+        assert_eq!(error.code, INCONCLUSIVE);
+        assert_eq!(error.placeholder, None);
+    }
+
+    #[test]
+    fn screenshot_ocr_refusals_distinguish_parse_expected_and_confidence() {
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let placeholder = ["[publication site]".into()];
+        let originals = ["fixture-archive.example".into()];
+        for (input, expected, reason, code) in [
+            (
+                "invalid TSV".into(),
+                &[][..],
+                "ocr_inconclusive:parse",
+                INCONCLUSIVE,
+            ),
+            (
+                tsv(&[("ordinary", 99.0)]),
+                &placeholder[..],
+                "ocr_inconclusive:expected_unseen",
+                INCONCLUSIVE,
+            ),
+            (
+                tsv(&[]),
+                &placeholder[..],
+                "ocr_inconclusive:expected_unseen",
+                INCONCLUSIVE,
+            ),
+            (
+                tsv(&[("fixture-arch1ve.example", 79.9)]),
+                &[][..],
+                "ocr_inconclusive:low_confidence_near_original",
+                INCONCLUSIVE,
+            ),
+            (
+                tsv(&[("fixture-archive.example", 79.9)]),
+                &[][..],
+                "ocr_original_visible",
+                FAILED,
+            ),
+        ] {
+            let error = sanitizer
+                .verify_ocr_detailed(&input, expected, &originals)
+                .unwrap_err();
+            assert_eq!(error.reason, reason);
+            assert_eq!(error.code, code);
+            assert_eq!(error.placeholder, None);
+        }
+        assert!(sanitizer
+            .verify_ocr_detailed(&tsv(&[]), &[], &originals)
+            .is_ok());
+        assert!(sanitizer
+            .verify_ocr_detailed(&tsv(&[("fixture-arch1ve.example", 80.0)]), &[], &originals)
+            .is_ok());
     }
 
     #[test]
@@ -1172,7 +1282,7 @@ mod tests {
         );
         assert_eq!(
             sanitizer.verify_ocr(&tsv(&[]), &["[email]".into()], &originals),
-            Ok(())
+            Err(INCONCLUSIVE)
         );
         assert_eq!(
             sanitizer.verify_ocr(&tsv(&[("word", f64::NAN)]), &[], &[]),
