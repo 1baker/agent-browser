@@ -5,7 +5,8 @@ use super::{
 use agent_browser_sanitizer::{Sanitizer, DEFAULT_CONFIG};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -21,6 +22,7 @@ const PRIVATE: &str = "sanitizer-suggestions.private.json";
 const KEY: &str = "sanitizer-suggestions.key";
 const LOCK: &str = ".sanitizer-suggestions.lock";
 const JOURNAL: &str = ".sanitizer-suggestions.pending";
+const CONFIG_JOURNAL: &str = ".sanitizer-suggestions.config-pending";
 const ROWS_NEXT: &str = ".sanitizer-suggestions.rows-next";
 const PRIVATE_NEXT: &str = ".sanitizer-suggestions.private-next";
 const REJECTED: &str = "sanitizer-suggestions.rejected";
@@ -40,6 +42,7 @@ pub(crate) enum Decision {
 #[derive(Debug)]
 pub(crate) enum DecisionError {
     Unknown,
+    StaleRule,
     Invalid,
     Storage,
 }
@@ -48,6 +51,22 @@ impl From<io::Error> for DecisionError {
     fn from(_: io::Error) -> Self {
         Self::Storage
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RuleAction {
+    Disable,
+    Enable,
+    Delete,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ConfiguredRule {
+    id: String,
+    placeholder: String,
+    pattern_count: usize,
+    domain_count: usize,
+    enabled: bool,
 }
 
 pub(super) struct Finding {
@@ -182,10 +201,7 @@ pub(super) fn decide(
             let (candidate, count) = Sanitizer::approve_literal(contents, replacement, &value)
                 .map_err(|_| DecisionError::Invalid)?;
             if let Some(candidate) = candidate {
-                if let Some(previous) = previous {
-                    write_new(directory, BACKUP_NEXT, &previous)?;
-                }
-                write_new(directory, CONFIG_NEXT, &candidate)?;
+                stage_config(directory, previous.as_deref(), &candidate)?;
             }
             count
         }
@@ -205,6 +221,94 @@ pub(super) fn decide(
     };
     commit(directory, &rows, &values)?;
     Ok(count)
+}
+
+/// Project only public metadata from the current, atomically replaced file.
+pub(super) fn configured_rules(directory: &Path) -> Result<Vec<ConfiguredRule>, DecisionError> {
+    let previous = read_config(directory)?;
+    parse_rule_config(previous.as_deref()).map(|(_, summaries)| summaries)
+}
+
+pub(super) fn update_rule(
+    directory: &Path,
+    id: &str,
+    action: RuleAction,
+) -> Result<(), DecisionError> {
+    if id.len() != 12
+        || !id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(DecisionError::StaleRule);
+    }
+
+    fs::create_dir_all(directory)?;
+    let _lock = lock(directory)?;
+    recover(directory)?;
+    let previous = read_config(directory)?;
+    let (mut config, summaries) = parse_rule_config(previous.as_deref())?;
+    let index = summaries
+        .iter()
+        .position(|rule| rule.id == id)
+        .ok_or(DecisionError::StaleRule)?;
+    let current = &summaries[index];
+    let rules = config["rules"]
+        .as_array_mut()
+        .ok_or(DecisionError::Invalid)?;
+    match action {
+        RuleAction::Disable if current.enabled => rules[index]["enabled"] = Value::Bool(false),
+        RuleAction::Enable if !current.enabled => {
+            rules[index]
+                .as_object_mut()
+                .ok_or(DecisionError::Invalid)?
+                .remove("enabled");
+        }
+        RuleAction::Delete => {
+            rules.remove(index);
+        }
+        _ => return Ok(()),
+    }
+    let candidate = serde_json::to_string_pretty(&config).map_err(io::Error::other)?;
+    Sanitizer::from_config(&candidate).map_err(|_| DecisionError::Invalid)?;
+    stage_config(directory, previous.as_deref(), candidate.as_bytes())?;
+    commit_staged(directory, CONFIG_JOURNAL).map_err(DecisionError::from)
+}
+
+fn parse_rule_config(
+    previous: Option<&[u8]>,
+) -> Result<(Value, Vec<ConfiguredRule>), DecisionError> {
+    let contents = std::str::from_utf8(previous.unwrap_or(DEFAULT_CONFIG.as_bytes()))
+        .map_err(|_| DecisionError::Invalid)?;
+    Sanitizer::from_config(contents).map_err(|_| DecisionError::Invalid)?;
+    let config: Value = serde_json::from_str(contents).map_err(|_| DecisionError::Invalid)?;
+    let rules = config["rules"].as_array().ok_or(DecisionError::Invalid)?;
+    let summaries = rules
+        .iter()
+        .map(|rule| {
+            let placeholder = rule["replacement"]
+                .as_str()
+                .filter(|label| agent_browser_sanitizer::is_placeholder(label))
+                .ok_or(DecisionError::Invalid)?;
+            let mut canonical = rule.clone();
+            canonical.sort_all_objects();
+            let digest = Sha256::digest(serde_json::to_vec(&canonical).map_err(io::Error::other)?);
+            Ok(ConfiguredRule {
+                id: format!("{:x}", digest)[..12].to_owned(),
+                placeholder: placeholder.to_owned(),
+                pattern_count: rule["patterns"].as_array().map_or(0, Vec::len),
+                domain_count: rule["domains"].as_array().map_or(0, Vec::len),
+                enabled: rule["enabled"].as_bool().unwrap_or(true),
+            })
+        })
+        .collect::<Result<_, DecisionError>>()?;
+    Ok((config, summaries))
+}
+
+fn stage_config(directory: &Path, previous: Option<&[u8]>, candidate: &[u8]) -> io::Result<()> {
+    if let Some(previous) = previous {
+        write_new(directory, BACKUP_NEXT, previous)?;
+    }
+    write_new(directory, CONFIG_NEXT, candidate)
 }
 
 type PrivateValues = BTreeMap<String, String>;
@@ -261,8 +365,12 @@ fn commit(directory: &Path, rows: &[Row], values: &PrivateValues) -> io::Result<
     }
     write_new(directory, ROWS_NEXT, &lines)?;
     write_new(directory, PRIVATE_NEXT, &serde_json::to_vec(values)?)?;
+    commit_staged(directory, JOURNAL)
+}
+
+fn commit_staged(directory: &Path, journal: &str) -> io::Result<()> {
     sync_dir(directory)?;
-    write_new(directory, JOURNAL, b"")?;
+    write_new(directory, journal, b"")?;
     sync_dir(directory)?;
     recover(directory)
 }
@@ -271,7 +379,9 @@ fn commit(directory: &Path, rows: &[Row], values: &PrivateValues) -> io::Result<
 // staging. Decisions make the backup, config or rejection durable before the
 // queue forgets the value, including when recovering interrupted renames.
 fn recover(directory: &Path) -> io::Result<()> {
-    if read(directory, JOURNAL)?.is_some() {
+    let queue_pending = secure_file(directory, JOURNAL)?.is_some();
+    let config_pending = secure_file(directory, CONFIG_JOURNAL)?.is_some();
+    if queue_pending || config_pending {
         for (next, current) in [
             (BACKUP_NEXT, BACKUP),
             (CONFIG_NEXT, CONFIG),
@@ -282,15 +392,21 @@ fn recover(directory: &Path) -> io::Result<()> {
                 sync_dir(directory)?;
             }
         }
-        for (next, current) in [(PRIVATE_NEXT, PRIVATE), (ROWS_NEXT, ROWS)] {
-            if secure_file(directory, next)?.is_some() {
-                fs::rename(directory.join(next), directory.join(current))?;
-            } else if secure_file(directory, current)?.is_none() {
-                return Err(io::Error::other("missing committed suggestion file"));
+        if queue_pending {
+            for (next, current) in [(PRIVATE_NEXT, PRIVATE), (ROWS_NEXT, ROWS)] {
+                if secure_file(directory, next)?.is_some() {
+                    fs::rename(directory.join(next), directory.join(current))?;
+                } else if secure_file(directory, current)?.is_none() {
+                    return Err(io::Error::other("missing committed suggestion file"));
+                }
             }
         }
         sync_dir(directory)?;
-        fs::remove_file(directory.join(JOURNAL))?;
+        fs::remove_file(directory.join(if queue_pending {
+            JOURNAL
+        } else {
+            CONFIG_JOURNAL
+        }))?;
         sync_dir(directory)
     } else {
         for name in [

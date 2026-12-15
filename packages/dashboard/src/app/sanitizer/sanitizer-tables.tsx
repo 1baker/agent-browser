@@ -101,3 +101,51 @@ export function SanitizerTables({ stats, suggestionActions }: {
     </>
   );
 }
+
+export type ConfiguredSanitizerRule = {
+  id: string;
+  placeholder: string;
+  pattern_count: number;
+  domain_count: number;
+  enabled: boolean;
+};
+
+export function ConfiguredRulesTable({ rules, actions }: {
+  rules: ConfiguredSanitizerRule[];
+  actions: (rule: ConfiguredSanitizerRule) => ReactNode;
+}) {
+  return (
+    <section className="grid gap-3" aria-labelledby="configured-rules-heading">
+      <h2 id="configured-rules-heading" className="font-semibold">Rules</h2>
+      {rules.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No configured rules.</p>
+      ) : (
+        <div className="overflow-x-auto rounded-lg border border-border">
+          <table className="w-full text-left text-sm" aria-labelledby="configured-rules-heading">
+            <thead className="border-b border-border bg-muted/40 text-muted-foreground">
+              <tr>
+                {["ID", "Placeholder", "Patterns", "Domains", "Status", "Actions"].map((label) => (
+                  <th key={label} scope="col" className="px-4 py-3">{label}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border">
+              {rules.map((rule, index) => (
+                <tr key={`${rule.id}-${index}`}>
+                  <th scope="row" className="px-4 py-3 font-mono font-medium">{rule.id}</th>
+                  <td className="px-4 py-3 font-mono">{rule.placeholder}</td>
+                  <td className="px-4 py-3 tabular-nums">{rule.pattern_count}</td>
+                  <td className="px-4 py-3 tabular-nums">
+                    {rule.domain_count === 0 ? "0 (global)" : rule.domain_count}
+                  </td>
+                  <td className="px-4 py-3">{rule.enabled ? "Enabled" : "Disabled"}</td>
+                  <td className="px-4 py-3">{actions(rule)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}

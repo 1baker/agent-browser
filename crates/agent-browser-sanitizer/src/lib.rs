@@ -125,6 +125,16 @@ struct RuleConfig {
     patterns: Vec<String>,
     #[serde(default)]
     domains: Vec<String>,
+    #[serde(default = "enabled_by_default", skip_serializing_if = "enabled")]
+    enabled: bool,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+fn enabled(value: &bool) -> bool {
+    *value
 }
 
 struct Rule {
@@ -288,25 +298,25 @@ impl Sanitizer {
     ) -> Result<(Option<Vec<u8>>, usize), &'static str> {
         let mut config: Config = serde_json::from_str(contents).map_err(|_| FAILED)?;
         let pattern = format!("(?i){}", regex::escape(value));
-        let changed = match config
-            .rules
-            .iter_mut()
-            .find(|rule| rule.replacement == replacement && rule.domains.is_empty())
-        {
-            Some(rule) if rule.patterns.contains(&pattern) => false,
-            Some(rule) => {
-                rule.patterns.push(pattern);
-                true
-            }
-            None => {
-                config.rules.push(RuleConfig {
-                    replacement: replacement.to_owned(),
-                    patterns: vec![pattern],
-                    domains: Vec::new(),
-                });
-                true
-            }
-        };
+        let changed =
+            match config.rules.iter_mut().find(|rule| {
+                rule.enabled && rule.replacement == replacement && rule.domains.is_empty()
+            }) {
+                Some(rule) if rule.patterns.contains(&pattern) => false,
+                Some(rule) => {
+                    rule.patterns.push(pattern);
+                    true
+                }
+                None => {
+                    config.rules.push(RuleConfig {
+                        replacement: replacement.to_owned(),
+                        patterns: vec![pattern],
+                        domains: Vec::new(),
+                        enabled: true,
+                    });
+                    true
+                }
+            };
         if !changed {
             let count = Self::from_config(contents)?.rules.len();
             return Ok((None, count));
@@ -332,11 +342,16 @@ impl Sanitizer {
                         replacement: replacement.into(),
                         patterns: patterns.iter().map(|pattern| (*pattern).into()).collect(),
                         domains: Vec::new(),
+                        enabled: true,
                     },
                     validator,
                 )
             });
-        let operator = config.rules.into_iter().map(|rule| (rule, Validator::Text));
+        let operator = config
+            .rules
+            .into_iter()
+            .filter(|rule| rule.enabled)
+            .map(|rule| (rule, Validator::Text));
         for (rule, validator) in baseline.chain(operator) {
             let placeholder = rule.replacement.as_str();
             if !PLACEHOLDERS.contains(&placeholder)
