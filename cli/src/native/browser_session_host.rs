@@ -285,7 +285,9 @@ fn matching_ordinary_session(
     let profile = optional_string(command, "profileId")
         .or_else(|| optional_string(command, "runtimeProfile"));
     state.sessions.values().any(|session| {
-        session.name == name && profile.is_none_or(|profile| session.profile_id == profile)
+        session.name == name
+            && (session.profile_id == super::remote_view::open::chromiumq::PROFILE
+                || profile.is_none_or(|profile| session.profile_id == profile))
     })
 }
 
@@ -405,6 +407,8 @@ pub(crate) fn existing_native_task_handoff(command: &serde_json::Value) -> bool 
 }
 
 const CHROMIUMQ_BUILD: &str = "stealthcdp_chromium";
+const CHROMIUMQ_ATTACHMENT_UNRESOLVED: &str =
+    "chromiumq_attachment_unresolved: run recover-attachment for the registered session";
 pub(crate) const CHROMIUMQ_NATIVE_POOL: &str = "ab01-dev";
 
 /// An explicit build with disposable custody selects a new native ChromiumQ
@@ -1358,6 +1362,9 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         exact_executable: Option<&str>,
         fresh: bool,
     ) -> Result<OpenBrowserSessionResult, String> {
+        if self.chromiumq_name_registered(&request.session_name) {
+            return Err(CHROMIUMQ_ATTACHMENT_UNRESOLVED.into());
+        }
         let existing_task = self
             .state
             .sessions
@@ -2601,6 +2608,7 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
             }
             "browser_session_tab_new" => {
                 let session_id = self.session_id_from_command(command)?;
+                self.require_chromiumq_attachment(&session_id)?;
                 let tab = self.new_tab(&session_id, now_ms)?;
                 let navigation = optional_string(command, "url")
                     .map(|url| self.navigate(&session_id, url, now_ms))
@@ -2699,6 +2707,34 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         ))
     }
 
+    fn chromiumq_name_registered(&self, name: &str) -> bool {
+        self.state.sessions.values().any(|session| {
+            session.name == name
+                && session.profile_id == super::remote_view::open::chromiumq::PROFILE
+        })
+    }
+
+    fn require_chromiumq_attachment(&mut self, session_id: &str) -> Result<(), String> {
+        let Some(session) =
+            self.state.sessions.get(session_id).filter(|session| {
+                session.profile_id == super::remote_view::open::chromiumq::PROFILE
+            })
+        else {
+            return Ok(());
+        };
+        let browser_id = session.browser_id.clone();
+        let _ = self.manager()?;
+        let browser = self
+            .state
+            .browsers
+            .get(&browser_id)
+            .ok_or(CHROMIUMQ_ATTACHMENT_UNRESOLVED)?;
+        if self.effects.browser_is_live(browser) == Ok(true) {
+            return Ok(());
+        }
+        Err(CHROMIUMQ_ATTACHMENT_UNRESOLVED.into())
+    }
+
     /// Attach a live recorded browser during drain, but admit any physical
     /// recovery through the same upgrade authority as an explicit launch.
     fn recover_browser_for_command(
@@ -2714,9 +2750,14 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
             .get(browser_id)
             .ok_or("browser_session_browser_missing")?
             .clone();
-        if self.effects.browser_is_live(&browser)? {
+        let live = self.effects.browser_is_live(&browser);
+        if live == Ok(true) {
             return Ok(());
         }
+        if browser.profile_id == super::remote_view::open::chromiumq::PROFILE {
+            return Err(CHROMIUMQ_ATTACHMENT_UNRESOLVED.into());
+        }
+        live?;
         require_managed_runtime_admission("launch", command)?;
         self.manager()?.recover_retained_browser(browser_id)?;
         self.commit_state()
@@ -3324,6 +3365,11 @@ where
                 .map(str::to_string)
         };
         let profile_id = requested_profile.as_deref();
+        if self.chromiumq_name_registered(session_name)
+            && profile_id.is_some_and(|id| id != super::remote_view::open::chromiumq::PROFILE)
+        {
+            return Err(CHROMIUMQ_ATTACHMENT_UNRESOLVED.into());
+        }
         let now_ms = command
             .get("activityAtMs")
             .and_then(serde_json::Value::as_u64)
@@ -3698,6 +3744,16 @@ where
         }) {
             return Err("browser_session_tab_creation_readback_required".into());
         }
+        if self.chromiumq_name_registered(session_name) {
+            let session_id = existing
+                .as_deref()
+                .filter(|id| {
+                    self.state.sessions[*id].profile_id
+                        == super::remote_view::open::chromiumq::PROFILE
+                })
+                .ok_or(CHROMIUMQ_ATTACHMENT_UNRESOLVED)?;
+            self.require_chromiumq_attachment(session_id)?;
+        }
         self.state.managed_tab_requests.insert(
             id.to_string(),
             agent_browser_service_model::ManagedBrowserTabRequest {
@@ -4034,9 +4090,10 @@ mod tests {
         const TEST: &str =
             "native::browser_session_host::tests::chromiumq_fresh_hosts_attach_same_managed_browser";
         const HANDOFF: &str = "fixture-handoff";
+        use super::super::remote_view::open::chromiumq::SESSION;
         if let Ok(mode) = std::env::var(CHILD_MODE) {
             let result = match mode.as_str() {
-                "publish" => {
+                "publish" | "publish-before-restart" => {
                     let pid = std::env::var("AB_CHROMIUMQ_FIXTURE_PID")
                         .unwrap()
                         .parse()
@@ -4044,7 +4101,12 @@ mod tests {
                     let endpoint = std::env::var("AB_CHROMIUMQ_FIXTURE_CDP").unwrap();
                     let target = std::env::var("AB_CHROMIUMQ_FIXTURE_TARGET")
                         .unwrap_or_else(|_| "fixture-target".into());
-                    publish_chromiumq_fixture(pid, endpoint, &target, HANDOFF);
+                    let name = if mode == "publish-before-restart" {
+                        SESSION
+                    } else {
+                        "fixture-session"
+                    };
+                    publish_chromiumq_fixture(pid, endpoint, &target, HANDOFF, name);
                     Ok(json!({"published":true}))
                 }
                 "managed-open"
@@ -4106,6 +4168,77 @@ mod tests {
                         &json!({"action":"screenshot","id":"fixture-shot","path":path}),
                     )
                     .map(|result| result.unwrap())
+                }
+                "restart-unresolved-tab" => {
+                    let args = [
+                        "agent-browser",
+                        "--session",
+                        SESSION,
+                        "--json",
+                        "tab",
+                        "new",
+                        "about:blank",
+                    ]
+                    .map(str::to_owned);
+                    let flags = crate::flags::parse_flags(&args);
+                    let mut command = crate::commands::parse_command(&args[4..], &flags).unwrap();
+                    assert!(crate::apply_browser_session_manager_route(
+                        &mut command,
+                        &flags
+                    ));
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(execute_shared_managed_command(
+                            Arc::new(Mutex::new(None)),
+                            SESSION.into(),
+                            command,
+                        ))
+                        .map(|result| result.unwrap())
+                }
+                "restart-disposable-open" => {
+                    let state = BrowserSessionSqliteStore::default_sqlite()
+                        .unwrap()
+                        .load_session_state()
+                        .unwrap();
+                    let workspace = TempDirectory::new();
+                    let store = BrowserSessionJsonStore::new(&workspace.0);
+                    store.save_session_state(&state).unwrap();
+                    let mut host = BrowserSessionHost::load(
+                        store,
+                        BrowserSessionEffectAdapter::new(FixtureRuntime {
+                            initial_tabs: true,
+                            ..FixtureRuntime::default()
+                        }),
+                        &workspace.0.join("legacy.json"),
+                        BrowserSessionHostConfig {
+                            session_idle_timeout_ms: 300_000,
+                            remote_view_desktops: Vec::new(),
+                            default_disposable_policy: Some(BrowserDisposableProfilePolicy {
+                                id: DEFAULT_DISPOSABLE_POLICY_ID.into(),
+                                user_data_root: workspace
+                                    .0
+                                    .join("disposable")
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                cleanup_delay_ms: 60_000,
+                                maximum_retained_profiles: 5,
+                                maximum_total_bytes: 1024,
+                            }),
+                            exact_url_history_maximum_bytes: 1024,
+                        },
+                    )
+                    .unwrap();
+                    let response = host.handle_command(&json!({
+                        "action":"browser_session_open","sessionName":SESSION
+                    }));
+                    Ok(json!({
+                        "response":response,
+                        "sessions":host.state().sessions.len(),
+                        "browsers":host.state().browsers.len(),
+                        "disposableProfiles":host.state().disposable_profiles.len()
+                    }))
                 }
                 "reattach" => {
                     let store = BrowserSessionSqliteStore::default_sqlite().unwrap();
@@ -4412,6 +4545,40 @@ mod tests {
             .unwrap()
         };
         let call = |mode| call_in(mode, &root.0);
+        let unavailable_home = TempDirectory::new();
+        let unavailable = |mode| call_in(mode, &unavailable_home.0);
+        assert_eq!(
+            unavailable("publish-before-restart"),
+            json!({"published":true})
+        );
+        let unavailable_store =
+            BrowserSessionSqliteStore::open(&unavailable_home.0.join(".agent-browser/service"))
+                .unwrap();
+        let initial = unavailable_store.load_session_state().unwrap();
+        assert_eq!(initial.sessions.len(), 1);
+        let check = unavailable("check");
+        assert_eq!(check["action"], "attach", "{check}");
+        target_present.store(false, Ordering::Relaxed);
+        let unresolved = unavailable("restart-unresolved-tab");
+        let fallback = unavailable("restart-disposable-open");
+        target_present.store(true, Ordering::Relaxed);
+        eprintln!("unresolved CLI tab={unresolved}; disposable open={fallback}");
+        let after = unavailable_store.load_session_state().unwrap();
+        assert_eq!(after.sessions, initial.sessions);
+        assert_eq!(after.browsers, initial.browsers);
+        assert_eq!(after.managed_tab_requests, initial.managed_tab_requests);
+        assert_eq!(fallback["sessions"], 1, "{fallback}");
+        assert_eq!(fallback["browsers"], 1, "{fallback}");
+        assert_eq!(fallback["disposableProfiles"], 0, "{fallback}");
+        for response in [&unresolved, &fallback["response"]] {
+            let error = response["error"].as_str().unwrap_or_default();
+            assert!(
+                error.starts_with("chromiumq_attachment_unresolved"),
+                "{response}"
+            );
+            assert!(error.contains("recover-attachment"), "{response}");
+        }
+
         let managed_home = TempDirectory::new();
         let launched = call_in("managed-open", &managed_home.0);
         let _managed_store =
@@ -4643,6 +4810,22 @@ mod tests {
         let settled = recovery_store.load_session_state().unwrap();
         assert_eq!(settled.tabs, broken.tabs);
         assert_eq!(settled.browsers, broken.browsers);
+        assert_eq!(recover("check")["pid"], pid);
+
+        for _ in 0..30 {
+            let tab = recover("runtime-new");
+            assert_eq!(tab["success"], true, "{tab}");
+            let shot = recover("runtime-screenshot");
+            assert_eq!(shot["success"], true, "{shot}");
+            assert_eq!(shot["browserSession"]["targetId"], tab["data"]["targetId"]);
+            let closed = recover("runtime-close");
+            assert_eq!(closed["success"], true, "{closed}");
+        }
+        let settled = recovery_store.load_session_state().unwrap();
+        assert_eq!(settled.sessions.len(), 1);
+        assert_eq!(settled.browsers, broken.browsers);
+        assert_eq!(settled.tabs, broken.tabs);
+        assert!(settled.remote_view_tab_handoffs.contains_key(id));
         assert_eq!(recover("check")["pid"], pid);
 
         new_targets.store(3, Ordering::Relaxed);
@@ -5102,7 +5285,13 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn publish_chromiumq_fixture(pid: u32, endpoint: String, target: &str, handoff: &str) {
+    fn publish_chromiumq_fixture(
+        pid: u32,
+        endpoint: String,
+        target: &str,
+        handoff: &str,
+        session: &str,
+    ) {
         use agent_browser_service_model::{RecordedProcessIdentity, RemoteViewFixedDesktop};
         use serde_json::{json, Value};
 
@@ -5150,13 +5339,13 @@ mod tests {
                 pid,
                 cdp_endpoint: launch.cdp_endpoint,
                 desktop: launch.desktop,
-                active_session_ids: vec!["fixture-session".into()],
+                active_session_ids: vec![session.into()],
             },
         );
         published.sessions.insert(
-            "fixture-session".into(),
+            session.into(),
             serde_json::from_value(json!({
-                "id":"fixture-session","name":"fixture-session","profileId":intent.profile_id,
+                "id":session,"name":session,"profileId":intent.profile_id,
                 "browserId":"fixture-browser","createdAtMs":1,"lastActivityAtMs":1,
                 "expiresAtMs":u64::MAX,"currentTabId":"fixture-tab"
             }))
@@ -5165,7 +5354,7 @@ mod tests {
         published.tabs.insert(
             "fixture-tab".into(),
             serde_json::from_value(json!({
-                "id":"fixture-tab","browserId":"fixture-browser","sessionId":"fixture-session",
+                "id":"fixture-tab","browserId":"fixture-browser","sessionId":session,
                 "targetId":target,"createdAtMs":1,"lastActivityAtMs":1
             }))
             .unwrap(),
@@ -5173,7 +5362,7 @@ mod tests {
         published.remote_view_tab_handoffs.insert(
             handoff.into(),
             serde_json::from_value(json!({
-                "id":handoff,"sessionId":"fixture-session","tabId":"fixture-tab","createdAtMs":1
+                "id":handoff,"sessionId":session,"tabId":"fixture-tab","createdAtMs":1
             }))
             .unwrap(),
         );
