@@ -3820,6 +3820,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn native_disposable_group_guard_checks_profile_jobs_and_releases_exclusion() {
+        // The default service JSON and runtime SQLite paths depend on process-wide environment.
+        if crate::test_utils::run_in_isolated_process(
+            module_path!(),
+            "native_disposable_group_guard_checks_profile_jobs_and_releases_exclusion",
+            &[],
+        ) {
+            return;
+        }
+
         use super::super::service_store::{
             default_service_state_path, JsonServiceStateStore, ServiceStateStore,
         };

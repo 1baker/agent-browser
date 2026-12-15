@@ -417,6 +417,15 @@ fn later_navigation_failure_retains_admission_as_a_separate_fact() {
 
 #[tokio::test]
 async fn configured_desktop_provider_gates_precede_confirmation_and_dispatch_effects() {
+    // Other dispatch fixtures write the default runtime admission drain under HOME.
+    if crate::test_utils::run_in_isolated_process(
+        module_path!(),
+        "configured_desktop_provider_gates_precede_confirmation_and_dispatch_effects",
+        &[],
+    ) {
+        return;
+    }
+
     let mut state = DaemonState::new();
     state.confirm_actions = Some(ConfirmActions {
         categories: HashSet::from(["desktop_prompt_observe".to_string()]),
