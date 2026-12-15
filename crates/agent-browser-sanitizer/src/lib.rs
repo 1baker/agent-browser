@@ -860,15 +860,20 @@ fn replace_matches<'text>(
     Some(next)
 }
 
-async fn local_ocr(screenshot: &[u8]) -> Result<String, &'static str> {
-    let mut child = Command::new("tesseract")
+fn local_ocr_command() -> Command {
+    let mut command = Command::new("tesseract");
+    command
         .args(["stdin", "stdout", "-l", "eng", "tsv"])
+        .env("OMP_THREAD_LIMIT", "1")
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| INCONCLUSIVE)?;
+        .stderr(Stdio::null());
+    command
+}
+
+async fn local_ocr(screenshot: &[u8]) -> Result<String, &'static str> {
+    let mut child = local_ocr_command().spawn().map_err(|_| INCONCLUSIVE)?;
     let mut input = child.stdin.take().ok_or(INCONCLUSIVE)?;
     let (_, output) = tokio::try_join!(
         async move { input.write_all(screenshot).await },
@@ -884,6 +889,21 @@ async fn local_ocr(screenshot: &[u8]) -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_ocr_command_limits_openmp_threads() {
+        let command = local_ocr_command();
+        assert_eq!(
+            command
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "OMP_THREAD_LIMIT"),
+            Some((
+                std::ffi::OsStr::new("OMP_THREAD_LIMIT"),
+                Some(std::ffi::OsStr::new("1")),
+            ))
+        );
+    }
 
     fn tsv(words: &[(&str, f64)]) -> String {
         let mut result = format!("{}\n", ocr::HEADER);

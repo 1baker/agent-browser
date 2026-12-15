@@ -188,8 +188,36 @@ fn runtime_handoff_candidate_indices(
     indices
 }
 
+fn is_closed_sanitizer_refusal(error: &str) -> bool {
+    use super::observation_sanitizer::screenshot_error_detail;
+    use agent_browser_sanitizer::{FAILED, INCONCLUSIVE};
+
+    if matches!(error, FAILED | INCONCLUSIVE) || screenshot_error_detail(error).is_some() {
+        return true;
+    }
+
+    let Some((kind, detail)) = error.split_once(':') else {
+        return false;
+    };
+    let canonical = match kind {
+        FAILED | INCONCLUSIVE => match detail.strip_prefix(' ') {
+            Some(detail) => format!("{kind}:{detail}"),
+            None => return false,
+        },
+        "ocr_inconclusive" => format!("{INCONCLUSIVE}:{error}"),
+        "dom_redaction" => format!("{FAILED}:{error}"),
+        _ => return false,
+    };
+    screenshot_error_detail(&canonical).is_some()
+}
+
 /// Converts common error messages into AI-friendly, actionable descriptions.
 pub fn to_ai_friendly_error(error: &str) -> String {
+    // Keep the closed reason available to the sanitizer failure serializer.
+    if is_closed_sanitizer_refusal(error) {
+        return error.to_string();
+    }
+
     let lower = error.to_lowercase();
     // Contract validation can name timeoutMs without timing out. Preserve the
     // cause before applying browser-error heuristics or failure classification.
@@ -3983,6 +4011,86 @@ mod tests {
             .code,
             "service_job_timed_out"
         );
+    }
+
+    #[test]
+    fn ai_friendly_sanitizer_ocr_timeout_preserves_failure_reason() {
+        let error = "sanitize_inconclusive:ocr_inconclusive:timeout";
+        let formatted = to_ai_friendly_error(error);
+        assert_eq!(formatted, error);
+
+        let response = crate::native::actions::error_response("fixture", &formatted);
+        assert_eq!(response["success"], false);
+        assert_eq!(response["error"], "sanitize_inconclusive");
+        assert_eq!(
+            response["failure"]["sanitizerReason"],
+            "ocr_inconclusive:timeout"
+        );
+    }
+
+    #[test]
+    fn ai_friendly_only_exempts_closed_sanitizer_diagnostics() {
+        for error in [
+            "sanitize_failed",
+            "sanitize_inconclusive",
+            "sanitize_inconclusive: ocr_inconclusive:timeout",
+            "ocr_inconclusive:timeout",
+            "dom_redaction:traversal_error:walk_text:TypeError",
+            "sanitize_failed:dom_redaction:isolated_world_unavailable",
+        ] {
+            assert_eq!(to_ai_friendly_error(error), error);
+        }
+
+        for error in [
+            "sanitize_inconclusive:ocr_inconclusive:timeout:fixture",
+            "sanitize_inconclusive:dom_redaction:timeout",
+            "ocr_inconclusive:unknown_timeout",
+            "dom_redaction:unknown_timeout",
+        ] {
+            assert_eq!(
+                to_ai_friendly_error(error),
+                "Operation timed out. The page may still be loading or the element may not exist."
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "Measures OCR time with local Tesseract and English language data"]
+    async fn screenshot_ocr_synthetic_benchmark() {
+        use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+
+        let text_row =
+            image::load_from_memory(include_bytes!("test_fixtures/sanitizer/redacted.png"))
+                .unwrap()
+                .into_rgb8();
+        let mut canvas = RgbImage::from_pixel(1280, 720, Rgb([255, 255, 255]));
+        for y in [30, 165, 300, 435, 570] {
+            image::imageops::replace(&mut canvas, &text_row, 90, y);
+        }
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(canvas)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+
+        let sanitizer = agent_browser_sanitizer::Sanitizer::from_config(
+            r#"{"minimum_ocr_confidence":80,"rules":[]}"#,
+        )
+        .unwrap();
+        let expected = ["[email]", "[token]", "[host]", "[publication site]"].map(str::to_owned);
+        let started = Instant::now();
+        let result = sanitizer
+            .verify_screenshot(
+                png.get_ref(),
+                "[email] [token] [host] [publication site] Example Reference",
+                &expected,
+                &[],
+            )
+            .await;
+        let elapsed = started.elapsed();
+        println!("1280x720 synthetic screenshot OCR and verification: {elapsed:.3?}");
+        result.unwrap();
+        assert!(elapsed < Duration::from_secs(5), "elapsed: {elapsed:?}");
     }
 
     #[test]
