@@ -531,7 +531,10 @@ Use a reviewed standalone controller for the same sealed candidate when a
 supervisor takeover stopped and both recorded hosts have exited. The read-only
 preflight checks the exact transaction, the prior takeover receipt, the
 protected browser identity, and the absence of any listener in the runtime
-socket namespace or on a supervised lane port.
+socket namespace or on a supervised lane port. A different process start time
+under the same boot proves the recorded process has exited even if its PID has
+been reused. A fresh takeover requires a terminal receipt. A superseded receipt
+must match its archive and identify the linked successor.
 
 ```bash
 "$reviewed_controller" install transactions resume --transaction-id "$transaction_id" --expected-revision "$revision" --candidate-generation "$current_candidate" --census-digest "$census_digest" --exited-cold-recovery --qualify-only --json

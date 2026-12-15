@@ -86,7 +86,7 @@ impl SupervisorTakeoverState {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SupervisorTakeoverTransaction {
     schema_version: String,
@@ -1217,13 +1217,7 @@ fn supersede_takeover(
         return Err("takeover_supersession_state_refused".into());
     }
 
-    let name = previous
-        .transaction_id
-        .strip_prefix("runtime-host-takeover-")
-        .and_then(|id| uuid::Uuid::parse_str(id).ok())
-        .ok_or("takeover_supersession_invalid_id")?;
-    let archive =
-        transaction_path()?.with_file_name(format!("supervisor-takeover-superseded-{name}.json"));
+    let archive = takeover_archive_path(&previous.transaction_id)?;
     previous.state = SupervisorTakeoverState::SupersededSourceExited;
     previous.revision = previous
         .revision
@@ -1249,26 +1243,41 @@ fn supersede_takeover(
             .supersession
             .as_ref()
             .ok_or("takeover_supersession_archive_invalid")?;
-        if existing.schema_version != TRANSACTION_SCHEMA_VERSION
-            || existing.state != SupervisorTakeoverState::SupersededSourceExited
-            || existing.transaction_id != previous.transaction_id
-            || existing.revision != previous.revision
-            || existing.source_backend != previous.source_backend
-            || existing.parent_admission_transaction_id != previous.parent_admission_transaction_id
-            || existing.supervisor_manifest_digest != previous.supervisor_manifest_digest
-            || existing.failure != previous.failure
-            || existing.replacement_pid.is_some()
-            || existing.accepted_ingress_revision.is_some()
-            || proof.selected_backend != *selected
-            || proof.ingress_revision != registry.revision
-        {
+        let mut expected = previous.clone();
+        expected.updated_at.clone_from(&existing.updated_at);
+        expected
+            .supersession
+            .as_mut()
+            .expect("supersession was just prepared")
+            .replacement_transaction_id
+            .clone_from(&proof.replacement_transaction_id);
+        if existing != expected {
             return Err("takeover_supersession_archive_changed".into());
         }
-        previous.supersession = existing.supersession;
+        previous = existing;
     } else {
         write_private_json_atomic(&archive, &previous)?;
     }
     write_transaction(&previous)
+}
+
+fn takeover_archive_path(transaction_id: &str) -> Result<PathBuf, String> {
+    let id = transaction_id
+        .strip_prefix("runtime-host-takeover-")
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .ok_or("takeover_supersession_invalid_id")?;
+    Ok(transaction_path()?.with_file_name(format!("supervisor-takeover-superseded-{id}.json")))
+}
+
+fn require_matching_takeover_archive(record: &SupervisorTakeoverTransaction) -> Result<(), String> {
+    let archive = takeover_archive_path(&record.transaction_id)?;
+    let bytes = fs::read(archive).map_err(|_| "takeover_supersession_archive_unavailable")?;
+    let archived: SupervisorTakeoverTransaction =
+        serde_json::from_slice(&bytes).map_err(|_| "takeover_supersession_archive_invalid")?;
+    if &archived != record {
+        return Err("takeover_supersession_archive_changed".into());
+    }
+    Ok(())
 }
 
 fn next_takeover_id(parent: Option<&str>, selected: &RuntimeHostBackend) -> Result<String, String> {
@@ -1277,7 +1286,11 @@ fn next_takeover_id(parent: Option<&str>, selected: &RuntimeHostBackend) -> Resu
         .map_err(|_| "supervisor_takeover_record_unavailable")?
     {
         let previous = read_transaction()?;
+        if !previous.state.is_terminal() {
+            return Err("blocked_active_takeover_transaction".into());
+        }
         if previous.state == SupervisorTakeoverState::SupersededSourceExited {
+            require_matching_takeover_archive(&previous)?;
             let supersession = previous
                 .supersession
                 .ok_or("takeover_supersession_receipt_missing")?;
@@ -1353,6 +1366,7 @@ pub(crate) fn complete_cold_supersession(
 ) -> Result<(), String> {
     let _lock = acquire_takeover_lock()?;
     let mut prior = read_transaction()?;
+    require_matching_takeover_archive(&prior)?;
     let receipt = prior
         .supersession
         .take()
@@ -1391,19 +1405,22 @@ pub(crate) fn complete_cold_supersession(
 
 fn supersession_source_exit(identity: &RecordedProcessIdentity) -> Option<SourceExitProof> {
     let boot = crate::process_identity::current_boot_epoch()?;
-    identity
-        .start_token
-        .strip_prefix(&boot)?
-        .strip_prefix(':')?
-        .parse::<u64>()
-        .ok()?;
+    let current_boot_ticks = |token: &str| {
+        token
+            .strip_prefix(&boot)?
+            .strip_prefix(':')?
+            .parse::<u64>()
+            .ok()
+    };
+    let recorded_ticks = current_boot_ticks(&identity.start_token)?;
     match crate::process_identity::observe_process(identity.pid) {
         ProcessObservation::Missing => Some(SourceExitProof::PidAbsent),
         ProcessObservation::Observed(observed)
             if observed
                 .start_token
                 .as_deref()
-                .is_some_and(|token| !token.is_empty() && token != identity.start_token) =>
+                .and_then(current_boot_ticks)
+                .is_some_and(|ticks| ticks != recorded_ticks) =>
         {
             Some(SourceExitProof::StartTokenChanged)
         }
@@ -1592,13 +1609,11 @@ fn active_coordination_blocker(
             }));
         }
     }
-    let path = transaction_path()?;
-    if path.exists() {
-        let transaction: SupervisorTakeoverTransaction = serde_json::from_slice(
-            &fs::read(&path)
-                .map_err(|error| format!("supervisor_takeover_transaction_unreadable:{error}"))?,
-        )
-        .map_err(|error| format!("supervisor_takeover_transaction_invalid:{error}"))?;
+    if transaction_path()?
+        .try_exists()
+        .map_err(|_| "supervisor_takeover_record_unavailable")?
+    {
+        let transaction = read_transaction()?;
         if !transaction.state.is_terminal() {
             return Ok(Some(SupervisorTakeoverBlocker {
                 code: "blocked_active_takeover_transaction".to_string(),
@@ -1607,6 +1622,9 @@ fn active_coordination_blocker(
                     transaction.transaction_id, transaction.revision
                 ),
             }));
+        }
+        if transaction.state == SupervisorTakeoverState::SupersededSourceExited {
+            require_matching_takeover_archive(&transaction)?;
         }
     }
     Ok(None)
@@ -2178,8 +2196,42 @@ esac
         )
         .unwrap();
 
+        let overwrite = next_takeover_id(None, &source);
+        assert_eq!(
+            overwrite.unwrap_err(),
+            "blocked_active_takeover_transaction"
+        );
         let error = resume_supervisor_takeover(transaction_id, 7).unwrap_err();
         let started = attempted.is_file();
+
+        let mut superseded = read_transaction().unwrap();
+        superseded.state = SupervisorTakeoverState::SupersededSourceExited;
+        superseded.parent_admission_transaction_id = Some("fixture-parent".into());
+        let linked = "runtime-host-takeover-00000000-0000-4000-8000-000000000002";
+        superseded.supersession = Some(TakeoverSupersession {
+            replacement_transaction_id: linked.into(),
+            parent_revision: 18,
+            ingress_revision: 1,
+            selected_backend: source.clone(),
+            source_exit: SourceExitProof::PidAbsent,
+        });
+        write_transaction(&superseded).unwrap();
+        let allocate = || next_takeover_id(Some("fixture-parent"), &source);
+        assert_eq!(
+            allocate().unwrap_err(),
+            "takeover_supersession_archive_unavailable"
+        );
+        let archive = takeover_archive_path(&superseded.transaction_id).unwrap();
+        let mut wrong = superseded.clone();
+        wrong.supervisor_manifest_digest = "c".repeat(64);
+        write_private_json_atomic(&archive, &wrong).unwrap();
+        assert_eq!(
+            allocate().unwrap_err(),
+            "takeover_supersession_archive_changed"
+        );
+        write_private_json_atomic(&archive, &superseded).unwrap();
+        assert_eq!(allocate().unwrap(), linked);
+
         fs::remove_dir_all(root).unwrap();
         assert!(
             !started,

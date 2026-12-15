@@ -300,10 +300,6 @@ fn verify_cold_listeners(
     takeover::require_released_lane_ports(supervisor)
 }
 
-pub(super) fn is_exited_cold(transaction: &UpgradeTransaction) -> bool {
-    transaction.successor_fields.contains_key(RETIRED_CANDIDATE)
-}
-
 pub(super) fn resume(
     root: &Path,
     guard: &InstallTransactionMutationGuard,

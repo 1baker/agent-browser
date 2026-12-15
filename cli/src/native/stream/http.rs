@@ -2596,11 +2596,9 @@ pub(super) async fn ensure_service_daemon_session(
         ));
     }
 
-    if session_name == super::dashboard::DASHBOARD_SERVICE_BACKEND_SESSION
-        && service_command.is_none()
-    {
-        guard_dashboard_runtime_host_bootstrap()?;
-    }
+    // Both dashboard bootstrap and service-request recovery can launch a
+    // shared host when the existing relay is unavailable.
+    guard_dashboard_runtime_host_bootstrap()?;
     let exe = std::env::current_exe()
         .map_err(|err| format!("Cannot resolve executable for remote-view recovery: {err}"))?;
     let mut command = tokio::process::Command::new(exe);
@@ -4706,6 +4704,11 @@ mod tests {
             ))
         };
         let draining = bootstrap();
+        let service_command = json!({"action": "stream_enable"});
+        let service_draining = runtime.block_on(ensure_service_daemon_session(
+            crate::native::stream::DASHBOARD_SERVICE_BACKEND_SESSION,
+            Some(&service_command),
+        ));
 
         std::fs::remove_file(&drain).unwrap();
         let repository = RuntimeHostIngressRepository::new(home.join("ingress.json"));
@@ -4737,7 +4740,7 @@ mod tests {
         let staged = bootstrap();
 
         std::fs::remove_dir_all(home).unwrap();
-        for result in [draining, staged] {
+        for result in [draining, staged, service_draining] {
             assert_eq!(
                 result,
                 Err("dashboard_runtime_host_bootstrap_blocked_by_transaction".into())

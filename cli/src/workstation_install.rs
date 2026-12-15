@@ -13507,11 +13507,7 @@ fn qualify_exited_source_resume(
     let old = convergence.old_host.as_ref().ok_or(MISSING_SOURCE)?;
     let candidate = convergence.candidate_host.as_ref().ok_or(MISSING_SOURCE)?;
     #[cfg(target_os = "linux")]
-    let old_exited = if exited_cold::is_exited_cold(transaction) {
-        crate::runtime_host_supervisor_takeover::recorded_host_exit_proven(old)
-    } else {
-        recorded_runtime_host_is_absent(old)?
-    };
+    let old_exited = crate::runtime_host_supervisor_takeover::recorded_host_exit_proven(old);
     #[cfg(not(target_os = "linux"))]
     let old_exited = recorded_runtime_host_is_absent(old)?;
     if old.pid == candidate.pid || old.process_start_token.trim().is_empty() || !old_exited {
@@ -27066,7 +27062,10 @@ exit 83
         let old = RuntimeHostIdentityEvidence {
             pid: i32::MAX as u32,
             generation_id: "exited-source".into(),
-            process_start_token: "synthetic-exited-source".into(),
+            process_start_token: format!(
+                "{}:1",
+                crate::process_identity::current_boot_epoch().unwrap()
+            ),
             executable_path: None,
             observation_only: false,
             ..candidate.clone()
@@ -27394,16 +27393,18 @@ serve(unix)
                 deadline_unix_seconds: 0,
                 queue_transfer_policy: "drain_then_commit".into(),
                 old_host: Some(RuntimeHostIdentityEvidence {
-                    pid: i32::MAX as u32,
-                    generation_id: transaction.old_generation_id.clone().unwrap(),
-                    process_start_token: if cold {
-                        format!(
-                            "{}:2",
-                            crate::process_identity::current_boot_epoch().unwrap()
-                        )
+                    // The warm fixture uses the protected process's numeric
+                    // PID with an earlier token from the same boot.
+                    pid: if cold {
+                        i32::MAX as u32
                     } else {
-                        "fixture-exited-source".into()
+                        std::process::id()
                     },
+                    generation_id: transaction.old_generation_id.clone().unwrap(),
+                    process_start_token: format!(
+                        "{}:2",
+                        crate::process_identity::current_boot_epoch().unwrap()
+                    ),
                     executable_path: None,
                     observation_only: false,
                     ..candidate.clone()
