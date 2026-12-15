@@ -27187,6 +27187,7 @@ exit 83
         use crate::runtime_host_ingress::RuntimeHostTopology;
         use std::net::{TcpListener, TcpStream};
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::process::CommandExt;
         use std::process::{Child, Command, Stdio};
         use std::time::Duration;
 
@@ -27291,14 +27292,55 @@ exit 83
         let mut pin = None;
         let mut protected_child = None;
         let mut protected_listener = Some(protected);
-        let protected_dir = root.join("legacy-profile");
+        let protected_dir = root.join("user-data");
+        let sibling_dir = root.join("user-data2");
+        let deleted_profile_dir = root.join("deleted-profile");
         if cold {
             drop(protected_listener.take());
-            fs::create_dir(&protected_dir).unwrap();
-            let child = SocketOwner(Command::new(&interpreter)
-                .args(["-c", "import socket, sys, time; s=socket.socket(); s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(); time.sleep(120)", &protected_endpoint.port().to_string()])
-                .arg(format!("--user-data-dir={}", protected_dir.display()))
-                .spawn().unwrap());
+            for directory in [&protected_dir, &sibling_dir, &deleted_profile_dir] {
+                fs::create_dir(directory).unwrap();
+            }
+            let title = format!(
+                "chrome --user-data-dir={} --fixture-process-title",
+                protected_dir.display()
+            );
+            let mut child = SocketOwner(
+                Command::new(&interpreter)
+                    .arg0(&title)
+                    .env("FIXTURE_PROFILE", &protected_dir)
+                    .env("FIXTURE_SIBLING", &sibling_dir)
+                    .env("FIXTURE_DELETED_PROFILE", &deleted_profile_dir)
+                    .env("FIXTURE_CDP_PORT", protected_endpoint.port().to_string())
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            child
+                .0
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(
+                    br#"
+import os, socket, time
+profile = os.environ['FIXTURE_PROFILE']
+sibling = os.environ['FIXTURE_SIBLING']
+deleted_profile = os.environ['FIXTURE_DELETED_PROFILE']
+lock = f'{socket.gethostname()}-{os.getpid()}'
+for directory in (profile, deleted_profile):
+    os.symlink(lock, os.path.join(directory, 'SingletonLock'))
+profile_fd = open(os.path.join(profile, 'fixture.db'), 'wb')
+sibling_fd = open(os.path.join(sibling, 'fixture.db'), 'wb')
+deleted_file = os.path.join(deleted_profile, 'deleted.db')
+deleted_fd = open(deleted_file, 'wb')
+os.unlink(deleted_file)
+sock = socket.socket()
+sock.bind(('127.0.0.1', int(os.environ['FIXTURE_CDP_PORT'])))
+sock.listen()
+time.sleep(120)
+"#,
+                )
+                .unwrap();
             let ready = std::time::Instant::now() + Duration::from_secs(5);
             while TcpStream::connect(protected_endpoint).is_err() {
                 assert!(
@@ -27313,6 +27355,11 @@ exit 83
             else {
                 panic!("protected fixture process unavailable")
             };
+            assert_eq!(
+                fs::read(format!("/proc/{pid}/cmdline")).unwrap(),
+                [title.as_bytes(), b"\0"].concat()
+            );
+            assert_eq!(identity.command_line.as_deref(), Some(&[title][..]));
             pin = Some(serde_json::json!({
                 "pid": pid,
                 "startToken": identity.start_token.unwrap(),
@@ -27720,6 +27767,64 @@ esac
                     assert!(report["checks"].as_array().unwrap().iter().any(|item|
                     item["name"] == "protected_browser" && item["code"] == code), "{report}");
                 };
+            let lock_path = protected_dir.join("SingletonLock");
+            let lock = fs::read_link(&lock_path).unwrap();
+            let (hostname, _) = lock.to_str().unwrap().rsplit_once('-').unwrap();
+            for changed in [
+                format!("{hostname}-{}", protected_pid + 1),
+                format!("{hostname}-other-{}", protected_pid),
+            ] {
+                fs::remove_file(&lock_path).unwrap();
+                std::os::unix::fs::symlink(changed, &lock_path).unwrap();
+                browser_failure(
+                    pin.as_ref().unwrap(),
+                    "protected_browser_pin_profile_lock_mismatch",
+                );
+            }
+            fs::remove_file(&lock_path).unwrap();
+            browser_failure(
+                pin.as_ref().unwrap(),
+                "protected_browser_pin_profile_lock_mismatch",
+            );
+            fs::write(&lock_path, lock.as_os_str().as_encoded_bytes()).unwrap();
+            browser_failure(
+                pin.as_ref().unwrap(),
+                "protected_browser_pin_profile_lock_mismatch",
+            );
+            fs::remove_file(&lock_path).unwrap();
+            std::os::unix::fs::symlink(&lock, &lock_path).unwrap();
+
+            let moved = root.join("moved-fixture.db");
+            fs::rename(protected_dir.join("fixture.db"), &moved).unwrap();
+            // The process still owns a file under user-data2. That path is
+            // outside user-data despite sharing its textual prefix.
+            browser_failure(
+                pin.as_ref().unwrap(),
+                "protected_browser_pin_profile_fds_absent",
+            );
+            fs::rename(&moved, protected_dir.join("fixture.db")).unwrap();
+
+            let empty_profile = root.join("empty-profile");
+            fs::create_dir(&empty_profile).unwrap();
+            std::os::unix::fs::symlink(&lock, empty_profile.join("SingletonLock")).unwrap();
+            let profile_alias = root.join("profile-alias");
+            std::os::unix::fs::symlink(&protected_dir, &profile_alias).unwrap();
+            for (directory, code) in [
+                (
+                    &profile_alias,
+                    "protected_browser_pin_user_data_dir_invalid",
+                ),
+                (
+                    &deleted_profile_dir,
+                    "protected_browser_pin_profile_fds_absent",
+                ),
+                (&empty_profile, "protected_browser_pin_profile_fds_absent"),
+            ] {
+                let mut changed = pin.clone().unwrap();
+                changed["userDataDir"] = serde_json::json!(directory);
+                browser_failure(&changed, code);
+            }
+
             let mode = root.join("mode");
             for value in ["control-group", "mixed", "none"] {
                 fs::write(&mode, value).unwrap();
@@ -27773,7 +27878,7 @@ esac
                 (
                     "userDataDir",
                     serde_json::json!("/wrong"),
-                    "protected_browser_pin_user_data_dir_changed",
+                    "protected_browser_pin_user_data_dir_invalid",
                 ),
                 (
                     "cdpPort",

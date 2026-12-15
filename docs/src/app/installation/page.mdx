@@ -554,7 +554,9 @@ For an unregistered browser, the PM-approved packet can supply
 object uses `pid`, `startToken`, `executableSha256`, `userDataDir`, and
 `cdpPort`. This option requires a lane without a runtime profile and Service
 State without a browser process identity. The controller verifies the running
-process and its 127.0.0.1 listener. The dashboard cgroup always blocks the pin.
+process and its 127.0.0.1 listener. It checks the canonical profile directory,
+Chrome's hostname-and-PID SingletonLock symlink, and an open descriptor inside
+that directory. The dashboard cgroup always blocks the pin.
 Within the runtime-host cgroup, each recheck requires the live unit to report
 `KillMode=process` and a `MainPID` different from the browser PID. The pin
 grants no browser control and adds no Service State record.
