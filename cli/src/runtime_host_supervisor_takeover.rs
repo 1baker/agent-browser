@@ -73,12 +73,16 @@ enum SupervisorTakeoverState {
     IngressAdopted,
     Accepted,
     ClosedZeroEffect,
+    SupersededSourceExited,
     OperatorRecoveryRequired,
 }
 
 impl SupervisorTakeoverState {
     fn is_terminal(self) -> bool {
-        matches!(self, Self::Accepted | Self::ClosedZeroEffect)
+        matches!(
+            self,
+            Self::Accepted | Self::ClosedZeroEffect | Self::SupersededSourceExited
+        )
     }
 }
 
@@ -100,6 +104,25 @@ struct SupervisorTakeoverTransaction {
     failure: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_admission_transaction_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supersession: Option<TakeoverSupersession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TakeoverSupersession {
+    replacement_transaction_id: String,
+    parent_revision: u64,
+    ingress_revision: u64,
+    selected_backend: RuntimeHostBackend,
+    source_exit: SourceExitProof,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SourceExitProof {
+    PidAbsent,
+    StartTokenChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -263,7 +286,7 @@ fn apply_supervisor_takeover_from_plan(
         .ok_or_else(|| "blocked_selected_process_identity".to_string())?;
     let mut transaction = SupervisorTakeoverTransaction {
         schema_version: TRANSACTION_SCHEMA_VERSION.to_string(),
-        transaction_id: format!("runtime-host-takeover-{}", uuid::Uuid::new_v4()),
+        transaction_id: next_takeover_id(parent_admission_transaction_id, &plan.selected_backend)?,
         revision: 1,
         state: SupervisorTakeoverState::Planned,
         plan_digest: plan.plan_digest.clone(),
@@ -276,6 +299,7 @@ fn apply_supervisor_takeover_from_plan(
         accepted_ingress_revision: None,
         failure: None,
         parent_admission_transaction_id: parent_admission_transaction_id.map(str::to_string),
+        supersession: None,
     };
     write_transaction(&transaction)?;
 
@@ -714,6 +738,7 @@ pub(crate) fn resume_supervisor_takeover(
 
     let recovery = (|| -> Result<(u32, u64), String> {
         if supervisor.active_state != "active" || supervisor.main_pid.is_none() {
+            require_released_lane_ports(&supervisor)?;
             crate::session_supervisor::start_runtime_host_supervisor_once()?;
         }
         wait_for_replacement(&transaction.source_backend)
@@ -783,6 +808,7 @@ fn execute_takeover(
     }
     advance_transaction(transaction, SupervisorTakeoverState::SourceAbsent)?;
 
+    require_released_lane_ports(&plan.supervisor)?;
     crate::session_supervisor::start_runtime_host_supervisor_once()?;
     advance_transaction(transaction, SupervisorTakeoverState::SupervisorStarting)?;
     let (replacement_pid, ingress_revision) = wait_for_replacement(&plan.selected_backend)?;
@@ -990,6 +1016,20 @@ fn validate_authoritative_listener_inventory(
     }
 }
 
+pub(crate) fn require_recovery_source_browserless(pid: u32) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if !runtime_host_has_live_browser_child(pid)?
+        && browserless_census_is_safe(
+            &crate::workstation_install::collect_stable_host_runtime_census()?,
+        )
+    {
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+    Err("runtime_host_takeover_recovery_browser_ownership_unproven".into())
+}
+
 fn browserless_census_is_safe(census: &StableRuntimeCensus) -> bool {
     census.activation_allowed
         && census.records.iter().all(|record| {
@@ -1096,6 +1136,312 @@ fn wait_for_replacement(source_backend: &RuntimeHostBackend) -> Result<(u32, u64
     Err("replacement_readiness_or_ingress_adoption_failed".to_string())
 }
 
+/// Preserve the exact failed child before letting the same workstation owner
+/// plan a fresh takeover. The caller holds the workstation lock.
+pub(crate) fn supersede_exited_takeover(
+    parent: &crate::runtime_adoption::UpgradeTransaction,
+    expected_ingress: &crate::runtime_host_ingress::RuntimeHostIngressRegistry,
+    revalidate: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let _lock = acquire_takeover_lock()?;
+    let mut previous = read_transaction()?;
+    let registry = RuntimeHostIngressRepository::new(RuntimeHostIngressRepository::default_path())
+        .observe()?;
+    let selected = registry.selected_backend();
+    let drain: crate::runtime_adoption::RuntimeAdmissionDrain = serde_json::from_slice(
+        &fs::read(crate::runtime_adoption::runtime_admission_drain_path()?)
+            .map_err(|_| "takeover_supersession_drain_unavailable")?,
+    )
+    .map_err(|_| "takeover_supersession_drain_invalid")?;
+    if &registry != expected_ingress
+        || drain.schema_version != crate::runtime_adoption::RUNTIME_ADOPTION_SCHEMA_VERSION
+        || drain.transaction_id != parent.transaction_id
+        || drain.transaction_revision != parent.revision
+        || drain.candidate_generation_id != parent.candidate_generation_id
+        || previous.parent_admission_transaction_id.as_deref()
+            != Some(parent.transaction_id.as_str())
+        || previous.replacement_pid.is_some()
+        || previous.accepted_ingress_revision.is_some()
+        || previous.failure.as_deref() != Some("replacement_readiness_or_ingress_adoption_failed")
+        || previous.source_backend.generation_id != selected.generation_id
+        || previous.source_backend.binary_sha256 != selected.binary_sha256
+        || previous.source_backend.socket_dir != selected.socket_dir
+        || previous.source_backend.topology != selected.topology
+        || previous.source_backend.pid == selected.pid
+        || previous.source_backend.socket_identity == selected.socket_identity
+        || previous.source_backend.pid != previous.source_process_identity.pid
+    {
+        return Err("takeover_supersession_evidence_mismatch".into());
+    }
+    let source_exit = supersession_source_exit(&previous.source_process_identity)
+        .ok_or("takeover_supersession_source_exit_unproven")?;
+    let mut blockers = Vec::new();
+    validate_authoritative_listener_inventory(
+        selected,
+        &crate::install::daemon_listener_inventory(None),
+        &mut blockers,
+    );
+    if !blockers.is_empty() {
+        return Err("takeover_supersession_listener_inventory_unproven".into());
+    }
+    revalidate()?;
+    if previous.state == SupervisorTakeoverState::SupersededSourceExited {
+        return next_takeover_id(Some(&parent.transaction_id), selected).map(|_| ());
+    }
+    if previous.state != SupervisorTakeoverState::OperatorRecoveryRequired
+        || previous.supersession.is_some()
+    {
+        return Err("takeover_supersession_state_refused".into());
+    }
+
+    let name = previous
+        .transaction_id
+        .strip_prefix("runtime-host-takeover-")
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .ok_or("takeover_supersession_invalid_id")?;
+    let archive =
+        transaction_path()?.with_file_name(format!("supervisor-takeover-superseded-{name}.json"));
+    previous.state = SupervisorTakeoverState::SupersededSourceExited;
+    previous.revision = previous
+        .revision
+        .checked_add(1)
+        .ok_or("supervisor_takeover_revision_exhausted")?;
+    previous.updated_at = current_timestamp();
+    previous.supersession = Some(TakeoverSupersession {
+        replacement_transaction_id: format!("runtime-host-takeover-{}", uuid::Uuid::new_v4()),
+        parent_revision: parent.revision,
+        ingress_revision: registry.revision,
+        selected_backend: selected.clone(),
+        source_exit,
+    });
+    if archive
+        .try_exists()
+        .map_err(|_| "takeover_supersession_archive_unavailable")?
+    {
+        let existing: SupervisorTakeoverTransaction = serde_json::from_slice(
+            &fs::read(&archive).map_err(|_| "takeover_supersession_archive_unavailable")?,
+        )
+        .map_err(|_| "takeover_supersession_archive_invalid")?;
+        let proof = existing
+            .supersession
+            .as_ref()
+            .ok_or("takeover_supersession_archive_invalid")?;
+        if existing.schema_version != TRANSACTION_SCHEMA_VERSION
+            || existing.state != SupervisorTakeoverState::SupersededSourceExited
+            || existing.transaction_id != previous.transaction_id
+            || existing.revision != previous.revision
+            || existing.source_backend != previous.source_backend
+            || existing.parent_admission_transaction_id != previous.parent_admission_transaction_id
+            || existing.supervisor_manifest_digest != previous.supervisor_manifest_digest
+            || existing.failure != previous.failure
+            || existing.replacement_pid.is_some()
+            || existing.accepted_ingress_revision.is_some()
+            || proof.selected_backend != *selected
+            || proof.ingress_revision != registry.revision
+        {
+            return Err("takeover_supersession_archive_changed".into());
+        }
+        previous.supersession = existing.supersession;
+    } else {
+        write_private_json_atomic(&archive, &previous)?;
+    }
+    write_transaction(&previous)
+}
+
+fn next_takeover_id(parent: Option<&str>, selected: &RuntimeHostBackend) -> Result<String, String> {
+    if transaction_path()?
+        .try_exists()
+        .map_err(|_| "supervisor_takeover_record_unavailable")?
+    {
+        let previous = read_transaction()?;
+        if previous.state == SupervisorTakeoverState::SupersededSourceExited {
+            let supersession = previous
+                .supersession
+                .ok_or("takeover_supersession_receipt_missing")?;
+            if parent.is_none()
+                || previous.parent_admission_transaction_id.as_deref() != parent
+                || &supersession.selected_backend != selected
+            {
+                return Err("takeover_supersession_successor_changed".into());
+            }
+            return Ok(supersession.replacement_transaction_id);
+        }
+    }
+    Ok(format!("runtime-host-takeover-{}", uuid::Uuid::new_v4()))
+}
+
+fn supersession_source_exit(identity: &RecordedProcessIdentity) -> Option<SourceExitProof> {
+    let boot = crate::process_identity::current_boot_epoch()?;
+    identity
+        .start_token
+        .strip_prefix(&boot)?
+        .strip_prefix(':')?
+        .parse::<u64>()
+        .ok()?;
+    match crate::process_identity::observe_process(identity.pid) {
+        ProcessObservation::Missing => Some(SourceExitProof::PidAbsent),
+        ProcessObservation::Observed(observed)
+            if observed
+                .start_token
+                .as_deref()
+                .is_some_and(|token| !token.is_empty() && token != identity.start_token) =>
+        {
+            Some(SourceExitProof::StartTokenChanged)
+        }
+        ProcessObservation::Observed(_) | ProcessObservation::Failed { .. } => None,
+    }
+}
+
+fn require_released_lane_ports(
+    supervisor: &RuntimeHostSupervisorObservation,
+) -> Result<(), String> {
+    for manifest in &supervisor.manifests {
+        if !tcp_listener_inodes(manifest.stream_port)?.is_empty() {
+            return Err(format!(
+                "runtime_host_takeover_lane_listener_still_bound:{}:{}",
+                manifest.session, manifest.stream_port
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn tcp_listener_inodes(port: u16) -> Result<BTreeSet<String>, String> {
+    let mut inodes = BTreeSet::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let body =
+            fs::read_to_string(table).map_err(|_| "runtime_host_takeover_tcp_table_unavailable")?;
+        let mut rows = body.lines();
+        if !rows
+            .next()
+            .is_some_and(|header| header.contains("local_address") && header.contains("inode"))
+        {
+            return Err("runtime_host_takeover_tcp_table_invalid".into());
+        }
+        for row in rows {
+            let fields = row.split_whitespace().collect::<Vec<_>>();
+            let local = fields
+                .get(1)
+                .and_then(|field| field.rsplit_once(':'))
+                .and_then(|(_, number)| u16::from_str_radix(number, 16).ok())
+                .ok_or("runtime_host_takeover_tcp_table_invalid")?;
+            if local == port && fields.get(3) == Some(&"0A") {
+                let inode = fields
+                    .get(9)
+                    .filter(|value| value.parse::<u64>().is_ok_and(|id| id > 0))
+                    .ok_or("runtime_host_takeover_tcp_listener_inode_unavailable")?;
+                inodes.insert((*inode).to_string());
+            }
+        }
+    }
+    Ok(inodes)
+}
+
+fn verify_tcp_listener_owner(pid: u32, port: u16) -> Result<(), String> {
+    let expected = tcp_listener_inodes(port)?;
+    if expected.is_empty() || !expected.is_subset(&socket_inodes_for_pid(pid)?) {
+        return Err("runtime_host_takeover_tcp_listener_owner_unproven".into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RecoveryLaneProtection {
+    session: String,
+    stream_port: u16,
+    runtime_profile: String,
+    protected_process: RecordedProcessIdentity,
+    cdp_port: u16,
+}
+
+pub(crate) fn qualify_recovery_lane(
+    selected: &RuntimeHostBackend,
+) -> Result<RecoveryLaneProtection, String> {
+    use crate::native::service_store::{JsonServiceStateStore, ServiceStateStore};
+
+    let supervisor = crate::session_supervisor::runtime_host_supervisor_observation()?;
+    let [lane] = supervisor.manifests.as_slice() else {
+        return Err("runtime_host_takeover_recovery_lane_vector_unproven".into());
+    };
+    if lane.executable_sha256 != selected.binary_sha256
+        || crate::session_supervisor::verify_manifest_for_executable(
+            lane,
+            &PathBuf::from(format!("/proc/{}/exe", selected.pid)),
+        )
+        .is_err()
+    {
+        return Err("runtime_host_takeover_recovery_lane_executable_changed".into());
+    }
+    let runtime_profile = lane
+        .runtime_profile
+        .as_deref()
+        .ok_or("runtime_host_takeover_recovery_profile_unproven")?;
+    let stream = fs::read_to_string(selected.socket_dir.join(format!("{}.stream", lane.session)))
+        .map_err(|_| "runtime_host_takeover_recovery_lane_stream_unavailable")?;
+    if stream.trim().parse::<u16>().ok() != Some(lane.stream_port) {
+        return Err("runtime_host_takeover_recovery_lane_stream_changed".into());
+    }
+    verify_tcp_listener_owner(selected.pid, lane.stream_port)?;
+
+    let store = JsonServiceStateStore::new(JsonServiceStateStore::default_path()?);
+    if store.recovery_required() {
+        return Err("runtime_host_takeover_recovery_service_state_unstable".into());
+    }
+    let state = store.load_without_recovery()?;
+    let mut candidates = state
+        .browser_process_identities
+        .iter()
+        .filter(|(id, identity)| {
+            identity.runtime_profile.as_deref() == Some(runtime_profile)
+                && state
+                    .browsers
+                    .get(*id)
+                    .is_some_and(|browser| browser.pid.is_some())
+        });
+    let (id, identity) = candidates
+        .next()
+        .ok_or("runtime_host_takeover_recovery_browser_unproven")?;
+    if candidates.next().is_some() || store.recovery_required() {
+        return Err("runtime_host_takeover_recovery_browser_ambiguous".into());
+    }
+    let browser = state
+        .browsers
+        .get(id)
+        .ok_or("runtime_host_takeover_recovery_browser_unproven")?;
+    let protected = &identity.process_identity;
+    if browser.pid != Some(protected.pid)
+        || protected.pid == selected.pid
+        || !crate::process_identity::recorded_process_is_running(protected)?
+    {
+        return Err("runtime_host_takeover_recovery_browser_changed".into());
+    }
+    let endpoint = browser
+        .cdp_endpoint
+        .as_deref()
+        .and_then(|url| url::Url::parse(url).ok())
+        .ok_or("runtime_host_takeover_recovery_cdp_unavailable")?;
+    let local = match endpoint.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain("localhost")) => true,
+        _ => false,
+    };
+    let port = endpoint
+        .port()
+        .filter(|port| *port != lane.stream_port)
+        .filter(|_| local && matches!(endpoint.scheme(), "http" | "https" | "ws" | "wss"))
+        .ok_or("runtime_host_takeover_recovery_cdp_unproven")?;
+    verify_tcp_listener_owner(protected.pid, port)?;
+
+    Ok(RecoveryLaneProtection {
+        session: lane.session.clone(),
+        stream_port: lane.stream_port,
+        runtime_profile: runtime_profile.to_string(),
+        protected_process: protected.clone(),
+        cdp_port: port,
+    })
+}
+
 fn active_coordination_blocker(
     parent_admission_transaction_id: Option<&str>,
 ) -> Result<Option<SupervisorTakeoverBlocker>, String> {
@@ -1159,7 +1505,7 @@ fn workstation_transaction_is_foreign(path: &Path, current_pid: u32) -> bool {
         != Some(current_pid)
 }
 
-fn listener_ports_for_pid(pid: u32) -> Result<BTreeSet<u16>, String> {
+fn socket_inodes_for_pid(pid: u32) -> Result<BTreeSet<String>, String> {
     let mut socket_inodes = BTreeSet::new();
     let fd_dir = PathBuf::from(format!("/proc/{pid}/fd"));
     for entry in fs::read_dir(&fd_dir)
@@ -1181,6 +1527,37 @@ fn listener_ports_for_pid(pid: u32) -> Result<BTreeSet<u16>, String> {
             socket_inodes.insert(inode.to_string());
         }
     }
+    Ok(socket_inodes)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_selected_unix_listener(pid: u32, socket: &Path) -> Result<(), String> {
+    let socket_inodes = socket_inodes_for_pid(pid)?;
+    let table = fs::read_to_string("/proc/net/unix")
+        .map_err(|error| format!("runtime_host_unix_listener_table_unreadable:{error}"))?;
+    let mut listener_inodes = table.lines().skip(1).filter_map(|row| {
+        let mut fields = row.split_whitespace();
+        let flags = u32::from_str_radix(fields.nth(3)?, 16).ok()?;
+        let kind = fields.next()?;
+        let state = fields.next()?;
+        let inode = fields.next()?;
+        let path = fields.next()?;
+        (flags & 0x10000 != 0 && kind == "0001" && state == "01" && Path::new(path) == socket)
+            .then_some(inode)
+    });
+    if listener_inodes
+        .next()
+        .is_some_and(|inode| socket_inodes.contains(inode))
+        && listener_inodes.next().is_none()
+    {
+        Ok(())
+    } else {
+        Err("runtime_host_takeover_recovery_listener_unproven".into())
+    }
+}
+
+fn listener_ports_for_pid(pid: u32) -> Result<BTreeSet<u16>, String> {
+    let socket_inodes = socket_inodes_for_pid(pid)?;
     let mut ports = BTreeSet::new();
     for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let body = fs::read_to_string(table)
@@ -1592,6 +1969,104 @@ mod tests {
             executable_matches: true,
             reachable_stream_ports,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn takeover_refuses_a_lane_listener_remaining_after_source_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("takeover-port-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let environment = crate::test_utils::EnvGuard::new(&[
+            "HOME",
+            "AGENT_BROWSER_RUNTIME_HOST_SUPERVISOR_TAKEOVER_STATE",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_SYSTEMCTL",
+        ]);
+        environment.set("HOME", root.to_str().unwrap());
+        let record = root.join("takeover.json");
+        let systemctl = root.join("systemctl");
+        environment.set(
+            "AGENT_BROWSER_RUNTIME_HOST_SUPERVISOR_TAKEOVER_STATE",
+            record.to_str().unwrap(),
+        );
+        environment.set(
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            root.to_str().unwrap(),
+        );
+        environment.set(
+            "AGENT_BROWSER_SESSION_SUPERVISOR_SYSTEMCTL",
+            systemctl.to_str().unwrap(),
+        );
+        let attempted = root.join("unexpected-start");
+        fs::write(
+            &systemctl,
+            format!(
+                r#"#!/bin/sh
+case "$2" in
+  show) printf 'ActiveState=inactive\nSubState=dead\nMainPID=0\n' ;;
+  start) touch '{}' ; printf 'port_conflict\n' >&2; exit 1 ;;
+esac
+"#,
+                attempted.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let other_host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = other_host.local_addr().unwrap().port();
+        let mut planned = supervisor(vec![port]);
+        planned.manifests[0].stream_port = port;
+        write_private_json_atomic(&root.join("manifests/fixture.json"), &planned.manifests[0])
+            .unwrap();
+
+        let mut source = selected_backend(root.join("sockets"));
+        source.pid = i32::MAX as u32;
+        let transaction_id = "runtime-host-takeover-00000000-0000-4000-8000-000000000001";
+        write_private_json_atomic(
+            &record,
+            &serde_json::json!({
+                "schemaVersion": TRANSACTION_SCHEMA_VERSION,
+                "transactionId": transaction_id,
+                "revision": 7,
+                "state": "operator_recovery_required",
+                "planDigest": "a".repeat(64),
+                "sourceBackend": source,
+                "sourceProcessIdentity": {"pid": source.pid, "startToken": "fixture-exited-source"},
+                "supervisorManifestDigest": digest_json(&planned.manifests).unwrap(),
+                "createdAt": current_timestamp(),
+                "updatedAt": current_timestamp(),
+                "failure": "replacement_readiness_or_ingress_adoption_failed",
+            }),
+        )
+        .unwrap();
+        write_private_json_atomic(
+            &crate::runtime_adoption::runtime_admission_drain_path().unwrap(),
+            &serde_json::json!({
+                "schemaVersion": crate::runtime_adoption::RUNTIME_ADOPTION_SCHEMA_VERSION,
+                "transactionId": transaction_id,
+                "transactionRevision": 7,
+                "candidateGenerationId": source.generation_id,
+                "recordedAt": current_timestamp(),
+            }),
+        )
+        .unwrap();
+
+        let error = resume_supervisor_takeover(transaction_id, 7).unwrap_err();
+        let started = attempted.is_file();
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            !started,
+            "supervisor startup reached an occupied port: {error}"
+        );
+        assert!(
+            error.contains(&format!(
+                "runtime_host_takeover_lane_listener_still_bound:fixture:{port}"
+            )),
+            "{error}"
+        );
     }
 
     #[test]

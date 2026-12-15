@@ -525,6 +525,26 @@ and record a generation-bound durable handoff receipt after deployment.
 
 A reviewed standalone controller can resume an interrupted forward adoption with `--forward-host-recovery <absolute-reviewed-request.json>` when the selected source and the transaction-started probe are both proven. Keep the sealed candidate selected. Pass fresh transaction guards and a reviewed JSON request containing `ingressRevision`, `sourcePid`, `sourceStartToken`, `probePid`, `probeStartToken`, `lane` and `streamPort`. Stop for operator review on an identity mismatch or an uncertain effect. Run the guarded command with `--qualify-only` first for a JSON report of the read-only preflight.
 
+If acceptance previously stopped at the supervisor takeover and the recorded
+source host has since exited, a reviewed standalone controller can resume the
+same sealed candidate. This path requires an empty handoff inventory and exact
+agreement among the recorded candidate, the selected ingress backend, and the
+live process and listener. A failed takeover can be superseded only after its
+recorded source exits without an accepted replacement. The controller checks
+the current supervised lane and the protected browser's process and CDP listener,
+then preserves the prior takeover receipt and links its successor. If any
+identity is unavailable or differs, stop for operator review.
+
+```bash
+"$reviewed_controller" install transactions resume --transaction-id "$transaction_id" --expected-revision "$revision" --candidate-generation "$current_candidate" --census-digest "$census_digest" --json
+```
+
+In plain English: Use the exact guards from transaction inspect. The controller
+keeps the selected generation and completes the guarded transfer to the user
+runtime-host supervisor while admission remains drained. A remaining listener
+on the lane port blocks supervisor startup. Confirm that the transaction is
+accepted, the drain is released, and workstation status is ready.
+
 For an exact `operator_recovery_required / forward_completion_required`
 transaction with a `committed_no_change` migration, inspect the transaction
 and stage a reviewed, production-shaped candidate from its own absolute
