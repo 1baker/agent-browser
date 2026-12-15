@@ -8678,12 +8678,19 @@ fn activate_prepared_payload_transaction(
             .is_some_and(|registry| registry.boot_epoch_status() == BootEpochStatus::Prior)
     {
         with_candidate_install_custody(paths, prepared, |_| Ok(()))?;
-        quiesce_browserless_shared_runtime_lanes_before_admission_drain(
+        let quiesced = quiesce_browserless_shared_runtime_lanes_before_admission_drain(
             &prepared.transaction,
             paths,
             isolated_root,
             &prepared.admission_drain_path,
         )?;
+        if !quiesced.closed.is_empty() || !quiesced.absent.is_empty() {
+            // The following admission-drain transition persists this receipt.
+            prepared.transaction.successor_fields.insert(
+                "browserlessLaneQuiescence".into(),
+                serde_json::json!(quiesced),
+            );
+        }
     }
     publish_runtime_transfer_start(paths, prepared, full_shutdown)?;
     complete_runtime_transfer_phase(prepared, paths, isolated_root)?;
@@ -10631,12 +10638,12 @@ fn quiesce_browserless_shared_runtime_lanes_before_admission_drain(
     paths: &InstallPaths,
     isolated_root: bool,
     admission_drain_path: &Path,
-) -> Result<Vec<String>, String> {
+) -> Result<BrowserlessLaneQuiescence, String> {
     use crate::native::service_store::{JsonServiceStateStore, ServiceStateStore};
     use crate::runtime_adoption::RuntimeDisposition;
 
     if isolated_root {
-        return Ok(Vec::new());
+        return Ok(BrowserlessLaneQuiescence::default());
     }
     let service_state =
         JsonServiceStateStore::new(JsonServiceStateStore::default_path()?).load()?;
@@ -10655,7 +10662,7 @@ fn quiesce_browserless_shared_runtime_lanes_before_admission_drain(
         backend.topology == crate::runtime_host_ingress::RuntimeHostTopology::SingleHost
     });
     if !source_is_runtime_host {
-        return Ok(Vec::new());
+        return Ok(BrowserlessLaneQuiescence::default());
     }
 
     let mut primary_sessions = std::collections::BTreeSet::new();
@@ -10679,7 +10686,7 @@ fn quiesce_browserless_shared_runtime_lanes_before_admission_drain(
         }
     }
     if primary_sessions.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BrowserlessLaneQuiescence::default());
     }
 
     quiesce_browserless_shared_runtime_lanes(
@@ -10700,17 +10707,23 @@ fn require_runtime_host_quiesce_source_socket(
     Ok(())
 }
 
+#[derive(Debug, Default, Serialize)]
+struct BrowserlessLaneQuiescence {
+    closed: Vec<String>,
+    absent: Vec<String>,
+}
+
 fn quiesce_browserless_shared_runtime_lanes_with<Observe, Close>(
     primary_sessions: &std::collections::BTreeSet<String>,
     lanes: Vec<String>,
     mut observe: Observe,
     mut close: Close,
-) -> Result<Vec<String>, String>
+) -> Result<BrowserlessLaneQuiescence, String>
 where
     Observe: FnMut(&str) -> Result<Value, String>,
     Close: FnMut(&str) -> Result<Value, String>,
 {
-    let mut closed = Vec::new();
+    let mut quiesced = BrowserlessLaneQuiescence::default();
     let lanes = lanes
         .into_iter()
         .filter(|session| !primary_sessions.contains(session))
@@ -10728,15 +10741,27 @@ where
                 "runtime_host_competing_lane_not_browserless:{session}:{health}"
             ));
         }
-        let response = close(&session)?;
-        if response.get("success").and_then(Value::as_bool) != Some(true) {
-            return Err(format!(
-                "runtime_host_browserless_lane_close_unconfirmed:{session}"
-            ));
+        match close(&session) {
+            Ok(response) if response.get("success").and_then(Value::as_bool) == Some(true) => {
+                quiesced.closed.push(session);
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "runtime_host_browserless_lane_close_unconfirmed:{session}"
+                ));
+            }
+            Err(error)
+                if error == format!(
+                    "Runtime transaction command failed for session '{session}': browser_session_not_found_by_name:{session}"
+                ) =>
+            {
+                // A supervised lane can exist without a managed browser session.
+                quiesced.absent.push(session);
+            }
+            Err(error) => return Err(error),
         }
-        closed.push(session);
     }
-    Ok(closed)
+    Ok(quiesced)
 }
 
 fn quiesce_browserless_shared_runtime_lanes(
@@ -10744,7 +10769,7 @@ fn quiesce_browserless_shared_runtime_lanes(
     primary_sessions: &std::collections::BTreeSet<String>,
     source_socket_dir: &Path,
     admission_drain_path: &Path,
-) -> Result<Vec<String>, String> {
+) -> Result<BrowserlessLaneQuiescence, String> {
     if admission_drain_path.exists() {
         return Err("runtime_host_browserless_quiesce_started_after_admission_drain".to_string());
     }
@@ -10752,7 +10777,7 @@ fn quiesce_browserless_shared_runtime_lanes(
         .into_iter()
         .map(|(session, _)| session)
         .collect();
-    let closed = quiesce_browserless_shared_runtime_lanes_with(
+    quiesce_browserless_shared_runtime_lanes_with(
         primary_sessions,
         lanes,
         |session| {
@@ -10773,8 +10798,7 @@ fn quiesce_browserless_shared_runtime_lanes(
             )
             .map_err(|error| error.message)
         },
-    )?;
-    Ok(closed)
+    )
 }
 
 fn require_stable_service_state_revision_with<Observe, Wait>(
@@ -24502,7 +24526,8 @@ exit 83
         )
         .unwrap();
 
-        assert_eq!(closed, vec!["dashboard-service-backend"]);
+        assert_eq!(closed.closed, vec!["dashboard-service-backend"]);
+        assert!(closed.absent.is_empty());
         assert_eq!(
             *actions.borrow(),
             vec![
@@ -24564,7 +24589,8 @@ exit 83
                         Ok(serde_json::json!({"success": true}))
                     },
                 )?;
-                assert_eq!(closed, vec!["dashboard-service-backend"]);
+                assert_eq!(closed.closed, vec!["dashboard-service-backend"]);
+                assert!(closed.absent.is_empty());
                 Ok(())
             },
         )
@@ -24821,6 +24847,47 @@ exit 83
             "runtime_host_competing_lane_not_browserless:other-browser:Ready"
         );
         assert!(!close_attempted);
+    }
+
+    #[test]
+    fn shared_runtime_host_quiesce_accepts_exact_absent_browserless_lane() {
+        let lane = "fixture-lane";
+        let result = quiesce_browserless_shared_runtime_lanes_with(
+            &Default::default(),
+            vec![lane.into()],
+            |_| {
+                Ok(
+                    serde_json::json!({"success":true,"data":{"control_plane":{"browser_health":"NotStarted"}}}),
+                )
+            },
+            |_| {
+                Err(format!(
+                "Runtime transaction command failed for session '{lane}': browser_session_not_found_by_name:{lane}"
+            ))
+            },
+        );
+        let result = result.unwrap();
+        assert!(result.closed.is_empty());
+        assert_eq!(result.absent, vec![lane]);
+    }
+
+    #[test]
+    fn shared_runtime_host_quiesce_rejects_other_close_failures() {
+        let lane = "fixture-lane";
+        for close_error in [
+            format!("Runtime transaction command failed for session '{lane}': browser_session_not_found_by_name:other-lane"),
+            format!("Runtime transaction command failed for session '{lane}': browser_session_name_ambiguous:{lane}"),
+            format!("Runtime transaction command failed for session '{lane}': browser_session_not_found_by_name:{lane}:extra"),
+        ] {
+            let error = quiesce_browserless_shared_runtime_lanes_with(
+                &Default::default(),
+                vec![lane.into()],
+                |_| Ok(serde_json::json!({"success":true,"data":{"control_plane":{"browser_health":"NotStarted"}}})),
+                |_| Err(close_error.clone()),
+            )
+            .unwrap_err();
+            assert_eq!(error, close_error);
+        }
     }
 
     #[test]
