@@ -7,7 +7,7 @@ use site_detector::{
     chunk_count, detect_chunks, plan_chunks, HttpDetector, SiteDetector, BUDGET, CHUNK_CHARS,
     CHUNK_LIMIT, PENDING, UNAVAILABLE, UNMASKABLE,
 };
-pub(crate) use suggestion_queue::{Decision, DecisionError};
+pub(crate) use suggestion_queue::{ConfiguredRule, Decision, DecisionError, RuleAction};
 use suggestion_queue::{Finding, QUEUE_ERROR};
 
 use agent_browser_cdp::{client::CdpClient, types::EvaluateResult};
@@ -412,6 +412,16 @@ pub(crate) fn decide_sanitizer_suggestion(
     }
     let directory = config_directory().ok_or(DecisionError::Storage)?;
     suggestion_queue::decide(&directory, id, decision)
+}
+
+pub(crate) fn configured_sanitizer_rules() -> Result<Vec<ConfiguredRule>, DecisionError> {
+    let directory = config_directory().ok_or(DecisionError::Storage)?;
+    suggestion_queue::configured_rules(&directory)
+}
+
+pub(crate) fn update_sanitizer_rule(id: &str, action: RuleAction) -> Result<(), DecisionError> {
+    let directory = config_directory().ok_or(DecisionError::Storage)?;
+    suggestion_queue::update_rule(&directory, id, action)
 }
 
 pub(crate) fn sanitizer_stats() -> Value {

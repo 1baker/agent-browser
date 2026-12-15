@@ -66,6 +66,20 @@ export function decideSanitizerSuggestion(
   });
 }
 
+const SANITIZER_RULES_URL = "/api/sanitizer/rules";
+export type SanitizerRuleAction = "disable" | "enable" | "delete";
+
+export function fetchConfiguredSanitizerRules(): Promise<Response> {
+  return fetch(SANITIZER_RULES_URL, { credentials: "same-origin", cache: "no-store" });
+}
+
+export function updateSanitizerRule(id: string, action: SanitizerRuleAction): Promise<Response> {
+  return fetch(`${SANITIZER_RULES_URL}/${encodeURIComponent(id)}/${action}`, {
+    method: "POST",
+    credentials: "same-origin",
+  });
+}
+
 export function fetchSharedServiceContracts(): Promise<Response> {
   return fetchCoordinatedDashboardRead(`${SERVICE_API_BASE}/contracts`, {
     cacheGroup: RUNTIME_STATIC_READ_GROUP,

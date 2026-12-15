@@ -520,6 +520,11 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
         return;
     }
 
+    if let ("POST", Some(rule)) = (method, path.strip_prefix("/api/sanitizer/rules/")) {
+        handle_sanitizer_rule_update(&mut stream, rule, header_str).await;
+        return;
+    }
+
     let authenticated_dashboard_user = if path.starts_with("/api/") {
         match dashboard_auth::authenticate_headers(&headers) {
             Ok(Some(identity)) => Some(identity.username),
@@ -536,6 +541,11 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     } else {
         None
     };
+
+    if method == "GET" && path == "/api/sanitizer/rules" {
+        handle_sanitizer_rules(&mut stream).await;
+        return;
+    }
 
     // This route follows the ordinary dashboard authentication gate above.
     // Opening the durable handoff restores its browser before the native viewer redirect.
@@ -882,28 +892,7 @@ async fn handle_sanitizer_suggestion(
         decide_sanitizer_suggestion, Decision, DecisionError,
     };
 
-    let (head, body) = request
-        .split_once("\r\n\r\n")
-        .or_else(|| request.split_once("\n\n"))
-        .unwrap_or((request, ""));
-    let headers = dashboard_auth::parse_headers(head);
-    if let Err(response) = dashboard_auth::require_superuser(&headers, false) {
-        let _ = stream.write_all(&response.into_http_bytes()).await;
-        return;
-    }
-
-    if !stream.local_addr().is_ok_and(|address| {
-        address.ip().is_loopback() && sanitizer_mutation_origin(&headers, address.port())
-    }) {
-        write_json_error(stream, "403 Forbidden", "sanitizer_origin_required").await;
-        return;
-    }
-    let mut lengths = headers.iter().filter(|(key, _)| key == "content-length");
-    let empty_body = lengths.next().is_none_or(|(_, value)| value == "0")
-        && lengths.next().is_none()
-        && !headers.iter().any(|(key, _)| key == "transfer-encoding");
-    if head.len() == request.len() || !body.is_empty() || !empty_body {
-        write_json_error(stream, "400 Bad Request", "sanitizer_empty_body_required").await;
+    if !allow_sanitizer_mutation(stream, request).await {
         return;
     }
 
@@ -918,7 +907,7 @@ async fn handle_sanitizer_suggestion(
     let id = id.to_owned();
     match tokio::task::spawn_blocking(move || decide_sanitizer_suggestion(&id, decision)).await {
         Ok(Ok(rules)) => write_json_value(stream, "200 OK", json!({"ok":true,"rules":rules})).await,
-        Ok(Err(DecisionError::Unknown)) => {
+        Ok(Err(DecisionError::Unknown | DecisionError::StaleRule)) => {
             write_json_error(stream, "404 Not Found", "sanitizer_suggestion_not_found").await;
         }
         Ok(Err(DecisionError::Invalid)) => {
@@ -938,6 +927,83 @@ async fn handle_sanitizer_suggestion(
             .await;
         }
     }
+}
+
+async fn handle_sanitizer_rules(stream: &mut tokio::net::TcpStream) {
+    use crate::native::observation_sanitizer::configured_sanitizer_rules;
+
+    match tokio::task::spawn_blocking(configured_sanitizer_rules).await {
+        Ok(Ok(rules)) => write_json_value(stream, "200 OK", json!({"rules": rules})).await,
+        result => write_sanitizer_rule_error(stream, result.ok().and_then(Result::err)).await,
+    }
+}
+
+async fn handle_sanitizer_rule_update(
+    stream: &mut tokio::net::TcpStream,
+    rule: &str,
+    request: &str,
+) {
+    use crate::native::observation_sanitizer::{update_sanitizer_rule, RuleAction};
+
+    if !allow_sanitizer_mutation(stream, request).await {
+        return;
+    }
+    let (id, action) = match rule.split_once('/') {
+        Some((id, "disable")) => (id, RuleAction::Disable),
+        Some((id, "enable")) => (id, RuleAction::Enable),
+        Some((id, "delete")) => (id, RuleAction::Delete),
+        _ => {
+            write_json_error(stream, "404 Not Found", "sanitizer_rule_action_not_found").await;
+            return;
+        }
+    };
+    let id = id.to_owned();
+    match tokio::task::spawn_blocking(move || update_sanitizer_rule(&id, action)).await {
+        Ok(Ok(())) => write_json_value(stream, "200 OK", json!({"ok": true})).await,
+        result => write_sanitizer_rule_error(stream, result.ok().and_then(Result::err)).await,
+    }
+}
+
+async fn write_sanitizer_rule_error(
+    stream: &mut tokio::net::TcpStream,
+    error: Option<crate::native::observation_sanitizer::DecisionError>,
+) {
+    use crate::native::observation_sanitizer::DecisionError;
+    let (status, code) = match error {
+        Some(DecisionError::StaleRule) => ("409 Conflict", "sanitizer_rule_stale"),
+        Some(DecisionError::Invalid) => ("422 Unprocessable Content", "sanitizer_config_invalid"),
+        _ => ("500 Internal Server Error", "sanitizer_rules_unavailable"),
+    };
+    write_json_error(stream, status, code).await;
+}
+
+async fn allow_sanitizer_mutation(stream: &mut tokio::net::TcpStream, request: &str) -> bool {
+    let (head, body) = request
+        .split_once("\r\n\r\n")
+        .or_else(|| request.split_once("\n\n"))
+        .unwrap_or((request, ""));
+    let headers = dashboard_auth::parse_headers(head);
+    if let Err(response) = dashboard_auth::require_superuser(&headers, false) {
+        let _ = stream.write_all(&response.into_http_bytes()).await;
+        return false;
+    }
+
+    if !stream.local_addr().is_ok_and(|address| {
+        address.ip().is_loopback() && sanitizer_mutation_origin(&headers, address.port())
+    }) {
+        write_json_error(stream, "403 Forbidden", "sanitizer_origin_required").await;
+        return false;
+    }
+    let mut lengths = headers.iter().filter(|(key, _)| key == "content-length");
+    let empty_body = lengths.next().is_none_or(|(_, value)| value == "0")
+        && lengths.next().is_none()
+        && !headers.iter().any(|(key, _)| key == "transfer-encoding");
+    if head.len() == request.len() || !body.is_empty() || !empty_body {
+        write_json_error(stream, "400 Bad Request", "sanitizer_empty_body_required").await;
+        return false;
+    }
+
+    true
 }
 
 fn sanitizer_mutation_origin(headers: &[(String, String)], port: u16) -> bool {
@@ -5186,6 +5252,20 @@ mod tests {
         };
         let admin = login("admin").await;
         let observer = login("codex").await;
+        let list = || {
+            exchange(format!(
+            "GET /api/sanitizer/rules HTTP/1.1\r\nHost: {address}\r\nCookie: {admin}\r\nConnection: close\r\n\r\n"
+        ))
+        };
+        let response = list().await;
+        assert_eq!(http_response_status(&response), Some(200));
+        let head = String::from_utf8_lossy(&response);
+        let (headers, _) = head.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("Content-Type: application/json"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(http_response_body(&response).unwrap()).unwrap(),
+            json!({"rules": []})
+        );
         let mutate = |id: &str, action: &str, host: &str, headers: &str| {
             exchange(format!("POST /api/service/sanitizer/suggestions/{id}/{action} HTTP/1.1\r\nHost: {host}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n"))
         };
@@ -5291,6 +5371,85 @@ mod tests {
             std::fs::read_to_string(directory.join("sanitizer-suggestions.rejected")).unwrap(),
             id
         );
+
+        let pattern = "Synthetic Publication Fixture";
+        let domain = "sanitizer-rule-fixture.example";
+        let configured = json!({
+            "minimum_ocr_confidence": 70,
+            "rules": [{"replacement": "[publication site]", "patterns": [pattern], "domains": [domain]}],
+        });
+        let config_bytes = configured.to_string().into_bytes();
+        write_fixture(&config_path, &config_bytes);
+        let sanitize = || {
+            crate::native::observation_sanitizer::load()
+                .unwrap()
+                .sanitize_text(&format!("{pattern} {domain} sample@example.test"))
+        };
+        let listed = |response: Vec<u8>| {
+            assert_eq!(http_response_status(&response), Some(200));
+            let raw = std::str::from_utf8(http_response_body(&response).unwrap()).unwrap();
+            assert!(!raw.contains(pattern));
+            assert!(!raw.contains(domain));
+            serde_json::from_str::<Value>(raw).unwrap()
+        };
+        let before_rules = listed(list().await);
+        let rule_id = before_rules["rules"][0]["id"].as_str().unwrap();
+        assert_eq!(
+            before_rules,
+            json!({"rules": [{
+                "id": "7c64e4012248", "placeholder": "[publication site]",
+                "pattern_count": 1, "domain_count": 1, "enabled": true
+            }]})
+        );
+        assert_eq!(sanitize(), "[publication site] [publication site] [email]");
+        let update = |id: &str, action: &str, headers: &str| {
+            exchange(format!(
+                "POST /api/sanitizer/rules/{id}/{action} HTTP/1.1\r\nHost: {host}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            ))
+        };
+        let cross_origin = format!("Cookie: {admin}\r\nOrigin: https://other.test\r\n");
+        let before_backup = std::fs::read(&backup_path).unwrap();
+        let response = update(rule_id, "disable", &cross_origin).await;
+        assert_eq!(http_response_status(&response), Some(403));
+        assert_eq!(std::fs::read(&config_path).unwrap(), config_bytes);
+        assert_eq!(std::fs::read(&backup_path).unwrap(), before_backup);
+
+        let response = update(rule_id, "disable", &admin_headers).await;
+        assert_eq!(http_response_status(&response), Some(200));
+        assert_eq!(std::fs::read(&backup_path).unwrap(), config_bytes);
+        assert_eq!(sanitize(), format!("{pattern} {domain} [email]"));
+        let disabled_bytes = std::fs::read(&config_path).unwrap();
+        let disabled = listed(list().await);
+        assert_eq!(disabled["rules"][0]["enabled"], false);
+        let disabled_id = disabled["rules"][0]["id"].as_str().unwrap();
+        assert_ne!(disabled_id, rule_id);
+        let response = update(rule_id, "delete", &admin_headers).await;
+        assert_eq!(http_response_status(&response), Some(409));
+        assert_eq!(std::fs::read(&config_path).unwrap(), disabled_bytes);
+        assert_eq!(std::fs::read(&backup_path).unwrap(), config_bytes);
+
+        let response = update(disabled_id, "enable", &admin_headers).await;
+        assert_eq!(http_response_status(&response), Some(200));
+        assert_eq!(sanitize(), "[publication site] [publication site] [email]");
+        let enabled_bytes = std::fs::read(&config_path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&enabled_bytes).unwrap(),
+            configured
+        );
+        assert_eq!(std::fs::read(&backup_path).unwrap(), disabled_bytes);
+        assert_eq!(listed(list().await), before_rules);
+
+        let response = update(rule_id, "delete", &admin_headers).await;
+        assert_eq!(http_response_status(&response), Some(200));
+        assert_eq!(std::fs::read(&backup_path).unwrap(), enabled_bytes);
+        assert_eq!(listed(list().await), json!({"rules": []}));
+        assert_eq!(sanitize(), format!("{pattern} {domain} [email]"));
+        for path in [&config_path, &backup_path] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
 
         let journal =
             crate::native::service_failure_journal::default_failure_journal_path().unwrap();
