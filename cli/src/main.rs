@@ -2082,6 +2082,53 @@ fn exit_close_identity_failure(error: &str, json_mode: bool) -> ! {
     exit(1)
 }
 
+enum AttachmentRecovery<'a> {
+    Help,
+    Run {
+        session: &'a str,
+        handoff: Option<&'a str>,
+    },
+}
+
+/// Parse this local owner command before generic browser-lane startup.
+fn attachment_recovery_args(
+    args: &[String],
+) -> Option<Result<AttachmentRecovery<'_>, &'static str>> {
+    const USAGE: &str =
+        "usage: agent-browser --session <s> recover-attachment [--handoff <id>] --json";
+    let (session, options) = match args {
+        [flag, session, command, options @ ..]
+            if flag == "--session" && command == "recover-attachment" =>
+        {
+            (Some(session.as_str()), options)
+        }
+        [command, options @ ..] if command == "recover-attachment" => (None, options),
+        _ => return None,
+    };
+    if matches!(options, [flag] if flag == "--help" || flag == "-h") {
+        return Some(Ok(AttachmentRecovery::Help));
+    }
+    let Some(session) = session.filter(|name| crate::validation::is_valid_session_name(name))
+    else {
+        return Some(Err(USAGE));
+    };
+    let handoff = match options {
+        [json] if json == "--json" => None,
+        [flag, handoff, json]
+            if flag == "--handoff"
+                && json == "--json"
+                && !handoff.is_empty()
+                && handoff
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) =>
+        {
+            Some(handoff.as_str())
+        }
+        _ => return Some(Err(USAGE)),
+    };
+    Some(Ok(AttachmentRecovery::Run { session, handoff }))
+}
+
 fn main() {
     if env::args_os().skip(1).any(|arg| arg == "--qualify-only") {
         workstation_install::run_qualify_only(env::args_os().skip(1));
@@ -2121,6 +2168,27 @@ fn main() {
             }
             _ => {
                 eprintln!("Usage: agent-browser desktops [--json]");
+                exit(2);
+            }
+        }
+        return;
+    }
+    if let Some(recovery) = attachment_recovery_args(&args) {
+        match recovery {
+            Ok(AttachmentRecovery::Help) => {
+                print_command_help("recover-attachment");
+            }
+            Ok(AttachmentRecovery::Run { session, handoff }) => {
+                match native::remote_view::open::chromiumq::recovery::recover(session, handoff) {
+                    Ok(result) => println!("{result}"),
+                    Err(error) => {
+                        print_json_error(error);
+                        exit(2);
+                    }
+                }
+            }
+            Err(error) => {
+                print_json_error(error);
                 exit(2);
             }
         }

@@ -137,6 +137,28 @@ impl BrowserSessionSqliteStore {
         Ok(Self { connection })
     }
 
+    /// Open only an existing native store. Recovery cannot initialize or migrate one.
+    pub(crate) fn open_existing_for_attachment_recovery(path: &Path) -> Result<Self, String> {
+        const UNAVAILABLE: &str = "chromiumq_attachment_store_unavailable";
+        if !fs::symlink_metadata(path)
+            .map_err(|_| UNAVAILABLE)?
+            .is_file()
+        {
+            return Err(UNAVAILABLE.into());
+        }
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| UNAVAILABLE)?;
+        // Refuse a competing writer instead of queueing a CDP observation.
+        connection
+            .busy_timeout(Duration::ZERO)
+            .map_err(|_| UNAVAILABLE)?;
+        validate_runtime_schema(&connection).map_err(|_| UNAVAILABLE)?;
+        Ok(Self { connection })
+    }
+
     /// Open an existing Browser Runtime database without migrations or writes.
     pub(crate) fn open_read_only(path: &Path) -> Result<Self, String> {
         let metadata = fs::symlink_metadata(path)
@@ -484,6 +506,33 @@ impl BrowserSessionSqliteStore {
         expected: &BrowserSessionState,
         state: &BrowserSessionState,
     ) -> Result<(), String> {
+        self.compare_and_save_session_state_after(expected, state, |_| Ok(()))
+    }
+
+    /// Verify the attachment against the catalog and custody rows in the same
+    /// write transaction that commits the compare-and-swap of the session state.
+    pub(crate) fn compare_and_save_verified_attachment(
+        &mut self,
+        expected: &BrowserSessionState,
+        state: &BrowserSessionState,
+        verify: impl FnOnce(&Connection, &BrowserProfileCatalog) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.compare_and_save_session_state_after(expected, state, |transaction| {
+            let catalog = load_document(
+                transaction,
+                PROFILE_CATALOG_DOCUMENT,
+                BROWSER_PROFILE_CATALOG_SCHEMA_V1,
+            )?;
+            verify(transaction, &catalog)
+        })
+    }
+
+    fn compare_and_save_session_state_after(
+        &mut self,
+        expected: &BrowserSessionState,
+        state: &BrowserSessionState,
+        verify: impl FnOnce(&Connection) -> Result<(), String>,
+    ) -> Result<(), String> {
         if state.schema_version != BROWSER_SESSION_STATE_SCHEMA_V1 {
             return Err("browser_session_state_schema_unsupported".into());
         }
@@ -513,6 +562,7 @@ impl BrowserSessionSqliteStore {
             state,
         )
         .map_err(|_| "browser_session_publication_release_fenced".to_string())?;
+        verify(&transaction)?;
 
         save_document(
             &transaction,
@@ -2140,6 +2190,7 @@ mod tests {
                 resume: None,
                 recreation: None,
                 target_expired: false,
+                attachment_retired: false,
                 native_observation: None,
             },
         );

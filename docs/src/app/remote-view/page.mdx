@@ -1020,6 +1020,16 @@ the check cannot establish worker readiness. It is `not_applicable` for
 other actions. `legacy_unbound` means the existing process has no verified
 Remote View desktop binding.
 
+For a registered chromiumQ session with an ambiguous attachment, run
+`agent-browser --session <session> recover-attachment --json`. Recovery verifies
+the registered process, profile, CDP endpoint and live target, then uses the
+current target's handoff or binds a new one to that target. Use
+`--handoff <id>` before `--json` to select a verified live handoff from the same
+session. The command reports IDs and counts and retires competing fallback
+attachments from automatic selection. Their viewer links and all browser tabs
+remain intact. The command leaves the browser process, focus and profile
+unchanged.
+
 For offline attachment preflight, run
 `agent-browser chromiumq check --store copy.sqlite --targets page-targets.json`
 with a standalone SQLite backup and a JSON array of page target IDs for the
