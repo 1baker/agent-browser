@@ -6306,8 +6306,8 @@ manifest to the selected backend before recording acceptance.
   ingress rollback     Discard the matching staged backend before commit
 
 Running 'agent-browser dashboard' with no subcommand is equivalent to 'dashboard start'.
-Open /sanitizer in the dashboard to view read-only redaction statistics for
-the current runtime host.
+Open /sanitizer to view redaction statistics for the current runtime host.
+Superusers on the loopback dashboard can approve or reject suggestions.
 
 The dashboard runs as a standalone background process, independent of
 browser sessions. All sessions automatically stream to the dashboard.

@@ -4,7 +4,22 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { SanitizerTables, Timestamp, type Refusal, type SanitizerStats } from "./sanitizer-tables";
 import { Button } from "@/components/ui/button";
-import { fetchSanitizerStats } from "@/lib/dashboard-api";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import {
+  decideSanitizerSuggestion,
+  fetchSanitizerStats,
+  type SanitizerSuggestionDecision,
+} from "@/lib/dashboard-api";
 
 const refusalLabels: Record<Refusal["reason"], string> = {
   load_failed: "Sanitizer configuration could not be loaded",
@@ -19,6 +34,8 @@ export default function SanitizerPage() {
   const [stats, setStats] = useState<SanitizerStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [decisionError, setDecisionError] = useState("");
+  const [deciding, setDeciding] = useState(false);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -44,6 +61,30 @@ export default function SanitizerPage() {
 
   useEffect(() => { void refresh(); }, [refresh]);
 
+  async function decide(id: string, decision: SanitizerSuggestionDecision) {
+    setDeciding(true);
+    setDecisionError("");
+    try {
+      const response = await decideSanitizerSuggestion(id, decision);
+      if (response.ok) {
+        await refresh();
+      } else if (response.status === 404) {
+        await refresh();
+        setDecisionError("This suggestion is no longer available.");
+      } else {
+        setDecisionError(response.status === 401 || response.status === 403
+          ? "Sign in as a superuser on the local dashboard to review suggestions."
+          : response.status === 422
+            ? "The sanitizer configuration is invalid. The suggestion is still pending."
+            : "The suggestion could not be updated. Refresh before trying again.");
+      }
+    } catch {
+      setDecisionError("The suggestion could not be updated. Refresh before trying again.");
+    } finally {
+      setDeciding(false);
+    }
+  }
+
   return (
     <main className="mx-auto grid max-w-4xl gap-7 px-5 py-8 sm:px-8" aria-busy={loading}>
       <header className="grid gap-3">
@@ -52,7 +93,7 @@ export default function SanitizerPage() {
         </Link>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="text-2xl font-semibold tracking-tight">Sanitizer</h1>
-          <Button variant="outline" onClick={() => void refresh()} disabled={loading}>Refresh</Button>
+          <Button variant="outline" onClick={() => void refresh()} disabled={loading || deciding}>Refresh</Button>
         </div>
         <p className="text-sm font-medium">This Agent Browser runtime host</p>
         <p className="max-w-2xl text-sm text-muted-foreground">
@@ -62,10 +103,33 @@ export default function SanitizerPage() {
       </header>
 
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {decisionError && <p role="alert" className="text-sm text-destructive">{decisionError}</p>}
       {loading && !stats && <p role="status" className="text-sm text-muted-foreground">Loading statistics…</p>}
       {stats && (
         <>
-          <SanitizerTables stats={stats} />
+          <SanitizerTables stats={stats} suggestionActions={(id) => (
+            <div className="flex flex-wrap gap-2">
+              <AlertDialog>
+                <AlertDialogTrigger asChild>
+                  <Button variant="outline" size="sm" disabled={loading || deciding}>Approve</Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Approve this suggestion?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      Future observations will redact this value across all sites.
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Cancel</AlertDialogCancel>
+                    <AlertDialogAction onClick={() => void decide(id, "approve")}>Approve</AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+              <Button variant="outline" size="sm" disabled={loading || deciding}
+                onClick={() => void decide(id, "reject")}>Reject</Button>
+            </div>
+          )} />
 
           <section className="grid gap-3" aria-labelledby="blocked-heading">
             <h2 id="blocked-heading" className="font-semibold">Blocked outputs</h2>

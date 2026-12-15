@@ -25,9 +25,12 @@
     const visibleText = [];
     const detectorNodes = [];
     const roots = [document];
-    const expressions = patterns.map(([replacement, source, domain, validator, operator]) =>
-        [replacement, new RegExp(source, "gi"), domain, validator, operator]
-    );
+    const expressions = patterns.map(([replacement, source, domain, validator, operator]) => {
+        // Approved literals carry Rust's leading case-insensitive flag. The DOM
+        // engine already applies it through the JavaScript RegExp flags.
+        const pattern = source.startsWith("(?i)") ? source.slice(4) : source;
+        return [replacement, new RegExp(pattern, "gi"), domain, validator, operator];
+    });
     const protectedPlaceholders = new RegExp(placeholders, "gi");
     const phone = new RegExp(phoneFormat);
     const valid = (validator, value, start, text) => {

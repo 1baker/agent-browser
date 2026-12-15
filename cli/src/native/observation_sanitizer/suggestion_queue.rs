@@ -2,6 +2,7 @@ use super::{
     site_detector::{Kind, PENDING},
     unix_ms,
 };
+use agent_browser_sanitizer::{Sanitizer, DEFAULT_CONFIG};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -22,7 +23,32 @@ const LOCK: &str = ".sanitizer-suggestions.lock";
 const JOURNAL: &str = ".sanitizer-suggestions.pending";
 const ROWS_NEXT: &str = ".sanitizer-suggestions.rows-next";
 const PRIVATE_NEXT: &str = ".sanitizer-suggestions.private-next";
+const REJECTED: &str = "sanitizer-suggestions.rejected";
+const REJECTED_NEXT: &str = ".sanitizer-suggestions.rejected-next";
+const CONFIG: &str = "sanitizer.json";
+const BACKUP: &str = "sanitizer.json.bak";
+const CONFIG_NEXT: &str = ".sanitizer-suggestions.config-next";
+const BACKUP_NEXT: &str = ".sanitizer-suggestions.backup-next";
 const CAPACITY: usize = 500;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Decision {
+    Approve,
+    Reject,
+}
+
+#[derive(Debug)]
+pub(crate) enum DecisionError {
+    Unknown,
+    Invalid,
+    Storage,
+}
+
+impl From<io::Error> for DecisionError {
+    fn from(_: io::Error) -> Self {
+        Self::Storage
+    }
+}
 
 pub(super) struct Finding {
     pub(super) kind: Kind,
@@ -67,17 +93,11 @@ pub(super) fn rows(directory: &Path) -> Result<Vec<Row>, &'static str> {
 fn update(directory: &Path, site: &str, findings: &[Finding]) -> io::Result<()> {
     let _lock = lock(directory)?;
     recover(directory)?;
-    let mut rows = read_rows(directory)?;
-    let mut values: BTreeMap<String, String> = read(directory, PRIVATE)?
-        .map(|bytes| serde_json::from_slice(&bytes))
-        .transpose()?
-        .unwrap_or_default();
-    if rows.len() != values.len() || rows.iter().any(|row| !values.contains_key(&row.id)) {
-        return Err(io::Error::other("inconsistent suggestion store"));
-    }
+    let (mut rows, mut values) = read_pending(directory)?;
+    let rejected = read_rejected(directory)?;
     let key = match read(directory, KEY)? {
         Some(bytes) if bytes.len() == 32 => bytes,
-        None if rows.is_empty() => {
+        None if rows.is_empty() && rejected.is_empty() => {
             let mut key = vec![0; 32];
             getrandom::getrandom(&mut key)
                 .map_err(|_| io::Error::other("random key unavailable"))?;
@@ -102,6 +122,9 @@ fn update(directory: &Path, site: &str, findings: &[Finding]) -> io::Result<()> 
             mac.update(part.as_bytes());
         }
         let id = hex::encode(mac.finalize().into_bytes());
+        if rejected.contains(&id) {
+            continue;
+        }
         if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
             row.last_ts = now;
             row.count = row.count.saturating_add(1);
@@ -123,23 +146,142 @@ fn update(directory: &Path, site: &str, findings: &[Finding]) -> io::Result<()> 
     for row in rows.drain(..excess) {
         values.remove(&row.id);
     }
+    commit(directory, &rows, &values)
+}
+
+/// Apply the decision while holding the same lock used by detection and reads.
+pub(super) fn decide(
+    directory: &Path,
+    id: &str,
+    decision: Decision,
+) -> Result<usize, DecisionError> {
+    if !directory.join(LOCK).try_exists()? {
+        return Err(DecisionError::Unknown);
+    }
+    let _lock = lock(directory)?;
+    recover(directory)?;
+    let (mut rows, mut values) = read_pending(directory)?;
+    let index = rows
+        .iter()
+        .position(|row| row.id == id)
+        .ok_or(DecisionError::Unknown)?;
+    let value = values.remove(id).ok_or(DecisionError::Storage)?;
+    let row = rows.remove(index);
+
+    let previous = read_config(directory)?;
+    let contents = std::str::from_utf8(previous.as_deref().unwrap_or(DEFAULT_CONFIG.as_bytes()));
+    let count = match decision {
+        Decision::Approve => {
+            let contents = contents.map_err(|_| DecisionError::Invalid)?;
+            let replacement = match row.kind {
+                Kind::Person => "[person]",
+                Kind::Org => "[organization]",
+                Kind::Place => "[place]",
+                Kind::Other => "[publication site]",
+            };
+            let (candidate, count) = Sanitizer::approve_literal(contents, replacement, &value)
+                .map_err(|_| DecisionError::Invalid)?;
+            if let Some(candidate) = candidate {
+                if let Some(previous) = previous {
+                    write_new(directory, BACKUP_NEXT, &previous)?;
+                }
+                write_new(directory, CONFIG_NEXT, &candidate)?;
+            }
+            count
+        }
+        Decision::Reject => {
+            let mut rejected = read_rejected(directory)?;
+            rejected.push(id.to_owned());
+            if rejected.len() > CAPACITY {
+                rejected.remove(0);
+            }
+            write_new(directory, REJECTED_NEXT, rejected.join("\n").as_bytes())?;
+            // An invalid rule cannot prevent the operator from dismissing a suggestion.
+            contents
+                .ok()
+                .and_then(|contents| Sanitizer::from_config(contents).ok())
+                .map_or(0, |sanitizer| sanitizer.rule_summaries().len())
+        }
+    };
+    commit(directory, &rows, &values)?;
+    Ok(count)
+}
+
+type PrivateValues = BTreeMap<String, String>;
+
+fn read_pending(directory: &Path) -> io::Result<(Vec<Row>, PrivateValues)> {
+    let rows = read_rows(directory)?;
+    let values: PrivateValues = read(directory, PRIVATE)?
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    if rows.len() != values.len() || rows.iter().any(|row| !values.contains_key(&row.id)) {
+        return Err(io::Error::other("inconsistent suggestion store"));
+    }
+    Ok((rows, values))
+}
+
+fn read_rejected(directory: &Path) -> io::Result<Vec<String>> {
+    let bytes = read(directory, REJECTED)?.unwrap_or_default();
+    let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+    let ids: Vec<_> = text.lines().map(str::to_owned).collect();
+    if ids.len() > CAPACITY || ids.iter().any(|id| !valid_id(id)) {
+        return Err(io::Error::other("invalid rejected suggestion IDs"));
+    }
+    Ok(ids)
+}
+
+pub(super) fn valid_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn read_config(directory: &Path) -> io::Result<Option<Vec<u8>>> {
+    match secure_options().read(true).open(directory.join(CONFIG)) {
+        Ok(mut file) => {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("invalid sanitizer config file"));
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(Some(bytes))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn commit(directory: &Path, rows: &[Row], values: &PrivateValues) -> io::Result<()> {
     let mut lines = Vec::new();
     for row in rows {
-        serde_json::to_writer(&mut lines, &row)?;
+        serde_json::to_writer(&mut lines, row)?;
         lines.push(b'\n');
     }
     write_new(directory, ROWS_NEXT, &lines)?;
-    write_new(directory, PRIVATE_NEXT, &serde_json::to_vec(&values)?)?;
+    write_new(directory, PRIVATE_NEXT, &serde_json::to_vec(values)?)?;
     sync_dir(directory)?;
     write_new(directory, JOURNAL, b"")?;
     sync_dir(directory)?;
     recover(directory)
 }
 
-// Every reader and writer holds the same file lock. The marker commits both
-// staged files, and recovery finishes interrupted renames before exposing rows.
+// Every queue reader and writer holds the same file lock. The marker commits
+// staging. Decisions make the backup, config or rejection durable before the
+// queue forgets the value, including when recovering interrupted renames.
 fn recover(directory: &Path) -> io::Result<()> {
     if read(directory, JOURNAL)?.is_some() {
+        for (next, current) in [
+            (BACKUP_NEXT, BACKUP),
+            (CONFIG_NEXT, CONFIG),
+            (REJECTED_NEXT, REJECTED),
+        ] {
+            if secure_file(directory, next)?.is_some() {
+                fs::rename(directory.join(next), directory.join(current))?;
+                sync_dir(directory)?;
+            }
+        }
         for (next, current) in [(PRIVATE_NEXT, PRIVATE), (ROWS_NEXT, ROWS)] {
             if secure_file(directory, next)?.is_some() {
                 fs::rename(directory.join(next), directory.join(current))?;
@@ -151,7 +293,14 @@ fn recover(directory: &Path) -> io::Result<()> {
         fs::remove_file(directory.join(JOURNAL))?;
         sync_dir(directory)
     } else {
-        for name in [PRIVATE_NEXT, ROWS_NEXT, ".sanitizer-suggestions.key-next"] {
+        for name in [
+            PRIVATE_NEXT,
+            ROWS_NEXT,
+            BACKUP_NEXT,
+            CONFIG_NEXT,
+            REJECTED_NEXT,
+            ".sanitizer-suggestions.key-next",
+        ] {
             match fs::remove_file(directory.join(name)) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                 _ => {}
@@ -305,6 +454,97 @@ mod tests {
         for name in [KEY, ROWS, PRIVATE] {
             check_mode(&File::open(dir.join(name)).unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn sanitizer_suggestion_queue_approves_with_defaults_when_config_is_missing() {
+        let directory = temp_dir();
+        let directory = directory.as_ref();
+        let findings = [Finding {
+            kind: Kind::Person,
+            value: "Example (Person)+".into(),
+        }];
+        record(directory, "example.test", &findings).unwrap();
+        let id = rows(directory).unwrap().pop().unwrap().id;
+        let count = decide(directory, &id, Decision::Approve).unwrap();
+        assert!(rows(directory).unwrap().is_empty());
+        assert!(!directory.join(BACKUP).exists());
+
+        let config = read(directory, CONFIG).unwrap().unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+        let mut defaults: serde_json::Value = serde_json::from_str(DEFAULT_CONFIG).unwrap();
+        defaults["minimum_ocr_confidence"] =
+            serde_json::json!(defaults["minimum_ocr_confidence"].as_f64().unwrap());
+        let default_rules = defaults["rules"].as_array_mut().unwrap();
+        for rule in default_rules.iter_mut() {
+            let fields = rule.as_object_mut().unwrap();
+            fields.entry("patterns").or_insert(serde_json::json!([]));
+            fields.entry("domains").or_insert(serde_json::json!([]));
+        }
+        default_rules.push(serde_json::json!({
+            "replacement": "[person]", "patterns": [r"(?i)Example \(Person\)\+"], "domains": [],
+        }));
+        assert_eq!(config, defaults);
+        assert_eq!(
+            Sanitizer::load(directory).unwrap().rule_summaries().len(),
+            count
+        );
+
+        // A repeated approval consumes its row without rewriting identical rules.
+        record(directory, "other.test", &findings).unwrap();
+        let repeat_id = rows(directory).unwrap().pop().unwrap().id;
+        assert_eq!(
+            decide(directory, &repeat_id, Decision::Approve).unwrap(),
+            count
+        );
+        assert!(!directory.join(BACKUP).exists());
+        assert!(rows(directory).unwrap().is_empty());
+
+        let previous = read(directory, CONFIG).unwrap().unwrap();
+        let additional = [Finding {
+            kind: Kind::Person,
+            value: "Another Example".into(),
+        }];
+        record(directory, "other.test", &additional).unwrap();
+        let additional_id = rows(directory).unwrap().pop().unwrap().id;
+        assert_eq!(
+            decide(directory, &additional_id, Decision::Approve).unwrap(),
+            count
+        );
+        assert_eq!(read(directory, BACKUP).unwrap().unwrap(), previous);
+        defaults["rules"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["patterns"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("(?i)Another Example"));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&read(directory, CONFIG).unwrap().unwrap())
+                .unwrap(),
+            defaults,
+        );
+    }
+
+    #[test]
+    fn sanitizer_suggestion_queue_never_repeats_a_retained_rejection() {
+        let directory = temp_dir();
+        let directory = directory.as_ref();
+        let findings = [Finding {
+            kind: Kind::Person,
+            value: "Example Person".into(),
+        }];
+        record(directory, "example.test", &findings).unwrap();
+        let id = rows(directory).unwrap().pop().unwrap().id;
+        decide(directory, &id, Decision::Reject).unwrap();
+        assert!(rows(directory).unwrap().is_empty());
+        assert_eq!(read(directory, PRIVATE).unwrap().unwrap(), b"{}");
+        assert_eq!(read_rejected(directory).unwrap(), vec![id]);
+        record(directory, "example.test", &findings).unwrap();
+        assert!(rows(directory).unwrap().is_empty());
+        record(directory, "other.test", &findings).unwrap();
+        assert_eq!(rows(directory).unwrap().len(), 1);
     }
 
     #[test]
