@@ -59,6 +59,9 @@ pub struct RemoteViewTabHandoff {
     /// Automatic retirement permits recreation; explicit close remains distinct.
     #[serde(default)]
     pub target_expired: bool,
+    /// Retired from automatic browser attachment while remaining a viewer link.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attachment_retired: bool,
     /// Private provider correlation, separate from link validity and access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_observation: Option<RemoteViewTabNativeObservation>,
@@ -168,6 +171,7 @@ pub fn retain_remote_view_tab_handoff_at(
         resume: None,
         recreation: None,
         target_expired: false,
+        attachment_retired: false,
         native_observation: None,
     };
     join(state, &proposed)?;

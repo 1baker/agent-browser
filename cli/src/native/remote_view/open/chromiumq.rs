@@ -7,6 +7,8 @@ use agent_browser_service_model::{
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+pub(crate) mod recovery;
+
 pub(crate) const PROFILE: &str = "baker-personal";
 pub(crate) const SESSION: &str = "chromiumq-baker-personal";
 const ENTRY_LANE: &str = "chromiumq-entry";
@@ -170,7 +172,11 @@ fn select_attachment_with_trace<'a>(
         let handoffs = state
             .remote_view_tab_handoffs
             .iter()
-            .filter(|(id, handoff)| &handoff.id == *id && handoff.session_id == session.id)
+            .filter(|(id, handoff)| {
+                &handoff.id == *id
+                    && handoff.session_id == session.id
+                    && !handoff.attachment_retired
+            })
             .map(|(_, handoff)| handoff);
         let mut current = handoffs
             .clone()
@@ -810,6 +816,121 @@ mod tests {
                 .handoff
                 .id,
             "handoff"
+        );
+    }
+
+    #[test]
+    fn chromiumq_recovers_live_current_target_without_a_handoff() {
+        let (mut state, mut browser) = chromiumq_attachment_fixture(false);
+        browser.desktop = Some(agent_browser_service_model::RemoteViewFixedDesktop {
+            desktop_id: "fixture-desktop".into(),
+            generation: 1,
+            friendly_route_label: "fixture".into(),
+        });
+        state.browsers.insert(browser.id.clone(), browser.clone());
+        let original = state.tabs["tab"].clone();
+        let mut targets = HashSet::from([original.target_id.clone()]);
+        for index in 1..=4 {
+            let tab_id = format!("extra-{index}");
+            let target_id = format!("extra-target-{index}");
+            let mut tab = original.clone();
+            tab.id = tab_id.clone();
+            tab.target_id = target_id.clone();
+            state.tabs.insert(tab_id.clone(), tab);
+            targets.insert(target_id);
+            if index == 4 {
+                state.sessions.get_mut("session").unwrap().current_tab_id = Some(tab_id);
+            } else {
+                let id = format!("extra-handoff-{index}");
+                agent_browser_service_model::retain_remote_view_tab_handoff(
+                    &mut state, &id, "session", &tab_id,
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            select_attachment(&state, &browser, |id| targets.contains(id))
+                .err()
+                .as_deref(),
+            Some("chromiumq_managed_session_missing_or_ambiguous")
+        );
+
+        state.retention_policy.durable_handoff_ttl_ms = Some(1_000);
+        let (recovered, report) = recovery::plan_recovery(
+            &state,
+            &browser,
+            "session",
+            None,
+            &targets,
+            "new-binding",
+            5,
+        )
+        .unwrap();
+        assert_eq!(report["liveTargetCount"], 5);
+        assert_eq!(report["liveHandoffCount"], 4);
+        assert_eq!(report["retiredHandoffCount"], 4);
+        assert_eq!(report["targetId"], "extra-target-4");
+        assert_eq!(report["handoffId"], "new-binding");
+        assert_eq!(
+            recovered.remote_view_tab_handoffs["new-binding"].expires_at_ms,
+            Some(1_005)
+        );
+        assert_eq!(recovered.tabs, state.tabs);
+        assert_eq!(recovered.browsers, state.browsers);
+        assert_eq!(recovered.sessions, state.sessions);
+        for id in state.remote_view_tab_handoffs.keys() {
+            let mut original = state.remote_view_tab_handoffs[id].clone();
+            original.attachment_retired = true;
+            assert_eq!(recovered.remote_view_tab_handoffs[id], original);
+        }
+        let attachment =
+            select_attachment(&recovered, &browser, |id| targets.contains(id)).unwrap();
+        assert_eq!(attachment.handoff.tab_id, "extra-4");
+
+        // Explicit override uses the registered fallback rather than the live
+        // current target, and leaves every physical tab and viewer link intact.
+        let (selected, override_report) = recovery::plan_recovery(
+            &state,
+            &browser,
+            "session",
+            Some("handoff"),
+            &targets,
+            "unused",
+            5,
+        )
+        .unwrap();
+        assert_eq!(override_report["targetId"], "live-target");
+        assert_eq!(override_report["retiredHandoffCount"], 3);
+        assert_eq!(selected.tabs, state.tabs);
+        assert_eq!(
+            select_attachment(&selected, &browser, |id| targets.contains(id))
+                .unwrap()
+                .handoff
+                .id,
+            "handoff"
+        );
+        assert!(
+            agent_browser_service_model::resolve_remote_view_tab_handoff(
+                &selected,
+                "extra-handoff-1"
+            )
+            .is_ok()
+        );
+
+        let mut missing = targets.clone();
+        missing.remove("live-target");
+        assert_eq!(
+            recovery::plan_recovery(
+                &state,
+                &browser,
+                "session",
+                Some("handoff"),
+                &missing,
+                "unused",
+                5,
+            )
+            .unwrap_err(),
+            "chromiumq_attachment_override_unverified"
         );
     }
 

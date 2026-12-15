@@ -2729,6 +2729,10 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
     }
 
     fn commit_state(&mut self) -> Result<(), String> {
+        super::remote_view::open::chromiumq::recovery::preserve_attachment_after_tab_change(
+            &self.persisted_state,
+            &mut self.state,
+        );
         let intent = self.effects.pending_launch_intent();
         let retirement_ids = self.effects.pending_idle_retirement_ids();
         self.persistence.publish_session_effects(
@@ -4023,7 +4027,7 @@ mod tests {
         use serde_json::{json, Value};
         use std::io::{BufRead, BufReader};
         use std::process::{Child, Command, Stdio};
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
         const CHILD_MODE: &str = "AB_CHROMIUMQ_FIXTURE_CHILD_MODE";
@@ -4077,6 +4081,31 @@ mod tests {
                     Ok(
                         json!({"currentTabId":host.state.sessions["fixture-session"].current_tab_id}),
                     )
+                }
+                "recover" | "recover-unknown-override" => {
+                    super::super::remote_view::open::chromiumq::recovery::recover(
+                        "fixture-session",
+                        (mode == "recover-unknown-override").then_some("unowned-handoff"),
+                    )
+                }
+                "runtime-new" | "runtime-close" => {
+                    let action = if mode == "runtime-new" {
+                        "browser_session_tab_new"
+                    } else {
+                        "browser_session_tab_close"
+                    };
+                    let mut host = load_default_browser_session_host().unwrap();
+                    Ok(host
+                        .handle_command(&json!({"action":action,"sessionName":"fixture-session"})))
+                }
+                "runtime-screenshot" => {
+                    let mut host = load_default_browser_session_host().unwrap();
+                    let path = PathBuf::from(std::env::var("HOME").unwrap()).join("fixture.png");
+                    host.execute_managed_command(
+                        "fixture-session",
+                        &json!({"action":"screenshot","id":"fixture-shot","path":path}),
+                    )
+                    .map(|result| result.unwrap())
                 }
                 "reattach" => {
                     let store = BrowserSessionSqliteStore::default_sqlite().unwrap();
@@ -4168,6 +4197,14 @@ mod tests {
         let server_new_targets = new_targets.clone();
         let use_recovery_census = Arc::new(AtomicBool::new(false));
         let server_use_recovery_census = use_recovery_census.clone();
+        let browser_pid = Arc::new(AtomicU32::new(pid));
+        let server_browser_pid = browser_pid.clone();
+        let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server_commands = commands.clone();
+        let runtime_targets = Arc::new(Mutex::new(std::collections::BTreeSet::<String>::new()));
+        let server_runtime_targets = runtime_targets.clone();
+        let drop_current_after_inventory = Arc::new(AtomicBool::new(false));
+        let server_drop_current = drop_current_after_inventory.clone();
         let network = std::thread::spawn(move || {
             use futures_util::{SinkExt, StreamExt};
             use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -4179,6 +4216,15 @@ mod tests {
             let relationships: Value =
                 serde_json::from_str(include_str!("chromiumq-retained-recovery.fixture.json"))
                     .unwrap();
+            let mut created = 0_u32;
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(2, 2)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            let png = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                png.into_inner(),
+            );
             let target_ids = || {
                 if server_use_recovery_census.load(Ordering::Relaxed) {
                     return serde_json::from_value(relationships["targets"].clone()).unwrap();
@@ -4189,6 +4235,7 @@ mod tests {
                 if server_target_present.load(Ordering::Relaxed) {
                     targets.push("fixture-target".into());
                 }
+                targets.extend(server_runtime_targets.lock().unwrap().iter().cloned());
                 targets
             };
 
@@ -4229,18 +4276,49 @@ mod tests {
                             WebSocketStream::from_raw_socket(reader, Role::Server, None).await;
                         while let Some(Ok(Message::Text(command))) = socket.next().await {
                             let command: Value = serde_json::from_str(&command).unwrap();
-                            let result = match command["method"].as_str().unwrap() {
+                            let method = command["method"].as_str().unwrap();
+                            server_commands.lock().unwrap().push(method.to_owned());
+                            let result = match method {
                                 "SystemInfo.getProcessInfo" => {
-                                    json!({"processInfo":[{"type":"browser","id":pid}]})
+                                    let reported = server_browser_pid.load(Ordering::Relaxed);
+                                    json!({"processInfo":[{"type":"browser","id":reported}]})
                                 }
-                                "Target.getTargets" => json!({
-                                    "targetInfos": target_ids().into_iter().map(|id| json!({
-                                        "targetId":id, "type":"page", "title":"Fixture", "url":"about:blank"
-                                    })).collect::<Vec<_>>()
-                                }),
+                                "Target.getTargets" => {
+                                    let targets = target_ids();
+                                    if server_drop_current.swap(false, Ordering::Relaxed) {
+                                        server_new_targets.store(3, Ordering::Relaxed);
+                                    }
+                                    json!({
+                                        "targetInfos": targets.into_iter().map(|id| json!({
+                                            "targetId":id, "type":"page", "title":"Fixture", "url":"about:blank"
+                                        })).collect::<Vec<_>>()
+                                    })
+                                }
                                 "Target.attachToTarget" => json!({
                                     "sessionId":format!("cdp-{}", command["params"]["targetId"].as_str().unwrap())
                                 }),
+                                "Target.createTarget" => {
+                                    created += 1;
+                                    let id = format!("runtime-target-{created}");
+                                    server_runtime_targets.lock().unwrap().insert(id.clone());
+                                    json!({"targetId":id})
+                                }
+                                "Target.closeTarget" => {
+                                    let id = command["params"]["targetId"].as_str().unwrap();
+                                    assert!(server_runtime_targets.lock().unwrap().remove(id), "closed a peer target");
+                                    json!({"success":true})
+                                }
+                                "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"fixture-frame"}}}),
+                                "Page.createIsolatedWorld" => json!({"executionContextId":37}),
+                                "Runtime.evaluate" => {
+                                    let expression = command["params"]["expression"].as_str().unwrap();
+                                    if expression.contains("const changes") {
+                                        json!({"result":{"type":"object","value":{"ok":true,"expected":[],"originals":[],"text":""}}})
+                                    } else {
+                                        json!({"result":{"type":"boolean","value":true}})
+                                    }
+                                }
+                                "Page.captureScreenshot" => json!({"data":png}),
                                 _ => json!({}),
                             };
                             socket.send(Message::Text(json!({
@@ -4296,6 +4374,11 @@ mod tests {
                 .env("HOME", home)
                 .env("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1")
                 .env(CHILD_MODE, mode)
+                // env_clear would otherwise drop the CI runner's debug stack budget.
+                .env(
+                    "RUST_MIN_STACK",
+                    std::env::var("RUST_MIN_STACK").unwrap_or_else(|_| "16777216".into()),
+                )
                 .env("AB_CHROMIUMQ_FIXTURE_PID", pid.to_string())
                 .env("AB_CHROMIUMQ_FIXTURE_CDP", &endpoint)
                 .env("AGENT_BROWSER_CONFIG", &config)
@@ -4442,6 +4525,127 @@ mod tests {
         );
         target_present.store(true, Ordering::Relaxed);
 
+        // Isolate the broken registration from the fixture's original tests.
+        // Its current page and four fallback pages survive every worker exit.
+        let recovery_home = TempDirectory::new();
+        let recover = |mode| call_in(mode, &recovery_home.0);
+        assert_eq!(recover("publish")["published"], true);
+        let mut recovery_store =
+            BrowserSessionSqliteStore::open(&recovery_home.0.join(".agent-browser/service"))
+                .unwrap();
+        let initial = recovery_store.load_session_state().unwrap();
+        let mut broken = initial.clone();
+        for index in 1..=4 {
+            let id = format!("fallback-tab-{index}");
+            let mut tab = initial.tabs["fixture-tab"].clone();
+            tab.id = id.clone();
+            tab.target_id = format!("target-{index}");
+            broken.tabs.insert(id.clone(), tab);
+            if index == 4 {
+                broken
+                    .sessions
+                    .get_mut("fixture-session")
+                    .unwrap()
+                    .current_tab_id = Some(id);
+            } else {
+                agent_browser_service_model::retain_remote_view_tab_handoff(
+                    &mut broken,
+                    &format!("fallback-link-{index}"),
+                    "fixture-session",
+                    &id,
+                )
+                .unwrap();
+            }
+        }
+        recovery_store
+            .compare_and_save_session_state(&initial, &broken)
+            .unwrap();
+        // target-5 is a physical peer without an owner row.
+        new_targets.store(5, Ordering::Relaxed);
+        assert_eq!(
+            recover("reattach")["error"],
+            "chromiumq_managed_session_missing_or_ambiguous"
+        );
+        browser_pid.store(pid + 1, Ordering::Relaxed);
+        assert_eq!(
+            recover("recover")["error"],
+            "chromiumq_attachment_binding_changed"
+        );
+        browser_pid.store(pid, Ordering::Relaxed);
+        assert_eq!(
+            recover("recover-unknown-override")["error"],
+            "chromiumq_attachment_override_unverified"
+        );
+        drop_current_after_inventory.store(true, Ordering::Relaxed);
+        assert_eq!(
+            recover("recover")["error"],
+            "chromiumq_attachment_current_target_missing"
+        );
+        new_targets.store(5, Ordering::Relaxed);
+        assert_eq!(recovery_store.load_session_state().unwrap(), broken);
+
+        commands.lock().unwrap().clear();
+        let recovered = recover("recover");
+        assert_eq!(recovered["targetId"], "target-4", "{recovered}");
+        assert_eq!(recovered["retiredHandoffCount"], 4);
+        assert_eq!(recovered["liveTargetCount"], 5);
+        assert_eq!(
+            commands.lock().unwrap().as_slice(),
+            [
+                "SystemInfo.getProcessInfo",
+                "Target.getTargets",
+                "SystemInfo.getProcessInfo",
+                "Target.getTargets"
+            ]
+        );
+        let repaired = recovery_store.load_session_state().unwrap();
+        assert_eq!(repaired.tabs, broken.tabs);
+        assert_eq!(repaired.browsers, broken.browsers);
+        assert_eq!(repaired.sessions, broken.sessions);
+        assert!(runtime_targets.lock().unwrap().is_empty());
+        let id = recovered["handoffId"].as_str().unwrap();
+        assert_eq!(
+            repaired.remote_view_tab_handoffs[id].tab_id,
+            "fallback-tab-4"
+        );
+        assert_eq!(recover("recover")["handoffId"], id);
+        assert_eq!(recover("check")["pid"], pid);
+
+        // Every call starts a fresh process, including the call immediately
+        // after creating an unlinked tab while older tabs and links are live.
+        for _ in 0..3 {
+            let created = recover("runtime-new");
+            assert_eq!(created["success"], true, "{created}");
+            commands.lock().unwrap().clear();
+            let shot = recover("runtime-screenshot");
+            assert_eq!(
+                shot["success"],
+                true,
+                "{shot}, CDP methods: {:?}",
+                commands.lock().unwrap()
+            );
+            assert_eq!(
+                shot["browserSession"]["targetId"],
+                created["data"]["targetId"]
+            );
+        }
+        let shot = image::open(recovery_home.0.join("fixture.png")).unwrap();
+        assert_eq!((shot.width(), shot.height()), (2, 2));
+        let created = recover("runtime-new");
+        assert_eq!(created["success"], true, "{created}");
+        assert_eq!(recover("reattach"), json!({"live":true}));
+        for _ in 0..4 {
+            let closed = recover("runtime-close");
+            assert_eq!(closed["success"], true, "{closed}");
+            assert_eq!(recover("reattach"), json!({"live":true}));
+        }
+        assert!(runtime_targets.lock().unwrap().is_empty());
+        let settled = recovery_store.load_session_state().unwrap();
+        assert_eq!(settled.tabs, broken.tabs);
+        assert_eq!(settled.browsers, broken.browsers);
+        assert_eq!(recover("check")["pid"], pid);
+
+        new_targets.store(3, Ordering::Relaxed);
         fs::write(
             profile.join("DevToolsActivePort"),
             format!("{}\n/devtools/browser/other\n", address.port()),

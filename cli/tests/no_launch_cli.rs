@@ -1306,3 +1306,25 @@ fn qualify_only_rejects_invalid_dispatch_without_effects() {
     );
     assert!(!fixture.root.join(".agent-browser").exists());
 }
+
+#[test]
+fn recover_attachment_cli_help_and_missing_store_do_not_start_a_runtime() {
+    let fixture = Fixture::new();
+    let help = fixture
+        .cli(&["recover-attachment", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("recover-attachment [--handoff <id>] --json"));
+
+    let refusal = fixture
+        .cli(&["--session", "fixture", "recover-attachment", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(refusal.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&refusal.stdout).unwrap();
+    assert_eq!(result["success"], false);
+    assert_eq!(result["error"], "chromiumq_attachment_store_unavailable");
+    assert!(!fixture.root.join(".agent-browser").exists());
+}
