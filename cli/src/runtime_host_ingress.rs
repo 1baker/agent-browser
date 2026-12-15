@@ -766,6 +766,32 @@ impl RuntimeHostIngressRepository {
         })
     }
 
+    /// Fence the older supervisor's automatic self-publication while the
+    /// workstation controller verifies the newly started unit.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fence_cold_start(
+        &self,
+        expected: &RuntimeHostIngressRegistry,
+        transaction_id: &str,
+    ) -> Result<RuntimeHostIngressRegistry, String> {
+        self.mutate(expected.revision, |registry| {
+            if registry != expected
+                || registry.active_transaction_id.is_some()
+                || registry.candidate_backend().is_some()
+                || registry.fallback_backend().is_some()
+            {
+                return Err("exited_cold_ingress_changed_before_fence".into());
+            }
+            registry.require_current_boot_epoch()?;
+            registry.active_transaction_id = Some(transaction_id.to_string());
+            registry.revision = registry
+                .revision
+                .checked_add(1)
+                .ok_or("exited_cold_ingress_revision_exhausted")?;
+            Ok(())
+        })
+    }
+
     /// Stage and commit in one CAS after the workstation controller proves the
     /// exact selected host is dead. Publish only the final current-boot record.
     pub(crate) fn commit_cold_replacement(

@@ -705,6 +705,11 @@ agent-browser install transactions rollback --transaction-id upgrade-... --expec
 agent-browser install transactions close --transaction-id upgrade-... --expected-revision 9 --candidate-generation 0.28.0-... --census-digest <sha256> --json
 ```
 
+For a failed supervisor takeover with both recorded hosts exited, follow the
+[exited-cold recovery procedure](docs/src/app/installation/page.mdx#exited-cold-supervisor-recovery).
+Use guarded resume with `--exited-cold-recovery --qualify-only` to check the
+transaction and listener state before applying an approved recovery packet.
+
 For a committed forward adoption with two qualified runtime hosts, the reviewed recovery controller may run `install transactions resume` with `--forward-host-recovery <absolute-reviewed-request.json>`. See the [production recovery packet](docs/dev/receipts/2074-production-runtime-host-install-packet.md) for the reviewed inputs and stop conditions. Run the guarded command with `--qualify-only` first for a JSON report of the read-only preflight.
 
 Every mismatch fails compare-and-swap without changing the selected generation

@@ -57,6 +57,8 @@ pub(crate) use remote_view_settings::{
 };
 mod cold_forward;
 #[cfg(target_os = "linux")]
+mod exited_cold;
+#[cfg(target_os = "linux")]
 mod forward_host_recovery;
 #[cfg(target_os = "linux")]
 pub(crate) use forward_host_recovery::verify_forward_runtime_process;
@@ -315,7 +317,27 @@ pub fn run_workstation_command(args: &[String]) {
 
 pub fn run_qualify_only(args: impl Iterator<Item = std::ffi::OsString>) -> ! {
     #[cfg(target_os = "linux")]
-    let (passed, report) = forward_host_recovery::qualify_only(args);
+    let (passed, report) = {
+        let args = args.collect::<Vec<_>>();
+        if args.iter().any(|arg| arg == exited_cold::FLAG) {
+            match args
+                .into_iter()
+                .map(std::ffi::OsString::into_string)
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(args) => exited_cold::qualification(&args),
+                Err(_) => (
+                    false,
+                    serde_json::json!({
+                        "schemaVersion": 1, "mode": "qualify_only", "result": "refused",
+                        "checks": [{"name": "request", "status": "fail", "code": "exited_cold_invalid_command"}],
+                    }),
+                ),
+            }
+        } else {
+            forward_host_recovery::qualify_only(args.into_iter())
+        }
+    };
     #[cfg(not(target_os = "linux"))]
     let (passed, report) = {
         let _ = args;
@@ -349,6 +371,18 @@ pub fn run_install_transactions_command(args: &[String]) {
                 let (guard, replacement, settings) = parse_forward_adoption_guard(args)?;
                 let _lock = WorkstationLock::acquire(&root)?;
                 adopt_forward_install_transaction(&root, &guard, &replacement, settings.as_deref())
+            }
+            "resume" if args.iter().any(|arg| arg == "--exited-cold-recovery") => {
+                #[cfg(target_os = "linux")]
+                {
+                    let guard = exited_cold::parse(args, false)?;
+                    let _lock = WorkstationLock::acquire(&root)?;
+                    exited_cold::resume(&root, &guard)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err("exited_cold_requires_linux".into())
+                }
             }
             "resume" if args.iter().any(|arg| arg == "--forward-host-recovery") => {
                 #[cfg(target_os = "linux")]
@@ -13472,10 +13506,15 @@ fn qualify_exited_source_resume(
         .ok_or(MISSING_SOURCE)?;
     let old = convergence.old_host.as_ref().ok_or(MISSING_SOURCE)?;
     let candidate = convergence.candidate_host.as_ref().ok_or(MISSING_SOURCE)?;
-    if old.pid == candidate.pid
-        || old.process_start_token.trim().is_empty()
-        || !recorded_runtime_host_is_absent(old)?
-    {
+    #[cfg(target_os = "linux")]
+    let old_exited = if exited_cold::is_exited_cold(transaction) {
+        crate::runtime_host_supervisor_takeover::recorded_host_exit_proven(old)
+    } else {
+        recorded_runtime_host_is_absent(old)?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let old_exited = recorded_runtime_host_is_absent(old)?;
+    if old.pid == candidate.pid || old.process_start_token.trim().is_empty() || !old_exited {
         return Err(MISSING_SOURCE.into());
     }
     let selected = registry.selected_backend();
@@ -14321,7 +14360,7 @@ fn parse_port(value: Option<&String>, flag: &str) -> Result<u16, String> {
 }
 
 fn workstation_usage() -> &'static str {
-    "Usage: agent-browser install workstation <--dry-run|--apply> [--remote-view-settings <file>] [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]\n       agent-browser install workstation status [--json]\n       agent-browser install workstation recover --transaction-id <id> [--json]\n       agent-browser install workstation finalize [--json]\n       agent-browser install workstation gc <--dry-run|--apply> [--json]\n       agent-browser install transactions list [--json]\n       agent-browser install transactions inspect --transaction-id <id> [--json]\n       agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json\n       agent-browser install transactions <resume|rollback|close|recover-cold-host> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]\n       agent-browser install transactions adopt-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --new-candidate-generation <generation> --census-digest <sha256|none> [--remote-view-settings <file>] [--json]"
+    "Usage: agent-browser install workstation <--dry-run|--apply> [--remote-view-settings <file>] [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]\n       agent-browser install workstation status [--json]\n       agent-browser install workstation recover --transaction-id <id> [--json]\n       agent-browser install workstation finalize [--json]\n       agent-browser install workstation gc <--dry-run|--apply> [--json]\n       agent-browser install transactions list [--json]\n       agent-browser install transactions inspect --transaction-id <id> [--json]\n       agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json\n       agent-browser install transactions <resume|rollback|close|recover-cold-host> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]\n       agent-browser install transactions resume --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> --exited-cold-recovery [--qualify-only] [--json]\n       agent-browser install transactions adopt-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --new-candidate-generation <generation> --census-digest <sha256|none> [--remote-view-settings <file>] [--json]"
 }
 
 #[derive(Debug)]
@@ -27101,6 +27140,17 @@ exit 83
     #[cfg(target_os = "linux")]
     #[test]
     fn guarded_resume_replaces_the_dashboard_listener_and_preserves_the_protected_endpoint() {
+        guarded_supervisor_recovery_fixture(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exited_cold_resume_replaces_distinct_departed_dashboard_listener() {
+        guarded_supervisor_recovery_fixture(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn guarded_supervisor_recovery_fixture(cold: bool) {
         use crate::runtime_host_ingress::RuntimeHostTopology;
         use std::net::{TcpListener, TcpStream};
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -27327,7 +27377,15 @@ serve(unix)
                     backend,
                 )
             };
-        let (mut dashboard_host, candidate, backend) = spawn_host("dashboard-service-backend");
+        let (mut dashboard_host, mut candidate, backend) = spawn_host("dashboard-service-backend");
+        if cold {
+            candidate.pid = i32::MAX as u32 - 1;
+            candidate.process_start_token = format!(
+                "{}:1",
+                crate::process_identity::current_boot_epoch().unwrap()
+            );
+            candidate.socket_identity = "unix:1:100".into();
+        }
         assert!(TcpStream::connect(("127.0.0.1", lane_port)).is_ok());
         transaction.runtime_host_convergence =
             Some(crate::runtime_adoption::RuntimeHostConvergenceRecord {
@@ -27338,7 +27396,14 @@ serve(unix)
                 old_host: Some(RuntimeHostIdentityEvidence {
                     pid: i32::MAX as u32,
                     generation_id: transaction.old_generation_id.clone().unwrap(),
-                    process_start_token: "fixture-exited-source".into(),
+                    process_start_token: if cold {
+                        format!(
+                            "{}:2",
+                            crate::process_identity::current_boot_epoch().unwrap()
+                        )
+                    } else {
+                        "fixture-exited-source".into()
+                    },
                     executable_path: None,
                     observation_only: false,
                     ..candidate.clone()
@@ -27348,7 +27413,7 @@ serve(unix)
             });
         write_private_json_atomic(&fixture.ledger, &transaction).unwrap();
         persist_admission_drain(&fixture.drain, &transaction).unwrap();
-        let registry = RuntimeHostIngressRepository::new(ingress);
+        let registry = RuntimeHostIngressRepository::new(&ingress);
         let selected = registry.initialize(backend.clone()).unwrap();
         let prior_id = uuid::Uuid::new_v4();
         let takeover_path = root.join(".agent-browser/runtime-adoption/supervisor-takeover.json");
@@ -27421,13 +27486,51 @@ esac
             candidate_generation_id: staged.generation_id.clone(),
             census_digest: transaction.runtime_census_digest.clone(),
         };
-        let _lock = WorkstationLock::acquire(root).unwrap();
-        let before = fixture.hashes();
-        assert_eq!(
-            resume_install_transaction(root, &guard).unwrap_err(),
-            "runtime_host_takeover_recovery_browser_unproven",
-        );
-        assert_eq!(fixture.hashes(), before);
+        let qualify = || {
+            exited_cold::qualification(
+                &[
+                    "install",
+                    "transactions",
+                    "resume",
+                    "--exited-cold-recovery",
+                    "--qualify-only",
+                    "--transaction-id",
+                    &guard.transaction_id,
+                    "--expected-revision",
+                    "18",
+                    "--candidate-generation",
+                    &guard.candidate_generation_id,
+                    "--census-digest",
+                    guard.census_digest.as_deref().unwrap(),
+                ]
+                .map(str::to_string),
+            )
+        };
+        let protected_files = || {
+            [&fixture.ledger, &fixture.drain, &ingress, &takeover_path]
+                .map(|path| fs::read(path).unwrap())
+        };
+        let before = protected_files();
+        if cold {
+            let (passed, report) = qualify();
+            assert!(!passed);
+            assert_eq!(
+                report["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|check| check["status"] == "fail")
+                    .unwrap()["code"],
+                "exited_cold_stray_alive_or_unknown"
+            );
+            assert!(dashboard_host.0.try_wait().unwrap().is_none());
+        } else {
+            assert_eq!(
+                resume_install_transaction(root, &guard).unwrap_err(),
+                "runtime_host_takeover_recovery_browser_unproven"
+            );
+        }
+        assert_eq!(protected_files(), before);
         assert!(!request.exists());
 
         let crate::process_identity::ProcessObservation::Observed(protected_identity) =
@@ -27461,12 +27564,53 @@ esac
             },
         );
         write_private_json_atomic(&fixture.state, &state).unwrap();
+        if cold {
+            dashboard_host.0.kill().unwrap();
+            dashboard_host.0.wait().unwrap();
+            let other_listener = TcpListener::bind(("127.0.0.1", lane_port)).unwrap();
+            let (passed, report) = qualify();
+            assert!(!passed);
+            assert!(report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|check| check["status"] == "fail")
+                .unwrap()["code"]
+                .as_str()
+                .unwrap()
+                .starts_with("runtime_host_takeover_lane_listener_still_bound"));
+            drop(other_listener);
+            fs::remove_file(&socket).unwrap();
+            let other_socket = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let (passed, report) = qualify();
+            assert!(!passed);
+            assert_eq!(
+                report["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|check| check["status"] == "fail")
+                    .unwrap()["code"],
+                "exited_cold_runtime_socket_still_listening",
+            );
+            drop(other_socket);
+            assert_eq!(protected_files(), before);
+            let (passed, report) = qualify();
+            assert!(passed, "{report}");
+            assert_eq!(protected_files(), before);
+            assert!(!root
+                .join(".agent-browser/convergence/workstation.lock")
+                .exists());
+            assert!(!request.exists());
+        }
+        let _lock = WorkstationLock::acquire(root).unwrap();
         let (result, replacement) = std::thread::scope(|scope| {
             let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
             let request = &request;
             let drain = &fixture.drain;
             let unit_pid_path = &unit_pid_path;
             let registry = &registry;
+            let guarded_parent = &guard.transaction_id;
             let replacement = scope.spawn(move || {
                 while !request.is_file() {
                     match done_rx.recv_timeout(Duration::from_millis(10)) {
@@ -27481,17 +27625,40 @@ esac
                     "admission reopened before supervisor start"
                 );
                 let (child, _, replacement) = spawn_host("production-fixture");
-                registry
-                    .refresh_selected_backend_identity(
-                        selected.revision,
-                        &backend,
-                        replacement.clone(),
-                    )
-                    .unwrap();
+                if cold {
+                    let fenced = registry.observe().unwrap();
+                    assert_eq!(
+                        fenced.active_transaction_id.as_deref(),
+                        Some(guarded_parent.as_str())
+                    );
+                    assert_eq!(fenced.selected_backend(), &backend);
+                    let unsolicited_publication = registry
+                        .adopt_current_process_replacement(
+                            replacement.socket_dir.clone(),
+                            replacement.binary_sha256.clone(),
+                            replacement.host_id.clone(),
+                            replacement.socket_identity.clone(),
+                        )
+                        .unwrap();
+                    assert!(unsolicited_publication.is_none());
+                    assert_eq!(registry.observe().unwrap(), fenced);
+                } else {
+                    registry
+                        .refresh_selected_backend_identity(
+                            selected.revision,
+                            &backend,
+                            replacement.clone(),
+                        )
+                        .unwrap();
+                }
                 fs::write(&unit_pid_path, replacement.pid.to_string()).unwrap();
                 Some(child)
             });
-            let result = resume_install_transaction(root, &guard);
+            let result = if cold {
+                exited_cold::resume(root, &guard)
+            } else {
+                resume_install_transaction(root, &guard)
+            };
             done_tx.send(()).ok();
             (result, replacement.join().unwrap())
         });

@@ -572,6 +572,18 @@ fn default_paths() -> Result<SessionSupervisorPaths, String> {
 
 pub(crate) fn runtime_host_supervisor_observation(
 ) -> Result<RuntimeHostSupervisorObservation, String> {
+    observe_runtime_host_supervisor(true)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn runtime_host_supervisor_configuration(
+) -> Result<RuntimeHostSupervisorObservation, String> {
+    observe_runtime_host_supervisor(false)
+}
+
+fn observe_runtime_host_supervisor(
+    probe_ports: bool,
+) -> Result<RuntimeHostSupervisorObservation, String> {
     let paths = default_paths()?;
     let manifests = supervised_manifests(&paths)?;
     let first = manifests.first().ok_or_else(|| {
@@ -583,7 +595,7 @@ pub(crate) fn runtime_host_supervisor_observation(
         .all(|manifest| verify_manifest_executable(manifest).is_ok());
     let mut reachable_stream_ports = manifests
         .iter()
-        .filter(|manifest| loopback_port_reachable(manifest.stream_port))
+        .filter(|manifest| probe_ports && loopback_port_reachable(manifest.stream_port))
         .map(|manifest| manifest.stream_port)
         .collect::<Vec<_>>();
     reachable_stream_ports.sort_unstable();
