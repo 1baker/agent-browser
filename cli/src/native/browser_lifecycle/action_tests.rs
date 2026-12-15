@@ -1427,6 +1427,16 @@ fn test_remote_view_open_retained_tab_candidate_requires_ready_same_origin_tab()
 }
 
 #[test]
+fn indexed_close_without_inventory_names_tab_list() {
+    let error = tab_close_target(&json!({"index":9}), None).unwrap_err();
+    assert!(error.starts_with("tab_close_target_unproven:"), "{error}");
+    assert!(
+        error.contains("tab list") && error.contains("same session"),
+        "{error}"
+    );
+}
+
+#[test]
 fn explicit_close_selectors_never_fall_back_to_active_tab() {
     assert_eq!(
         tab_close_target(&json!({"targetId":"owned"}), None).unwrap(),

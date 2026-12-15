@@ -410,7 +410,7 @@ const CHROMIUMQ_BUILD: &str = "stealthcdp_chromium";
 const CHROMIUMQ_ATTACHMENT_UNRESOLVED: &str =
     "chromiumq_attachment_unresolved: run recover-attachment for the registered session";
 const CHROMIUMQ_LAST_TAB_CLOSED: &str =
-    "chromiumq_attachment_unresolved: select the registered chromiumQ session to open a tab";
+    "chromiumq_attachment_unresolved: run chromiumQ --json, then use its sessionName with agent-browser --session";
 
 fn chromiumq_recovery_required_after_last_tab(state: &BrowserSessionState, name: &str) -> bool {
     use agent_browser_service_model::BrowserTabEndReason;
@@ -2678,10 +2678,20 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
                     }
                 }
                 let closed = self.close_current_tab(&session_id, now_ms)?;
+                // Use the latest URL recorded for the exact task tab, if available.
+                let closed_tab_host = self
+                    .state
+                    .navigation_history
+                    .iter()
+                    .rev()
+                    .find(|record| record.tab_id == closed.closed_tab_id)
+                    .and_then(|record| url::Url::parse(&record.url).ok())
+                    .and_then(|url| url.host_str().map(str::to_owned));
                 Ok(serde_json::json!({
                     "sessionId": session_id,
                     "closed": true,
                     "closedTabId": closed.closed_tab_id,
+                    "closedTabHost": closed_tab_host,
                     "currentTabId": closed.current_tab_id,
                 }))
             }
@@ -6674,6 +6684,12 @@ mod tests {
         let first = host.new_tab(&task.session_id, 1_100).unwrap();
         // A different client selects another owned tab after MCP selected first.
         let second = host.new_tab(&task.session_id, 1_200).unwrap();
+        host.record_navigation(
+            &task.session_id,
+            "https://closed.example/private?key=value",
+            1_250,
+        )
+        .unwrap();
         let before = host.state().clone();
         let stale = host.handle_command(&serde_json::json!({"id":"stale-close",
             "action":"browser_session_tab_close","sessionId":task.session_id,
@@ -6692,11 +6708,13 @@ mod tests {
             "expectedTabId":second.tab_id,"activityAtMs":1_400}));
         assert_eq!(exact["success"], true);
         assert_eq!(exact["data"]["closedTabId"], second.tab_id);
+        assert_eq!(exact["data"]["closedTabHost"], "closed.example");
         assert!(host.state().tabs.contains_key(&first.tab_id));
         let legacy = host.handle_command(&serde_json::json!({"id":"legacy-close",
             "action":"browser_session_tab_close","sessionId":task.session_id,"activityAtMs":1_500}));
         assert_eq!(legacy["success"], true);
         assert_eq!(legacy["data"]["closedTabId"], first.tab_id);
+        assert!(legacy["data"]["closedTabHost"].is_null());
     }
 
     #[test]
@@ -6777,14 +6795,14 @@ mod tests {
             before,
             "tab new launched a browser: {result:?}"
         );
+        let error = result.expect_err("the removed task session needs explicit recovery");
         assert!(
-            result
-                .as_ref()
-                .is_ok_and(|response| response["data"]["browserId"] == retained.browser_id)
-                || result
-                    .as_ref()
-                    .is_err_and(|error| error.starts_with("chromiumq_attachment_unresolved")),
-            "expected retained chromiumQ or a recovery error, got {result:?}"
+            error.starts_with("chromiumq_attachment_unresolved:"),
+            "{error}"
+        );
+        assert!(
+            error.contains("chromiumQ --json") && error.contains("sessionName"),
+            "{error}"
         );
     }
 

@@ -287,6 +287,12 @@ tracked tabs still present. The selection stays unresolved. The first
 `tab new` after a CLI-owned launch can reuse an untitled `about:blank` startup
 tab with the same target ID.
 
+Run `tab list` in the same session to see the indexes for `tab close <n>`.
+A successful tab close prints `Tab closed` with the URL host when available.
+If `tab new` reports `chromiumq_attachment_unresolved` after the last task tab
+closes, run `chromiumQ --json` and pass its `sessionName` to
+`agent-browser --session`.
+
 For an existing daemon and healthy browser, use `--session <name> --no-launch`
 for tab listing or admitted page actions. Supply `--tab <target-id>` before
 the page command to select an already attached tab. A guarded batch checks all
