@@ -1710,6 +1710,18 @@ pub(super) fn exercise_fixture(
         observation_only: true,
         ..old.clone()
     };
+    // Hold the port without listening so supervisor observation sees an inactive stream.
+    let stream_socket =
+        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    stream_socket
+        .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    let stream_port = stream_socket
+        .local_addr()
+        .unwrap()
+        .as_socket()
+        .unwrap()
+        .port();
     let mut request = Request {
         ingress_revision: if terminal { 60 } else { 58 },
         source_pid: old.pid,
@@ -1717,7 +1729,7 @@ pub(super) fn exercise_fixture(
         probe_pid: probe.pid,
         probe_start_token: probe.process_start_token.clone(),
         lane: "fixture-supervised".into(),
-        stream_port: 39716,
+        stream_port,
     };
     let observations_dir = root.join("observations");
     let systemctl_trace = observations_dir.join("systemctl.trace");

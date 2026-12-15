@@ -369,7 +369,14 @@ async fn no_launch_page_actions_rebind_only_an_existing_disconnected_child() {
                             json!({"result": {"type": "undefined"}})
                         }
                     }
-                    "Browser.getVersion" | "Page.getFrameTree" | "Input.insertText" => json!({}),
+                    "Browser.getVersion" | "Input.insertText" => json!({}),
+                    "Page.getFrameTree" => {
+                        json!({"frameTree": {"frame": {"id": "fixture-frame"}}})
+                    }
+                    "Page.createIsolatedWorld" => {
+                        assert_eq!(command["params"]["frameId"], "fixture-frame");
+                        json!({"executionContextId": 37})
+                    }
                     "Page.navigate" if command["params"]["url"] == "https://example.test/ready" => {
                         json!({"frameId": "fixture-frame"})
                     }
@@ -542,6 +549,7 @@ async fn no_launch_page_actions_rebind_only_an_existing_disconnected_child() {
     );
     for (method, count) in [
         ("Page.navigate", 2),
+        ("Page.createIsolatedWorld", 1),
         ("Page.captureScreenshot", 1),
         ("Input.insertText", 1),
     ] {
