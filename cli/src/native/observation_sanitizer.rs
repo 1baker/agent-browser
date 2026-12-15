@@ -5,7 +5,7 @@ mod suggestion_queue;
 use site_detector::site_for_url;
 use site_detector::{
     chunk_count, detect_chunks, plan_chunks, HttpDetector, SiteDetector, BUDGET, CHUNK_CHARS,
-    CHUNK_LIMIT, PENDING, UNAVAILABLE, UNMASKABLE,
+    CHUNK_LIMIT, PENDING, UNAVAILABLE, UNMASKABLE, UPSTREAM_TIMEOUT,
 };
 pub(crate) use suggestion_queue::{ConfiguredRule, Decision, DecisionError, RuleAction};
 use suggestion_queue::{Finding, QUEUE_ERROR};
@@ -1268,6 +1268,7 @@ where
             Ok(spans) => ("spans", spans.len()),
             Err(error) if *error == BUDGET => ("budget", 0),
             Err(error) if *error == UNMASKABLE => ("unmaskable", 0),
+            Err(error) if *error == UPSTREAM_TIMEOUT => (UPSTREAM_TIMEOUT, 0),
             Err(_) => ("unavailable", 0),
         };
         (capture.report)(DetectorRequestDiagnostic {
@@ -1525,6 +1526,36 @@ mod tests {
                 }),
             );
         }
+    }
+
+    #[tokio::test]
+    async fn viewport_detector_logs_upstream_timeout_and_preserves_refusal() {
+        let records = Mutex::new(Vec::new());
+        let report = |record: DetectorRequestDiagnostic<'_>| {
+            records.lock().unwrap().push(json!(record));
+        };
+        let capture = DetectorCapture {
+            report: &report,
+            ..detector_capture_fixture()
+        };
+        let detector = |_: &str, _: &str| Err(UPSTREAM_TIMEOUT);
+        let result = apply_dom_detector(
+            &detector,
+            None,
+            capture,
+            &detector_dom_fixture(vec!["synthetic fixture".into()]),
+            &|_| std::future::ready(Ok(json!({"rendered": "synthetic fixture"}))),
+            "fixture.example",
+        )
+        .await;
+
+        assert_eq!(result.unwrap_err().error, UNAVAILABLE);
+        let records = records.into_inner().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["phase"], "node");
+        assert_eq!(records[0]["responseClass"], UPSTREAM_TIMEOUT);
+        assert_eq!(records[0]["spanCount"], 0);
+        assert!(records[0]["latencyMs"].is_u64());
     }
 
     #[tokio::test]

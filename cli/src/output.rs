@@ -5301,6 +5301,8 @@ Manage browser tabs in the current window.
 
 For owner-managed sessions, new reconnects to the verified live browser after
 an owner restart and preserves existing tabs.
+If closing the last tab ended its session and chromiumQ is registered,
+select the registered chromiumQ session to open another tab.
 
 Operations:
   list                 List all tabs (default)

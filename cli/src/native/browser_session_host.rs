@@ -409,6 +409,47 @@ pub(crate) fn existing_native_task_handoff(command: &serde_json::Value) -> bool 
 const CHROMIUMQ_BUILD: &str = "stealthcdp_chromium";
 const CHROMIUMQ_ATTACHMENT_UNRESOLVED: &str =
     "chromiumq_attachment_unresolved: run recover-attachment for the registered session";
+const CHROMIUMQ_LAST_TAB_CLOSED: &str =
+    "chromiumq_attachment_unresolved: select the registered chromiumQ session to open a tab";
+
+fn chromiumq_recovery_required_after_last_tab(state: &BrowserSessionState, name: &str) -> bool {
+    use agent_browser_service_model::BrowserTabEndReason;
+
+    if state.sessions.values().any(|session| session.name == name) {
+        return false;
+    }
+    let Some(closed) = state
+        .session_history
+        .iter()
+        .rev()
+        .find(|session| session.name == name)
+    else {
+        return false;
+    };
+    let chromiumq = super::remote_view::open::chromiumq::PROFILE;
+    (closed.profile_id == chromiumq
+        || state
+            .sessions
+            .values()
+            .any(|session| session.profile_id == chromiumq))
+        && closed.reason == SessionEndReason::ExplicitClose
+        && state.tab_history.iter().rev().any(|tab| {
+            tab.session_id == closed.id
+                && tab.closed_at_ms == closed.ended_at_ms
+                && tab.reason == BrowserTabEndReason::ExplicitClose
+        })
+}
+
+/// Check the durable tab-close receipt before an alternate browser can launch.
+pub(crate) fn admit_tab_new_fallback(name: &str) -> Result<(), String> {
+    if BrowserSessionSqliteStore::default_session_state_read_only()?
+        .is_some_and(|state| chromiumq_recovery_required_after_last_tab(&state, name))
+    {
+        return Err(CHROMIUMQ_LAST_TAB_CLOSED.into());
+    }
+    Ok(())
+}
+
 pub(crate) const CHROMIUMQ_NATIVE_POOL: &str = "ab01-dev";
 
 /// An explicit build with disposable custody selects a new native ChromiumQ
@@ -3704,6 +3745,9 @@ where
             response["id"] = serde_json::json!(response_id);
             return Ok(response);
         }
+        if chromiumq_recovery_required_after_last_tab(&self.state, session_name) {
+            return Err(CHROMIUMQ_LAST_TAB_CLOSED.into());
+        }
         let profile = self.ordinary_profile_selector(command)?;
         if command.get("url").is_some() {
             required_string(command, "url")?;
@@ -5456,6 +5500,7 @@ mod tests {
     #[derive(Default)]
     struct FixtureRuntime {
         launches: usize,
+        launch_attempts: std::rc::Rc<std::cell::Cell<usize>>,
         live: bool,
         attachment_required: bool,
         attached: bool,
@@ -5497,6 +5542,7 @@ mod tests {
             desktop: Option<&agent_browser_service_model::RemoteViewFixedDesktop>,
         ) -> Result<BrowserLaunch, String> {
             self.launches += 1;
+            self.launch_attempts.set(self.launch_attempts.get() + 1);
             Ok(BrowserLaunch {
                 process_identity: None,
                 browser_id: format!("browser:{}:{}", profile.id, self.launches),
@@ -6651,6 +6697,95 @@ mod tests {
             "action":"browser_session_tab_close","sessionId":task.session_id,"activityAtMs":1_500}));
         assert_eq!(legacy["success"], true);
         assert_eq!(legacy["data"]["closedTabId"], first.tab_id);
+    }
+
+    #[test]
+    fn last_task_tab_close_never_falls_back_to_another_browser_with_chromiumq_registered() {
+        use crate::native::remote_view::open::chromiumq::{PROFILE, SESSION};
+        use serde_json::json;
+
+        let directory = TempDirectory::new();
+        let legacy_path = directory.0.join("state.json");
+        fs::write(
+            &legacy_path,
+            json!({"profiles": {
+                (PROFILE): {
+                    "id": PROFILE, "name": "ChromiumQ fixture",
+                    "userDataDir": directory.0.join("retained"),
+                    "profileClass": "durable_named"
+                },
+                "task": {
+                    "id": "task", "name": "Task fixture",
+                    "userDataDir": directory.0.join("task"),
+                    "profileClass": "durable_named"
+                }
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut host = BrowserSessionHost::load(
+            BrowserSessionJsonStore::new(&directory.0),
+            BrowserSessionEffectAdapter::new(FixtureRuntime {
+                live: true,
+                launch_attempts: attempts.clone(),
+                ..FixtureRuntime::default()
+            }),
+            &legacy_path,
+            BrowserSessionHostConfig {
+                session_idle_timeout_ms: 300_000,
+                remote_view_desktops: Vec::new(),
+                default_disposable_policy: Some(BrowserDisposableProfilePolicy {
+                    id: DEFAULT_DISPOSABLE_POLICY_ID.into(),
+                    user_data_root: directory
+                        .0
+                        .join("disposable")
+                        .to_string_lossy()
+                        .into_owned(),
+                    cleanup_delay_ms: 60_000,
+                    maximum_retained_profiles: 5,
+                    maximum_total_bytes: 1024,
+                }),
+                exact_url_history_maximum_bytes: 64 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        let retained = host
+            .open(OpenBrowserSession::exact_profile(SESSION, PROFILE, 1_000))
+            .unwrap();
+        let task = host
+            .open(OpenBrowserSession::exact_profile("default", "task", 1_000))
+            .unwrap();
+        let tab = host.new_tab(&task.session_id, 1_100).unwrap();
+        let closed = host.handle_command(&json!({
+            "id": "close-last", "action": "browser_session_tab_close",
+            "sessionId": task.session_id, "expectedTabId": tab.tab_id, "activityAtMs": 1_200
+        }));
+        assert_eq!(closed["success"], true, "{closed}");
+        assert!(host.state().tabs.is_empty());
+        assert!(host.state().sessions.contains_key(&retained.session_id));
+
+        let before = attempts.get();
+        let result = host.execute_managed_tab_new(
+            "default",
+            &json!({"id": "new-after-close", "action": "tab_new",
+                "url": "about:blank", "activityAtMs": 1_300}),
+        );
+
+        assert_eq!(
+            attempts.get(),
+            before,
+            "tab new launched a browser: {result:?}"
+        );
+        assert!(
+            result
+                .as_ref()
+                .is_ok_and(|response| response["data"]["browserId"] == retained.browser_id)
+                || result
+                    .as_ref()
+                    .is_err_and(|error| error.starts_with("chromiumq_attachment_unresolved")),
+            "expected retained chromiumQ or a recovery error, got {result:?}"
+        );
     }
 
     #[test]
