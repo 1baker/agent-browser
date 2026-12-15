@@ -16034,7 +16034,7 @@ fn render_units(
         (
             "agent-browser-runtime-interlock.service",
             format!(
-                "[Unit]\nDescription=agent-browser runtime health interlock\nAfter=agent-browser-dashboard.service network-online.target\nWants=agent-browser-dashboard.service network-online.target\n\n[Service]\nType=oneshot\n{runtime_environment}ExecStart={binary} install workstation reconcile\nTimeoutStartSec=15min\n"
+                "[Unit]\nDescription=agent-browser runtime health interlock\nAfter=agent-browser-dashboard.service network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\n{runtime_environment}ExecStart={binary} install workstation reconcile\nTimeoutStartSec=15min\n"
             ),
         ),
         (
@@ -18993,6 +18993,40 @@ mod tests {
             }
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn runtime_interlock_does_not_pull_in_dashboard() {
+        let units = render_units(
+            "/home/test/.local/bin/agent-browser",
+            Path::new("/home/test/.local/lib/agent-browser/0.28.0"),
+            Path::new("/home/test/.agent-browser/guacamole/secrets/guacamole.env"),
+            4848,
+        );
+        let dashboard = "agent-browser-dashboard.service";
+        let backend = "agent-browser-dashboard-backend.service";
+        let (_, interlock) = units
+            .iter()
+            .find(|(name, _)| *name == "agent-browser-runtime-interlock.service")
+            .unwrap();
+        let wants: Vec<_> = interlock
+            .lines()
+            .filter_map(|line| line.strip_prefix("Wants="))
+            .flat_map(str::split_ascii_whitespace)
+            .collect();
+        assert!(
+            !wants.contains(&dashboard) && !wants.contains(&backend),
+            "interlock must not pull in either dashboard unit: {wants:?}"
+        );
+        assert!(interlock
+            .lines()
+            .filter_map(|line| line.strip_prefix("After="))
+            .flat_map(str::split_ascii_whitespace)
+            .any(|unit| unit == dashboard));
+        let (_, dashboard_unit) = units.iter().find(|(name, _)| *name == dashboard).unwrap();
+        assert!(dashboard_unit
+            .lines()
+            .any(|line| line == "WantedBy=default.target"));
     }
 
     #[test]
