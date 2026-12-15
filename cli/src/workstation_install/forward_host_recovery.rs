@@ -1501,6 +1501,8 @@ impl Drop for PinnedShutdownChild {
 }
 
 #[cfg(test)]
+// The only caller is frozen while PR #51 is in review.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn exercise_fixture(
     root: &Path,
     guard: &InstallTransactionMutationGuard,

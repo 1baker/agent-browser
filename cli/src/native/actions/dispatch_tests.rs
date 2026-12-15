@@ -568,6 +568,15 @@ async fn test_execute_empty_action() {
 }
 #[tokio::test]
 async fn test_execute_close_without_browser() {
+    // Parallel fixtures change the authority directory used by the dispatch guard.
+    if crate::test_utils::run_in_isolated_process(
+        module_path!(),
+        "test_execute_close_without_browser",
+        &[],
+    ) {
+        return;
+    }
+
     let mut state = DaemonState::new();
     let cmd = json!({ "action" : "close", "id" : "test-3" });
     let result = execute_command(&cmd, &mut state).await;
