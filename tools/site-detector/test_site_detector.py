@@ -39,19 +39,21 @@ def detect(port, text):
         connection.close()
 
 
-def fake_ollama(entities, before_reply=None):
+def fake_ollama(entities=None, before_reply=None, *, status=200, body=None):
     class Stub(BaseHTTPRequestHandler):
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             self.server.requests.append((self.path, payload))
             if before_reply is not None:
                 before_reply()
+            if status is None:
+                return
             content = json.dumps({"entities": entities}) if entities is not None else "{"
-            body = json.dumps({"message": {"content": content}}).encode()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
+            response = body if body is not None else ollama_reply(content)
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(response)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(response)
 
         def log_message(self, *args):
             pass
@@ -59,6 +61,18 @@ def fake_ollama(entities, before_reply=None):
     server = HTTPServer(("127.0.0.1", 0), Stub)
     server.requests = []
     return server
+
+
+def ollama_reply(content):
+    return json.dumps({"message": {"content": content}}).encode()
+
+
+def diagnose(upstream, payload):
+    return subprocess.run(
+        [sys.executable, site_detector.__file__, "--diagnose-stdin",
+         "--ollama-url", f"http://127.0.0.1:{upstream}/api/chat"],
+        input=payload, capture_output=True, timeout=3, check=False,
+    )
 
 
 class DetectorTests(unittest.TestCase):
@@ -152,6 +166,27 @@ class DetectorTests(unittest.TestCase):
             self.assertNotIn(token, logs.getvalue())
             self.assertNotIn(token.encode(), body)
 
+    def test_mixed_entities_keep_valid_spans(self):
+        fixture = "é[person] [org] [product] [extra]"
+        stub = fake_ollama([
+            {"text": "[person]", "kind": "person"},
+            {"text": "[org]", "kind": "org"},
+            {"text": "[product]", "kind": "product"},
+            {"text": "[extra]", "kind": "place", "extra": True},
+            {"text": "", "kind": "other"},
+        ])
+        logs = io.StringIO()
+        with redirect_stderr(logs), running(stub) as upstream:
+            with running(site_detector.make_server(port=0, ollama_url=f"http://127.0.0.1:{upstream}/api/chat")) as port:
+                status, body, error = detect(port, fixture)
+        self.assertEqual((status, error), (200, None))
+        self.assertEqual(json.loads(body), {"spans": [
+            {"start": 2, "end": 10, "kind": "person"},
+            {"start": 11, "end": 16, "kind": "org"},
+            {"start": 17, "end": 26, "kind": "other"},
+        ]})
+        self.assertRegex(logs.getvalue(), r"^spans=3 skipped=2 latency_ms=\d+\.\d{2}\n$")
+
     def test_rejects_nonloopback_bind_and_upstream(self):
         with self.assertRaisesRegex(ValueError, "invalid_bind"):
             site_detector.make_server(bind="0.0.0.0", port=0)
@@ -165,13 +200,93 @@ class DetectorTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 site_detector.make_server(port=0, ollama_url=url)
 
-    def test_malformed_upstream_reply_fails_with_an_empty_body(self):
+    def test_model_empty_object_returns_no_spans_and_logs_fallback(self):
         logs = io.StringIO()
-        with redirect_stderr(logs), running(fake_ollama(None)) as upstream:
-            with running(site_detector.make_server(port=0, ollama_url=f"http://127.0.0.1:{upstream}/api/chat")) as port:
+        stub = fake_ollama(body=ollama_reply("{}"))
+        with redirect_stderr(logs), running(stub) as upstream:
+            url = f"http://127.0.0.1:{upstream}/api/chat"
+            with running(site_detector.make_server(port=0, ollama_url=url)) as port:
                 result = detect(port, "[publication site]")
-        self.assertEqual(result, (502, b"", "upstream_error"))
-        self.assertEqual(logs.getvalue(), "error=upstream_error\n")
+        self.assertEqual(result, (200, b'{"spans":[]}', None))
+        self.assertRegex(logs.getvalue(),
+                         r"^spans=0 skipped=0 empty_object=1 latency_ms=\d+\.\d{2}\n$")
+
+    def test_model_nonempty_object_without_entities_is_invalid(self):
+        stub = fake_ollama(body=ollama_reply('{"foo":1}'))
+        self.check_upstream_error(stub, 502, "upstream_error", "invalid_reply")
+
+    def test_upstream_failures_use_closed_reasons_and_empty_http_bodies(self):
+        cases = (
+            ("upstream_status_503", {"status": 503, "body": b"[upstream fixture]"}),
+            ("upstream_size", {"body": b"x" * (site_detector.BODY_LIMIT + 1)}),
+            ("upstream_json", {"body": b"[upstream fixture]"}),
+            ("upstream_json", {"body": b"\xff"}),
+            ("upstream_json", {"body": ollama_reply("{[upstream fixture]")}),
+            ("invalid_reply", {"body": b'{"message":"[upstream fixture]"}'}),
+            ("invalid_reply", {"body": ollama_reply('["[upstream fixture]"]')}),
+            ("invalid_reply", {"body": ollama_reply('{"entities":"[upstream fixture]"}')}),
+            ("upstream_conn", {"status": None}),
+        )
+        for reason, reply in cases:
+            with self.subTest(reason=reason, status=reply.get("status")):
+                self.check_upstream_error(fake_ollama(**reply), 502, "upstream_error", reason)
+
+    def test_upstream_timeout_uses_existing_504_contract(self):
+        release = Event()
+        stub = fake_ollama(status=None, before_reply=lambda: release.wait(5))
+        self.check_upstream_error(stub, 504, "upstream_timeout", "upstream_timeout", release)
+
+    def check_upstream_error(self, stub, expected_status, code, reason, release=None):
+        logs = io.StringIO()
+        with redirect_stderr(logs), running(stub) as upstream:
+            try:
+                url = f"http://127.0.0.1:{upstream}/api/chat"
+                with running(site_detector.make_server(port=0, ollama_url=url)) as port:
+                    result = detect(port, "[publication site]")
+            finally:
+                if release is not None:
+                    release.set()
+        self.assertEqual(result, (expected_status, b"", code))
+        self.assertEqual(logs.getvalue(), f"error={code} reason={reason}\n")
+
+    def test_diagnostic_prints_only_counts_and_skips_malformed_entries(self):
+        model_reply = {
+            "entities": [
+                None,
+                {"text": "[missing kind]"},
+                {"text": False, "kind": "person"},
+                {"text": "\ud800", "kind": "person"},
+                {"text": "[publication site]", "kind": {"unexpected": "shape"}},
+                {"text": "[no exact match]", "kind": "other"},
+            ],
+            "extra": "[upstream fixture]",
+        }
+        stub = fake_ollama(body=ollama_reply(json.dumps(model_reply)))
+        with running(stub) as upstream:
+            result = diagnose(upstream, b"[publication site]")
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (0, b"spans=1 skipped=4\n", b""))
+        self.assertEqual(len(stub.requests), 1)
+
+    def test_diagnostic_prints_only_closed_reason_on_failure(self):
+        stub = fake_ollama(body=ollama_reply('{"different":"[upstream fixture]"}'))
+        with running(stub) as upstream:
+            result = diagnose(upstream, b"[publication site]")
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (2, b"reason=invalid_reply\n", b""))
+
+    def test_diagnostic_rejects_invalid_input_before_calling_ollama(self):
+        stub = fake_ollama([])
+        with running(stub) as upstream:
+            for payload, reason in (
+                (b"[publication site]\xff", b"invalid_request"),
+                (b"x" * (site_detector.BODY_LIMIT + 1), b"request_too_large"),
+            ):
+                with self.subTest(reason=reason):
+                    result = diagnose(upstream, payload)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (2, b"reason=" + reason + b"\n", b""))
+        self.assertEqual(stub.requests, [])
 
     def test_same_kind_self_overlaps_merge_without_merging_adjacency(self):
         self.assertEqual(
@@ -179,7 +294,7 @@ class DetectorTests(unittest.TestCase):
                 {"text": "éé", "kind": "place"},
                 {"text": "[org]", "kind": "org"},
             ]),
-            [{"start": 0, "end": 6, "kind": "place"}, {"start": 6, "end": 11, "kind": "org"}],
+            ([{"start": 0, "end": 6, "kind": "place"}, {"start": 6, "end": 11, "kind": "org"}], 0),
         )
 
     @unittest.skipUnless(os.environ.get("SITE_DETECTOR_LIVE") == "1", "requires local Ollama")
