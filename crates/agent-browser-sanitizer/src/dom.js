@@ -99,7 +99,7 @@
             return false;
         }
     };
-    const restore = () => {
+    const finishRestore = beforeRetry => {
         if (!pending) return false;
         pending = false;
         clearTimeout(timer);
@@ -107,8 +107,11 @@
         // A mask that changed during capture makes the capture unsafe.
         const intact = checks.map(([, check]) => attempt(check)).every(Boolean);
         const restored = undo.reverse().map(action => attempt(action)).every(Boolean);
-        return intact && restored;
+        // An abandoned capture already failed its integrity check. A fresh
+        // collection is safe only if every undo action succeeded.
+        return restored && (intact || beforeRetry);
     };
+    const restore = () => finishRestore(false);
     let timer;
     const computed = (node, pseudo) => getComputedStyle.call(globalThis, node, pseudo);
     const viewOf = node => defaultView.call(ownerDocument.call(node));
@@ -540,10 +543,8 @@
             const indexes = new Map(detectorNodes.map((node, index) => [node, index]));
             const inScannedScope = () => !viewportOnly
                 || detectorViewport(false).nodes.every(node => indexes.has(node));
-            const valid = () => globalThis[key] === restore
-                && checks.every(([, check]) => check());
             const refused = reason => ({ reason });
-            const applyRefused = () => refused("detector_apply_refused");
+            const applyRefused = guard => ({ reason: "detector_apply_refused", guard });
             const scopeChanged = () => refused("detector_scope_changed");
             const renderedNow = () => roots.filter(root => root.nodeType === 9)
                 .map(root => root.body.innerText);
@@ -551,13 +552,28 @@
             let after;
             const editsIntact = () => detectorNodes.every((node, index) =>
                 node.isConnected && node.data === effective[index]);
+            let beforeRetry = false;
+            restore.beforeDetectorRetry = () => beforeRetry && globalThis[key] === restore
+                && finishRestore(true);
+            const preEditDrift = guard => {
+                beforeRetry = true;
+                return applyRefused(guard);
+            };
+            const postApplyRefused = reason => reason === "detector_apply_refused"
+                ? applyRefused("post_apply_mismatch") : refused(reason);
             restore.applyDetector = edits => {
-                if (!Array.isArray(edits) || edits.length !== before.length) return applyRefused();
+                beforeRetry = false;
+                if (!Array.isArray(edits) || edits.length !== before.length) {
+                    return applyRefused("edits_length");
+                }
                 if (after) {
                     const reason = restore.checkDetector();
-                    if (reason !== true) return refused(reason);
+                    if (reason !== true) return postApplyRefused(reason);
                 } else {
-                    if (!valid() || !editsIntact()) return applyRefused();
+                    if (globalThis[key] !== restore) return refused("detector_apply_refused");
+                    const failed = checks.find(([, check]) => !check());
+                    if (failed) return preEditDrift(`check:${failed[0]}`);
+                    if (!editsIntact()) return preEditDrift("edits_not_intact");
                     if (viewportOnly) {
                         const current = detectorViewport();
                         if (!sameNodes(current.nodes, detectorNodes)
@@ -590,7 +606,7 @@
                     return true;
                 };
                 const checked = restore.checkDetector();
-                if (checked !== true) return refused(checked);
+                if (checked !== true) return postApplyRefused(checked);
                 const scopedAfter = viewportOnly ? detectorViewport() : null;
                 const rendered = scopedAfter ? scopedAfter.rendered : after.join("\n");
                 const positions = scopedAfter ? scopedAfter.nodes.flatMap((node, index) => {
