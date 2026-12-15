@@ -395,7 +395,9 @@ pub(crate) mod action_commands {
                 .ok_or_else(|| {
                     "tab_close_invalid_selector: index must be a nonnegative integer".to_string()
                 })?;
-            let mgr = mgr.ok_or("tab_close_target_unproven: no attached index inventory")?;
+            let mgr = mgr.ok_or(
+                "tab_close_target_unproven: no attached index inventory; run tab list in the same session first",
+            )?;
             targets.push(
                 mgr.pages_list()
                     .get(index)

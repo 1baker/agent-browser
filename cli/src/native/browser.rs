@@ -2087,7 +2087,7 @@ impl BrowserManager {
         self.tab_close_target_id_for_release(target_id).await
     }
 
-    async fn physical_page_target_ids(&self) -> Result<HashSet<String>, String> {
+    async fn physical_page_urls_by_target(&self) -> Result<HashMap<String, String>, String> {
         let result: GetTargetsResult = tokio::time::timeout(
             Duration::from_secs(2),
             self.client
@@ -2099,7 +2099,7 @@ impl BrowserManager {
             .target_infos
             .into_iter()
             .filter(|target| matches!(target.target_type.as_str(), "page" | "webview"))
-            .map(|target| target.target_id)
+            .map(|target| (target.target_id, target.url))
             .collect())
     }
 
@@ -2115,14 +2115,12 @@ impl BrowserManager {
             format!("Target ID {target_id} was not found in the attached tab list")
         })?;
         let before = self
-            .physical_page_target_ids()
+            .physical_page_urls_by_target()
             .await
             .map_err(|error| format!("tab_close_preflight_failed: {error}"))?;
-        if !before.contains(target_id) {
-            return Err(
-                "tab_close_target_missing: requested target is absent; no close sent".to_string(),
-            );
-        }
+        let closed_url = before
+            .get(target_id)
+            .ok_or("tab_close_target_missing: requested target is absent; no close sent")?;
         if before.len() <= 1 {
             return Err("Cannot close the last tab".to_string());
         }
@@ -2147,7 +2145,7 @@ impl BrowserManager {
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
-            let after = tokio::time::timeout_at(deadline, self.physical_page_target_ids())
+            let after = tokio::time::timeout_at(deadline, self.physical_page_urls_by_target())
                 .await
                 .map_err(|_| {
                     "tab_close_effect_uncertain: target removal verification timed out".to_string()
@@ -2156,14 +2154,14 @@ impl BrowserManager {
                     format!("tab_close_effect_uncertain: verification failed: {error}")
                 })?;
             if before
-                .iter()
-                .any(|id| id != target_id && !after.contains(id))
+                .keys()
+                .any(|id| id != target_id && !after.contains_key(id))
             {
                 return Err(
                     "tab_close_effect_uncertain: an unrelated target also disappeared".to_string(),
                 );
             }
-            if !after.contains(target_id) {
+            if !after.contains_key(target_id) {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -2183,8 +2181,11 @@ impl BrowserManager {
         self.active_page_index = self
             .active_page_index
             .min(self.pages.len().saturating_sub(1));
+        // Keep the URL path, credentials, query and fragment out of the receipt.
+        let closed_url = url::Url::parse(closed_url).ok();
         Ok(json!({
             "targetId": target_id,
+            "closedTabHost": closed_url.as_ref().and_then(url::Url::host_str),
             "closed": target_index,
             "activeIndex": self.active_page_index,
             "closeCommandAcknowledged": true,
@@ -3506,7 +3507,7 @@ mod tests {
                                 after_ids.clone()
                             };
                             json!({"targetInfos": ids.iter().map(|id| json!({
-                                "targetId":id,"type":"page","title":"","url":"about:blank",
+                                "targetId":id,"type":"page","title":"","url":if *id == "owned" { "https://closed.example:8443/path?token=fixture" } else { "about:blank" },
                                 "attached": *id == "owned"
                             })).collect::<Vec<_>>()})
                         }
@@ -3561,6 +3562,7 @@ mod tests {
             );
             if let Ok(result) = result {
                 assert_eq!(result["physicalTabClosed"], true);
+                assert_eq!(result["closedTabHost"], "closed.example");
             }
             server.abort();
         }

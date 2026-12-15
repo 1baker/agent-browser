@@ -527,6 +527,12 @@ agent-browser network har stop [output.har]    # Stop and save HAR (temp path if
 
 For an owner-managed session, creating a tab after an owner restart reconnects to its verified live browser and preserves existing tabs.
 
+Run `tab list` in the same session to see the indexes for `tab close <n>`.
+A successful tab close prints `Tab closed` with the URL host when available.
+If `tab new` reports `chromiumq_attachment_unresolved` after the last task tab
+closes, run `chromiumQ --json` and pass its `sessionName` to
+`agent-browser --session`.
+
 ```bash
 agent-browser tab                     # List tabs
 agent-browser tab new [url]           # New tab

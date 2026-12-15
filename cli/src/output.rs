@@ -3783,15 +3783,24 @@ pub fn print_response_with_opts(resp: &Response, action: Option<&str>, opts: &Ou
         }
         // Closed (browser or tab)
         if data.get("closed").is_some() {
+            if matches!(action, Some("tab_close" | "browser_session_tab_close"))
+                || data.get("closedTabId").is_some()
+                || data["physicalTabClosed"] == true
+            {
+                if let Some(host) = data["closedTabHost"].as_str() {
+                    println!("{} Tab closed ({host})", color::success_indicator());
+                } else {
+                    println!("{} Tab closed", color::success_indicator());
+                }
+                return;
+            }
             let label = match (
-                action,
                 data.get("disposition").and_then(serde_json::Value::as_str),
                 data.get("taskRetained")
                     .and_then(serde_json::Value::as_bool),
             ) {
-                (Some("tab_close"), _, _) => "Tab closed",
-                (_, Some("browser_preserved"), Some(true)) => "Browser and task preserved",
-                (_, Some("browser_preserved"), _) => "Task closed; browser preserved",
+                (Some("browser_preserved"), Some(true)) => "Browser and task preserved",
+                (Some("browser_preserved"), _) => "Task closed; browser preserved",
                 _ => "Browser closed",
             };
             println!("{} {}", color::success_indicator(), label);
@@ -5329,6 +5338,10 @@ Examples:
 
 Managed tab list reports a stale selection when the selected target is gone.
 The list leaves that selection unresolved.
+Run tab list in the same session before closing by index.
+Tab close reports the available URL host.
+If tab new reports chromiumq_attachment_unresolved after the last task tab
+closes, run chromiumQ --json and use its sessionName with --session.
 "##
         }
 
@@ -8611,6 +8624,62 @@ pub fn print_version(json: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn single_tab_close_text_names_only_the_host() {
+        const CHILD: &str = "AGENT_BROWSER_TEST_TAB_CLOSE_TEXT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut response = crate::connection::Response {
+                success: true,
+                data: Some(serde_json::json!({
+                    "closed":true,"closedTabId":"tab:fixture","closedTabHost":"closed.example"
+                })),
+                ..Default::default()
+            };
+            super::print_response_with_opts(
+                &response,
+                Some("browser_session_tab_close"),
+                &Default::default(),
+            );
+            response.data = Some(serde_json::json!({
+                "closed":0,"physicalTabClosed":true,"closedTabHost":"closed.example"
+            }));
+            for action in [Some("tab_close"), None] {
+                super::print_response_with_opts(&response, action, &Default::default());
+            }
+            response.data = Some(serde_json::json!({"closed":true,"closedTabId":"tab:blank"}));
+            super::print_response_with_opts(&response, None, &Default::default());
+            response.data = Some(serde_json::json!({"closed":true}));
+            super::print_response_with_opts(&response, Some("close"), &Default::default());
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "output::tests::single_tab_close_text_names_only_the_host",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let messages: Vec<_> = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("✓ "))
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "Tab closed (closed.example)",
+                "Tab closed (closed.example)",
+                "Tab closed (closed.example)",
+                "Tab closed",
+                "Browser closed",
+            ]
+        );
+    }
+
     #[test]
     fn browserless_handoff_renders_actionable_legacy_noop_without_inventing_candidate() {
         let legacy = serde_json::json!({"prepared":false,"browserPresent":false});
