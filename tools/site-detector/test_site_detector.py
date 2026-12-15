@@ -63,8 +63,11 @@ def fake_ollama(entities=None, before_reply=None, *, status=200, body=None):
     return server
 
 
-def ollama_reply(content):
-    return json.dumps({"message": {"content": content}}).encode()
+def ollama_reply(content, prompt_count=100):
+    reply = {"message": {"content": content}}
+    if prompt_count is not None:
+        reply["prompt_eval_count"] = prompt_count
+    return json.dumps(reply).encode()
 
 
 def diagnose(upstream, payload):
@@ -76,6 +79,25 @@ def diagnose(upstream, payload):
 
 
 class DetectorTests(unittest.TestCase):
+    def test_rejects_oversize_without_upstream_and_sets_context(self):
+        stub = fake_ollama([])
+        with running(stub) as upstream:
+            server = site_detector.make_server(port=0, ollama_url=f"http://127.0.0.1:{upstream}/api/chat")
+            with running(server) as port:
+                self.assertEqual(detect(port, "x" * 3501)[::2], (413, "request_too_large"))
+                self.assertEqual(stub.requests, [])
+                self.assertEqual(detect(port, "fixture text")[0], 200)
+        self.assertEqual(stub.requests[0][1]["options"]["num_ctx"], 8192)
+
+    def test_fails_closed_near_context_limit_or_without_count(self):
+        for count in (8000, None):
+            with self.subTest(count=count):
+                stub = fake_ollama(body=ollama_reply('{"entities":[]}', count))
+                with running(stub) as upstream:
+                    server = site_detector.make_server(port=0, ollama_url=f"http://127.0.0.1:{upstream}/api/chat")
+                    with running(server) as port:
+                        self.assertEqual(detect(port, "fixture text")[::2], (502, "context_limit"))
+
     def test_cli_warms_before_binding_and_keeps_model_resident(self):
         for flags, keep_alive in (([], -1), (["--keep-alive", "5m"], "5m")):
             with self.subTest(flags=flags):

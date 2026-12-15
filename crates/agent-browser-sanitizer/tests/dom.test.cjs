@@ -550,3 +550,74 @@ for (const fixture of fixtures) {
         t.diagnostic(`|${fixture.id}| ${fixture.dom} |`);
     });
 }
+
+test("viewport detector includes only text inside the expanded viewport", () => {
+    const parts = Array.from({ length: 300 }, (_, index) => `fixture ${index} `);
+    parts.splice(0, 2, "[publication ", "site] ");
+    let scrolled = false;
+    const { report, context } = fixture(parts, ({ document, nodes }) => {
+        Object.assign(document.defaultView, { innerWidth: 100, innerHeight: 100 });
+        document.createRange = () => {
+            let index;
+            return {
+                selectNodeContents(node) { index = nodes.indexOf(node); },
+                getClientRects() {
+                    const top = scrolled && index === 20 ? 50
+                        : index < 20 ? -100 + index * 15 : 300 + index * 15;
+                    return [{ left: 0, right: 10, top, bottom: top + 10 }];
+                },
+            };
+        };
+    }, true, true);
+    assert.equal(report.ok, true);
+    assert.deepEqual(Array.from(report.nodes), parts.slice(0, 20));
+    assert.ok(report.rendered.startsWith("[publication site] "));
+    assert.ok(report.rendered.includes("fixture 19 "));
+    assert.ok(!report.rendered.includes("fixture 20 "));
+    const final = context.restoreFixture.applyDetector(Array(20).fill(null));
+    assert.ok(final.includes("fixture 19 "));
+    assert.ok(!final.includes("fixture 20 "));
+    assert.equal(context.restoreFixture.checkDetector(), true);
+    scrolled = true;
+    assert.equal(context.restoreFixture.checkDetector(), false);
+});
+
+test("detector margin applies in both iframe and embedding viewport coordinates", () => {
+    const detectorExpression = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, true)`;
+    for (const [frameTop, textTop, expected] of [
+        [680, 110, true],
+        [680, 210, false],
+        [1201, 110, false],
+    ]) {
+        const page = evaluate({ tag: "iframe", text: "[publication site]" }, detectorExpression,
+            undefined, ({ document, elements: [frame], context }) => {
+                context.location = { href: "https://fixture.example/" };
+                const child = frame.contentDocument;
+                child.defaultView = { ...document.defaultView, innerHeight: 100 };
+                frame.getBoundingClientRect = () => ({ left: 0, right: 200, top: frameTop, bottom: frameTop + 100 });
+                child.createRange = () => ({
+                    selectNodeContents() {},
+                    getClientRects: () => [{ left: 0, right: 100, top: textTop, bottom: textTop + 10 }],
+                });
+            });
+        assert.equal(page.report.ok, true, page.report.reason);
+        assert.deepEqual(Array.from(page.report.nodes), expected ? ["[publication site]"] : []);
+    }
+});
+
+test("viewport joined text preserves the boundary when leaving a block", () => {
+    const { report } = fixture(["Publication", "Site"], ({ document, nodes, context }) => {
+        const styleFor = document.defaultView.getComputedStyle;
+        const style = node => ({ ...styleFor(node), display: node.fixtureDisplay ?? "inline" });
+        nodes[0].parentElement.fixtureDisplay = "block";
+        document.defaultView.getComputedStyle = style;
+        context.getComputedStyle = style;
+        Object.assign(document.defaultView, { innerWidth: 100, innerHeight: 100 });
+        document.createRange = () => ({
+            selectNodeContents() {},
+            getClientRects: () => [{ left: 0, right: 10, top: 0, bottom: 10 }],
+        });
+    }, true, true);
+    assert.equal(report.ok, true);
+    assert.equal(report.rendered, "Publication\nSite");
+});

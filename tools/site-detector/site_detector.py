@@ -27,6 +27,11 @@ PROMPT = (
 )
 
 
+TEXT_LIMIT = 3500
+CONTEXT_SIZE = 8192
+CONTEXT_RESERVE = 256
+
+
 class DetectorError(Exception):
     """An upstream failure with a reason safe to report without payload data."""
 
@@ -89,12 +94,14 @@ def byte_spans(text, entities):
 
 
 def query_ollama(target, model, text, keep_alive=KEEP_ALIVE, *, timeout=UPSTREAM_TIMEOUT):
+    if len(text) > TEXT_LIMIT:
+        raise DetectorError("request_too_large")
     request = {
         "model": model,
         "stream": False,
         "format": "json",
         "keep_alive": keep_alive,
-        "options": {"temperature": 0},
+        "options": {"temperature": 0, "num_ctx": CONTEXT_SIZE},
         "messages": [
             {"role": "system", "content": PROMPT},
             {"role": "user", "content": text},
@@ -121,6 +128,9 @@ def query_ollama(target, model, text, keep_alive=KEEP_ALIVE, *, timeout=UPSTREAM
     content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, str):
         raise DetectorError("invalid_reply")
+    prompt_count = envelope.get("prompt_eval_count")
+    if type(prompt_count) is not int or not 0 < prompt_count < CONTEXT_SIZE - CONTEXT_RESERVE:
+        raise DetectorError("context_limit")
     reply = decode_reply(content)
     if reply == {}:
         return [], 0, True
@@ -185,6 +195,9 @@ class DetectorHandler(BaseHTTPRequestHandler):
                 raise ValueError
             text = payload["text"]
             text.encode("utf-8")
+            if len(text) > TEXT_LIMIT:
+                self.fail(413, "request_too_large")
+                return
         except (ValueError, RecursionError, TimeoutError):
             self.fail(400, "invalid_request")
             return
@@ -197,6 +210,8 @@ class DetectorHandler(BaseHTTPRequestHandler):
         except DetectorError as error:
             if error.reason == "upstream_timeout":
                 self.fail(504, "upstream_timeout", error.reason)
+            elif error.reason == "context_limit":
+                self.fail(502, "context_limit", "invalid_reply")
             else:
                 self.fail(502, "upstream_error", error.reason)
             return
@@ -236,7 +251,7 @@ def make_server(bind=BIND, port=8765, ollama_url=OLLAMA_URL, model=MODEL, keep_a
 
 def benchmark(target, model, samples=20, *, keep_alive=KEEP_ALIVE):
     print("chars | samples | errors | p50 ms | p95 ms")
-    for size in (200, 1000, 4000):
+    for size in (200, 1000, TEXT_LIMIT):
         text = ("[person] met [org] at [place]. " * size)[:size]
         timings = []
         errors = 0
