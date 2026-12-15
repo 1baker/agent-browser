@@ -57,6 +57,8 @@ pub(crate) use remote_view_settings::{
 };
 mod cold_forward;
 #[cfg(target_os = "linux")]
+mod exited_cold;
+#[cfg(target_os = "linux")]
 mod forward_host_recovery;
 #[cfg(target_os = "linux")]
 pub(crate) use forward_host_recovery::verify_forward_runtime_process;
@@ -315,7 +317,27 @@ pub fn run_workstation_command(args: &[String]) {
 
 pub fn run_qualify_only(args: impl Iterator<Item = std::ffi::OsString>) -> ! {
     #[cfg(target_os = "linux")]
-    let (passed, report) = forward_host_recovery::qualify_only(args);
+    let (passed, report) = {
+        let args = args.collect::<Vec<_>>();
+        if args.iter().any(|arg| arg == exited_cold::FLAG) {
+            match args
+                .into_iter()
+                .map(std::ffi::OsString::into_string)
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(args) => exited_cold::qualification(&args),
+                Err(_) => (
+                    false,
+                    serde_json::json!({
+                        "schemaVersion": 1, "mode": "qualify_only", "result": "refused",
+                        "checks": [{"name": "request", "status": "fail", "code": "exited_cold_invalid_command"}],
+                    }),
+                ),
+            }
+        } else {
+            forward_host_recovery::qualify_only(args.into_iter())
+        }
+    };
     #[cfg(not(target_os = "linux"))]
     let (passed, report) = {
         let _ = args;
@@ -349,6 +371,18 @@ pub fn run_install_transactions_command(args: &[String]) {
                 let (guard, replacement, settings) = parse_forward_adoption_guard(args)?;
                 let _lock = WorkstationLock::acquire(&root)?;
                 adopt_forward_install_transaction(&root, &guard, &replacement, settings.as_deref())
+            }
+            "resume" if args.iter().any(|arg| arg == "--exited-cold-recovery") => {
+                #[cfg(target_os = "linux")]
+                {
+                    let guard = exited_cold::parse(args, false)?;
+                    let _lock = WorkstationLock::acquire(&root)?;
+                    exited_cold::resume(&root, &guard)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err("exited_cold_requires_linux".into())
+                }
             }
             "resume" if args.iter().any(|arg| arg == "--forward-host-recovery") => {
                 #[cfg(target_os = "linux")]
@@ -1294,6 +1328,26 @@ fn resume_install_transaction(
             }
         }
         let drain_path = root.join(".agent-browser/runtime-adoption/admission-drain.json");
+        if interrupted_supervisor_takeover(&transaction) {
+            let registry =
+                RuntimeHostIngressRepository::new(RuntimeHostIngressRepository::default_path())
+                    .observe()?;
+            qualify_exited_source_resume(&transaction, &registry)?;
+            crate::runtime_host_supervisor_takeover::qualify_recovery_lane(
+                registry.selected_backend(),
+            )?;
+            forward_adoption_drain(
+                &drain_path,
+                &transaction,
+                &transaction.candidate_generation_id,
+            )?;
+            validate_install_transaction_candidate(root, &transaction)?;
+            if selected_generation_id(&install_paths(root)).as_deref()
+                != Some(transaction.candidate_generation_id.as_str())
+            {
+                return Err("runtime_host_takeover_recovery_selector_changed".into());
+            }
+        }
         if drain_path.is_file() {
             let drain: Value = serde_json::from_slice(
                 &fs::read(&drain_path)
@@ -1803,7 +1857,11 @@ fn resume_prepared_payload_transaction(
             prepared.transaction.state
         ));
     }
-    let validation = if isolated_root || presentation_bypass {
+    let validation = if !isolated_root && interrupted_supervisor_takeover(&prepared.transaction) {
+        // Reconciliation restarts stable dashboard ingress. In this recovery
+        // its retained executable can spawn another contender for the lane port.
+        validate_post_commit_transaction(root, &paths, prepared)?
+    } else if isolated_root || presentation_bypass {
         match isolated_post_commit_validation(&paths, prepared) {
             Ok(validation) => validation,
             Err(error) => {
@@ -13162,9 +13220,13 @@ fn accept_prepared_payload_transaction(
     if let Some(executable) = supervisor_executable {
         with_candidate_install_custody(paths, prepared, |_| Ok(()))?;
         let transaction_id = prepared.transaction.transaction_id.clone();
-        if let Err(error) =
+        let transition = if interrupted_supervisor_takeover(&prepared.transaction) {
+            let selected_executable = prepared.staged.generation_path.join("bin/agent-browser");
+            recover_exited_source_supervisor(&selected_executable, &prepared.transaction)
+        } else {
             complete_accepted_upgrade_supervisor_transition(executable, &transaction_id)
-        {
+        };
+        if let Err(error) = transition {
             with_candidate_install_custody(paths, prepared, |prepared| {
                 prepared.transaction.stop_reason =
                     Some("accepted_supervisor_transition_failed".to_string());
@@ -13257,6 +13319,9 @@ fn finalize_runtime_handoffs(prepared: &mut PreparedPayloadTransaction) -> Resul
     let source_backend = match registry.fallback_backend() {
         Some(source) => source.clone(),
         None => {
+            if interrupted_supervisor_takeover(&prepared.transaction) {
+                return qualify_exited_source_resume(&prepared.transaction, &registry);
+            }
             let supervisor = crate::session_supervisor::runtime_host_supervisor_observation()?;
             if source_retirement_can_defer_to_supervisor(
                 &prepared.transaction,
@@ -13413,6 +13478,134 @@ fn source_runtime_host_retirement_is_recorded(
         .as_ref()
         .and_then(|convergence| convergence.old_host.as_ref())
         .is_some()
+}
+
+fn interrupted_supervisor_takeover(
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
+) -> bool {
+    transaction.runtime_handoffs.is_empty()
+        && transaction
+            .runtime_host_convergence
+            .as_ref()
+            .is_some_and(|record| record.lanes.is_empty())
+        && transaction
+            .checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.name == "accepted_supervisor_transition_failed")
+}
+
+fn qualify_exited_source_resume(
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
+    registry: &RuntimeHostIngressRegistry,
+) -> Result<(), String> {
+    const MISSING_SOURCE: &str = "runtime source ingress backend is missing before finalize";
+
+    let convergence = transaction
+        .runtime_host_convergence
+        .as_ref()
+        .ok_or(MISSING_SOURCE)?;
+    let old = convergence.old_host.as_ref().ok_or(MISSING_SOURCE)?;
+    let candidate = convergence.candidate_host.as_ref().ok_or(MISSING_SOURCE)?;
+    #[cfg(target_os = "linux")]
+    let old_exited = crate::runtime_host_supervisor_takeover::recorded_host_exit_proven(old);
+    #[cfg(not(target_os = "linux"))]
+    let old_exited = recorded_runtime_host_is_absent(old)?;
+    if old.pid == candidate.pid || old.process_start_token.trim().is_empty() || !old_exited {
+        return Err(MISSING_SOURCE.into());
+    }
+    let selected = registry.selected_backend();
+    if registry.boot_epoch_status() != BootEpochStatus::Current
+        || registry.active_transaction_id.is_some()
+        || registry.candidate_backend().is_some()
+        || registry.fallback_backend().is_some()
+        || !cold_forward::matches_backend(candidate, selected)
+        || candidate.generation_id != transaction.candidate_generation_id
+        || candidate.binary_sha256 != transaction.candidate_binary_sha256
+        || selected.socket_dir != candidate_runtime_host_socket_dir(&transaction.transaction_id)?
+    {
+        return Err("runtime_host_takeover_recovery_candidate_changed".into());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // Check the pathname inode and authenticate the live Unix listener's
+        // kernel peer PID. The peer helper also verifies /proc start and digest.
+        crate::runtime_host_supervisor_takeover::verify_selected_unix_listener(
+            candidate.pid,
+            &selected.socket_dir.join("runtime-host.sock"),
+        )?;
+        crate::connection::connect_exact_runtime_peer(&selected.socket_dir, candidate)?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("runtime_host_takeover_recovery_requires_linux".into())
+}
+
+fn recover_exited_source_supervisor(
+    executable: &Path,
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
+) -> Result<Value, String> {
+    let repository =
+        RuntimeHostIngressRepository::new(RuntimeHostIngressRepository::default_path());
+    let registry = repository.observe()?;
+    qualify_exited_source_resume(transaction, &registry)?;
+    let candidate = transaction
+        .runtime_host_convergence
+        .as_ref()
+        .and_then(|record| record.candidate_host.as_ref())
+        .ok_or("runtime_host_takeover_recovery_candidate_missing")?;
+    let supervisor = crate::session_supervisor::runtime_host_supervisor_observation()?;
+    if supervisor.main_pid.is_some()
+        || !matches!(supervisor.active_state.as_str(), "inactive" | "failed")
+    {
+        return Err("runtime_host_takeover_recovery_supervisor_changed".into());
+    }
+    crate::runtime_host_supervisor_takeover::require_recovery_source_browserless(candidate.pid)?;
+    let protection = crate::runtime_host_supervisor_takeover::qualify_recovery_lane(
+        registry.selected_backend(),
+    )?;
+    let check_current = || {
+        let current = repository.observe()?;
+        if current != registry {
+            return Err("runtime_host_takeover_recovery_ingress_changed".into());
+        }
+        qualify_exited_source_resume(transaction, &current)?;
+        if crate::runtime_host_supervisor_takeover::qualify_recovery_lane(
+            current.selected_backend(),
+        )? != protection
+        {
+            return Err("runtime_host_takeover_recovery_protected_lane_changed".into());
+        }
+        crate::runtime_host_supervisor_takeover::require_recovery_source_browserless(candidate.pid)
+    };
+    crate::runtime_host_supervisor_takeover::supersede_exited_takeover(
+        transaction,
+        &registry,
+        check_current,
+    )?;
+
+    let result = complete_accepted_upgrade_supervisor_transition_with(
+        executable,
+        crate::session_supervisor::rebind_inactive_supervisors_after_accepted_upgrade,
+        || {
+            crate::runtime_host_supervisor_takeover::ensure_exact_selected_runtime_host_supervised(
+                Some(&transaction.transaction_id),
+                Some((
+                    registry.selected_backend(),
+                    candidate.process_start_token.as_str(),
+                )),
+                None,
+                Some(&check_current),
+            )
+        },
+    )?;
+    let current = repository.observe()?;
+    if crate::runtime_host_supervisor_takeover::qualify_recovery_lane(current.selected_backend())?
+        != protection
+    {
+        return Err("runtime_host_takeover_recovery_protected_lane_changed".into());
+    }
+    Ok(result)
 }
 
 fn source_retirement_can_defer_to_supervisor(
@@ -14163,7 +14356,7 @@ fn parse_port(value: Option<&String>, flag: &str) -> Result<u16, String> {
 }
 
 fn workstation_usage() -> &'static str {
-    "Usage: agent-browser install workstation <--dry-run|--apply> [--remote-view-settings <file>] [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]\n       agent-browser install workstation status [--json]\n       agent-browser install workstation recover --transaction-id <id> [--json]\n       agent-browser install workstation finalize [--json]\n       agent-browser install workstation gc <--dry-run|--apply> [--json]\n       agent-browser install transactions list [--json]\n       agent-browser install transactions inspect --transaction-id <id> [--json]\n       agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json\n       agent-browser install transactions <resume|rollback|close|recover-cold-host> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]\n       agent-browser install transactions adopt-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --new-candidate-generation <generation> --census-digest <sha256|none> [--remote-view-settings <file>] [--json]"
+    "Usage: agent-browser install workstation <--dry-run|--apply> [--remote-view-settings <file>] [--json] [--progress-json] [--force-browserless-upgrade] [--runtime-replacement-policy <preserve|full-shutdown>] [--expected-runtime-replacement-plan-digest <sha256>] [--dashboard-port <port>] [--guacamole-port <port>]\n       agent-browser install workstation status [--json]\n       agent-browser install workstation recover --transaction-id <id> [--json]\n       agent-browser install workstation finalize [--json]\n       agent-browser install workstation gc <--dry-run|--apply> [--json]\n       agent-browser install transactions list [--json]\n       agent-browser install transactions inspect --transaction-id <id> [--json]\n       agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json\n       agent-browser install transactions <resume|rollback|close|recover-cold-host> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]\n       agent-browser install transactions resume --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> --exited-cold-recovery [--qualify-only] [--json]\n       agent-browser install transactions adopt-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --new-candidate-generation <generation> --census-digest <sha256|none> [--remote-view-settings <file>] [--json]"
 }
 
 #[derive(Debug)]
@@ -26770,6 +26963,747 @@ exit 83
         fn drop(&mut self) {
             remove_generation_tree(&self.root).unwrap();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resume_finalizes_an_exited_source_with_exact_selected_candidate() {
+        use crate::runtime_host_ingress::RuntimeHostTopology;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::net::UnixListener;
+
+        let fixture = ForwardAdoptionFixture::new(env::temp_dir().join(format!(
+            "resume-host-{}",
+            &uuid::Uuid::new_v4().to_string()[..8]
+        )));
+        let environment = EnvGuard::new(&[
+            "AGENT_BROWSER_WORKSTATION_ROOT",
+            "AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_SYSTEMCTL",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+        ]);
+        environment.set(
+            "AGENT_BROWSER_WORKSTATION_ROOT",
+            fixture.root.to_str().unwrap(),
+        );
+        let ingress = fixture.root.join("ingress.json");
+        environment.set(
+            "AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE",
+            ingress.to_str().unwrap(),
+        );
+        let systemctl = fixture.root.join("systemctl");
+        fs::write(
+            &systemctl,
+            "#!/bin/sh\nprintf 'ActiveState=inactive\\nSubState=dead\\nMainPID=0\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
+        environment.set(
+            "AGENT_BROWSER_SESSION_SUPERVISOR_SYSTEMCTL",
+            systemctl.to_str().unwrap(),
+        );
+
+        let mut transaction = fixture.transaction.clone();
+        transaction.state = crate::runtime_adoption::UpgradeTransactionState::PostCommitValidating;
+        transaction.runtime_handoffs.clear();
+        transaction
+            .checkpoints
+            .push(crate::runtime_adoption::UpgradeCheckpoint {
+                name: "accepted_supervisor_transition_failed".into(),
+                transaction_revision: 13,
+                recorded_at: runtime_adoption_timestamp(),
+            });
+        let socket_dir = candidate_runtime_host_socket_dir(&transaction.transaction_id).unwrap();
+        fs::create_dir_all(&socket_dir).unwrap();
+        let socket = socket_dir.join("runtime-host.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let socket_metadata = fs::symlink_metadata(&socket).unwrap();
+        let pid = std::process::id();
+        let crate::process_identity::ProcessObservation::Observed(process) =
+            crate::process_identity::observe_process(pid)
+        else {
+            panic!("missing test process identity");
+        };
+        let digest = workstation_file_sha256(Path::new("/proc/self/exe")).unwrap();
+        let supervisor_root = fixture.root.join("supervisor");
+        environment.set(
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            supervisor_root.to_str().unwrap(),
+        );
+        let lane_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        write_private_json_atomic(
+            &supervisor_root.join("manifests/production-fixture.json"),
+            &serde_json::json!({
+                "schemaVersion": "agent-browser.session-supervisor.v1",
+                "session": "production-fixture",
+                "executablePath": "/proc/self/exe",
+                "executableSha256": digest,
+                "streamPort": lane_listener.local_addr().unwrap().port(),
+                "provenance": {
+                    "packageVersion": "test",
+                    "installedAt": "test",
+                    "installedBy": "test",
+                },
+            }),
+        )
+        .unwrap();
+        transaction.candidate_binary_sha256 = digest.clone();
+        let candidate = RuntimeHostIdentityEvidence {
+            endpoint_key: "runtime-host".into(),
+            generation_id: transaction.candidate_generation_id.clone(),
+            binary_sha256: digest,
+            pid,
+            process_start_token: process.start_token.unwrap(),
+            executable_path: process.executable_path,
+            socket_identity: format!("unix:{}:{}", socket_metadata.dev(), socket_metadata.ino()),
+            observation_only: true,
+        };
+        let old = RuntimeHostIdentityEvidence {
+            pid: i32::MAX as u32,
+            generation_id: "exited-source".into(),
+            process_start_token: format!(
+                "{}:1",
+                crate::process_identity::current_boot_epoch().unwrap()
+            ),
+            executable_path: None,
+            observation_only: false,
+            ..candidate.clone()
+        };
+        transaction.old_generation_id = Some(old.generation_id.clone());
+        transaction.runtime_host_convergence =
+            Some(crate::runtime_adoption::RuntimeHostConvergenceRecord {
+                schema_version: "agent-browser.runtime-host-convergence.v1".into(),
+                deadline_at: runtime_adoption_timestamp(),
+                deadline_unix_seconds: 0,
+                queue_transfer_policy: "drain_then_commit".into(),
+                old_host: Some(old),
+                candidate_host: Some(candidate.clone()),
+                lanes: Vec::new(),
+            });
+        RuntimeHostIngressRepository::new(ingress)
+            .initialize(RuntimeHostBackend {
+                topology: RuntimeHostTopology::SingleHost,
+                generation_id: candidate.generation_id,
+                socket_dir,
+                binary_sha256: candidate.binary_sha256,
+                host_id: "fixture-selected-host".into(),
+                pid,
+                socket_identity: candidate.socket_identity,
+            })
+            .unwrap();
+
+        let (_, mut prepared) = rehydrate_prepared_payload_transaction(
+            &fixture.root,
+            fixture.ledger.clone(),
+            transaction,
+            false,
+        )
+        .unwrap();
+        assert_eq!(finalize_runtime_handoffs(&mut prepared), Ok(()));
+
+        let exact_transaction = prepared.transaction.clone();
+        for (field, replace) in [
+            ("pid", "1"),
+            ("processStartToken", ""),
+            ("binarySha256", "different-digest"),
+            ("socketIdentity", "unix:1:1"),
+        ] {
+            let record = prepared
+                .transaction
+                .runtime_host_convergence
+                .as_mut()
+                .unwrap();
+            let mut wrong = serde_json::to_value(record.candidate_host.as_ref().unwrap()).unwrap();
+            wrong[field] = if field == "pid" {
+                serde_json::json!(1)
+            } else {
+                serde_json::json!(replace)
+            };
+            record.candidate_host = Some(serde_json::from_value(wrong).unwrap());
+            assert!(finalize_runtime_handoffs(&mut prepared).is_err(), "{field}");
+            prepared.transaction = exact_transaction.clone();
+        }
+        let record = prepared
+            .transaction
+            .runtime_host_convergence
+            .as_mut()
+            .unwrap();
+        let candidate = record.candidate_host.as_ref().unwrap();
+        let old = record.old_host.as_mut().unwrap();
+        old.pid = candidate.pid;
+        old.process_start_token = candidate.process_start_token.clone();
+        assert!(finalize_runtime_handoffs(&mut prepared).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guarded_resume_replaces_the_dashboard_listener_and_preserves_the_protected_endpoint() {
+        guarded_supervisor_recovery_fixture(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exited_cold_resume_replaces_distinct_departed_dashboard_listener() {
+        guarded_supervisor_recovery_fixture(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn guarded_supervisor_recovery_fixture(cold: bool) {
+        use crate::runtime_host_ingress::RuntimeHostTopology;
+        use std::net::{TcpListener, TcpStream};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::process::{Child, Command, Stdio};
+        use std::time::Duration;
+
+        struct SocketOwner(Child);
+
+        impl Drop for SocketOwner {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = self.0.kill();
+                }
+                let _ = self.0.wait();
+            }
+        }
+
+        let fixture = ForwardAdoptionFixture::new(env::temp_dir().join(format!(
+            "takeover-{}",
+            &uuid::Uuid::new_v4().to_string()[..8]
+        )));
+        let root = &fixture.root;
+        let supervisor_root = root.join("supervisor");
+        let systemctl = root.join("systemctl");
+        let ingress = root.join("ingress.json");
+        let request = root.join("start-requested");
+        let unit_pid_path = root.join("unit-pid");
+        let environment = EnvGuard::new(&[
+            "HOME",
+            "PATH",
+            "AGENT_BROWSER_TEST_ALLOW_LIVE_HOME",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_WORKSTATION_ROOT",
+            "AGENT_BROWSER_RUNTIME_HOST",
+            "AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE",
+            "AGENT_BROWSER_DASHBOARD_INGRESS_STATE",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            "AGENT_BROWSER_SESSION_SUPERVISOR_SYSTEMCTL",
+        ]);
+        environment.set("HOME", root.to_str().unwrap());
+        // The store's test override now resolves to this owned, temporary home.
+        environment.set("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1");
+        let fixture_tools = root.join("bin");
+        fs::create_dir(&fixture_tools).unwrap();
+        for name in ["ss", "dirname", "cat", "touch"] {
+            std::os::unix::fs::symlink(Path::new("/usr/bin").join(name), fixture_tools.join(name))
+                .unwrap();
+        }
+        std::os::unix::fs::symlink(&systemctl, fixture_tools.join("systemctl")).unwrap();
+        environment.set("PATH", fixture_tools.to_str().unwrap());
+        environment.set("XDG_RUNTIME_DIR", root.to_str().unwrap());
+        environment.remove("AGENT_BROWSER_WORKSTATION_ROOT");
+        environment.set("AGENT_BROWSER_RUNTIME_HOST", "1");
+        environment.set(
+            "AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE",
+            ingress.to_str().unwrap(),
+        );
+        environment.set(
+            "AGENT_BROWSER_DASHBOARD_INGRESS_STATE",
+            root.join("dashboard-ingress.json").to_str().unwrap(),
+        );
+        environment.set(
+            "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+            supervisor_root.to_str().unwrap(),
+        );
+        environment.set(
+            "AGENT_BROWSER_SESSION_SUPERVISOR_SYSTEMCTL",
+            systemctl.to_str().unwrap(),
+        );
+
+        let interpreter = fs::canonicalize("/usr/bin/python3").unwrap();
+        let source = WorkstationPayloadSource::reviewed(
+            interpreter.clone(),
+            workstation_file_sha256(&interpreter).unwrap(),
+        )
+        .unwrap();
+        let staged =
+            stage_payload_generation_from_source(&fixture.paths, &fixture.args, &source).unwrap();
+        let executable = staged.generation_path.join("bin/agent-browser");
+        select_generation(&fixture.paths, &staged.generation_id).unwrap();
+        let mut transaction = fixture.transaction.clone();
+        transaction.revision = 18;
+        transaction.old_generation_id = Some(fixture.replacement.generation_id.clone());
+        transaction.candidate_generation_id = staged.generation_id.clone();
+        transaction.candidate_binary_sha256 = staged.binary_sha256.clone();
+        transaction.candidate_support_manifest_sha256 = staged.support_manifest_sha256.clone();
+        transaction.stop_reason = Some("resume_transaction_acceptance_failed".into());
+        transaction.runtime_handoffs.clear();
+        transaction
+            .checkpoints
+            .push(crate::runtime_adoption::UpgradeCheckpoint {
+                name: "accepted_supervisor_transition_failed".into(),
+                transaction_revision: 13,
+                recorded_at: runtime_adoption_timestamp(),
+            });
+        let socket_dir = candidate_runtime_host_socket_dir(&transaction.transaction_id).unwrap();
+        environment.set("AGENT_BROWSER_SOCKET_DIR", socket_dir.to_str().unwrap());
+        fs::create_dir_all(&socket_dir).unwrap();
+        let lane = TcpListener::bind("127.0.0.1:0").unwrap();
+        let lane_port = lane.local_addr().unwrap().port();
+        drop(lane);
+        let protected = TcpListener::bind("127.0.0.1:0").unwrap();
+        let protected_endpoint = protected.local_addr().unwrap();
+        let protected_process = crate::process_identity::observe_process(std::process::id());
+        let socket = socket_dir.join("runtime-host.sock");
+
+        let spawn_host =
+            |session: &str| -> (SocketOwner, RuntimeHostIdentityEvidence, RuntimeHostBackend) {
+                // A lightweight synthetic port owner. The production takeover code
+                // still checks its real process, peer, listener, and selected ingress.
+                let child = SocketOwner(
+                    Command::new(&executable)
+                        .arg("-c")
+                        .arg(
+                            r#"
+import os, socket, sys, threading
+path, port = sys.argv[1], int(sys.argv[2])
+tcp = socket.socket()
+tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+tcp.bind(('127.0.0.1', port))
+tcp.listen()
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+unix = socket.socket(socket.AF_UNIX)
+unix.bind(path)
+os.chmod(path, 0o600)
+unix.listen()
+def serve(listener):
+    while True:
+        connection, _ = listener.accept()
+        connection.close()
+threading.Thread(target=serve, args=(tcp,), daemon=True).start()
+serve(unix)
+"#,
+                        )
+                        .arg(&socket)
+                        .arg(lane_port.to_string())
+                        .env("AGENT_BROWSER_SESSION", session)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .spawn()
+                        .unwrap(),
+                );
+                let pid = child.0.id();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "fixture host did not bind its lane"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let observation = crate::process_identity::observe_process(pid);
+                let crate::process_identity::ProcessObservation::Observed(observed) = observation
+                else {
+                    panic!("fixture host identity unobservable");
+                };
+                let recorded = crate::process_identity::RecordedProcessIdentity {
+                    pid,
+                    start_token: observed.start_token.unwrap(),
+                    executable_path: observed.executable_path,
+                    browser_family: None,
+                };
+                let metadata = fs::symlink_metadata(&socket).unwrap();
+                let socket_identity = format!("unix:{}:{}", metadata.dev(), metadata.ino());
+                write_private_json_atomic(
+                    &socket_dir.join("runtime-host.identity.json"),
+                    &recorded,
+                )
+                .unwrap();
+                let backend = RuntimeHostBackend {
+                    topology: RuntimeHostTopology::SingleHost,
+                    generation_id: staged.generation_id.clone(),
+                    binary_sha256: staged.binary_sha256.clone(),
+                    socket_dir: socket_dir.clone(),
+                    pid,
+                    host_id: format!("fixture-host-{pid}"),
+                    socket_identity: socket_identity.clone(),
+                };
+                write_private_json_atomic(
+                    &socket_dir.join("runtime-host.json"),
+                    &crate::runtime_host::RuntimeHostManifest {
+                        schema_version: "agent-browser.runtime-host.v1".into(),
+                        host_id: backend.host_id.clone(),
+                        pid,
+                        executable_generation: backend.binary_sha256.clone(),
+                        socket_identity: socket_identity.clone(),
+                        authentication_record: "runtime-host.token".into(),
+                        max_lanes: 2,
+                    },
+                )
+                .unwrap();
+                fs::write(socket_dir.join("runtime-host.pid"), pid.to_string()).unwrap();
+                fs::write(
+                    socket_dir.join("runtime-host.version"),
+                    env!("CARGO_PKG_VERSION"),
+                )
+                .unwrap();
+                fs::write(
+                    socket_dir.join("runtime-host.sha256"),
+                    &backend.binary_sha256,
+                )
+                .unwrap();
+                fs::write(
+                    socket_dir.join("production-fixture.stream"),
+                    lane_port.to_string(),
+                )
+                .unwrap();
+                (
+                    child,
+                    RuntimeHostIdentityEvidence {
+                        endpoint_key: "runtime-host".into(),
+                        generation_id: backend.generation_id.clone(),
+                        binary_sha256: backend.binary_sha256.clone(),
+                        pid,
+                        process_start_token: recorded.start_token,
+                        executable_path: recorded.executable_path,
+                        socket_identity,
+                        observation_only: true,
+                    },
+                    backend,
+                )
+            };
+        let (mut dashboard_host, mut candidate, backend) = spawn_host("dashboard-service-backend");
+        if cold {
+            candidate.pid = i32::MAX as u32 - 1;
+            candidate.process_start_token = format!(
+                "{}:1",
+                crate::process_identity::current_boot_epoch().unwrap()
+            );
+            candidate.socket_identity = "unix:1:100".into();
+        }
+        assert!(TcpStream::connect(("127.0.0.1", lane_port)).is_ok());
+        transaction.runtime_host_convergence =
+            Some(crate::runtime_adoption::RuntimeHostConvergenceRecord {
+                schema_version: "agent-browser.runtime-host-convergence.v1".into(),
+                deadline_at: runtime_adoption_timestamp(),
+                deadline_unix_seconds: 0,
+                queue_transfer_policy: "drain_then_commit".into(),
+                old_host: Some(RuntimeHostIdentityEvidence {
+                    // The warm fixture uses the protected process's numeric
+                    // PID with an earlier token from the same boot.
+                    pid: if cold {
+                        i32::MAX as u32
+                    } else {
+                        std::process::id()
+                    },
+                    generation_id: transaction.old_generation_id.clone().unwrap(),
+                    process_start_token: format!(
+                        "{}:2",
+                        crate::process_identity::current_boot_epoch().unwrap()
+                    ),
+                    executable_path: None,
+                    observation_only: false,
+                    ..candidate.clone()
+                }),
+                candidate_host: Some(candidate),
+                lanes: Vec::new(),
+            });
+        write_private_json_atomic(&fixture.ledger, &transaction).unwrap();
+        persist_admission_drain(&fixture.drain, &transaction).unwrap();
+        let registry = RuntimeHostIngressRepository::new(&ingress);
+        let selected = registry.initialize(backend.clone()).unwrap();
+        let prior_id = uuid::Uuid::new_v4();
+        let takeover_path = root.join(".agent-browser/runtime-adoption/supervisor-takeover.json");
+        let prior_pid = i32::MAX as u32 - 1;
+        let prior_backend = RuntimeHostBackend {
+            pid: prior_pid,
+            socket_identity: "unix:1:100".into(),
+            ..backend.clone()
+        };
+        write_private_json_atomic(&takeover_path, &serde_json::json!({
+            "schemaVersion": "agent-browser.runtime-host-supervisor-takeover.v1",
+            "transactionId": format!("runtime-host-takeover-{prior_id}"),
+            "revision": 7,
+            "state": "operator_recovery_required",
+            "planDigest": "d".repeat(64),
+            "sourceBackend": prior_backend,
+            "sourceProcessIdentity": {
+                "pid": prior_pid,
+                "startToken": format!("{}:1", crate::process_identity::current_boot_epoch().unwrap()),
+            },
+            "supervisorManifestDigest": "b".repeat(64),
+            "createdAt": runtime_adoption_timestamp(),
+            "updatedAt": runtime_adoption_timestamp(),
+            "replacementPid": null,
+            "acceptedIngressRevision": null,
+            "failure": "replacement_readiness_or_ingress_adoption_failed",
+            "parentAdmissionTransactionId": transaction.transaction_id,
+        })).unwrap();
+        crate::dashboard_ingress::DashboardIngressRepository::new(
+            root.join("dashboard-ingress.json"),
+        )
+        .initialize(crate::dashboard_ingress::DashboardBackend::new(
+            &staged.generation_id,
+            4849,
+            "a".repeat(64),
+        ))
+        .unwrap();
+        write_private_json_atomic(
+            &supervisor_root.join("manifests/production-fixture.json"),
+            &serde_json::json!({
+                "schemaVersion": "agent-browser.session-supervisor.v1",
+                "session": "production-fixture",
+                "executablePath": executable,
+                "executableSha256": staged.binary_sha256,
+                "streamPort": lane_port,
+                "runtimeProfile": "protected-fixture",
+                "provenance": {"packageVersion": "test", "installedAt": "test", "installedBy": "test"},
+            }),
+        ).unwrap();
+        fs::write(&systemctl, r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$2" in
+  show)
+    if test -s unit-pid; then
+      printf 'LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\nMainPID=%s\n' "$(cat unit-pid)"
+    else
+      printf 'LoadState=loaded\nUnitFileState=enabled\nActiveState=inactive\nSubState=dead\nMainPID=0\n'
+    fi
+    ;;
+  start) touch start-requested ;;
+  stop|daemon-reload|enable) ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let guard = InstallTransactionMutationGuard {
+            transaction_id: transaction.transaction_id.clone(),
+            expected_revision: 18,
+            candidate_generation_id: staged.generation_id.clone(),
+            census_digest: transaction.runtime_census_digest.clone(),
+        };
+        let qualify = || {
+            exited_cold::qualification(
+                &[
+                    "install",
+                    "transactions",
+                    "resume",
+                    "--exited-cold-recovery",
+                    "--qualify-only",
+                    "--transaction-id",
+                    &guard.transaction_id,
+                    "--expected-revision",
+                    "18",
+                    "--candidate-generation",
+                    &guard.candidate_generation_id,
+                    "--census-digest",
+                    guard.census_digest.as_deref().unwrap(),
+                ]
+                .map(str::to_string),
+            )
+        };
+        let protected_files = || {
+            [&fixture.ledger, &fixture.drain, &ingress, &takeover_path]
+                .map(|path| fs::read(path).unwrap())
+        };
+        let before = protected_files();
+        if cold {
+            let (passed, report) = qualify();
+            assert!(!passed);
+            assert_eq!(
+                report["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|check| check["status"] == "fail")
+                    .unwrap()["code"],
+                "exited_cold_stray_alive_or_unknown"
+            );
+            assert!(dashboard_host.0.try_wait().unwrap().is_none());
+        } else {
+            assert_eq!(
+                resume_install_transaction(root, &guard).unwrap_err(),
+                "runtime_host_takeover_recovery_browser_unproven"
+            );
+        }
+        assert_eq!(protected_files(), before);
+        assert!(!request.exists());
+
+        let crate::process_identity::ProcessObservation::Observed(protected_identity) =
+            &protected_process
+        else {
+            panic!("fixture browser process identity unavailable");
+        };
+        let mut state: crate::native::service_model::ServiceState =
+            serde_json::from_slice(&fs::read(&fixture.state).unwrap()).unwrap();
+        state.browsers.insert(
+            "protected-fixture".into(),
+            crate::native::service_model::BrowserProcess {
+                id: "protected-fixture".into(),
+                host: crate::native::service_model::BrowserHost::CloudProvider,
+                pid: Some(protected_identity.pid),
+                cdp_endpoint: Some(format!("http://{protected_endpoint}")),
+                ..Default::default()
+            },
+        );
+        state.browser_process_identities.insert(
+            "protected-fixture".into(),
+            crate::native::service_model::ServiceBrowserProcessIdentity {
+                runtime_profile: Some("protected-fixture".into()),
+                user_data_dir: None,
+                process_identity: crate::process_identity::RecordedProcessIdentity {
+                    pid: protected_identity.pid,
+                    start_token: protected_identity.start_token.clone().unwrap(),
+                    executable_path: protected_identity.executable_path.clone(),
+                    browser_family: None,
+                },
+            },
+        );
+        write_private_json_atomic(&fixture.state, &state).unwrap();
+        if cold {
+            dashboard_host.0.kill().unwrap();
+            dashboard_host.0.wait().unwrap();
+            let other_listener = TcpListener::bind(("127.0.0.1", lane_port)).unwrap();
+            let (passed, report) = qualify();
+            assert!(!passed);
+            assert!(report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|check| check["status"] == "fail")
+                .unwrap()["code"]
+                .as_str()
+                .unwrap()
+                .starts_with("runtime_host_takeover_lane_listener_still_bound"));
+            drop(other_listener);
+            fs::remove_file(&socket).unwrap();
+            let other_socket = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let (passed, report) = qualify();
+            assert!(!passed);
+            assert_eq!(
+                report["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|check| check["status"] == "fail")
+                    .unwrap()["code"],
+                "exited_cold_runtime_socket_still_listening",
+            );
+            drop(other_socket);
+            assert_eq!(protected_files(), before);
+            let (passed, report) = qualify();
+            assert!(passed, "{report}");
+            assert_eq!(protected_files(), before);
+            assert!(!root
+                .join(".agent-browser/convergence/workstation.lock")
+                .exists());
+            assert!(!request.exists());
+        }
+        let _lock = WorkstationLock::acquire(root).unwrap();
+        let (result, replacement) = std::thread::scope(|scope| {
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let request = &request;
+            let drain = &fixture.drain;
+            let unit_pid_path = &unit_pid_path;
+            let registry = &registry;
+            let guarded_parent = &guard.transaction_id;
+            let replacement = scope.spawn(move || {
+                while !request.is_file() {
+                    match done_rx.recv_timeout(Duration::from_millis(10)) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            return None
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+                assert!(
+                    drain.is_file(),
+                    "admission reopened before supervisor start"
+                );
+                let (child, _, replacement) = spawn_host("production-fixture");
+                if cold {
+                    let fenced = registry.observe().unwrap();
+                    assert_eq!(
+                        fenced.active_transaction_id.as_deref(),
+                        Some(guarded_parent.as_str())
+                    );
+                    assert_eq!(fenced.selected_backend(), &backend);
+                    let unsolicited_publication = registry
+                        .adopt_current_process_replacement(
+                            replacement.socket_dir.clone(),
+                            replacement.binary_sha256.clone(),
+                            replacement.host_id.clone(),
+                            replacement.socket_identity.clone(),
+                        )
+                        .unwrap();
+                    assert!(unsolicited_publication.is_none());
+                    assert_eq!(registry.observe().unwrap(), fenced);
+                } else {
+                    registry
+                        .refresh_selected_backend_identity(
+                            selected.revision,
+                            &backend,
+                            replacement.clone(),
+                        )
+                        .unwrap();
+                }
+                fs::write(&unit_pid_path, replacement.pid.to_string()).unwrap();
+                Some(child)
+            });
+            let result = if cold {
+                exited_cold::resume(root, &guard)
+            } else {
+                resume_install_transaction(root, &guard)
+            };
+            done_tx.send(()).ok();
+            (result, replacement.join().unwrap())
+        });
+
+        assert_eq!(result.unwrap()["transaction"]["state"], "accepted");
+        let archived: Value = serde_json::from_slice(
+            &fs::read(
+                takeover_path
+                    .with_file_name(format!("supervisor-takeover-superseded-{prior_id}.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let fresh: Value = serde_json::from_slice(&fs::read(&takeover_path).unwrap()).unwrap();
+        assert_eq!(archived["state"], "superseded_source_exited");
+        assert_eq!(archived["supervisorManifestDigest"], "b".repeat(64));
+        assert_eq!(
+            archived["supersession"]["replacementTransactionId"],
+            fresh["transactionId"]
+        );
+        assert_eq!(fresh["state"], "accepted");
+        assert!(dashboard_host.0.try_wait().unwrap().is_some());
+        let replacement = replacement.expect("supervisor did not replace the host");
+        let unit = crate::session_supervisor::runtime_host_supervisor_observation().unwrap();
+        assert_eq!(unit.main_pid, Some(replacement.0.id()));
+        assert_eq!(unit.reachable_stream_ports, vec![lane_port]);
+        assert_eq!(
+            cold_forward::listener_paths(socket_dir.parent().unwrap()).unwrap(),
+            vec![socket]
+        );
+        assert!(TcpStream::connect(protected_endpoint).is_ok());
+        let after = crate::process_identity::observe_process(std::process::id());
+        match (protected_process, after) {
+            (
+                crate::process_identity::ProcessObservation::Observed(before),
+                crate::process_identity::ProcessObservation::Observed(after),
+            ) => {
+                assert_eq!(before.start_token, after.start_token);
+            }
+            _ => panic!("protected fixture process identity changed"),
+        }
+        let status = workstation_upgrade_status_for_root(root).unwrap();
+        assert_eq!(status["admissionDraining"], false);
+        assert_eq!(status["ready"], true);
     }
 
     #[test]

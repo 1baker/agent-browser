@@ -2596,6 +2596,9 @@ pub(super) async fn ensure_service_daemon_session(
         ));
     }
 
+    // Both dashboard bootstrap and service-request recovery can launch a
+    // shared host when the existing relay is unavailable.
+    guard_dashboard_runtime_host_bootstrap()?;
     let exe = std::env::current_exe()
         .map_err(|err| format!("Cannot resolve executable for remote-view recovery: {err}"))?;
     let mut command = tokio::process::Command::new(exe);
@@ -2633,6 +2636,31 @@ pub(super) async fn ensure_service_daemon_session(
         "Service daemon session '{}' did not become ready (child {})",
         session_name, status
     ))
+}
+
+fn guard_dashboard_runtime_host_bootstrap() -> Result<(), String> {
+    use crate::runtime_host_ingress::RuntimeHostIngressRepository;
+
+    const BLOCKED: &str = "dashboard_runtime_host_bootstrap_blocked_by_transaction";
+    let drain = crate::runtime_adoption::runtime_admission_drain_path()?;
+    if !matches!(std::fs::symlink_metadata(drain), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(BLOCKED.into());
+    }
+    let path = RuntimeHostIngressRepository::default_path();
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let registry = RuntimeHostIngressRepository::new(path)
+                .observe()
+                .map_err(|_| BLOCKED)?;
+            if registry.active_transaction_id.is_some() || registry.candidate_backend().is_some() {
+                return Err(BLOCKED.into());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(BLOCKED.into()),
+    }
+    Ok(())
 }
 
 fn service_request_command_relay_hint<'a>(
@@ -4640,6 +4668,85 @@ mod tests {
         MonitorTarget, ProfileKeyringPolicy, ProfileReadinessState, ProfileSeedingMode,
         ProfileTargetReadiness, ProviderKind, ServiceProvider, SiteMonitor, SitePolicy,
     };
+
+    #[test]
+    fn dashboard_bootstrap_refuses_fallback_while_admission_is_draining() {
+        use crate::runtime_host_ingress::{
+            RuntimeHostBackend, RuntimeHostIngressRepository, RuntimeHostTopology,
+        };
+
+        let home = std::env::temp_dir().join(format!("dashboard-drain-{}", uuid::Uuid::new_v4()));
+        let environment = crate::test_utils::EnvGuard::new(&[
+            "HOME",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_RUNTIME_HOST",
+            "AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE",
+        ]);
+        environment.set("HOME", home.to_str().unwrap());
+        environment.set("AGENT_BROWSER_SOCKET_DIR", home.to_str().unwrap());
+        environment.set("AGENT_BROWSER_RUNTIME_HOST", "1");
+        environment.set(
+            "AGENT_BROWSER_RUNTIME_HOST_INGRESS_STATE",
+            home.join("ingress.json").to_str().unwrap(),
+        );
+        let drain = crate::runtime_adoption::runtime_admission_drain_path().unwrap();
+        std::fs::create_dir_all(drain.parent().unwrap()).unwrap();
+        std::fs::write(&drain, "{}").unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let bootstrap = || {
+            runtime.block_on(ensure_service_daemon_session(
+                crate::native::stream::DASHBOARD_SERVICE_BACKEND_SESSION,
+                None,
+            ))
+        };
+        let draining = bootstrap();
+        let service_command = json!({"action": "stream_enable"});
+        let service_draining = runtime.block_on(ensure_service_daemon_session(
+            crate::native::stream::DASHBOARD_SERVICE_BACKEND_SESSION,
+            Some(&service_command),
+        ));
+
+        std::fs::remove_file(&drain).unwrap();
+        let repository = RuntimeHostIngressRepository::new(home.join("ingress.json"));
+        let selected = RuntimeHostBackend {
+            topology: RuntimeHostTopology::SingleHost,
+            generation_id: "selected-fixture".into(),
+            socket_dir: home.join("selected"),
+            binary_sha256: "a".repeat(64),
+            host_id: "selected-fixture-host".into(),
+            pid: 1,
+            socket_identity: "unix:1:1".into(),
+        };
+        let initialized = repository.initialize(selected.clone()).unwrap();
+        repository
+            .stage_candidate(
+                initialized.revision,
+                "upgrade-fixture",
+                RuntimeHostBackend {
+                    generation_id: "candidate-fixture".into(),
+                    socket_dir: home.join("candidate"),
+                    binary_sha256: "b".repeat(64),
+                    host_id: "candidate-fixture-host".into(),
+                    pid: 2,
+                    socket_identity: "unix:1:2".into(),
+                    ..selected
+                },
+            )
+            .unwrap();
+        let staged = bootstrap();
+
+        std::fs::remove_dir_all(home).unwrap();
+        for result in [draining, staged, service_draining] {
+            assert_eq!(
+                result,
+                Err("dashboard_runtime_host_bootstrap_blocked_by_transaction".into())
+            );
+        }
+    }
 
     #[test]
     fn service_daemon_recovery_requires_the_named_runtime_host_lane() {

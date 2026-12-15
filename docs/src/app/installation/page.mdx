@@ -525,6 +525,38 @@ and record a generation-bound durable handoff receipt after deployment.
 
 A reviewed standalone controller can resume an interrupted forward adoption with `--forward-host-recovery <absolute-reviewed-request.json>` when the selected source and the transaction-started probe are both proven. Keep the sealed candidate selected. Pass fresh transaction guards and a reviewed JSON request containing `ingressRevision`, `sourcePid`, `sourceStartToken`, `probePid`, `probeStartToken`, `lane` and `streamPort`. Stop for operator review on an identity mismatch or an uncertain effect. Run the guarded command with `--qualify-only` first for a JSON report of the read-only preflight.
 
+### Exited-cold supervisor recovery
+
+Use a reviewed standalone controller for the same sealed candidate when a
+supervisor takeover stopped and both recorded hosts have exited. The read-only
+preflight checks the exact transaction, the prior takeover receipt, the
+protected browser identity, and the absence of any listener in the runtime
+socket namespace or on a supervised lane port. A different process start time
+under the same boot proves the recorded process has exited even if its PID has
+been reused. A fresh takeover requires a terminal receipt. A superseded receipt
+must match its archive and identify the linked successor.
+
+```bash
+"$reviewed_controller" install transactions resume --transaction-id "$transaction_id" --expected-revision "$revision" --candidate-generation "$current_candidate" --census-digest "$census_digest" --exited-cold-recovery --qualify-only --json
+```
+
+In plain English: Use the guards from transaction inspect. A live unrecorded
+host or remaining listener produces a refusal. If the approved recovery packet
+stops the dashboard service to remove a dashboard-owned host, verify first that
+the protected browser is outside that service's cgroup. Repeat preflight after
+the listener exits.
+
+```bash
+"$reviewed_controller" install transactions resume --transaction-id "$transaction_id" --expected-revision "$revision" --candidate-generation "$current_candidate" --census-digest "$census_digest" --exited-cold-recovery --json
+```
+
+In plain English: With passing preflight and an approved packet, the controller
+retains the prior takeover receipt and cold-starts the sealed candidate through
+the runtime-host unit. It publishes the verified unit host, and releases
+admission after acceptance and the protected identity checks. Confirm the
+workstation is ready, then use the approved packet to restore the dashboard
+and verify its relay.
+
 For an exact `operator_recovery_required / forward_completion_required`
 transaction with a `committed_no_change` migration, inspect the transaction
 and stage a reviewed, production-shaped candidate from its own absolute

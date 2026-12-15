@@ -572,6 +572,18 @@ fn default_paths() -> Result<SessionSupervisorPaths, String> {
 
 pub(crate) fn runtime_host_supervisor_observation(
 ) -> Result<RuntimeHostSupervisorObservation, String> {
+    observe_runtime_host_supervisor(true)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn runtime_host_supervisor_configuration(
+) -> Result<RuntimeHostSupervisorObservation, String> {
+    observe_runtime_host_supervisor(false)
+}
+
+fn observe_runtime_host_supervisor(
+    probe_ports: bool,
+) -> Result<RuntimeHostSupervisorObservation, String> {
     let paths = default_paths()?;
     let manifests = supervised_manifests(&paths)?;
     let first = manifests.first().ok_or_else(|| {
@@ -583,7 +595,7 @@ pub(crate) fn runtime_host_supervisor_observation(
         .all(|manifest| verify_manifest_executable(manifest).is_ok());
     let mut reachable_stream_ports = manifests
         .iter()
-        .filter(|manifest| loopback_port_reachable(manifest.stream_port))
+        .filter(|manifest| probe_ports && loopback_port_reachable(manifest.stream_port))
         .map(|manifest| manifest.stream_port)
         .collect::<Vec<_>>();
     reachable_stream_ports.sort_unstable();
@@ -773,9 +785,22 @@ fn install_supervisor(
 pub(crate) fn rebind_supervisors_after_accepted_upgrade(
     executable: &Path,
 ) -> Result<Value, String> {
+    rebind_supervisors(executable, false)
+}
+
+pub(crate) fn rebind_inactive_supervisors_after_accepted_upgrade(
+    executable: &Path,
+) -> Result<Value, String> {
+    rebind_supervisors(executable, true)
+}
+
+fn rebind_supervisors(executable: &Path, require_inactive: bool) -> Result<Value, String> {
     let paths = default_paths()?;
     let manifests = supervised_manifests(&paths)?;
     if manifests.is_empty() {
+        if require_inactive {
+            return Err("runtime_host_takeover_recovery_no_supervised_lanes".into());
+        }
         return Ok(json!({
             "schemaVersion": SUPERVISOR_SCHEMA_VERSION,
             "state": "not_configured",
@@ -836,7 +861,16 @@ pub(crate) fn rebind_supervisors_after_accepted_upgrade(
         .collect::<Result<Vec<_>, String>>()?;
 
     let unit = unit_name(&rebound[0].session);
-    run_systemctl(&["--user", "stop", &unit])?;
+    if require_inactive {
+        let observation = observe_systemd_unit(&rebound[0].session)?;
+        if observation.main_pid.is_some()
+            || !matches!(observation.active_state.as_str(), "inactive" | "failed")
+        {
+            return Err("runtime_host_takeover_recovery_supervisor_changed".into());
+        }
+    } else {
+        run_systemctl(&["--user", "stop", &unit])?;
+    }
     for manifest in &rebound {
         write_manifest_and_unit(&paths, manifest)?;
     }

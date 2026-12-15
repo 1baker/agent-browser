@@ -1165,6 +1165,39 @@ fn production_install_packet_cli_commands_have_help() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn exited_cold_qualify_dispatch_refuses_a_missing_transaction_without_effects() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .cli(&[
+            "install",
+            "transactions",
+            "resume",
+            "--transaction-id",
+            "upgrade-00000000-0000-4000-8000-000000000001",
+            "--expected-revision",
+            "18",
+            "--candidate-generation",
+            "fixture",
+            "--census-digest",
+            "none",
+            "--exited-cold-recovery",
+            "--qualify-only",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["recovery"], "exited_cold");
+    assert_eq!(report["result"], "refused");
+    assert_eq!(report["checks"][2]["name"], "transaction");
+    assert_eq!(report["checks"][2]["status"], "fail");
+    assert!(!fixture.root.join(".agent-browser").exists());
+    assert!(!fixture.root.join("runtime-host.sock").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn qualify_only_rejects_invalid_dispatch_without_effects() {
     use std::os::unix::fs::PermissionsExt;
 

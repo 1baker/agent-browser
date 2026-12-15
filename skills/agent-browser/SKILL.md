@@ -165,6 +165,13 @@ effects through reconciliation. Confirm acceptance and drain release using
 inspect. After an interruption use exact guarded resume from fresh inspect
 values. Source or fixture success grants no authority to run this procedure.
 
+For an interrupted supervisor takeover where both recorded hosts have exited,
+run the reviewed controller's guarded `install transactions resume
+--exited-cold-recovery --qualify-only` command. If an unrecorded host or any
+listener remains, stop for the approved operator packet. Use the same guards
+for the authorized apply after a passing preflight. Confirm a unit-owned host,
+an accepted transaction, and released admission before restoring the dashboard.
+
 For the exact two-host committed forward-adoption recovery, use a reviewed standalone controller with the guarded `install transactions resume --forward-host-recovery <absolute-reviewed-request.json>` path and the operator packet. Stop on a process, selector, unit or ingress mismatch, or an uncertain effect. Obtain operator approval for the exact live sequence. Run the same command with `--qualify-only` first and require a passing JSON preflight before seeking approval for recovery.
 
 For a native Remote View workstation pass `--remote-view-settings <file>` when
