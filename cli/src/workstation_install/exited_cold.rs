@@ -97,19 +97,7 @@ fn qualify_pinned_process(
     {
         return Err("protected_browser_pin_executable_changed".into());
     }
-    let command = before.command_line.as_deref().unwrap_or_default();
-    let mut data_dirs = command.iter().enumerate().filter_map(|(index, arg)| {
-        if arg == "--user-data-dir" {
-            return Some(command.get(index + 1).map(String::as_str));
-        }
-        arg.strip_prefix("--user-data-dir=").map(Some)
-    });
-    if !pin.user_data_dir.is_absolute()
-        || data_dirs.next().flatten().map(Path::new) != Some(pin.user_data_dir.as_path())
-        || data_dirs.next().is_some()
-    {
-        return Err("protected_browser_pin_user_data_dir_changed".into());
-    }
+    qualify_pin_profile(pin, &proc_dir)?;
     let cgroups =
         read_pin_cgroups(pin.pid).map_err(|_| "protected_browser_pin_cgroup_unavailable")?;
     require_safe_recovery_cgroups(
@@ -122,12 +110,73 @@ fn qualify_pinned_process(
     }
     let listeners = takeover::verify_ipv4_loopback_listener_owner(pin.pid, pin.cdp_port)
         .map_err(|_| "protected_browser_pin_cdp_listener_unproven")?;
+    qualify_pin_profile(pin, &proc_dir)?;
     if observe_process(pin.pid) != ProcessObservation::Observed(before)
         || read_pin_cgroups(pin.pid).as_deref().ok() != Some(&cgroups)
     {
         return Err("protected_browser_pin_observation_changed".into());
     }
     Ok(listeners)
+}
+
+fn qualify_pin_profile(pin: &ProtectedBrowserPin, proc_dir: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let profile = &pin.user_data_dir;
+    if !profile.is_absolute()
+        || fs::canonicalize(profile)
+            .as_deref()
+            .ok()
+            .map(Path::as_os_str)
+            != Some(profile.as_os_str())
+    {
+        return Err("protected_browser_pin_user_data_dir_invalid".into());
+    }
+
+    const LOCK_MISMATCH: &str = "protected_browser_pin_profile_lock_mismatch";
+    let mut hostname = [0u8; 256];
+    // The bounded buffer is writable for its full length. A truncated or
+    // otherwise unterminated hostname cannot establish the lock identity.
+    if unsafe { libc::gethostname(hostname.as_mut_ptr().cast(), hostname.len()) } != 0 {
+        return Err(LOCK_MISMATCH.into());
+    }
+    let end = hostname
+        .iter()
+        .position(|byte| *byte == 0)
+        .filter(|end| *end > 0)
+        .ok_or(LOCK_MISMATCH)?;
+    let mut expected_lock = hostname[..end].to_vec();
+    expected_lock.extend(format!("-{}", pin.pid).bytes());
+    let expected_lock = std::ffi::OsString::from_vec(expected_lock);
+    if fs::read_link(profile.join("SingletonLock"))
+        .as_deref()
+        .ok()
+        .map(Path::as_os_str)
+        != Some(expected_lock.as_os_str())
+    {
+        return Err(LOCK_MISMATCH.into());
+    }
+
+    const FDS_ABSENT: &str = "protected_browser_pin_profile_fds_absent";
+    let entries = fs::read_dir(proc_dir.join("fd")).map_err(|_| FDS_ABSENT)?;
+    let has_profile_fd = entries.filter_map(Result::ok).any(|entry| {
+        let descriptor = entry.path();
+        let Ok(target) = fs::read_link(&descriptor) else {
+            return false;
+        };
+        if !target.is_absolute() || target.as_os_str().as_bytes().ends_with(b" (deleted)") {
+            return false;
+        }
+        fs::canonicalize(descriptor).is_ok_and(|resolved| {
+            resolved
+                .strip_prefix(profile)
+                .is_ok_and(|relative| !relative.as_os_str().is_empty())
+        })
+    });
+    if !has_profile_fd {
+        return Err(FDS_ABSENT.into());
+    }
+    Ok(())
 }
 
 fn read_pin_cgroups(pid: u32) -> std::io::Result<String> {
