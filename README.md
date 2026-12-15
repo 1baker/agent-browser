@@ -3292,6 +3292,10 @@ A screenshot that cannot be sanitized or verified returns `sanitize_failed` or
 `sanitize_inconclusive` without publishing an image.
 The JSON failure can include `failure.sanitizerReason` with the stage and any
 matched placeholder. The Sanitizer dashboard shows the same redacted detail.
+On Unix, screenshot detector request diagnostics are written to
+`~/.local/state/agent-browser/sanitizer-detector.log` with mode `0600`.
+The records include phase, input lengths, latency, response class and span
+count. They contain no page text or site identifiers.
 
 Set `AGENT_BROWSER_DETECTOR_URL` in the runtime host environment to enable
 site-specific detection. The endpoint must use the literal loopback host

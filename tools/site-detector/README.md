@@ -10,7 +10,9 @@ Success logs contain `spans`, `skipped`, and `latency_ms`. If the model returns
 an empty object (`{}`), the detector returns zero spans and adds `empty_object=1`
 to the success log. Other objects must contain an `entities` list. Upstream failures
 return an empty body with HTTP 502 (`upstream_error`) or HTTP 504
-(`upstream_timeout`). The service log adds a fixed reason:
+(`upstream_timeout`). The adapter waits up to 4.5 seconds for an upstream HTTP
+operation. The Rust screenshot client has a 5-second per-request budget so it
+can receive the adapter's timeout response. The service log adds a fixed reason:
 
 | Reason | Failure |
 | --- | --- |

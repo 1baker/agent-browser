@@ -8177,6 +8177,8 @@ Configuration:
   Images with no recognized words pass the OCR check.
   A blocked screenshot returns sanitize_failed or sanitize_inconclusive.
   failure.sanitizerReason identifies the stage and any matched placeholder.
+  On Unix, screenshot detector request metadata is logged to
+  ~/.local/state/agent-browser/sanitizer-detector.log (mode 0600).
 
   Boolean flags accept an optional true/false value to override config:
     --headed           (same as --headed true)

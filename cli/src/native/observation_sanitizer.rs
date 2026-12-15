@@ -1206,9 +1206,43 @@ struct DetectorRequestDiagnostic<'a> {
 }
 
 fn report_detector_request(diagnostic: DetectorRequestDiagnostic<'_>) {
-    if let Ok(line) = serde_json::to_string(&diagnostic) {
-        eprintln!("sanitizer_detector_request {line}");
+    if let Ok(record) = serde_json::to_string(&diagnostic) {
+        let line = format!("sanitizer_detector_request {record}");
+        #[cfg(unix)]
+        if append_detector_diagnostic(&line).is_ok() {
+            return;
+        }
+        eprintln!("{line}");
     }
+}
+
+#[cfg(unix)]
+fn append_detector_diagnostic(line: &str) -> std::io::Result<()> {
+    use std::{
+        fs::{self, OpenOptions},
+        io::{self, Write},
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    };
+
+    // Session supervisors can discard stderr. Keep only the serialized
+    // request metadata in a private, append-only file shared by the workers.
+    let directory = dirs::home_dir()
+        .ok_or_else(|| io::Error::other("detector diagnostic home unavailable"))?
+        .join(".local/state/agent-browser");
+    fs::create_dir_all(&directory)?;
+    let mut file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join("sanitizer-detector.log"))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o777 != 0o600 {
+        return Err(io::Error::other("unsafe detector diagnostic file"));
+    }
+
+    file.lock()?;
+    writeln!(file, "{line}")
 }
 
 async fn apply_dom_detector<F>(
@@ -2065,6 +2099,15 @@ mod tests {
         use base64::Engine;
         use std::cell::Cell;
 
+        let Some(config_home) = isolated_test_home(
+            concat!(
+                module_path!(),
+                "::sanitizer_detector_masks_a_confirm_only_span_through_capture"
+            ),
+            None,
+        ) else {
+            return;
+        };
         let config = TestConfig::new();
         let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
         let applied = Cell::new(false);
@@ -2115,6 +2158,29 @@ mod tests {
         .await;
         assert_eq!(result.unwrap().0, pixels);
         assert!(restored.get());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = config_home.join(".local/state/agent-browser/sanitizer-detector.log");
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let log = std::fs::read_to_string(path).unwrap();
+            let entries: Vec<Value> = log
+                .lines()
+                .map(|line| {
+                    serde_json::from_str(line.strip_prefix("sanitizer_detector_request ").unwrap())
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(entries.len(), 3);
+            assert_eq!(entries[1]["phase"], "confirm");
+            assert_eq!(entries[1]["spanCount"], 1);
+            assert!(!log.contains("Tiv Fixture"));
+        }
+        #[cfg(not(unix))]
+        let _ = config_home;
     }
 
     #[tokio::test]
