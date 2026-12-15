@@ -219,12 +219,18 @@ pub(super) fn validate_spans(text: &str, spans: &[Span]) -> Result<(), &'static 
 }
 
 pub(super) fn chunk_count(chars: usize) -> usize {
+    if chars == 0 {
+        return 0;
+    }
     1 + chars
         .saturating_sub(CHUNK_CHARS)
         .div_ceil(CHUNK_CHARS - CHUNK_OVERLAP)
 }
 
 pub(super) fn plan_chunks(text: &str) -> Result<Vec<Range<usize>>, &'static str> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut start = 0;
     let mut chunks = Vec::new();
     loop {

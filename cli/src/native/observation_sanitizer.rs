@@ -19,8 +19,11 @@ use std::{
     future::Future,
     ops::Range,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::timeout;
 
@@ -956,10 +959,14 @@ where
         apply_dom_detector(
             detector,
             directory,
-            &key,
+            DetectorCapture {
+                key: &key,
+                viewport_only,
+                started,
+                report: &report_detector_request,
+            },
             &observation,
             evaluate,
-            started,
             &site,
         )
         .await
@@ -1175,13 +1182,41 @@ fn plan_detector_chunks(nodes: &[String]) -> Result<Vec<DetectorChunk>, &'static
     Ok(chunks)
 }
 
+struct DetectorCapture<'a> {
+    key: &'a str,
+    viewport_only: bool,
+    started: Instant,
+    report: &'a (dyn Fn(DetectorRequestDiagnostic<'_>) + Sync),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DetectorRequestDiagnostic<'a> {
+    capture_id: &'a str,
+    scope: &'static str,
+    phase: &'static str,
+    chunk_ordinal: usize,
+    utf8_bytes: usize,
+    unicode_scalars: usize,
+    scoped_nodes: usize,
+    unique_nodes: usize,
+    latency_ms: u64,
+    response_class: &'static str,
+    span_count: usize,
+}
+
+fn report_detector_request(diagnostic: DetectorRequestDiagnostic<'_>) {
+    if let Ok(line) = serde_json::to_string(&diagnostic) {
+        eprintln!("sanitizer_detector_request {line}");
+    }
+}
+
 async fn apply_dom_detector<F>(
     detector: &dyn SiteDetector,
     directory: Option<&Path>,
-    key: &str,
+    capture: DetectorCapture<'_>,
     observation: &DomObservation,
     evaluate: &impl Fn(String) -> F,
-    started: std::time::Instant,
     site: &str,
 ) -> Result<(), CaptureFailure>
 where
@@ -1214,15 +1249,48 @@ where
         return Err(detector_failure(BUDGET, BUDGET));
     }
 
-    let detect_before = |limit: Duration, site: &str, text: &str| {
-        if started.elapsed() >= limit {
+    let ordinal = AtomicUsize::new(0);
+    let unique_nodes = chunks.iter().map(|chunk| chunk.nodes.len()).sum();
+    let scope = if capture.viewport_only {
+        "viewport"
+    } else {
+        "full"
+    };
+    let detect_before = |limit, phase, site: &str, text: &str| {
+        if capture.started.elapsed() >= limit {
             return Err(UNAVAILABLE);
         }
-        detector.detect(site, text)
+        let chunk_ordinal = ordinal.fetch_add(1, Ordering::Relaxed) + 1;
+        let started = Instant::now();
+        let result = detector.detect(site, text);
+        let (response_class, span_count) = match &result {
+            Ok(spans) if spans.is_empty() => ("empty", 0),
+            Ok(spans) => ("spans", spans.len()),
+            Err(error) if *error == BUDGET => ("budget", 0),
+            Err(error) if *error == UNMASKABLE => ("unmaskable", 0),
+            Err(_) => ("unavailable", 0),
+        };
+        (capture.report)(DetectorRequestDiagnostic {
+            capture_id: capture.key,
+            scope,
+            phase,
+            chunk_ordinal,
+            utf8_bytes: text.len(),
+            unicode_scalars: text.chars().count(),
+            scoped_nodes: nodes.len(),
+            unique_nodes,
+            latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            response_class,
+            span_count,
+        });
+        result
     };
-    let node_detector = |site: &str, text: &str| detect_before(Duration::from_secs(17), site, text);
-    let joined_detector =
-        |site: &str, text: &str| detect_before(Duration::from_secs(22), site, text);
+    let node_detector =
+        |site: &str, text: &str| detect_before(Duration::from_secs(17), "node", site, text);
+    let confirm_detector =
+        |site: &str, text: &str| detect_before(Duration::from_secs(22), "confirm", site, text);
+    let final_detector =
+        |site: &str, text: &str| detect_before(Duration::from_secs(22), "final", site, text);
     let mut by_node = HashMap::new();
     for (chunk, plan) in chunks.iter().zip(&node_plans) {
         let spans =
@@ -1261,7 +1329,7 @@ where
                 .collect()
         })
         .collect();
-    let spans = detect_chunks(&joined_detector, site, original_rendered, &confirm_plan)
+    let spans = detect_chunks(&confirm_detector, site, original_rendered, &confirm_plan)
         .map_err(confirm_error)?;
     let ranges = projection_ranges(original_rendered, observation.positions.as_deref(), nodes);
     map_detector_spans(spans, &ranges, &mut node_spans).map_err(confirm_error)?;
@@ -1282,7 +1350,7 @@ where
         }
         let checked = evaluate(format!(
             "globalThis[{}]?.applyDetector?.({})",
-            json!(key),
+            json!(capture.key),
             json!(edits),
         ))
         .await
@@ -1315,8 +1383,8 @@ where
         }
         used += plan.len();
         prior_chars = joined.chars().count();
-        let spans = detect_chunks(&joined_detector, site, &joined, &plan).map_err(final_error)?;
-        if started.elapsed() >= Duration::from_secs(22) {
+        let spans = detect_chunks(&final_detector, site, &joined, &plan).map_err(final_error)?;
+        if capture.started.elapsed() >= Duration::from_secs(22) {
             return Err(detector_failure(UNAVAILABLE, UNAVAILABLE));
         }
         if spans.is_empty() {
@@ -1324,7 +1392,7 @@ where
                 let directory = directory.ok_or_else(|| final_error(QUEUE_ERROR))?;
                 suggestion_queue::record(directory, site, &findings).map_err(final_error)?;
             }
-            if started.elapsed() >= Duration::from_secs(22) {
+            if capture.started.elapsed() >= Duration::from_secs(22) {
                 return Err(detector_failure(UNAVAILABLE, UNAVAILABLE));
             }
             return Ok(());
@@ -1381,6 +1449,85 @@ mod tests {
         include_str!("../../../crates/agent-browser-sanitizer/sanitizer.json");
 
     #[tokio::test]
+    async fn empty_viewport_sends_no_detector_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = AtomicUsize::new(0);
+        let detector = |_: &str, _: &str| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Vec::new())
+        };
+        let observation = detector_dom_fixture(Vec::new());
+
+        apply_dom_detector(
+            &detector,
+            None,
+            detector_capture_fixture(),
+            &observation,
+            &|_| std::future::ready(Ok(json!({"rendered": ""}))),
+            "fixture.example",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn viewport_detector_reports_only_request_metadata() {
+        let records = Mutex::new(Vec::new());
+        let report =
+            |record: DetectorRequestDiagnostic<'_>| records.lock().unwrap().push(json!(record));
+        let capture = DetectorCapture {
+            report: &report,
+            ..detector_capture_fixture()
+        };
+        let observation = detector_dom_fixture(vec!["é".into(), "é".into()]);
+        let detector = |_: &str, _: &str| Ok(Vec::new());
+
+        apply_dom_detector(
+            &detector,
+            None,
+            capture,
+            &observation,
+            &|_| std::future::ready(Ok(json!({"rendered": observation.rendered}))),
+            "private-fixture.example",
+        )
+        .await
+        .unwrap();
+
+        let records = records.into_inner().unwrap();
+        assert_eq!(records.len(), 3);
+        for (index, (mut record, (phase, bytes, scalars))) in records
+            .into_iter()
+            .zip([("node", 2, 1), ("confirm", 5, 3), ("final", 11, 7)])
+            .enumerate()
+        {
+            assert!(record
+                .as_object_mut()
+                .unwrap()
+                .remove("latencyMs")
+                .unwrap()
+                .is_u64());
+            assert_eq!(
+                record,
+                json!({
+                    "captureId": "fixture",
+                    "scope": "viewport",
+                    "phase": phase,
+                    "chunkOrdinal": index + 1,
+                    "utf8Bytes": bytes,
+                    "unicodeScalars": scalars,
+                    "scopedNodes": 2,
+                    "uniqueNodes": 1,
+                    "responseClass": "empty",
+                    "spanCount": 0,
+                }),
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn dom_detector_bounds_both_joined_checks() {
         let joined = "x".repeat(20_000);
         let mut observation = detector_dom_fixture(vec!["fixture".into()]);
@@ -1392,10 +1539,9 @@ mod tests {
         apply_dom_detector(
             &detector,
             None,
-            "fixture",
+            detector_capture_fixture(),
             &observation,
             &|_| std::future::ready(Ok(json!({"rendered": joined}))),
-            std::time::Instant::now(),
             "fixture.example",
         )
         .await
@@ -1417,10 +1563,9 @@ mod tests {
         apply_dom_detector(
             &detector,
             None,
-            "fixture",
+            detector_capture_fixture(),
             &observation,
             &|_| std::future::ready(Ok(json!({"rendered": observation.rendered}))),
-            std::time::Instant::now(),
             "fixture.example",
         )
         .await
@@ -1431,6 +1576,15 @@ mod tests {
             calls <= 18,
             "expected at most 18 detector calls, got {calls}"
         );
+    }
+
+    fn detector_capture_fixture() -> DetectorCapture<'static> {
+        DetectorCapture {
+            key: "fixture",
+            viewport_only: true,
+            started: Instant::now(),
+            report: &|_| {},
+        }
     }
 
     fn detector_dom_fixture(nodes: Vec<String>) -> DomObservation {
@@ -1475,10 +1629,9 @@ mod tests {
         apply_dom_detector(
             &detector,
             config.directory(),
-            "fixture",
+            detector_capture_fixture(),
             &observation,
             &evaluate,
-            std::time::Instant::now(),
             "fixture.example",
         )
         .await
@@ -1587,10 +1740,9 @@ mod tests {
             apply_dom_detector(
                 &detector,
                 None,
-                "fixture",
+                detector_capture_fixture(),
                 &observation,
                 &|_| std::future::ready(Ok(json!({"rendered": "x".repeat(CHUNK_CHARS + 1)}))),
-                std::time::Instant::now(),
                 "fixture.example",
             )
             .await
@@ -1616,10 +1768,9 @@ mod tests {
             apply_dom_detector(
                 &detector,
                 None,
-                "fixture",
+                detector_capture_fixture(),
                 &observation,
                 &evaluate,
-                std::time::Instant::now(),
                 "fixture.example",
             )
             .await
@@ -1645,10 +1796,9 @@ mod tests {
                 apply_dom_detector(
                     &detector,
                     None,
-                    "fixture",
+                    detector_capture_fixture(),
                     &detector_dom_fixture(nodes),
                     &evaluate,
-                    std::time::Instant::now(),
                     "fixture.example",
                 )
                 .await
@@ -2031,10 +2181,9 @@ mod tests {
         let result = apply_dom_detector(
             &detector,
             config.directory(),
-            "fixture",
+            detector_capture_fixture(),
             &observation,
             &evaluate,
-            std::time::Instant::now(),
             "archive-fixture.example",
         )
         .await;
