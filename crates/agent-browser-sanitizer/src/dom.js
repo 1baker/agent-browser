@@ -307,24 +307,26 @@
         }
         return false;
     };
-    const detectorTextMayPaint = node => {
+    const detectorTextMayPaint = (node, withMargin) => {
         const parent = node.parentElement;
         const owner = ownerDocument.call(parent);
         for (let root = owner; root;) {
             if (maskedDocuments.has(root)) return false;
             const frame = frameOwners.get(root);
             if (!frame) break;
-            if (!intersectsViewport(frame.getBoundingClientRect(), viewOf(frame), true)) return false;
+            if (!intersectsViewport(frame.getBoundingClientRect(), viewOf(frame), withMargin)) return false;
             root = ownerDocument.call(frame);
         }
         const range = owner.createRange();
         range.selectNodeContents(node);
         return Array.from(range.getClientRects()).some(rect =>
-            intersectsViewport(rect, defaultView.call(owner), true));
+            intersectsViewport(rect, defaultView.call(owner), withMargin));
     };
-    const detectorViewport = () => {
+    const detectorViewport = (withMargin = true) => {
         const nodes = [];
         const rendered = [];
+        const offsets = [];
+        let renderedLength = 0;
         const blockContainers = new Map();
         const isBlock = display => display && !display.startsWith("inline")
             && display !== "contents" && display !== "none";
@@ -342,7 +344,10 @@
             let line = "";
             let previousBlock;
             const breakLine = () => {
-                if (line) rendered.push(line);
+                if (line) {
+                    rendered.push(line);
+                    renderedLength += line.length + 1;
+                }
                 line = "";
             };
             for (let node; (node = walker.nextNode());) {
@@ -353,7 +358,7 @@
                 const parent = node.parentElement;
                 if (!parent || parent.closest("script,style,noscript,template")
                     || computed(parent).visibility !== "visible") continue;
-                if (!detectorTextMayPaint(node)) {
+                if (!detectorTextMayPaint(node, withMargin)) {
                     if (node.data.trim()) breakLine();
                     continue;
                 }
@@ -361,11 +366,12 @@
                 if (block !== previousBlock) breakLine();
                 previousBlock = block;
                 nodes.push(node);
+                offsets.push(renderedLength + line.length);
                 line += node.data;
             }
             breakLine();
         }
-        return { nodes, rendered: rendered.join("\n") };
+        return { nodes, offsets, rendered: rendered.join("\n") };
     };
     const viewportLabels = () => {
         const labels = new Set();
@@ -531,26 +537,38 @@
             const before = detectorNodes.map(node => node.data);
             const sameNodes = (left, right) => left.length === right.length
                 && left.every((node, index) => node === right[index]);
-            let applied = false;
+            const indexes = new Map(detectorNodes.map((node, index) => [node, index]));
+            const inScannedScope = () => !viewportOnly
+                || detectorViewport(false).nodes.every(node => indexes.has(node));
             const valid = () => globalThis[key] === restore
                 && checks.every(([, check]) => check());
+            const refused = reason => ({ reason });
+            const applyRefused = () => refused("detector_apply_refused");
+            const scopeChanged = () => refused("detector_scope_changed");
+            const renderedNow = () => roots.filter(root => root.nodeType === 9)
+                .map(root => root.body.innerText);
+            let effective = before;
+            let after;
+            const editsIntact = () => detectorNodes.every((node, index) =>
+                node.isConnected && node.data === effective[index]);
             restore.applyDetector = edits => {
-                if (applied || !valid() || detectorNodes.some((node, index) =>
-                    !node.isConnected || node.data !== before[index])) return null;
-                if (!Array.isArray(edits) || edits.length !== before.length) return null;
-                if (viewportOnly) {
-                    const current = detectorViewport();
-                    if (!sameNodes(current.nodes, detectorNodes)
-                        || current.rendered !== joinedBefore) return null;
+                if (!Array.isArray(edits) || edits.length !== before.length) return applyRefused();
+                if (after) {
+                    const reason = restore.checkDetector();
+                    if (reason !== true) return refused(reason);
+                } else {
+                    if (!valid() || !editsIntact()) return applyRefused();
+                    if (viewportOnly) {
+                        const current = detectorViewport();
+                        if (!sameNodes(current.nodes, detectorNodes)
+                            || current.rendered !== joinedBefore) return scopeChanged();
+                    }
                 }
-                applied = true;
                 for (let index = 0; index < edits.length; index++) {
                     const next = edits[index];
                     if (next === null) continue;
                     const node = detectorNodes[index];
-                    const previous = before[index];
-                    // Existing baseline checks refer to the pre-detector state.
-                    // Verify the effective state directly before and after capture.
+                    const previous = effective[index];
                     undo.push(() => {
                         if (node.data !== next) return node.data === previous;
                         node.data = previous;
@@ -558,32 +576,34 @@
                     });
                     node.data = next;
                 }
-                const effective = before.map((value, index) => edits[index] ?? value);
-                const renderedNow = () => roots.filter(root => root.nodeType === 9)
-                    .map(root => root.body.innerText);
-                const scopedStillMatches = () => {
-                    if (!scopedAfter) return true;
-                    const current = detectorViewport();
-                    return sameNodes(current.nodes, detectorNodes)
-                        && current.rendered === scopedAfter.rendered;
+                effective = effective.map((value, index) => edits[index] ?? value);
+                after = renderedNow();
+                restore.checkDetector = () => {
+                    if (globalThis[key] !== restore || !editsIntact()
+                        || JSON.stringify(renderedNow()) !== JSON.stringify(after)) {
+                        return "detector_apply_refused";
+                    }
+                    if (!inScannedScope()) return "detector_scope_changed";
+                    if (!checks.every(([reason, check]) => reason === "text_check_failed" || check())) {
+                        return "detector_apply_refused";
+                    }
+                    return true;
                 };
+                const checked = restore.checkDetector();
+                if (checked !== true) return refused(checked);
                 const scopedAfter = viewportOnly ? detectorViewport() : null;
-                if (scopedAfter && !sameNodes(scopedAfter.nodes, detectorNodes)) return null;
-                const after = renderedNow();
-                restore.checkDetector = () => globalThis[key] === restore
-                    && checks.every(([reason, check]) => reason === "text_check_failed" || check())
-                    && detectorNodes.every((node, index) =>
-                        node.isConnected && node.data === effective[index])
-                    && scopedStillMatches()
-                    && JSON.stringify(renderedNow()) === JSON.stringify(after);
-                return restore.checkDetector()
-                    ? (scopedAfter ? [scopedAfter.rendered] : after).concat(effective).join("\n")
-                    : null;
+                const rendered = scopedAfter ? scopedAfter.rendered : after.join("\n");
+                const positions = scopedAfter ? scopedAfter.nodes.flatMap((node, index) => {
+                    const nodeIndex = indexes.get(node);
+                    return nodeIndex === undefined ? [] : [[nodeIndex, scopedAfter.offsets[index]]];
+                }) : null;
+                return { rendered, positions };
             };
             return {
                 ok: true, expected: [...expected], viewportExpected, originals: [...originals],
                 text: rendered.concat(visibleText.map(node => node.data)).join("\n"),
-                nodes: before, rendered: joinedBefore, origin: globalThis.location.href,
+                nodes: before, rendered: joinedBefore,
+                positions: scoped?.offsets.map((offset, index) => [index, offset]), origin: globalThis.location.href,
             };
         }
         const text = rendered.concat(visibleText.map(node => node.data)).join("\n");

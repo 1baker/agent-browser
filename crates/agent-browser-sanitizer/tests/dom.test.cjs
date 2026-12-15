@@ -131,7 +131,7 @@ test("applies detector edits to the post-rule screenshot DOM and restores both p
     assert.equal(report.ok, true);
     assert.deepEqual(Array.from(report.nodes), ["[email] and Editorial Fixture"]);
     assert.equal(report.origin, "https://archive-fixture.example/page");
-    assert.match(context.restoreFixture.applyDetector(["[email] and [pending]"]), /\[pending\]/);
+    assert.match(context.restoreFixture.applyDetector(["[email] and [pending]"]).rendered, /\[pending\]/);
     assert.equal(context.restoreFixture.checkDetector(), true);
     assert.equal(rendered(), "[email] and [pending]");
     restore();
@@ -142,7 +142,7 @@ test("refuses detector edits if screenshot text changes between passes", () => {
     const { report, context, text, rendered, restore } = fixture(["Editorial Fixture"], undefined, true);
     assert.equal(report.ok, true);
     text.data = "Different Fixture";
-    assert.equal(context.restoreFixture.applyDetector(["[pending]"]), null);
+    assert.equal(context.restoreFixture.applyDetector(["[pending]"]).reason, "detector_apply_refused");
     restore();
     assert.equal(rendered(), "Different Fixture");
 });
@@ -575,11 +575,11 @@ test("viewport detector includes only text inside the expanded viewport", () => 
     assert.ok(report.rendered.includes("fixture 19 "));
     assert.ok(!report.rendered.includes("fixture 20 "));
     const final = context.restoreFixture.applyDetector(Array(20).fill(null));
-    assert.ok(final.includes("fixture 19 "));
-    assert.ok(!final.includes("fixture 20 "));
+    assert.ok(final.rendered.includes("fixture 19 "));
+    assert.ok(!final.rendered.includes("fixture 20 "));
     assert.equal(context.restoreFixture.checkDetector(), true);
     scrolled = true;
-    assert.equal(context.restoreFixture.checkDetector(), false);
+    assert.equal(context.restoreFixture.checkDetector(), "detector_scope_changed");
 });
 
 test("detector margin applies in both iframe and embedding viewport coordinates", () => {
@@ -620,4 +620,52 @@ test("viewport joined text preserves the boundary when leaving a block", () => {
     }, true, true);
     assert.equal(report.ok, true);
     assert.equal(report.rendered, "Publication\nSite");
+});
+
+
+function detectorMarginFixture(movedTop, originalTop = 195) {
+    return fixture(["Tiv", "Margin fixture"], ({ document, nodes }) => {
+        Object.assign(document.defaultView, { innerWidth: 100, innerHeight: 100 });
+        document.createRange = () => {
+            let selected;
+            return {
+                selectNodeContents(node) { selected = node; },
+                getClientRects() {
+                    const top = selected === nodes[0] ? 10
+                        : nodes[0].data === "Tiv" ? originalTop : movedTop;
+                    return [{ left: 0, right: 10, top, bottom: top + 4 }];
+                },
+            };
+        };
+    }, true, true, []);
+}
+
+test("detector capture allows a scanned node to leave the viewport margin", () => {
+    const { report, context, rendered } = detectorMarginFixture(201);
+    assert.deepEqual(Array.from(report.nodes), ["Tiv", "Margin fixture"]);
+    const projection = context.restoreFixture.applyDetector(["[pending]", null]);
+    assert.equal(projection.rendered, "[pending]");
+    assert.equal(context.restoreFixture.checkDetector(), true);
+    assert.equal(context.restoreFixture(), true);
+    assert.equal(rendered(), "TivMargin fixture");
+});
+
+test("detector capture refuses an unscanned node entering the viewport", () => {
+    const { report, context, rendered } = detectorMarginFixture(20, 201);
+    assert.deepEqual(Array.from(report.nodes), ["Tiv"]);
+    assert.equal(context.restoreFixture.applyDetector(["[pending]"]).reason, "detector_scope_changed");
+    assert.equal(context.restoreFixture(), true);
+    assert.equal(rendered(), "TivMargin fixture");
+});
+
+test("successive detector edits are checked and restored in reverse order", () => {
+    const { context, text, rendered } = fixture(["Tiv and Nel"], undefined, true);
+    assert.equal(context.restoreFixture.applyDetector(["[pending] and Nel"]).rendered, "[pending] and Nel");
+    assert.equal(context.restoreFixture.applyDetector(["[pending] and [pending]"]).rendered, "[pending] and [pending]");
+    assert.equal(context.restoreFixture.checkDetector(), true);
+    text.data = "Unscanned fixture";
+    assert.equal(context.restoreFixture.checkDetector(), "detector_apply_refused");
+    text.data = "[pending] and [pending]";
+    assert.equal(context.restoreFixture(), true);
+    assert.equal(rendered(), "Tiv and Nel");
 });

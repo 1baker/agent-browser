@@ -486,6 +486,7 @@ struct DomObservation {
     originals: Vec<String>,
     text: String,
     nodes: Option<Vec<String>>,
+    positions: Option<Vec<(usize, usize)>>,
     rendered: Option<String>,
     origin: Option<String>,
 }
@@ -592,7 +593,10 @@ impl CaptureFailure {
     }
 
     fn response_error(self, include_detail: bool) -> String {
-        if include_detail && matches!(self.error.as_str(), FAILED | INCONCLUSIVE) {
+        if include_detail
+            && (matches!(self.error.as_str(), FAILED | INCONCLUSIVE)
+                || known_detector_detail(&self.error, &self.detail))
+        {
             format!("{}:{}", self.error, self.detail)
         } else {
             self.error
@@ -653,8 +657,28 @@ fn is_script_dom_reason(reason: &str) -> bool {
     }
 }
 
+const DETECTOR_APPLY_REFUSED: &str = "detector_apply_refused";
+const DETECTOR_SCOPE_CHANGED: &str = "detector_scope_changed";
+const DETECTOR_CONFIRM_UNMATCHED: &str = "detector_confirm_unmatched";
+const DETECTOR_FINAL_RESIDUAL: &str = "detector_final_residual";
+
+fn known_detector_detail(code: &str, detail: &str) -> bool {
+    match detail {
+        DETECTOR_APPLY_REFUSED
+        | DETECTOR_SCOPE_CHANGED
+        | DETECTOR_CONFIRM_UNMATCHED
+        | DETECTOR_FINAL_RESIDUAL => code == UNMASKABLE,
+        BUDGET => matches!(code, BUDGET | UNMASKABLE),
+        UNAVAILABLE => matches!(code, UNAVAILABLE | QUEUE_ERROR),
+        _ => false,
+    }
+}
+
 pub(super) fn screenshot_error_detail(error: &str) -> Option<(&str, &str)> {
     let (code, detail) = error.split_once(':')?;
+    if known_detector_detail(code, detail) {
+        return Some((code, detail));
+    }
     if !matches!(code, FAILED | INCONCLUSIVE) {
         return None;
     }
@@ -873,7 +897,33 @@ async fn capture_verified<F>(
 where
     F: Future<Output = Result<Value, String>>,
 {
-    let detector = configured_detector().map_err(|error| CaptureFailure::new(error, "detector"))?;
+    let detector = configured_detector()
+        .map_err(|error| CaptureFailure::new(error, UNAVAILABLE))?
+        .map(|detector| detector as &dyn SiteDetector);
+    capture_with_detector(
+        sanitizer,
+        directory,
+        evaluate,
+        capture,
+        origin,
+        viewport_only,
+        detector,
+    )
+    .await
+}
+
+async fn capture_with_detector<F>(
+    sanitizer: &Sanitizer,
+    directory: Option<&Path>,
+    evaluate: &impl Fn(String) -> F,
+    capture: impl Future<Output = Result<String, String>>,
+    origin: Option<&str>,
+    viewport_only: bool,
+    detector: Option<&dyn SiteDetector>,
+) -> Result<(String, usize), CaptureFailure>
+where
+    F: Future<Output = Result<Value, String>>,
+{
     let key = format!("__agent_browser_redact_{}", uuid::Uuid::new_v4().simple());
     let capture_lock = DOM_CAPTURE.lock().await;
     let started = std::time::Instant::now();
@@ -918,19 +968,11 @@ where
     };
     if let Err(error) = detector_result {
         let _ = evaluate(Sanitizer::restore_dom(&key)).await;
-        return Err(if error == ISOLATED_WORLD_UNAVAILABLE {
-            CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE)
-        } else {
-            CaptureFailure::new(error, "detector")
-        });
+        return Err(error);
     }
     let captured = timeout(Duration::from_secs(20), capture).await;
     let checked = if detector.is_some() {
-        evaluate(format!(
-            "globalThis[{}]?.checkDetector?.() === true",
-            json!(key),
-        ))
-        .await
+        evaluate(format!("globalThis[{}]?.checkDetector?.()", json!(key),)).await
     } else {
         Ok(Value::Bool(true))
     };
@@ -942,8 +984,9 @@ where
     {
         return Err(CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE));
     }
-    if checked.ok() != Some(Value::Bool(true)) {
-        return Err(CaptureFailure::new(UNMASKABLE, "detector"));
+    if checked.as_ref().ok() != Some(&Value::Bool(true)) {
+        let detail = detector_dom_detail(checked.ok().as_ref().and_then(Value::as_str));
+        return Err(CaptureFailure::new(UNMASKABLE, detail));
     }
     if restored.ok() != Some(Value::Bool(true)) {
         return Err(CaptureFailure::dom("restore_failed"));
@@ -955,7 +998,135 @@ where
     Ok((encoded, observation.originals.len()))
 }
 
+const DETECTOR_EXTRA_ROUNDS: usize = 2;
 const FINAL_GROWTH_PER_SPAN: usize = 16;
+
+#[derive(Deserialize)]
+struct DetectorProjection {
+    rendered: String,
+    positions: Option<Vec<(usize, usize)>>,
+}
+
+fn detector_dom_detail(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some(DETECTOR_SCOPE_CHANGED) => DETECTOR_SCOPE_CHANGED,
+        _ => DETECTOR_APPLY_REFUSED,
+    }
+}
+
+fn detector_failure(code: &'static str, stage: &'static str) -> CaptureFailure {
+    match code {
+        BUDGET => CaptureFailure::new(BUDGET, BUDGET),
+        UNAVAILABLE | QUEUE_ERROR => CaptureFailure::new(code, UNAVAILABLE),
+        ISOLATED_WORLD_UNAVAILABLE => CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE),
+        _ => CaptureFailure::new(UNMASKABLE, stage),
+    }
+}
+
+/// Map rendered byte ranges to the original scan's node indexes.
+/// DOM offsets are UTF-16 units. For full captures, innerText has no DOM
+/// offsets, so accept a mapping only when the entire projection aligns.
+fn projection_ranges(
+    rendered: &str,
+    positions: Option<&[(usize, usize)]>,
+    nodes: &[String],
+) -> Vec<(Range<usize>, usize)> {
+    if let Some(positions) = positions {
+        let mut chars = rendered.char_indices().peekable();
+        let mut units = 0;
+        let mut previous_end = 0;
+        return positions
+            .iter()
+            .map(|&(index, start)| {
+                while units < start {
+                    units += chars.next()?.1.len_utf16();
+                }
+                let byte = chars.peek().map_or(rendered.len(), |&(byte, _)| byte);
+                let node = nodes.get(index)?;
+                if units != start || byte < previous_end || !rendered.get(byte..)?.starts_with(node)
+                {
+                    return None;
+                }
+                previous_end = byte + node.len();
+                Some((byte..previous_end, index))
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+    }
+
+    let mut remaining = rendered;
+    let mut ranges = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        while !remaining.starts_with(node) {
+            let Some(first) = remaining.chars().next().filter(|ch| ch.is_whitespace()) else {
+                return Vec::new();
+            };
+            remaining = &remaining[first.len_utf8()..];
+        }
+        let start = rendered.len() - remaining.len();
+        remaining = &remaining[node.len()..];
+        ranges.push((start..start + node.len(), index));
+    }
+    if remaining.trim().is_empty() {
+        ranges
+    } else {
+        Vec::new()
+    }
+}
+
+fn map_detector_spans(
+    spans: Vec<site_detector::Span>,
+    ranges: &[(Range<usize>, usize)],
+    edits: &mut [Vec<site_detector::Span>],
+) -> Result<(), &'static str> {
+    let mut ranges = ranges.iter().peekable();
+    for span in spans {
+        while ranges
+            .peek()
+            .is_some_and(|(range, _)| range.end <= span.start)
+        {
+            ranges.next();
+        }
+        let (range, index) = ranges.peek().ok_or(UNMASKABLE)?;
+        if span.start < range.start || span.end > range.end {
+            return Err(UNMASKABLE);
+        }
+        edits[*index].push(site_detector::Span {
+            start: span.start - range.start,
+            end: span.end - range.start,
+            kind: span.kind,
+        });
+    }
+    Ok(())
+}
+
+fn apply_span_edits(
+    nodes: &mut [String],
+    spans: Vec<Vec<site_detector::Span>>,
+    findings: &mut Vec<Finding>,
+) -> Vec<Option<String>> {
+    nodes
+        .iter_mut()
+        .zip(spans)
+        .map(|(node, mut spans)| {
+            spans.sort_by_key(|span| (span.start, span.end));
+            let mut merged: Vec<site_detector::Span> = Vec::new();
+            for span in spans {
+                if let Some(previous) = merged.last_mut().filter(|last| last.end > span.start) {
+                    previous.end = previous.end.max(span.end);
+                } else {
+                    merged.push(span);
+                }
+            }
+            if merged.is_empty() {
+                return None;
+            }
+            let masked = mask_spans(node, &merged, findings);
+            *node = masked.clone();
+            Some(masked)
+        })
+        .collect()
+}
 
 #[derive(Default)]
 struct DetectorChunk {
@@ -1012,27 +1183,35 @@ async fn apply_dom_detector<F>(
     evaluate: &impl Fn(String) -> F,
     started: std::time::Instant,
     site: &str,
-) -> Result<(), &'static str>
+) -> Result<(), CaptureFailure>
 where
     F: Future<Output = Result<Value, String>>,
 {
-    let nodes = observation.nodes.as_ref().ok_or(UNMASKABLE)?;
-    let original_rendered = observation.rendered.as_deref().ok_or(UNMASKABLE)?;
-    let chunks = plan_detector_chunks(nodes)?;
+    let confirm_error = |code| detector_failure(code, DETECTOR_CONFIRM_UNMATCHED);
+    let nodes = observation
+        .nodes
+        .as_ref()
+        .ok_or_else(|| confirm_error(UNMASKABLE))?;
+    let original_rendered = observation
+        .rendered
+        .as_deref()
+        .ok_or_else(|| confirm_error(UNMASKABLE))?;
+    let chunks = plan_detector_chunks(nodes).map_err(confirm_error)?;
     let node_plans = chunks
         .iter()
         .map(|chunk| plan_chunks(&chunk.text))
-        .collect::<Result<Vec<_>, _>>()?;
-    let confirm_plan = plan_chunks(original_rendered)?;
-    let initial_calls = node_plans.iter().map(Vec::len).sum::<usize>() + confirm_plan.len();
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(confirm_error)?;
+    let confirm_plan = plan_chunks(original_rendered).map_err(confirm_error)?;
+    let mut used = node_plans.iter().map(Vec::len).sum::<usize>() + confirm_plan.len();
     let final_base_chars = original_rendered.chars().count().saturating_add(
         nodes
             .iter()
             .map(|node| node.chars().count() + 1)
             .sum::<usize>(),
     );
-    if initial_calls + chunk_count(final_base_chars) > CHUNK_LIMIT {
-        return Err(BUDGET);
+    if used + chunk_count(final_base_chars) > CHUNK_LIMIT {
+        return Err(detector_failure(BUDGET, BUDGET));
     }
 
     let detect_before = |limit: Duration, site: &str, text: &str| {
@@ -1046,13 +1225,14 @@ where
         |site: &str, text: &str| detect_before(Duration::from_secs(22), site, text);
     let mut by_node = HashMap::new();
     for (chunk, plan) in chunks.iter().zip(&node_plans) {
-        let spans = detect_chunks(&node_detector, site, &chunk.text, plan)?;
+        let spans =
+            detect_chunks(&node_detector, site, &chunk.text, plan).map_err(confirm_error)?;
         let mut spans = spans.into_iter().peekable();
         for range in &chunk.nodes {
             let mut node_spans = Vec::new();
             while let Some(mut span) = spans.next_if(|span| span.start < range.end) {
                 if span.start < range.start || span.end > range.end {
-                    return Err(UNMASKABLE);
+                    return Err(confirm_error(UNMASKABLE));
                 }
                 span.start -= range.start;
                 span.end -= range.start;
@@ -1063,57 +1243,99 @@ where
             }
         }
         if spans.peek().is_some() {
-            return Err(UNMASKABLE);
+            return Err(confirm_error(UNMASKABLE));
         }
     }
-    let mut findings = Vec::new();
-    let edits: Vec<_> = nodes
+    let mut node_spans: Vec<_> = nodes
         .iter()
         .map(|node| {
-            let spans = by_node.get(node.as_str())?;
-            let masked = mask_spans(node, spans, &mut findings);
-            (masked != *node).then_some(masked)
+            by_node
+                .get(node.as_str())
+                .into_iter()
+                .flatten()
+                .map(|span| site_detector::Span {
+                    start: span.start,
+                    end: span.end,
+                    kind: span.kind,
+                })
+                .collect()
         })
         .collect();
-    // The pending label can add up to eight bytes per occurrence per copy.
-    // Count each edited occurrence, including duplicate nodes, for both joined copies.
-    let reserved = chunk_count(
-        final_base_chars.saturating_add(findings.len().saturating_mul(FINAL_GROWTH_PER_SPAN)),
-    );
-    if initial_calls + reserved > CHUNK_LIMIT {
-        return Err(BUDGET);
-    }
-    let spans = detect_chunks(&joined_detector, site, original_rendered, &confirm_plan)?;
-    confirm_spans_are_masked(original_rendered, &spans, &findings)?;
-    let checked = evaluate(format!(
-        "globalThis[{}]?.applyDetector?.({})",
-        json!(key),
-        json!(edits),
-    ))
-    .await
-    .map_err(|error| {
-        if error == ISOLATED_WORLD_UNAVAILABLE {
-            ISOLATED_WORLD_UNAVAILABLE
-        } else {
-            UNMASKABLE
+    let spans = detect_chunks(&joined_detector, site, original_rendered, &confirm_plan)
+        .map_err(confirm_error)?;
+    let ranges = projection_ranges(original_rendered, observation.positions.as_deref(), nodes);
+    map_detector_spans(spans, &ranges, &mut node_spans).map_err(confirm_error)?;
+
+    let final_error = |code| detector_failure(code, DETECTOR_FINAL_RESIDUAL);
+    let mut current = nodes.clone();
+    let mut findings = Vec::new();
+    let mut prior_chars = final_base_chars;
+    for round in 0..=DETECTOR_EXTRA_ROUNDS {
+        let previous_findings = findings.len();
+        let edits = apply_span_edits(&mut current, node_spans, &mut findings);
+        // Each replacement can grow both copies in the final detector input.
+        let reserved = chunk_count(prior_chars.saturating_add(
+            (findings.len() - previous_findings).saturating_mul(FINAL_GROWTH_PER_SPAN),
+        ));
+        if used + reserved > CHUNK_LIMIT {
+            return Err(detector_failure(BUDGET, BUDGET));
         }
-    })?;
-    let joined = checked.as_str().ok_or(UNMASKABLE)?;
-    let final_plan = plan_chunks(joined).map_err(|_| UNMASKABLE)?;
-    if final_plan.len() > reserved {
-        return Err(UNMASKABLE);
+        let checked = evaluate(format!(
+            "globalThis[{}]?.applyDetector?.({})",
+            json!(key),
+            json!(edits),
+        ))
+        .await
+        .map_err(|error| {
+            let code = if error == ISOLATED_WORLD_UNAVAILABLE {
+                ISOLATED_WORLD_UNAVAILABLE
+            } else {
+                UNMASKABLE
+            };
+            detector_failure(code, DETECTOR_APPLY_REFUSED)
+        })?;
+        let detail = detector_dom_detail(checked.get("reason").and_then(Value::as_str));
+        let projection: DetectorProjection =
+            serde_json::from_value(checked).map_err(|_| detector_failure(UNMASKABLE, detail))?;
+        let mut ranges = projection_ranges(
+            &projection.rendered,
+            projection.positions.as_deref(),
+            &current,
+        );
+        let mut joined = projection.rendered;
+        for (index, node) in current.iter().enumerate() {
+            joined.push('\n');
+            let start = joined.len();
+            joined.push_str(node);
+            ranges.push((start..joined.len(), index));
+        }
+        let plan = plan_chunks(&joined).map_err(final_error)?;
+        if plan.len() > reserved {
+            return Err(CaptureFailure::new(UNMASKABLE, BUDGET));
+        }
+        used += plan.len();
+        prior_chars = joined.chars().count();
+        let spans = detect_chunks(&joined_detector, site, &joined, &plan).map_err(final_error)?;
+        if started.elapsed() >= Duration::from_secs(22) {
+            return Err(detector_failure(UNAVAILABLE, UNAVAILABLE));
+        }
+        if spans.is_empty() {
+            if !findings.is_empty() {
+                let directory = directory.ok_or_else(|| final_error(QUEUE_ERROR))?;
+                suggestion_queue::record(directory, site, &findings).map_err(final_error)?;
+            }
+            if started.elapsed() >= Duration::from_secs(22) {
+                return Err(detector_failure(UNAVAILABLE, UNAVAILABLE));
+            }
+            return Ok(());
+        }
+        if round == DETECTOR_EXTRA_ROUNDS {
+            return Err(final_error(UNMASKABLE));
+        }
+        node_spans = (0..nodes.len()).map(|_| Vec::new()).collect();
+        map_detector_spans(spans, &ranges, &mut node_spans).map_err(final_error)?;
     }
-    let spans = detect_chunks(&joined_detector, site, joined, &final_plan)?;
-    if !spans.is_empty() || started.elapsed() >= Duration::from_secs(22) {
-        return Err(UNMASKABLE);
-    }
-    if !findings.is_empty() {
-        suggestion_queue::record(directory.ok_or(QUEUE_ERROR)?, site, &findings)?;
-    }
-    if started.elapsed() >= Duration::from_secs(22) {
-        return Err(UNMASKABLE);
-    }
-    Ok(())
+    Err(final_error(UNMASKABLE))
 }
 
 // A span in joined text must match a whole-node edit. A partial edit can
@@ -1172,7 +1394,7 @@ mod tests {
             None,
             "fixture",
             &observation,
-            &|_| std::future::ready(Ok(json!(joined))),
+            &|_| std::future::ready(Ok(json!({"rendered": joined}))),
             std::time::Instant::now(),
             "fixture.example",
         )
@@ -1197,7 +1419,7 @@ mod tests {
             None,
             "fixture",
             &observation,
-            &|_| std::future::ready(Ok(json!("fixture"))),
+            &|_| std::future::ready(Ok(json!({"rendered": observation.rendered}))),
             std::time::Instant::now(),
             "fixture.example",
         )
@@ -1215,6 +1437,7 @@ mod tests {
         DomObservation {
             rendered: Some(nodes.join("\n")),
             nodes: Some(nodes),
+            positions: None,
             expected: Vec::new(),
             viewport_expected: None,
             originals: Vec::new(),
@@ -1247,7 +1470,7 @@ mod tests {
             let edits: Vec<Option<String>> =
                 serde_json::from_str(edits.strip_suffix(')').unwrap()).unwrap();
             assert_eq!(edits, expected_edits);
-            std::future::ready(Ok(json!("masked fixture")))
+            std::future::ready(Ok(json!({"rendered": "masked fixture"})))
         };
         apply_dom_detector(
             &detector,
@@ -1268,7 +1491,21 @@ mod tests {
                 .into_iter()
                 .map(|range| rendered[range].to_owned()),
         );
-        expected_calls.push("masked fixture".into());
+        let effective = observation
+            .nodes
+            .unwrap()
+            .into_iter()
+            .zip(expected_edits)
+            .map(|(node, edit)| edit.unwrap_or(node))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let joined = format!("masked fixture\n{effective}");
+        expected_calls.extend(
+            plan_chunks(&joined)
+                .unwrap()
+                .into_iter()
+                .map(|range| joined[range].to_owned()),
+        );
         assert_eq!(calls.into_inner().unwrap(), expected_calls);
     }
 
@@ -1352,12 +1589,14 @@ mod tests {
                 None,
                 "fixture",
                 &observation,
-                &|_| std::future::ready(Ok(json!("x".repeat(CHUNK_CHARS + 1)))),
+                &|_| std::future::ready(Ok(json!({"rendered": "x".repeat(CHUNK_CHARS + 1)}))),
                 std::time::Instant::now(),
                 "fixture.example",
             )
-            .await,
-            Err(UNMASKABLE)
+            .await
+            .unwrap_err()
+            .detail,
+            BUDGET
         );
     }
 
@@ -1383,8 +1622,10 @@ mod tests {
                 std::time::Instant::now(),
                 "fixture.example",
             )
-            .await,
-            Err(UNMASKABLE)
+            .await
+            .unwrap_err()
+            .error,
+            UNMASKABLE
         );
     }
 
@@ -1410,8 +1651,10 @@ mod tests {
                     std::time::Instant::now(),
                     "fixture.example",
                 )
-                .await,
-                Err(BUDGET)
+                .await
+                .unwrap_err()
+                .error,
+                BUDGET
             );
         }
     }
@@ -1599,6 +1842,168 @@ mod tests {
         );
     }
 
+    #[test]
+    fn detector_screenshot_details_expose_only_closed_reasons() {
+        for (code, detail) in [
+            (UNMASKABLE, DETECTOR_APPLY_REFUSED),
+            (UNMASKABLE, DETECTOR_SCOPE_CHANGED),
+            (UNMASKABLE, DETECTOR_CONFIRM_UNMATCHED),
+            (UNMASKABLE, DETECTOR_FINAL_RESIDUAL),
+            (BUDGET, BUDGET),
+            (UNAVAILABLE, UNAVAILABLE),
+        ] {
+            let error = CaptureFailure::new(code, detail).response_error(true);
+            let response = super::super::actions::error_response("synthetic", &error);
+            assert_eq!(response["error"], code);
+            assert_eq!(response["failure"]["sanitizerReason"], detail);
+            assert_eq!(screenshot_error_detail(&format!("{error}:payload")), None);
+        }
+    }
+
+    #[test]
+    fn detector_projection_maps_utf16_to_utf8_and_rejects_cross_node_spans() {
+        let nodes = vec!["🙂".into(), "Tiv".into()];
+        let ranges = projection_ranges("🙂Tiv", Some(&[(0, 0), (1, 2)]), &nodes);
+        assert_eq!(ranges, vec![(0..4, 0), (4..7, 1)]);
+        let mut edits = [Vec::new(), Vec::new()];
+        let span = |start, end| site_detector::Span {
+            start,
+            end,
+            kind: site_detector::Kind::Person,
+        };
+        map_detector_spans(vec![span(4, 7)], &ranges, &mut edits).unwrap();
+        assert_eq!((edits[1][0].start, edits[1][0].end), (0, 3));
+        assert_eq!(
+            map_detector_spans(vec![span(0, 7)], &ranges, &mut edits),
+            Err(UNMASKABLE)
+        );
+    }
+
+    #[tokio::test]
+    async fn sanitizer_detector_masks_a_confirm_only_span_through_capture() {
+        use base64::Engine;
+        use std::cell::Cell;
+
+        let config = TestConfig::new();
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let applied = Cell::new(false);
+        let restored = Cell::new(false);
+        let detector = |_: &str, text: &str| {
+            Ok((text == "Tiv Fixture")
+                .then_some(site_detector::Span {
+                    start: 0,
+                    end: 3,
+                    kind: site_detector::Kind::Person,
+                })
+                .into_iter()
+                .collect())
+        };
+        let evaluate = |expression: String| {
+            let value = if expression.starts_with("(() => { const restore =") {
+                restored.set(true);
+                json!(true)
+            } else if expression.ends_with("?.checkDetector?.()") {
+                json!(applied.get())
+            } else if expression.contains("?.applyDetector?.(") {
+                assert!(expression.ends_with(r#"?.applyDetector?.(["[pending]",null])"#));
+                applied.set(true);
+                json!({"rendered": "[pending] Fixture", "positions": [[0, 0], [1, 10]]})
+            } else {
+                json!({
+                    "ok": true, "expected": [], "originals": [], "text": "Tiv Fixture",
+                    "rendered": "Tiv Fixture", "nodes": ["Tiv", "Fixture"],
+                    "positions": [[0, 0], [1, 4]],
+                })
+            };
+            std::future::ready(Ok(value))
+        };
+        let pixels = base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!("test_fixtures/sanitizer/blank.png"));
+        let result = capture_with_detector(
+            &sanitizer,
+            config.directory(),
+            &evaluate,
+            async {
+                assert!(applied.get());
+                Ok(pixels.clone())
+            },
+            None,
+            true,
+            Some(&detector),
+        )
+        .await;
+        assert_eq!(result.unwrap().0, pixels);
+        assert!(restored.get());
+    }
+
+    #[tokio::test]
+    async fn sanitizer_detector_reports_residual_after_two_extra_rounds() {
+        use std::cell::{Cell, RefCell};
+
+        let config = TestConfig::new();
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let applied = Cell::new(0);
+        let restored = Cell::new(false);
+        let current = RefCell::new("é Tiv Nel Sol".to_owned());
+        let detector = |_: &str, text: &str| {
+            let name = match text.matches("[pending]").count() {
+                0 if text == "é Tiv Nel Sol" => "é",
+                2 => "Tiv",
+                4 => "Nel",
+                6 => "Sol",
+                _ => return Ok(Vec::new()),
+            };
+            Ok(text
+                .match_indices(name)
+                .map(|(start, matched)| site_detector::Span {
+                    start,
+                    end: start + matched.len(),
+                    kind: site_detector::Kind::Person,
+                })
+                .collect())
+        };
+        let evaluate = |expression: String| {
+            let value = if expression.starts_with("(() => { const restore =") {
+                restored.set(true);
+                json!(true)
+            } else if let Some((_, edits)) = expression.split_once("?.applyDetector?.(") {
+                applied.set(applied.get() + 1);
+                let edits: Vec<Option<String>> =
+                    serde_json::from_str(edits.strip_suffix(')').unwrap()).unwrap();
+                *current.borrow_mut() = edits.into_iter().next().unwrap().unwrap();
+                json!({"rendered": *current.borrow(), "positions": [[0, 0]]})
+            } else {
+                json!({
+                    "ok": true, "expected": [], "originals": [], "text": *current.borrow(),
+                    "nodes": [*current.borrow()], "rendered": *current.borrow(),
+                    "positions": [[0, 0]],
+                })
+            };
+            std::future::ready(Ok(value))
+        };
+        let error = capture_with_detector(
+            &sanitizer,
+            config.directory(),
+            &evaluate,
+            async { panic!("residual detector spans must prevent capture") },
+            None,
+            true,
+            Some(&detector),
+        )
+        .await
+        .unwrap_err();
+        let response =
+            super::super::actions::error_response("synthetic", &error.response_error(true));
+        assert_eq!(response["error"], UNMASKABLE);
+        assert_eq!(
+            response["failure"]["sanitizerReason"],
+            DETECTOR_FINAL_RESIDUAL
+        );
+        assert!(restored.get());
+        assert_eq!(applied.get(), 3);
+        assert_eq!(*current.borrow(), "[pending] [pending] [pending] Sol");
+    }
+
     #[tokio::test]
     async fn sanitizer_detector_refuses_a_screenshot_span_split_across_nodes() {
         let config = TestConfig::new();
@@ -1608,6 +2013,7 @@ mod tests {
             originals: Vec::new(),
             text: "Editorial Fixture".into(),
             nodes: Some(vec!["Editorial ".into(), "Fixture".into()]),
+            positions: None,
             rendered: Some("Editorial Fixture".into()),
             origin: Some("https://archive-fixture.example".into()),
         };
@@ -1632,7 +2038,7 @@ mod tests {
             "archive-fixture.example",
         )
         .await;
-        assert_eq!(result, Err(UNMASKABLE));
+        assert_eq!(result.unwrap_err().error, UNMASKABLE);
         assert!(!config.path().join("sanitizer-suggestions.jsonl").exists());
     }
 
