@@ -16,6 +16,8 @@ pub(super) const CHUNK_CHARS: usize = 3_500;
 pub(super) const CHUNK_LIMIT: usize = 24;
 const CHUNK_OVERLAP: usize = 200;
 const BODY_LIMIT: usize = 1024 * 1024;
+// Allow the adapter to return its own 504 after its 4.5-second upstream limit.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,7 +114,7 @@ impl HttpDetector {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(2))
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|_| UNAVAILABLE)?;
         Ok(Self { url, client })
@@ -174,7 +176,7 @@ impl SiteDetector for HttpDetector {
         let pending = runtime.spawn(async move {
             let _ = sender.send(task.await);
         });
-        match receiver.recv_timeout(Duration::from_secs(2)) {
+        match receiver.recv_timeout(REQUEST_TIMEOUT) {
             Ok(result) => result,
             Err(_) => {
                 pending.abort();
@@ -381,6 +383,61 @@ mod tests {
             parse_reply("", &vec![b' '; BODY_LIMIT + 1]),
             Err(UNAVAILABLE)
         ));
+    }
+
+    #[test]
+    fn sanitizer_detector_waits_for_the_adapter_response() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        for (delay, response, expected) in [
+            (
+                Duration::from_secs(3),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"spans\":[]}",
+                Ok(0),
+            ),
+            (
+                Duration::from_millis(4500),
+                "HTTP/1.1 504 Gateway Timeout\r\nX-Detector-Error: upstream_timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                Err(UPSTREAM_TIMEOUT),
+            ),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let detector = HttpDetector::from_url(&format!(
+                "http://{}/detect",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = BufReader::new(&stream);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = Some(value.trim().parse::<usize>().unwrap());
+                        }
+                    }
+                }
+                request.read_exact(&mut vec![0; length.unwrap()]).unwrap();
+                thread::sleep(delay);
+                let _ = stream.write_all(response.as_bytes());
+            });
+            let actual = detector.detect("fixture.example", "synthetic fixture").map(|spans| spans.len());
+            server.join().unwrap();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

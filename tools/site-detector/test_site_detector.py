@@ -27,7 +27,7 @@ def running(server):
 
 
 def detect(port, text):
-    connection = HTTPConnection("127.0.0.1", port, timeout=3)
+    connection = HTTPConnection("127.0.0.1", port, timeout=6)
     try:
         connection.request(
             "POST", "/detect", json.dumps({"site": "fixture.example", "text": text}),
@@ -253,9 +253,18 @@ class DetectorTests(unittest.TestCase):
             with self.subTest(reason=reason, status=reply.get("status")):
                 self.check_upstream_error(fake_ollama(**reply), 502, "upstream_error", reason)
 
+    def test_upstream_accepts_three_second_model_response(self):
+        stub = fake_ollama([], before_reply=lambda: time.sleep(3))
+        with running(stub) as upstream:
+            url = f"http://127.0.0.1:{upstream}/api/chat"
+            with running(site_detector.make_server(port=0, ollama_url=url)) as port:
+                status, body, error = detect(port, "synthetic detector fixture")
+        self.assertEqual((status, error), (200, None))
+        self.assertEqual(json.loads(body), {"spans": []})
+
     def test_upstream_timeout_uses_existing_504_contract(self):
         release = Event()
-        stub = fake_ollama(status=None, before_reply=lambda: release.wait(5))
+        stub = fake_ollama(status=None, before_reply=lambda: release.wait(6))
         self.check_upstream_error(stub, 504, "upstream_timeout", "upstream_timeout", release)
 
     def check_upstream_error(self, stub, expected_status, code, reason, release=None):

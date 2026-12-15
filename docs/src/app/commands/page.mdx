@@ -26,6 +26,13 @@ and `length` fields. Skips and per-rule counts go to stderr.
 Exit status is 0 for clean inputs, 1 for findings, or 2 for an error such as
 an unreadable path or invalid rule configuration.
 
+## Screenshot detector diagnostics
+
+On Unix, screenshot detector request diagnostics are recorded in
+`~/.local/state/agent-browser/sanitizer-detector.log` with mode `0600`.
+Each line reports request metadata, including the phase, latency and response
+class. Page text and site identifiers are omitted.
+
 ## Core
 
 ```bash
