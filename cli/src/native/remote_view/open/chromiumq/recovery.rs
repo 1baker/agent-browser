@@ -1,4 +1,4 @@
-//! Repair the native attachment binding using only existing browser targets.
+//! Repair live native attachments or settle a proven-absent prior-boot registration.
 
 use super::{
     configured_profile_path, profile_processes, registered_current_tab, select_attachment,
@@ -33,6 +33,18 @@ pub(crate) fn recover(session_name: &str, handoff_id: Option<&str>) -> Result<Va
     let recorded = published_process_identity(store.remote_view_read_connection(), browser)
         .map_err(|_| BINDING_CHANGED)?
         .ok_or(BINDING_CHANGED)?;
+    #[cfg(target_os = "linux")]
+    if session_name == super::SESSION
+        && handoff_id.is_none()
+        && matches!(
+            crate::process_identity::observe_process(browser.pid),
+            crate::process_identity::ProcessObservation::Missing
+        )
+    {
+        return settle_absent_registration(
+            &mut store, &state, session_id, browser, &profile, &recorded,
+        );
+    }
     let process = verify_profile_process(&profile, browser, &recorded)?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -78,6 +90,81 @@ pub(crate) fn recover(session_name: &str, handoff_id: Option<&str>) -> Result<Va
         Ok(())
     })?;
     Ok(report)
+}
+
+/// The same profile lock as chromiumq open covers inspection and publication.
+#[cfg(target_os = "linux")]
+fn settle_absent_registration(
+    store: &mut BrowserSessionSqliteStore,
+    state: &BrowserSessionState,
+    session_id: &str,
+    browser: &ManagedBrowserInstance,
+    profile: &Path,
+    recorded: &agent_browser_service_model::RecordedProcessIdentity,
+) -> Result<Value, String> {
+    let _profile_lock = super::profile_lock()?;
+    verify_prior_boot_absence(profile, recorded)?;
+    super::require_no_legacy_owner(profile).map_err(|_| BINDING_CHANGED)?;
+
+    let mut next = state.clone();
+    next.archive_proven_absent_session(session_id, &browser.id, current_unix_ms())
+        .map_err(|_| BINDING_CHANGED)?;
+    store.compare_and_save_verified_attachment(state, &next, |transaction, catalog| {
+        if recovery_profile(catalog)? != profile
+            || published_process_identity(transaction, browser)
+                .map_err(|_| BINDING_CHANGED)?
+                .as_ref()
+                != Some(recorded)
+        {
+            return Err(BINDING_CHANGED.into());
+        }
+        crate::native::browser_launch_custody_store::reject_profile_metadata_mutation(
+            transaction,
+            PROFILE,
+        )
+        .map_err(|_| BINDING_CHANGED)?;
+        verify_prior_boot_absence(profile, recorded)
+    })?;
+    Ok(json!({"status":"settled","sessionId":session_id,"browserId":browser.id}))
+}
+
+#[cfg(target_os = "linux")]
+fn verify_prior_boot_absence(
+    profile: &Path,
+    recorded: &agent_browser_service_model::RecordedProcessIdentity,
+) -> Result<(), String> {
+    use crate::process_identity::{boot_epoch_status, current_boot_epoch, BootEpochStatus};
+
+    let (epoch, ticks) = recorded
+        .start_token
+        .rsplit_once(':')
+        .ok_or(BINDING_CHANGED)?;
+    let boot_id = epoch.strip_prefix("linux:").ok_or(BINDING_CHANGED)?;
+    let boot_id = uuid::Uuid::parse_str(boot_id).map_err(|_| BINDING_CHANGED)?;
+    let recorded_epoch = format!("linux:{boot_id}");
+    if ticks.parse::<u64>().is_err()
+        || boot_epoch_status(Some(&recorded_epoch), current_boot_epoch().as_deref())
+            != BootEpochStatus::Prior
+        || !super::scan_profile_processes(profile, true)
+            .map_err(|_| BINDING_CHANGED)?
+            .is_empty()
+    {
+        return Err(BINDING_CHANGED.into());
+    }
+
+    // Signal 0 is an existence probe. Unlike /proc visibility alone, EPERM
+    // proves that a process may exist and must block settlement.
+    let pid = libc::pid_t::try_from(recorded.pid)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or(BINDING_CHANGED)?;
+    if unsafe { libc::kill(pid, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        Ok(())
+    } else {
+        Err(BINDING_CHANGED.into())
+    }
 }
 
 fn recovery_registration<'a>(

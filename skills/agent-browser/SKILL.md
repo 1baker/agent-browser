@@ -496,6 +496,13 @@ attachments from automatic selection. Their viewer links and all browser tabs
 remain intact. The command leaves the browser process, focus and profile
 unchanged.
 
+After a Linux or WSL restart, use the same command without `--handoff` for
+`chromiumq-baker-personal`. When the stored boot ID differs, the recorded PID
+is absent and no process can be using the profile, recovery retires the stale
+registration and returns `status: "settled"`. Then run `agent-browser chromiumq`
+to open the retained profile. Live or uncertain process evidence prevents
+settlement.
+
 For offline attachment preflight, run
 `agent-browser chromiumq check --store copy.sqlite --targets page-targets.json`
 with a standalone SQLite backup and a JSON array of page target IDs for the

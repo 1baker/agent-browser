@@ -757,6 +757,110 @@ impl Default for BrowserSessionState {
 }
 
 impl BrowserSessionState {
+    /// Archive an exclusive named session and its browser after the owner has
+    /// proved physical absence. The caller must fence and recheck that proof
+    /// when publishing the resulting state.
+    pub fn archive_proven_absent_session(
+        &mut self,
+        session_id: &str,
+        browser_id: &str,
+        ended_at_ms: u64,
+    ) -> Result<(), String> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or("browser_session_absent_registration_changed")?;
+        let browser = self
+            .browsers
+            .get(browser_id)
+            .ok_or("browser_session_absent_registration_changed")?;
+        if session.id != session_id
+            || session.browser_id != browser_id
+            || session.profile_id != browser.profile_id
+            || browser.id != browser_id
+            || browser.active_session_ids != [session_id]
+            || self.disposable_profiles.contains_key(&browser.profile_id)
+            || self.shared_browser_ids.contains(browser_id)
+            || self.sessions.iter().any(|(id, peer)| {
+                id != session_id
+                    && (peer.browser_id == browser_id || peer.profile_id == browser.profile_id)
+            })
+            || self
+                .browsers
+                .iter()
+                .any(|(id, peer)| id != browser_id && peer.profile_id == browser.profile_id)
+        {
+            return Err("browser_session_absent_registration_changed".into());
+        }
+        let mut tabs = Vec::new();
+        for (id, tab) in &self.tabs {
+            if tab.session_id != session_id && tab.browser_id != browser_id {
+                continue;
+            }
+            if tab.session_id != session_id || tab.browser_id != browser_id || tab.id != *id {
+                return Err("browser_session_absent_registration_changed".into());
+            }
+            tabs.push(tab.clone());
+        }
+
+        let session = session.clone();
+        self.archive_session(
+            &session,
+            tabs,
+            SessionEndReason::BrowserTerminated,
+            ended_at_ms,
+        );
+        self.browsers.remove(browser_id);
+        self.idle_closed_browsers.remove(browser_id);
+        Ok(())
+    }
+
+    fn archive_session(
+        &mut self,
+        session: &ManagedBrowserSession,
+        tabs: Vec<ManagedBrowserTab>,
+        reason: SessionEndReason,
+        ended_at_ms: u64,
+    ) {
+        for link in self
+            .remote_view_tab_handoffs
+            .values_mut()
+            .filter(|link| link.session_id == session.id)
+        {
+            link.target_expired = reason != SessionEndReason::ExplicitClose;
+        }
+        self.sessions.remove(&session.id);
+        self.leave_open_session_ids.remove(&session.id);
+        for tab in tabs {
+            self.tab_lifetimes.remove(&tab.id);
+            self.tab_metadata.remove(&tab.id);
+            self.pending_human_tabs.remove(&tab.id);
+            self.tabs.remove(&tab.id);
+            self.tab_history.push(TerminalBrowserTab {
+                id: tab.id,
+                target_id: tab.target_id,
+                browser_id: tab.browser_id,
+                session_id: tab.session_id,
+                profile_id: session.profile_id.clone(),
+                created_at_ms: tab.created_at_ms,
+                last_activity_at_ms: tab.last_activity_at_ms,
+                closed_at_ms: ended_at_ms,
+                reason: BrowserTabEndReason::SessionEnded,
+                session_end_reason: Some(reason),
+            });
+        }
+        self.session_history.push(TerminalBrowserSession {
+            id: session.id.clone(),
+            name: session.name.clone(),
+            profile_id: session.profile_id.clone(),
+            browser_id: session.browser_id.clone(),
+            created_at_ms: session.created_at_ms,
+            last_activity_at_ms: session.last_activity_at_ms,
+            ended_at_ms,
+            reason,
+        });
+    }
+
     /// Keep exact navigation rows within the configured serialized-byte budget
     /// while preserving deterministic daily identity summaries.
     pub fn compact_navigation_history(
@@ -1697,44 +1801,8 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
             }
         }
 
-        for link in self
-            .state
-            .remote_view_tab_handoffs
-            .values_mut()
-            .filter(|link| link.session_id == session_id)
-        {
-            link.target_expired = reason != SessionEndReason::ExplicitClose;
-        }
-        self.state.sessions.remove(session_id);
-        self.state.leave_open_session_ids.remove(session_id);
-        for tab in tabs {
-            self.state.tab_lifetimes.remove(&tab.id);
-            self.state.tab_metadata.remove(&tab.id);
-            self.state.pending_human_tabs.remove(&tab.id);
-            self.state.tabs.remove(&tab.id);
-            self.state.tab_history.push(TerminalBrowserTab {
-                id: tab.id,
-                target_id: tab.target_id,
-                browser_id: tab.browser_id,
-                session_id: tab.session_id,
-                profile_id: session.profile_id.clone(),
-                created_at_ms: tab.created_at_ms,
-                last_activity_at_ms: tab.last_activity_at_ms,
-                closed_at_ms: ended_at_ms,
-                reason: BrowserTabEndReason::SessionEnded,
-                session_end_reason: Some(reason),
-            });
-        }
-        self.state.session_history.push(TerminalBrowserSession {
-            id: session.id.clone(),
-            name: session.name,
-            profile_id: session.profile_id.clone(),
-            browser_id: session.browser_id.clone(),
-            created_at_ms: session.created_at_ms,
-            last_activity_at_ms: session.last_activity_at_ms,
-            ended_at_ms,
-            reason,
-        });
+        self.state
+            .archive_session(&session, tabs, reason, ended_at_ms);
 
         let disposition = if final_session && !self.state.shared_browser_ids.contains(&browser.id) {
             self.state.browsers.remove(&session.browser_id);
