@@ -3104,6 +3104,15 @@ mod tests {
             AuthenticatedServicePrincipal, ServicePrincipalProvenance,
         };
 
+        // Remote View settings in other tests bypass shared-profile routing.
+        if crate::test_utils::run_in_isolated_process(
+            module_path!(),
+            "request_admission_uses_authenticated_principal_for_profile_reuse",
+            &[],
+        ) {
+            return;
+        }
+
         let authority = AuthenticatedServicePrincipal {
             principal_id: "principal:foreign-service".to_string(),
             profile_id: "odollo-fedex".to_string(),
@@ -4641,6 +4650,15 @@ mod tests {
         use std::collections::BTreeMap;
 
         use crate::native::service_model::RemoteViewHandoff;
+
+        // Exercise route ordering without another test's Remote View settings.
+        if crate::test_utils::run_in_isolated_process(
+            module_path!(),
+            "retained_handoff_and_shared_profile_route_order_and_short_circuits_are_owned_here",
+            &[],
+        ) {
+            return;
+        }
 
         assert_eq!(
             ROUTE_HINT_ORDER,
