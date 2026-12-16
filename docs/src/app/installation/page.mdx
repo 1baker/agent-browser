@@ -191,6 +191,8 @@ agent-browser install transactions inspect --transaction-id upgrade-... --json
 
 The runtime interlock no longer starts the dashboard. Existing units pick up this change on the next workstation install or upgrade.
 
+Timer-triggered maintenance pauses during workstation transactions and while the admission drain is active.
+
 Every dry-run includes <code>serviceStateMigrationPreview</code>. It reads the
 current Service State without writing and reports exact added, changed, and
 removed IDs by record class, candidate-led browser contamination findings,
