@@ -214,14 +214,15 @@ async fn test_remote_view_route_and_lease_actions_mutate_service_state() {
         .unwrap();
     let mut state = DaemonState::new();
     state.session_id = "rdp-a".to_string();
-    let preflight = execute_command(
+    // Keep the command futures off the fixture stack across each await.
+    let preflight = Box::pin(execute_command(
         &json!(
             { "action" : "service_remote_view_route_preflight", "displayAllocationId"
             : "display-a", "routePoolEntryId" : "pool-a", "browserId" :
             "session:rdp-a", "sessionName" : "rdp-a" }
         ),
         &mut state,
-    )
+    ))
     .await;
     assert_eq!(preflight["success"], true);
     assert_eq!(preflight["data"]["status"], "preflight_ready");
@@ -260,7 +261,7 @@ async fn test_remote_view_route_and_lease_actions_mutate_service_state() {
         store.load().unwrap().route_pool["pool-a"].state,
         "available"
     );
-    let checkout = execute_command(
+    let checkout = Box::pin(execute_command(
         &json!(
             { "action" : "service_remote_view_route_checkout", "displayAllocationId"
             : "display-a", "routePoolEntryId" : "pool-a", "browserId" :
@@ -268,7 +269,7 @@ async fn test_remote_view_route_and_lease_actions_mutate_service_state() {
             "remote-headed-view" }
         ),
         &mut state,
-    )
+    ))
     .await;
     assert_eq!(checkout["success"], true);
     assert_eq!(checkout["data"]["routeId"], "route-a");
@@ -311,55 +312,55 @@ async fn test_remote_view_route_and_lease_actions_mutate_service_state() {
         checked_out_slot.browser_id.as_deref(),
         Some("session:rdp-a")
     );
-    let viewer = execute_command(
+    let viewer = Box::pin(execute_command(
         &json!(
             { "action" : "service_viewer_lease_request", "routeId" : "route-a",
             "viewerId" : "viewer-a", "viewerName" : "Operator A", "openMode" : "tile"
             }
         ),
         &mut state,
-    )
+    ))
     .await;
     assert_eq!(viewer["success"], true);
     let viewer_lease_id = viewer["data"]["viewerLeaseId"]
         .as_str()
         .unwrap()
         .to_string();
-    let heartbeat = execute_command(
+    let heartbeat = Box::pin(execute_command(
         &json!(
             { "action" : "service_viewer_lease_heartbeat", "viewerLeaseId" :
             viewer_lease_id, "expiresAt" : "2026-05-28T04:00:00Z" }
         ),
         &mut state,
-    )
+    ))
     .await;
     assert_eq!(heartbeat["success"], true);
     assert_eq!(heartbeat["data"]["status"], "viewer_heartbeat");
-    let controller = execute_command(
+    let controller = Box::pin(execute_command(
         &json!(
             { "action" : "service_controller_lease_takeover", "routeId" : "route-a",
             "viewerLeaseId" : viewer_lease_id, "viewerId" : "viewer-a" }
         ),
         &mut state,
-    )
+    ))
     .await;
     assert_eq!(controller["success"], true);
     assert_eq!(controller["data"]["controllerLeaseId"], viewer_lease_id);
-    let release_viewer = execute_command(
+    let release_viewer = Box::pin(execute_command(
         &json!(
             { "action" : "service_viewer_lease_release", "viewerLeaseId" :
             viewer_lease_id }
         ),
         &mut state,
-    )
+    ))
     .await;
     assert_eq!(release_viewer["success"], true);
-    let release_route = execute_command(
+    let release_route = Box::pin(execute_command(
         &json!(
             { "action" : "service_remote_view_route_release", "routeId" : "route-a" }
         ),
         &mut state,
-    )
+    ))
     .await;
     assert_eq!(release_route["success"], true);
     assert_eq!(release_route["data"]["status"], "released");
