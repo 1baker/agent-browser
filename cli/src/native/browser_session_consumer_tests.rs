@@ -956,6 +956,14 @@ fn seed_upgrade_admission_drain(root: &std::path::Path, malformed: bool) {
 
 #[test]
 fn consumer_upgrade_drain_blocks_explicit_open_before_publication() {
+    if crate::test_utils::run_in_isolated_process(
+        module_path!(),
+        "consumer_upgrade_drain_blocks_explicit_open_before_publication",
+        &[],
+    ) {
+        return;
+    }
+
     for malformed in [false, true] {
         let fixture = Fixture::new();
         let guard = crate::test_utils::EnvGuard::new(&["HOME"]);
@@ -1005,6 +1013,14 @@ fn consumer_upgrade_drain_blocks_explicit_open_before_publication() {
 
 #[test]
 fn consumer_upgrade_drain_blocks_implicit_open_from_observation() {
+    if crate::test_utils::run_in_isolated_process(
+        module_path!(),
+        "consumer_upgrade_drain_blocks_implicit_open_from_observation",
+        &[],
+    ) {
+        return;
+    }
+
     let fixture = Fixture::new();
     std::fs::write(fixture.root.join("automatic-pool"), "enabled").unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["HOME"]);
@@ -1030,6 +1046,14 @@ fn consumer_upgrade_drain_blocks_implicit_open_from_observation() {
 
 #[test]
 fn consumer_upgrade_drain_keeps_live_observation_but_blocks_physical_recovery() {
+    if crate::test_utils::run_in_isolated_process(
+        module_path!(),
+        "consumer_upgrade_drain_keeps_live_observation_but_blocks_physical_recovery",
+        &[],
+    ) {
+        return;
+    }
+
     let fixture = Fixture::new();
     std::fs::write(fixture.root.join("automatic-pool"), "enabled").unwrap();
     let guard = crate::test_utils::EnvGuard::new(&["HOME"]);
@@ -1076,6 +1100,14 @@ fn consumer_upgrade_drain_keeps_live_observation_but_blocks_physical_recovery() 
 
 #[test]
 fn consumer_upgrade_drain_observation_without_owned_tab_cannot_create_one() {
+    if crate::test_utils::run_in_isolated_process(
+        module_path!(),
+        "consumer_upgrade_drain_observation_without_owned_tab_cannot_create_one",
+        &[],
+    ) {
+        return;
+    }
+
     let fixture = Fixture::new();
     let guard = crate::test_utils::EnvGuard::new(&["HOME"]);
     guard.set("HOME", fixture.root.to_str().unwrap());
