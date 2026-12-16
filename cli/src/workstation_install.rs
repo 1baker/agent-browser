@@ -294,7 +294,14 @@ pub fn run_workstation_command(args: &[String]) {
     if matches!(
         operation,
         Some(
-            "reconcile" | "backup" | "status" | "recover" | "finalize" | "gc" | "retain-generation"
+            "reconcile"
+                | "hold-status"
+                | "backup"
+                | "status"
+                | "recover"
+                | "finalize"
+                | "gc"
+                | "retain-generation"
         )
     ) && args.iter().any(|arg| arg == "--remote-view-settings")
     {
@@ -305,6 +312,7 @@ pub fn run_workstation_command(args: &[String]) {
     }
     match operation {
         Some("reconcile") => run_workstation_reconcile(json),
+        Some("hold-status") => run_hold_status(args.iter().any(|arg| arg == "--quiet")),
         Some("backup") => run_workstation_backup(json),
         Some("status") => run_workstation_upgrade_status(json),
         Some("recover") => run_workstation_upgrade_recover(args, json),
@@ -3021,17 +3029,8 @@ fn workstation_upgrade_readiness(
                 true,
             )
         };
-    let transaction_terminal = transaction.is_none_or(|transaction| {
-        matches!(
-            transaction.state,
-            UpgradeTransactionState::Accepted
-                | UpgradeTransactionState::OldGenerationRetirable
-                | UpgradeTransactionState::ClosedZeroEffect
-                | UpgradeTransactionState::RolledBackBeforeCommit
-                | UpgradeTransactionState::RolledBackAfterCommit
-                | UpgradeTransactionState::FailedPreservedOldGeneration
-        )
-    });
+    let transaction_terminal =
+        transaction.is_none_or(|transaction| upgrade_transaction_terminal(transaction.state));
     let ready = payload_ready
         && selected_generation_ready
         && runtime_convergence_ready
@@ -4419,8 +4418,134 @@ struct WorkstationReconcileReport {
     receipt_path: String,
 }
 
+fn upgrade_transaction_terminal(state: crate::runtime_adoption::UpgradeTransactionState) -> bool {
+    use crate::runtime_adoption::UpgradeTransactionState::*;
+    matches!(
+        state,
+        Accepted
+            | OldGenerationRetirable
+            | ClosedZeroEffect
+            | RolledBackBeforeCommit
+            | RolledBackAfterCommit
+            | FailedPreservedOldGeneration
+    )
+}
+
+/// Inspection only. The systemd condition must take no locks and never write state.
+fn workstation_maintenance_hold(root: &Path) -> Result<Option<&'static str>, String> {
+    use crate::runtime_adoption::{
+        RuntimeAdmissionDrain, UpgradeTransaction, RUNTIME_ADOPTION_SCHEMA_VERSION,
+    };
+
+    let adoption_dir = root.join(".agent-browser/runtime-adoption");
+    let drain_path = adoption_dir.join("admission-drain.json");
+    let draining = match fs::symlink_metadata(&drain_path) {
+        Ok(metadata) if metadata.is_file() => {
+            let body =
+                fs::read(&drain_path).map_err(display_io("read admission drain", &drain_path))?;
+            let drain: RuntimeAdmissionDrain = serde_json::from_slice(&body)
+                .map_err(|error| format!("Invalid workstation admission drain: {error}"))?;
+            if drain.schema_version != RUNTIME_ADOPTION_SCHEMA_VERSION
+                || !valid_upgrade_transaction_id(&drain.transaction_id)
+                || drain.candidate_generation_id.is_empty()
+            {
+                return Err("Invalid workstation admission drain schema or identity".to_string());
+            }
+            true
+        }
+        Ok(_) => return Err("Workstation admission drain must be a regular file".to_string()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(display_io("inspect admission drain", &drain_path)(error)),
+    };
+
+    let transaction_dir = adoption_dir.join("transactions");
+    let entries = match fs::read_dir(&transaction_dir) {
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(display_io("read upgrade transactions", &transaction_dir)(
+                error,
+            ))
+        }
+    };
+    let mut transaction_open = false;
+    for entry in entries.into_iter().flatten() {
+        let entry = entry.map_err(display_io("list upgrade transactions", &transaction_dir))?;
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        if !entry
+            .file_type()
+            .map_err(display_io("inspect upgrade transaction", &path))?
+            .is_file()
+        {
+            return Err(format!(
+                "Upgrade transaction must be a regular file: {}",
+                path.display()
+            ));
+        }
+        let body = fs::read(&path).map_err(display_io("read upgrade transaction", &path))?;
+        let transaction: UpgradeTransaction = serde_json::from_slice(&body)
+            .map_err(|error| format!("Invalid upgrade transaction {}: {error}", path.display()))?;
+        if transaction.schema_version != RUNTIME_ADOPTION_SCHEMA_VERSION
+            || !valid_upgrade_transaction_id(&transaction.transaction_id)
+            || path.file_stem().and_then(|name| name.to_str())
+                != Some(transaction.transaction_id.as_str())
+        {
+            return Err(format!(
+                "Invalid upgrade transaction schema or identity: {}",
+                path.display()
+            ));
+        }
+        transaction_open |= !upgrade_transaction_terminal(transaction.state);
+    }
+
+    if draining {
+        Ok(Some("workstation admission drain is active"))
+    } else if transaction_open {
+        Ok(Some("workstation transaction is open"))
+    } else {
+        Ok(None)
+    }
+}
+
+fn run_hold_status(quiet: bool) {
+    let (status, reason) =
+        match workstation_root().and_then(|root| workstation_maintenance_hold(&root)) {
+            Ok(None) => (0, "workstation maintenance is idle".to_string()),
+            Ok(Some(reason)) => (1, reason.to_string()),
+            // systemd treats condition exits 1–254 as skips. Invalid state still
+            // has its own exit code for operators and diagnostics.
+            Err(error) => (2, error),
+        };
+    if !quiet {
+        println!("{reason}");
+    }
+    exit(status);
+}
+
+fn require_idle_workstation_maintenance(root: &Path) -> Result<(), String> {
+    match workstation_maintenance_hold(root)? {
+        Some(reason) => Err(format!("maintenance refused: {reason}")),
+        None => Ok(()),
+    }
+}
+
 fn run_workstation_reconcile(json: bool) {
-    match reconcile_runtime_maintenance() {
+    let result = (|| {
+        if !cfg!(target_os = "linux") {
+            return Err("runtime reconciliation is only supported on Linux".to_string());
+        }
+        let root = workstation_root()?;
+        require_idle_workstation_maintenance(&root)?;
+        let _lock = WorkstationLock::acquire(&root)?;
+        // Close the race with an installer that acquired and released the lock
+        // between the first read and this maintenance invocation.
+        require_idle_workstation_maintenance(&root)?;
+        reconcile_runtime_maintenance(&root)
+    })();
+    match result {
         Ok(report) => println!("{}", runtime_reconcile_output(&report, json)),
         Err(error) if json => fail(&error, true),
         Err(error) => fail(
@@ -4463,12 +4588,8 @@ fn runtime_reconcile_log_field(value: Option<&str>, fallback: &str) -> String {
     bounded
 }
 
-fn reconcile_runtime_maintenance() -> Result<Value, String> {
-    if !cfg!(target_os = "linux") {
-        return Err("runtime reconciliation is only supported on Linux".to_string());
-    }
-    let root = workstation_root()?;
-    let paths = install_paths(&root);
+fn reconcile_runtime_maintenance(root: &Path) -> Result<Value, String> {
+    let paths = install_paths(root);
     let receipt_path = root.join(".agent-browser/convergence/runtime-monitor.json");
     let previous = read_runtime_monitor_receipt(&receipt_path)?;
     let now = runtime_monitor_epoch_seconds();
@@ -4511,7 +4632,6 @@ fn reconcile_runtime_maintenance() -> Result<Value, String> {
 
     let started_at = runtime_adoption_timestamp();
     let result: Result<Value, String> = (|| {
-        let _lock = WorkstationLock::acquire(&root)?;
         let native = installed_remote_view_settings(&paths)?.is_some() || native_workstation();
         require_installed_payload(&paths, native)?;
         if !native {
@@ -4573,8 +4693,8 @@ fn reconcile_runtime_maintenance() -> Result<Value, String> {
             }))
         })?;
         let normalized_terminal_transactions =
-            normalize_terminal_install_transactions_for_old_reader(&root)?;
-        let generation_gc = workstation_generation_gc_locked(&root, &paths, InstallMode::Apply)?;
+            normalize_terminal_install_transactions_for_old_reader(root)?;
+        let generation_gc = workstation_generation_gc_locked(root, &paths, InstallMode::Apply)?;
         Ok(serde_json::json!({
             "routeUsers": {
                 "reconciled": true,
@@ -4602,31 +4722,6 @@ fn reconcile_runtime_maintenance() -> Result<Value, String> {
                 "incident": Value::Null,
                 "effects": effects,
                 "summary": "unattended reconciliation and retention completed",
-                "receiptPath": receipt_path.display().to_string(),
-            });
-            write_private_json_atomic(&receipt_path, &report)?;
-            Ok(report)
-        }
-        Err(error) if runtime_monitor_blocked_by_active_upgrade(&root, &error) => {
-            let report = serde_json::json!({
-                "schemaVersion": "agent-browser.runtime-monitor.v1",
-                "executorBinarySha256": executor_binary_sha256,
-                "success": true,
-                "state": "healthy",
-                "skipped": true,
-                "startedAt": started_at,
-                "completedAt": runtime_adoption_timestamp(),
-                "observedAtEpochSeconds": runtime_monitor_epoch_seconds(),
-                "consecutiveFailures": 0,
-                "nextEligibleAtEpochSeconds": Value::Null,
-                "incident": Value::Null,
-                "effects": {
-                    "activeUpgrade": {
-                        "state": "in_progress",
-                        "maintenanceOwner": "workstation_install",
-                    },
-                },
-                "summary": "active workstation upgrade owns reconciliation; unattended pass skipped",
                 "receiptPath": receipt_path.display().to_string(),
             });
             write_private_json_atomic(&receipt_path, &report)?;
@@ -4729,13 +4824,6 @@ fn runtime_monitor_backoff_applies(
                 .and_then(Value::as_u64)
                 .is_some_and(|next_eligible| next_eligible > now)
     })
-}
-
-fn runtime_monitor_blocked_by_active_upgrade(root: &Path, error: &str) -> bool {
-    error.starts_with("workstation reconciliation is already active:")
-        && root
-            .join(".agent-browser/runtime-adoption/admission-drain.json")
-            .is_file()
 }
 
 pub(crate) fn runtime_monitor_status_json() -> Value {
@@ -16034,7 +16122,7 @@ fn render_units(
         (
             "agent-browser-runtime-interlock.service",
             format!(
-                "[Unit]\nDescription=agent-browser runtime health interlock\nAfter=agent-browser-dashboard.service network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\n{runtime_environment}ExecStart={binary} install workstation reconcile\nTimeoutStartSec=15min\n"
+                "[Unit]\nDescription=agent-browser runtime health interlock\nAfter=agent-browser-dashboard.service network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\n{runtime_environment}ExecCondition={binary} install workstation hold-status --quiet\nExecStart={binary} install workstation reconcile\nTimeoutStartSec=15min\n"
             ),
         ),
         (
@@ -16044,7 +16132,7 @@ fn render_units(
         (
             "agent-browser-guacamole-postgres-backup.service",
             format!(
-                "[Unit]\nDescription=Back up agent-browser Guacamole PostgreSQL\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\n{runtime_environment}ExecStart={binary} install workstation backup --json\nTimeoutStartSec=10min\n"
+                "[Unit]\nDescription=Back up agent-browser Guacamole PostgreSQL\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\n{runtime_environment}ExecCondition={binary} install workstation hold-status --quiet\nExecStart={binary} install workstation backup --json\nTimeoutStartSec=10min\n"
             ),
         ),
         (
@@ -17121,28 +17209,6 @@ mod tests {
         );
 
         assert!(!runtime_finalization_required(&transaction, &[]));
-    }
-
-    #[test]
-    fn runtime_monitor_treats_upgrade_owned_lock_contention_as_a_skip() {
-        let root = env::temp_dir().join(format!(
-            "agent-browser-runtime-monitor-upgrade-lock-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let drain = root.join(".agent-browser/runtime-adoption/admission-drain.json");
-        fs::create_dir_all(drain.parent().unwrap()).unwrap();
-        fs::write(&drain, b"{}").unwrap();
-
-        assert!(runtime_monitor_blocked_by_active_upgrade(
-            &root,
-            "workstation reconciliation is already active: fixture"
-        ));
-        assert!(!runtime_monitor_blocked_by_active_upgrade(
-            &root,
-            "unattended_process_gc_failed:fixture"
-        ));
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -18945,7 +19011,12 @@ mod tests {
             return;
         };
         env::set_var("AGENT_BROWSER_WORKSTATION_ROOT", root);
-        let mut args = vec!["install".into(), "workstation".into(), "reconcile".into()];
+        let mut args = vec!["install".into(), "workstation".into()];
+        if env::var_os("AGENT_BROWSER_TEST_HOLD_STATUS").is_some() {
+            args.extend(["hold-status".into(), "--quiet".into()]);
+        } else {
+            args.push("reconcile".into());
+        }
         if env::var_os("AGENT_BROWSER_TEST_INTERLOCK_JSON").is_some() {
             args.push("--json".into());
         }
@@ -18993,6 +19064,213 @@ mod tests {
             }
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hold_status_public_reconcile_preserves_gc_candidate_until_idle() {
+        use crate::runtime_adoption::UpgradeTransactionState;
+
+        let root = env::temp_dir().join(format!("maintenance-hold-{}", uuid::Uuid::new_v4()));
+        let mut fixture = ForwardAdoptionFixture::new(root);
+        fs::remove_file(&fixture.drain).unwrap();
+        fixture.transaction.state = UpgradeTransactionState::Planned;
+        fixture.transaction.terminal_result = None;
+        write_private_json_atomic(&fixture.ledger, &fixture.transaction).unwrap();
+        fs::create_dir_all(fixture.paths.binary.parent().unwrap()).unwrap();
+        create_generation_symlink(
+            &fixture.paths.current_selector.join("bin/agent-browser"),
+            &fixture.paths.binary,
+        )
+        .unwrap();
+        let candidate = fixture
+            .paths
+            .generations_dir
+            .join(&fixture.replacement.generation_id);
+        let reconcile = || {
+            Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "workstation_install::tests::runtime_interlock_failure_helper",
+                    "--nocapture",
+                ])
+                .env("HOME", &fixture.root)
+                .env("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1")
+                .env("AGENT_BROWSER_TEST_INTERLOCK_FAILURE_ROOT", &fixture.root)
+                .env("AGENT_BROWSER_TEST_INTERLOCK_JSON", "1")
+                .env(
+                    "AGENT_BROWSER_REMOTE_VIEW_ORIGIN",
+                    "https://fixture.invalid",
+                )
+                .output()
+                .unwrap()
+        };
+        let held = reconcile();
+        let candidate_preserved = candidate.exists();
+        let receipt_written = fixture
+            .root
+            .join(".agent-browser/convergence/runtime-monitor.json")
+            .exists();
+        assert!(
+            candidate_preserved && !receipt_written,
+            "held reconcile ran: {} {}",
+            String::from_utf8_lossy(&held.stdout),
+            String::from_utf8_lossy(&held.stderr)
+        );
+        assert!(!held.status.success());
+
+        fixture.transaction.state = UpgradeTransactionState::Accepted;
+        write_private_json_atomic(&fixture.ledger, &fixture.transaction).unwrap();
+        let idle = reconcile();
+        assert!(
+            idle.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&idle.stdout),
+            String::from_utf8_lossy(&idle.stderr)
+        );
+        assert!(!candidate.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hold_status_read_only_reports_idle_hold_and_invalid_state() {
+        use crate::runtime_adoption::UpgradeTransactionState;
+
+        let root = env::temp_dir().join(format!("hold-status-{}", uuid::Uuid::new_v4()));
+        let paths = install_paths(&root);
+        let mut transaction = new_upgrade_transaction(
+            &paths,
+            "fixture-generation".into(),
+            "a".repeat(64),
+            "b".repeat(64),
+        );
+        let journal = transaction_path(&root, &transaction.transaction_id);
+        let drain = root.join(".agent-browser/runtime-adoption/admission-drain.json");
+        let run = |expected| {
+            let started = std::time::Instant::now();
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "workstation_install::tests::runtime_interlock_failure_helper",
+                ])
+                .env("HOME", &root)
+                .env("AGENT_BROWSER_TEST_INTERLOCK_FAILURE_ROOT", &root)
+                .env("AGENT_BROWSER_TEST_HOLD_STATUS", "1")
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(expected),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.stderr.is_empty());
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        };
+
+        run(0);
+        assert!(!root.exists(), "idle inspection created state");
+        let lock = WorkstationLock::acquire(&root).unwrap();
+        run(0);
+        write_private_json_atomic(&journal, &transaction).unwrap();
+        run(1);
+        // A terminal journal sorting after an open one cannot mask the hold.
+        let mut later = transaction.clone();
+        later.transaction_id = "upgrade-zterminal".to_string();
+        later.state = UpgradeTransactionState::Accepted;
+        let later_path = transaction_path(&root, &later.transaction_id);
+        write_private_json_atomic(&later_path, &later).unwrap();
+        run(1);
+        transaction.state = UpgradeTransactionState::Accepted;
+        write_private_json_atomic(&journal, &transaction).unwrap();
+        run(0);
+        persist_admission_drain(&drain, &transaction).unwrap();
+        let before = [fs::read(&journal).unwrap(), fs::read(&drain).unwrap()];
+        run(1);
+        assert_eq!(
+            before,
+            [fs::read(&journal).unwrap(), fs::read(&drain).unwrap()]
+        );
+        fs::write(&drain, b"malformed").unwrap();
+        run(2);
+        persist_admission_drain(&drain, &transaction).unwrap();
+        let mut drain_json: Value = serde_json::from_slice(&fs::read(&drain).unwrap()).unwrap();
+        drain_json["schemaVersion"] = Value::String("unknown".into());
+        write_private_json_atomic(&drain, &drain_json).unwrap();
+        run(2);
+        fs::remove_file(&drain).unwrap();
+        transaction.schema_version = "unknown".into();
+        write_private_json_atomic(&journal, &transaction).unwrap();
+        run(2);
+        fs::write(&journal, b"malformed").unwrap();
+        run(2);
+        fs::remove_file(&journal).unwrap();
+        fs::create_dir(&journal).unwrap();
+        run(2);
+        drop(lock);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn hold_status_is_required_by_both_maintenance_generators() {
+        let units = render_units(
+            "/fixture/agent-browser",
+            Path::new("/fixture/support"),
+            Path::new("/fixture/guacamole.env"),
+            4848,
+        );
+        let mut timer_services: Vec<_> = units
+            .iter()
+            .filter(|(name, _)| name.ends_with(".timer"))
+            .flat_map(|(_, unit)| unit.lines().filter_map(|line| line.strip_prefix("Unit=")))
+            .collect();
+        timer_services.sort_unstable();
+        assert_eq!(
+            timer_services,
+            [
+                "agent-browser-guacamole-postgres-backup.service",
+                "agent-browser-runtime-interlock.service"
+            ]
+        );
+        let mut gated_services: Vec<_> = units
+            .iter()
+            .filter(|(_, unit)| {
+                unit.lines().any(|line| {
+                    line == "ExecCondition=/fixture/agent-browser install workstation hold-status --quiet"
+                })
+            })
+            .map(|(name, _)| *name)
+            .collect();
+        gated_services.sort_unstable();
+        assert_eq!(gated_services, timer_services);
+
+        let shell = include_str!("../../scripts/install-dashboard-user-service.sh");
+        let mut gated_shell_services: Vec<_> = shell
+            .split("cat > ")
+            .filter(|unit| {
+                unit.lines().any(|line| {
+                    line == "ExecCondition=$AGENT_BROWSER_BIN install workstation hold-status --quiet"
+                })
+            })
+            .map(|unit| {
+                let path_var = unit.split('"').nth(1).unwrap();
+                shell
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix(&format!("{}=\"", &path_var[1..]))
+                    })
+                    .unwrap()
+                    .trim_end_matches('"')
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        gated_shell_services.sort_unstable();
+        assert_eq!(gated_shell_services, gated_services);
+        assert!(!shell.contains("Wants=agent-browser-dashboard.service"));
+        assert!(!shell.contains("start agent-browser-runtime-interlock.service"));
     }
 
     #[test]
@@ -23172,8 +23450,13 @@ exit 83
                 stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
             ).unwrap();
         });
+        assert!(workstation_maintenance_hold(&fixture.root)
+            .unwrap()
+            .is_some());
+        let install_lock = WorkstationLock::acquire(&fixture.root).unwrap();
         let report =
             reconcile_workstation_locked_for_upgrade(&fixture.root, &paths, None, &[]).unwrap();
+        drop(install_lock);
         server.join().unwrap();
         assert!(report.success);
         assert!(report.route_pool.is_empty());

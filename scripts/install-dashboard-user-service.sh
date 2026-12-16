@@ -53,11 +53,12 @@ cat > "$INTERLOCK_UNIT_PATH" <<UNIT
 Description=agent-browser runtime health interlock
 Documentation=https://github.com/CochranResearchGroup/agent-browser
 After=agent-browser-dashboard.service network-online.target
-Wants=agent-browser-dashboard.service network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
 Environment=PATH=$PATH
+ExecCondition=$AGENT_BROWSER_BIN install workstation hold-status --quiet
 ExecStart=$AGENT_BROWSER_BIN install workstation reconcile
 TimeoutStartSec=5min
 
@@ -92,6 +93,7 @@ StartLimitBurst=4
 [Service]
 Type=oneshot
 Environment=PATH=$PATH
+ExecCondition=$AGENT_BROWSER_BIN install workstation hold-status --quiet
 ExecStart=/usr/bin/bash $POSTGRES_DURABILITY_BIN backup
 TimeoutStartSec=10min
 Restart=on-failure
@@ -120,7 +122,6 @@ systemctl --user enable --now \
   agent-browser-dashboard.service \
   agent-browser-runtime-interlock.timer \
   agent-browser-guacamole-postgres-backup.timer
-systemctl --user start agent-browser-runtime-interlock.service
 systemctl --user status agent-browser-dashboard.service --no-pager
 systemctl --user status agent-browser-runtime-interlock.timer --no-pager
 systemctl --user show agent-browser-runtime-interlock.service \

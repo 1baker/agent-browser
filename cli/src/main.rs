@@ -2147,6 +2147,21 @@ fn main() {
     }
 
     let args: Vec<String> = env::args().skip(1).collect();
+    // The systemd condition is read-only even if service-mode variables
+    // are present. Dispatch before loading the workstation environment.
+    if matches!(args.as_slice(), [command, scope, operation, ..]
+        if command == "install" && scope == "workstation" && operation == "hold-status")
+    {
+        if args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+        {
+            print_command_help("install");
+        } else {
+            workstation_install::run_workstation_command(&args);
+        }
+        return;
+    }
     #[cfg(target_os = "linux")]
     if let Some(desktop_args) = match args.as_slice() {
         [command, rest @ ..] if command == "desktops" => Some(rest),
