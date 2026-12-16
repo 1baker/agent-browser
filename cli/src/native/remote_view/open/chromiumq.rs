@@ -498,6 +498,14 @@ pub(crate) fn select_profile<'a>(
 pub(crate) fn profile_processes(
     profile: &std::path::Path,
 ) -> Result<Vec<crate::process_identity::ObservedProcessIdentity>, String> {
+    scan_profile_processes(profile, false)
+}
+
+#[cfg(target_os = "linux")]
+fn scan_profile_processes(
+    profile: &std::path::Path,
+    require_complete_inventory: bool,
+) -> Result<Vec<crate::process_identity::ObservedProcessIdentity>, String> {
     use crate::process_identity::{command_line_option_value, observe_process, ProcessObservation};
     let mut matches = Vec::new();
     for entry in
@@ -515,11 +523,10 @@ pub(crate) fn profile_processes(
         // unrelated process through the namespace observer would be excessive.
         let raw = match std::fs::read(entry.path().join("cmdline")) {
             Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                ) =>
+                if !require_complete_inventory
+                    && error.kind() == std::io::ErrorKind::PermissionDenied =>
             {
                 continue
             }
@@ -530,12 +537,23 @@ pub(crate) fn profile_processes(
             .filter(|arg| !arg.is_empty())
             .map(|arg| String::from_utf8_lossy(arg).into_owned())
             .collect::<Vec<_>>();
-        if command_line_option_value(&args, "--type").is_none()
-            && command_line_option_value(&args, "--user-data-dir")
-                .and_then(|path| std::fs::canonicalize(path).ok())
-                .as_deref()
-                == Some(profile)
-        {
+        if command_line_option_value(&args, "--type").is_some() {
+            continue;
+        }
+        let Some(candidate) = command_line_option_value(&args, "--user-data-dir") else {
+            continue;
+        };
+        // A relative profile argument is relative to that process, not this
+        // recovery command. Without an absolute candidate we cannot rule it out.
+        if require_complete_inventory && !std::path::Path::new(candidate).is_absolute() {
+            return Err("chromiumq_process_inventory_unavailable".into());
+        }
+        let candidate = match std::fs::canonicalize(candidate) {
+            Ok(candidate) => candidate,
+            Err(_) if !require_complete_inventory => continue,
+            Err(_) => return Err("chromiumq_process_inventory_unavailable".into()),
+        };
+        if candidate == profile {
             let ProcessObservation::Observed(process) = observe_process(pid) else {
                 return Err("chromiumq_profile_process_changed: rerun chromiumQ".into());
             };
@@ -817,6 +835,154 @@ mod tests {
                 .id,
             "handoff"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    const ABSENT_PID: u32 = 4_194_305;
+    #[cfg(target_os = "linux")]
+    const PRIOR_BOOT: &str = "linux:00000000-0000-4000-8000-000000000001";
+
+    #[cfg(target_os = "linux")]
+    fn persisted_chromiumq_attachment(
+        pid: u32,
+        boot_epoch: &str,
+    ) -> (
+        crate::native::browser_session_store::BrowserSessionSqliteStore,
+        BrowserSessionState,
+        agent_browser_service_model::BrowserLaunchIntent,
+        std::path::PathBuf,
+    ) {
+        use crate::native::browser_session_store::BrowserSessionSqliteStore;
+        use agent_browser_service_model::{
+            BrowserLaunch, BrowserLaunchCustodyStore, BrowserLaunchIntent, BrowserProfileCatalog,
+            BrowserProfileCatalogEntry, BrowserProfileKind, RecordedProcessIdentity,
+            RemoteViewAssignmentRecord, RemoteViewFixedDesktop,
+        };
+
+        let db = BrowserSessionSqliteStore::default_sqlite_path().unwrap();
+        let directory = db.parent().unwrap();
+        let (mut store, _) =
+            BrowserSessionSqliteStore::open_or_migrate(directory, &directory.join("legacy.json"))
+                .unwrap();
+        let profile = directory.join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        let mut catalog = BrowserProfileCatalog::default();
+        catalog.profiles.insert(
+            PROFILE.into(),
+            BrowserProfileCatalogEntry {
+                id: PROFILE.into(),
+                name: PROFILE.into(),
+                user_data_dir: profile.to_str().unwrap().into(),
+                kind: BrowserProfileKind::Named,
+            },
+        );
+        store.save_profile_catalog(&catalog).unwrap();
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../docs/dev/contracts/remote-view-application-r3.v1.fixture.json"
+        ))
+        .unwrap();
+        let assignment: RemoteViewAssignmentRecord =
+            serde_json::from_value(fixture["assignment"].clone()).unwrap();
+        let (mut state, mut browser) = chromiumq_attachment_fixture(false);
+        browser.pid = pid;
+        browser.desktop = Some(RemoteViewFixedDesktop {
+            desktop_id: assignment.desktop_id.clone(),
+            generation: assignment.generation,
+            friendly_route_label: "fixture".into(),
+        });
+        state.sessions.get_mut("session").unwrap().name = SESSION.into();
+        state.browsers.insert(browser.id.clone(), browser.clone());
+        let baseline = store.load_session_state().unwrap();
+        let intent = BrowserLaunchIntent {
+            intent_id: uuid::Uuid::new_v4().to_string(),
+            profile_id: PROFILE.into(),
+            assignment,
+        };
+        store.admit_launch_intent(&intent, &baseline).unwrap();
+        store
+            .observe_launch_intent(
+                &intent,
+                &BrowserLaunch {
+                    process_identity: Some(RecordedProcessIdentity {
+                        pid: browser.pid,
+                        start_token: format!("{boot_epoch}:123"),
+                        executable_path: Some("/fixture/chromium".into()),
+                        browser_family: None,
+                    }),
+                    browser_id: browser.id,
+                    pid: browser.pid,
+                    cdp_endpoint: browser.cdp_endpoint,
+                    desktop: browser.desktop,
+                },
+            )
+            .unwrap();
+        store
+            .publish_launch_intent(&intent, &baseline, &state)
+            .unwrap();
+        (store, state, intent, profile)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chromiumq_recover_attachment_settles_proven_absence() {
+        use agent_browser_service_model::{BrowserLaunchCustodyStore, LaunchCustodyAdmission};
+        let (mut store, state, mut intent, profile) =
+            persisted_chromiumq_attachment(ABSENT_PID, PRIOR_BOOT);
+        let lock = profile.join("SingletonLock");
+        std::os::unix::fs::symlink("unknown-host-42", &lock).unwrap();
+        assert_eq!(
+            recovery::recover(SESSION, None).unwrap_err(),
+            "chromiumq_attachment_binding_changed"
+        );
+        assert_eq!(store.load_session_state().unwrap(), state);
+        std::fs::remove_file(lock).unwrap();
+
+        let result = recovery::recover(SESSION, None).unwrap();
+        assert_eq!(
+            result,
+            json!({"status":"settled","sessionId":"session","browserId":"browser"})
+        );
+        let current = store.load_session_state().unwrap();
+        assert!(current
+            .sessions
+            .values()
+            .all(|session| session.name != SESSION));
+        assert!(current.browsers.is_empty());
+        assert_eq!(current.session_history[0].name, SESSION);
+        assert_eq!(current.tab_history[0].id, "tab");
+        assert!(current.remote_view_tab_handoffs["handoff"].target_expired);
+        assert!(profile.read_dir().unwrap().next().is_none());
+
+        // The next ordinary open can reserve a new browser for the profile.
+        intent.intent_id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            store.admit_launch_intent(&intent, &current).unwrap(),
+            LaunchCustodyAdmission::New
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chromiumq_recover_attachment_refuses_missing_pid_on_same_boot() {
+        let boot = crate::process_identity::current_boot_epoch().unwrap();
+        let (store, state, _, _) = persisted_chromiumq_attachment(ABSENT_PID, &boot);
+        assert_eq!(
+            recovery::recover(SESSION, None).unwrap_err(),
+            "chromiumq_attachment_binding_changed"
+        );
+        assert_eq!(store.load_session_state().unwrap(), state);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chromiumq_recover_attachment_refuses_present_pid_from_prior_boot() {
+        let (store, state, _, _) = persisted_chromiumq_attachment(std::process::id(), PRIOR_BOOT);
+        assert_eq!(
+            recovery::recover(SESSION, None).unwrap_err(),
+            "chromiumq_attachment_binding_changed"
+        );
+        assert_eq!(store.load_session_state().unwrap(), state);
     }
 
     #[test]

@@ -6500,10 +6500,13 @@ Examples:
             r#"
 Usage: agent-browser --session <s> recover-attachment [--handoff <id>] --json
 
-Recover the attachment of an existing, identity-verified chromiumQ session.
+Recover an existing chromiumQ attachment.
 By default, use the session's current live target and bind a handoff if needed.
 --handoff selects a verified live handoff in the same session instead.
 The JSON includes live target and handoff IDs, counts and retired fallback IDs.
+On Linux, the command without --handoff can also settle the chromiumq-baker-personal
+registration from a prior boot when the recorded PID and any profile process are
+proven absent. A settled result lets you run agent-browser chromiumq to reopen.
 Recovery does not start a browser, activate or close tabs, or write to the profile.
 "#
         }
@@ -8079,7 +8082,7 @@ Setup:
   doctor windows-browser     Diagnose WSL to Windows browser CDP routing
   doctor remote-view         Diagnose Guacamole and RDP remote-view setup
   chromiumq                  Open or attach baker-personal in Remote View
-  recover-attachment         Repair an existing chromiumQ attachment
+  recover-attachment         Repair or settle an existing chromiumQ attachment
   remote-view open <url>     Open a route-bound remote-headed browser and return view URLs
   setup windows-browser      Print a reviewed PowerShell setup script for Windows browser routing
   install --with-deps        Also install system dependencies (Linux)
