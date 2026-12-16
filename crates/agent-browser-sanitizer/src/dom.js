@@ -559,16 +559,33 @@
                 beforeRetry = true;
                 return applyRefused(guard);
             };
-            const postApplyRefused = reason => reason === "detector_apply_refused"
-                ? applyRefused("post_apply_mismatch") : refused(reason);
+            const checkApplied = () => {
+                if (globalThis[key] !== restore) return "post_apply_check_failed";
+                const mismatched = detectorNodes.findIndex((node, index) =>
+                    !node.isConnected || node.data !== effective[index]);
+                if (mismatched !== -1) {
+                    return detectorNodes[mismatched].isConnected
+                        ? "post_apply_edit_mismatch" : "post_apply_node_disconnected";
+                }
+                if (JSON.stringify(renderedNow()) !== JSON.stringify(after)) {
+                    return "post_apply_rendered_text_changed";
+                }
+                if (!inScannedScope()) return "detector_scope_changed";
+                if (!checks.every(([reason, check]) => reason === "text_check_failed" || check())) {
+                    return "post_apply_check_failed";
+                }
+                return true;
+            };
+            const postApplyRefused = guard => guard === "detector_scope_changed"
+                ? scopeChanged() : applyRefused(guard);
             restore.applyDetector = edits => {
                 beforeRetry = false;
                 if (!Array.isArray(edits) || edits.length !== before.length) {
                     return applyRefused("edits_length");
                 }
                 if (after) {
-                    const reason = restore.checkDetector();
-                    if (reason !== true) return postApplyRefused(reason);
+                    const checked = checkApplied();
+                    if (checked !== true) return postApplyRefused(checked);
                 } else {
                     if (globalThis[key] !== restore) return refused("detector_apply_refused");
                     const failed = checks.find(([, check]) => !check());
@@ -595,17 +612,11 @@
                 effective = effective.map((value, index) => edits[index] ?? value);
                 after = renderedNow();
                 restore.checkDetector = () => {
-                    if (globalThis[key] !== restore || !editsIntact()
-                        || JSON.stringify(renderedNow()) !== JSON.stringify(after)) {
-                        return "detector_apply_refused";
-                    }
-                    if (!inScannedScope()) return "detector_scope_changed";
-                    if (!checks.every(([reason, check]) => reason === "text_check_failed" || check())) {
-                        return "detector_apply_refused";
-                    }
-                    return true;
+                    const checked = checkApplied();
+                    return checked === true || checked === "detector_scope_changed"
+                        ? checked : "detector_apply_refused";
                 };
-                const checked = restore.checkDetector();
+                const checked = checkApplied();
                 if (checked !== true) return postApplyRefused(checked);
                 const scopedAfter = viewportOnly ? detectorViewport() : null;
                 const rendered = scopedAfter ? scopedAfter.rendered : after.join("\n");

@@ -1059,7 +1059,10 @@ fn detector_apply_guard(result: &Value) -> Option<&'static str> {
     [
         "edits_length",
         "edits_not_intact",
-        "post_apply_mismatch",
+        "post_apply_edit_mismatch",
+        "post_apply_node_disconnected",
+        "post_apply_rendered_text_changed",
+        "post_apply_check_failed",
         "check:text_check_failed",
         "check:viewport_check_failed",
         "check:mask_check_failed:media",
@@ -2351,7 +2354,10 @@ mod tests {
             ("check:text_check_failed", true, 3, 2, true),
             ("edits_not_intact", false, 1, 1, true),
             ("edits_length", true, 1, 0, true),
-            ("post_apply_mismatch", true, 1, 0, true),
+            ("post_apply_edit_mismatch", true, 1, 0, true),
+            ("post_apply_node_disconnected", true, 1, 0, true),
+            ("post_apply_rendered_text_changed", true, 1, 0, true),
+            ("post_apply_check_failed", true, 1, 0, true),
             ("check:unexpected_fixture_value", true, 1, 0, false),
         ] {
             let collections = Cell::new(0);
