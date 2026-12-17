@@ -47,14 +47,13 @@ use tokio_tungstenite::tungstenite::Message;
 
 #[cfg(unix)]
 async fn play(fixture: fixture::Fixture) {
-    let mut socket = fixture.accept().await;
-    for index in 0..3 {
-        socket.send(fixture::frame(index)).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(350)).await;
-    }
+    let mut socket = fixture.accept().await.expect("synthetic viewer connection");
     let mut index = 0;
+    let mut ticks = tokio::time::interval(Duration::from_millis(350));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            biased;
             message = socket.next() => match message {
                 Some(Ok(Message::Close(_))) => {
                     let _ = socket.flush().await;
@@ -63,7 +62,7 @@ async fn play(fixture: fixture::Fixture) {
                 None | Some(Err(_)) => return,
                 _ => {}
             },
-            _ = tokio::time::sleep(Duration::from_millis(350)) => {
+            _ = ticks.tick() => {
                 if socket.send(fixture::frame(index)).await.is_err() {
                     return;
                 }

@@ -1,8 +1,7 @@
 //! Local synthetic stream fixture, shared by the example and the binary tests.
 use base64::Engine;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::io;
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -31,11 +30,20 @@ impl Fixture {
             root.join(format!("{SESSION}.version")),
             env!("CARGO_PKG_VERSION"),
         )?;
-        let mut digest = Sha256::new();
-        io::copy(&mut std::fs::File::open(viewer)?, &mut digest)?;
+        let mut reader = io::BufReader::with_capacity(64 * 1024, std::fs::File::open(viewer)?);
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        loop {
+            let bytes = reader.fill_buf()?;
+            if bytes.is_empty() {
+                break;
+            }
+            digest.update(bytes);
+            let count = bytes.len();
+            reader.consume(count);
+        }
         std::fs::write(
             root.join(format!("{SESSION}.sha256")),
-            format!("{:x}", digest.finalize()),
+            hex::encode(digest.finish().as_ref()),
         )?;
         std::fs::write(root.join(format!("{SESSION}.stream")), port.to_string())?;
         std::fs::write(root.join("daemon-config.json"), b"{}\n")?;
@@ -72,12 +80,21 @@ impl Fixture {
         })
     }
 
-    pub async fn accept(&self) -> WebSocketStream<tokio::net::TcpStream> {
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), self.stream.accept())
-            .await
-            .expect("viewer did not connect")
-            .unwrap();
-        tokio_tungstenite::accept_async(stream).await.unwrap()
+    pub async fn accept(&self) -> Result<WebSocketStream<tokio::net::TcpStream>, String> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (stream, _) = self
+                .stream
+                .accept()
+                .await
+                .map_err(|error| format!("fixture TCP accept failed: {error}"))?;
+            tokio_tungstenite::accept_async(stream)
+                .await
+                .map_err(|error| format!("fixture WebSocket handshake failed: {error}"))
+        })
+        .await
+        .map_err(|_| {
+            "viewer did not connect and complete its WebSocket handshake within 5 s".to_string()
+        })?
     }
 }
 

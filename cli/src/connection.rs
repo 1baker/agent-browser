@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -832,10 +831,20 @@ fn daemon_version_matches(session: &str) -> bool {
 }
 
 fn file_sha256(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    Ok(format!("{:x}", hasher.finalize()))
+    // Keep executable proof within connection deadlines even for large debug
+    // binaries, without allocating a buffer the size of the executable.
+    let read_error = |error| format!("Failed to read {}: {error}", path.display());
+    let mut file = fs::File::open(path).map_err(read_error)?;
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(hex::encode(digest.finish().as_ref())),
+            Ok(count) => digest.update(&buffer[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(read_error(error)),
+        }
+    }
 }
 
 fn current_executable_sha256() -> Result<String, String> {

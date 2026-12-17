@@ -13,13 +13,7 @@ fn stream_view_non_tty_refuses_before_connect() {
     daemon.set_nonblocking(true).unwrap();
     stream.set_nonblocking(true).unwrap();
 
-    let result = Command::new(env!("CARGO_BIN_EXE_agent-browser"))
-        .env_clear()
-        .env("HOME", &root)
-        .env("AGENT_BROWSER_SOCKET_DIR", &root)
-        .args(["--session", "test-s0", "stream", "view"])
-        .output()
-        .unwrap();
+    let result = cli(&root).arg("view").output().unwrap();
     let daemon_error = daemon.accept().unwrap_err();
     let stream_error = stream.accept().unwrap_err();
     std::fs::remove_dir_all(root).unwrap();
@@ -55,12 +49,14 @@ const START: &[u8] = b"\x1bP";
 const CLEANUP: &[u8] = b"\x1b\\\x1b[2J\x1b[H\x1b[?25h";
 const PAUSE: &[u8] = b"[paused: no frames]";
 
-fn cli(fixture: &Fixture) -> Command {
+fn cli(root: &Path) -> Command {
     let mut command = Command::new(VIEWER);
     command
         .env_clear()
-        .env("HOME", &fixture.root)
-        .env("AGENT_BROWSER_SOCKET_DIR", &fixture.root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("TERM", "xterm-256color")
+        .env("HOME", root)
+        .env("AGENT_BROWSER_SOCKET_DIR", root)
         .env("AGENT_BROWSER_RUNTIME_HOST", "0")
         .args(["--session", SESSION, "stream"]);
     command
@@ -108,7 +104,7 @@ impl Pty {
             unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
             0
         );
-        let child = cli(fixture)
+        let child = cli(&fixture.root)
             .arg("view")
             .args(flags)
             .stdin(Stdio::null())
@@ -122,6 +118,21 @@ impl Pty {
             child,
             output: Vec::new(),
         }
+    }
+
+    async fn connect(
+        &mut self,
+        fixture: &Fixture,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        fixture.accept().await.unwrap_or_else(|error| {
+            let status = self.child.try_wait();
+            self.read();
+            let captured = &self.output[self.output.len().saturating_sub(2048)..];
+            panic!(
+                "{error}; viewer status: {status:?}; PTY output including stderr: {:?}",
+                String::from_utf8_lossy(captured)
+            );
+        })
     }
 
     fn read(&mut self) {
@@ -266,7 +277,7 @@ fn persisted(fixture: &Fixture) -> Vec<Vec<u8>> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stream_view_endpoint_and_view_only_distinct_pixels() {
     let mut fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
-    let mut status_command = cli(&fixture);
+    let mut status_command = cli(&fixture.root);
     let status =
         tokio::task::spawn_blocking(move || status_command.arg("status").output().unwrap())
             .await
@@ -278,7 +289,7 @@ async fn stream_view_endpoint_and_view_only_distinct_pixels() {
     assert_eq!(status_request["action"], "stream_status");
     let before = persisted(&fixture);
     let mut pty = Pty::spawn(&fixture, &[]);
-    let mut socket = fixture.accept().await;
+    let mut socket = pty.connect(&fixture).await;
     socket.send(Message::Ping(vec![42])).await.unwrap();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), socket.next())
@@ -329,7 +340,7 @@ async fn stream_view_endpoint_and_view_only_distinct_pixels() {
 async fn stream_view_resize_and_sigterm_cleanup() {
     let fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
     let mut pty = Pty::spawn(&fixture, &[]);
-    let mut socket = fixture.accept().await;
+    let mut socket = pty.connect(&fixture).await;
     socket.send(frame(0)).await.unwrap();
     pty.until(|bytes| images(bytes).len() == 1).await;
     let before = pty.output.len();
@@ -389,7 +400,7 @@ async fn start_partial_draw(
 async fn stream_view_blocked_terminal_exits_even_if_cleanup_cannot_write() {
     let fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
     let mut pty = Pty::spawn(&fixture, &["--stale-ms", "5000"]);
-    let mut socket = fixture.accept().await;
+    let mut socket = pty.connect(&fixture).await;
     start_partial_draw(&mut pty, &mut socket).await;
 
     // Leave the PTY full. Neither the cleanup attempt nor reporting the
@@ -409,7 +420,7 @@ async fn stream_view_blocked_terminal_exits_even_if_cleanup_cannot_write() {
 async fn stream_view_blocked_terminal_recovers_for_cleanup() {
     let fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
     let mut pty = Pty::spawn(&fixture, &["--stale-ms", "5000"]);
-    let mut socket = fixture.accept().await;
+    let mut socket = pty.connect(&fixture).await;
     start_partial_draw(&mut pty, &mut socket).await;
     // The first write has timed out, but cleanup still has time to run.
     tokio::time::sleep(Duration::from_millis(575)).await;
@@ -422,7 +433,7 @@ async fn stream_view_blocked_terminal_recovers_for_cleanup() {
 async fn stream_view_interrupt_leaves_a_usable_terminal() {
     let fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
     let mut pty = Pty::spawn(&fixture, &["--stale-ms", "5000"]);
-    let mut socket = fixture.accept().await;
+    let mut socket = pty.connect(&fixture).await;
     start_partial_draw(&mut pty, &mut socket).await;
     pty.signal(libc::SIGINT);
     assert!(pty.finish().await.success());
@@ -441,7 +452,7 @@ async fn stream_view_interrupt_leaves_a_usable_terminal() {
 async fn stream_view_stale_deadline_resets_and_fresh_frames_resume() {
     let fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
     let mut pty = Pty::spawn(&fixture, &["--stale-ms", "450"]);
-    let mut socket = fixture.accept().await;
+    let mut socket = pty.connect(&fixture).await;
     let first = Instant::now();
     socket.send(frame(0)).await.unwrap();
     pty.until(|bytes| images(bytes).len() == 1).await;
@@ -477,7 +488,7 @@ async fn stream_view_stale_deadline_resets_and_fresh_frames_resume() {
 async fn stream_view_discards_expired_pending_frame_and_limits_burst() {
     let fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
     let mut pty = Pty::spawn(&fixture, &["--fps", "1", "--stale-ms", "250"]);
-    let mut socket = fixture.accept().await;
+    let mut socket = pty.connect(&fixture).await;
     socket.send(frame(0)).await.unwrap();
     pty.until(|bytes| images(bytes).len() == 1).await;
     socket.send(frame(1)).await.unwrap();
@@ -493,7 +504,7 @@ async fn stream_view_discards_expired_pending_frame_and_limits_burst() {
 
     let fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
     let mut pty = Pty::spawn(&fixture, &[]);
-    let mut socket = fixture.accept().await;
+    let mut socket = pty.connect(&fixture).await;
     let first = tokio::time::Instant::now();
     for index in 0..20_u8 {
         tokio::time::sleep_until(first + Duration::from_millis(u64::from(index) * 50)).await;
