@@ -311,10 +311,16 @@ pub(crate) async fn shared_managed_request_selected(
     if !ordinary_managed_action(action) {
         return Ok(false);
     }
+    let viewport_release = action == "viewport_release";
     tokio::task::spawn_blocking(move || {
         let host = shared
             .lock()
             .map_err(|_| "browser_session_host_lock_poisoned")?;
+        if viewport_release {
+            return Ok(host
+                .as_ref()
+                .is_some_and(|host| matching_ordinary_session(host.state(), &name, &command)));
+        }
         if let Some(host) = host.as_ref() {
             return Ok(host.effects.admits_ordinary_sessions()
                 || matching_ordinary_session(host.state(), &name, &command));
@@ -916,6 +922,18 @@ pub(crate) async fn execute_shared_managed_command(
         let mut host = shared
             .lock()
             .map_err(|_| "browser_session_host_lock_poisoned")?;
+        if command["action"] == "viewport_release" {
+            let Some(host) = host
+                .as_mut()
+                .filter(|host| matching_ordinary_session(host.state(), &name, &command))
+            else {
+                return Ok(None);
+            };
+            require_managed_runtime_admission("viewport_release", &command)?;
+            return host
+                .execute_existing_no_launch(&name, None, command)
+                .map(Some);
+        }
         if host.is_none() {
             if !super::browser_session_remote_view::remote_view_settings_present()
                 && !matching_ordinary_session(
@@ -3257,12 +3275,28 @@ where
         if lane_owner_browser.is_some_and(|id| id != browser.id) {
             return Err("no_launch_admission_unavailable".into());
         }
-        let tab = session
-            .current_tab_id
-            .as_ref()
-            .and_then(|id| state.tabs.get(id))
-            .filter(|tab| tab.browser_id == browser.id && tab.session_id == session.id)
-            .ok_or("no_launch_target_absent")?;
+        let tab = if command["action"] == "viewport_release" {
+            let target = command["targetId"]
+                .as_str()
+                .ok_or("viewport_release_target_required")?;
+            let mut tabs = state.tabs.values().filter(|tab| {
+                tab.target_id == target
+                    && tab.browser_id == browser.id
+                    && tab.session_id == session.id
+            });
+            let tab = tabs.next().ok_or("viewport_release_target_not_owned")?;
+            if tabs.next().is_some() {
+                return Err("viewport_release_target_ambiguous".into());
+            }
+            tab
+        } else {
+            session
+                .current_tab_id
+                .as_ref()
+                .and_then(|id| state.tabs.get(id))
+                .filter(|tab| tab.browser_id == browser.id && tab.session_id == session.id)
+                .ok_or("no_launch_target_absent")?
+        };
 
         let profile = self
             .catalog

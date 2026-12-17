@@ -315,6 +315,13 @@ or viewport point such as `240,180` is accepted. Supply a duration from 100 to
 10000 milliseconds. The left mouse button is used by default and can be
 specified with `--button left`. Read `held_ms` in the result for actual timing.
 
+### Release a target's device metrics override
+
+Use `agent-browser set viewport-release <target-id>` in the runtime session
+that already owns the target's CDP attachment. The service request action is
+`viewport_release` with the exact `targetId`. Acknowledgement confirms that
+Chrome accepted the clear. Verify the resulting dimensions separately.
+
 ## Private browser activity holds
 
 If a command returns `private_epoch_held` or a viewer withholds protected data,

@@ -189,6 +189,7 @@ pub(crate) fn cdp_free_launch_response(
         "url",
         "title",
         "viewport",
+        "viewport_release",
         "user_agent",
         "emulatemedia",
         "timezone",
@@ -315,6 +316,13 @@ pub(crate) async fn handle_cdp_detach(
         .and_then(Value::as_object)
         .ok_or_else(|| "cdp_detach requires serviceTabHandle".to_string())?;
     validate_service_tab_handle_for_daemon(handle, cmd, state)?;
+    if let Some((target_id, manager)) = handle
+        .get("targetId")
+        .and_then(Value::as_str)
+        .zip(state.browser.as_mut())
+    {
+        manager.release_tracked_viewport(target_id).await?;
+    }
     let detached_at = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());

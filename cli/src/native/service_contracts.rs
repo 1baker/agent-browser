@@ -219,6 +219,7 @@ pub const SERVICE_REQUEST_ACTIONS: &[&str] = &[
     "url",
     "title",
     "viewport",
+    "viewport_release",
     "user_agent",
     "emulatemedia",
     "timezone",

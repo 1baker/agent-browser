@@ -52,7 +52,7 @@ use super::browser_context::{
 };
 use super::browser_download::{handle_download, handle_waitfordownload};
 use super::browser_emulation::{handle_device, handle_set_media};
-use super::browser_emulation::{handle_user_agent, handle_viewport};
+use super::browser_emulation::{handle_user_agent, handle_viewport, handle_viewport_release};
 use super::browser_frame::{
     handle_frame, handle_mainframe, handle_waitforfunction, handle_waitforloadstate,
     handle_waitforurl,
@@ -1363,9 +1363,20 @@ async fn execute_command_after_navigation_admission(
     if native_handle_command {
         // A supplied child handle is an exact authority and target boundary for
         // ordinary native commands too. Never auto-launch around its refusal.
-        if let Err(error) =
+        let admission = if action == "viewport_release" {
+            match cmd["serviceTabHandle"].as_object() {
+                Some(handle) => {
+                    super::action_runtime::runtime::validate_service_tab_handle_for_daemon(
+                        handle, cmd, state,
+                    )
+                    .map(|_| ())
+                }
+                None => Err("serviceTabHandle must be an object".into()),
+            }
+        } else {
             crate::native::service_probe::ensure_retained_service_tab_browser(cmd, state).await
-        {
+        };
+        if let Err(error) = admission {
             return error_response(&id, &error);
         }
         let Some(target_id) = cmd["serviceTabHandle"]["targetId"].as_str() else {
@@ -1415,19 +1426,27 @@ async fn execute_command_after_navigation_admission(
                 // The focus handler activates this exact target while holding
                 // its controller-authority fence. Preparation must not activate
                 // it before that fence covers the first visible effect.
-            } else if action != "dialog" || !exact_target_is_active {
+            } else if action != "viewport_release"
+                && (action != "dialog" || !exact_target_is_active)
+            {
                 if let Err(error) = manager.tab_switch_target_id(target_id).await {
                     return error_response(&id, &error);
                 }
             }
         }
     }
-    let skip_launch = action_skips_browser_launch(action)
+    let skip_launch = action == "viewport_release"
+        || action_skips_browser_launch(action)
         || native_handle_command
         || (action == "evaluate" && cmd.get("serviceTabHandle").is_some());
-    if !skip_launch && !state.browser_session_manager_owned {
+    if (!skip_launch || action == "viewport_release") && !state.browser_session_manager_owned {
         if let Some(blocker) = active_manual_seeding_cdp_blocker(cmd, state) {
             return error_response(&id, &blocker);
+        }
+    }
+    if action == "viewport_release" {
+        if let Some(mismatch) = active_browser_profile_mismatch(cmd, state) {
+            return error_response(&id, &mismatch);
         }
     }
     let mut cold_owned_launch = false;
@@ -1650,6 +1669,7 @@ async fn execute_command_after_navigation_admission(
                 handle_service_controller_lease_takeover(cmd, state).await
             }
             "viewport" => handle_viewport(cmd, state).await,
+            "viewport_release" => handle_viewport_release(cmd, state).await,
             "useragent" | "user_agent" => handle_user_agent(cmd, state).await,
             "set_media" => handle_set_media(cmd, state).await,
             "download" => handle_download(cmd, state).await,

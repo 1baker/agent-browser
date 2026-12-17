@@ -6618,6 +6618,18 @@ mod tests {
     }
 
     #[test]
+    fn viewport_release_service_request_preserves_owner_lane_and_target() {
+        let body = r#"{"action":"viewport_release","sessionName":"owner","params":{"targetId":"exact-target"},"serviceName":"viewport-fixture","agentName":"fixture-agent","taskName":"release"}"#;
+        let command = service_request_adapter_fixture_for_session(body, "default").unwrap();
+        assert_eq!(command["action"], "viewport_release");
+        assert_eq!(command["targetId"], "exact-target");
+        assert_eq!(
+            service_request_relay_session("default", body, &command),
+            "owner"
+        );
+    }
+
+    #[test]
     fn desktop_interact_browser_identity_does_not_select_a_daemon_lane() {
         let body = r##"{"action":"desktop_interact","browserId":"browser-rdp-1","controllerLeaseId":"lease-1","operationId":"operation-1","recipe":{"recipeId":"p110-foundation-stress-v1"},"serviceName":"DesktopInteractor","agentName":"fixture-agent","taskName":"verify"}"##;
         let command = service_request_adapter_fixture_for_session(body, "default").unwrap();

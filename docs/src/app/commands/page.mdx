@@ -474,8 +474,15 @@ completion, including when the click fails. This does not capture
 
 ## Settings
 
+To clear device metrics, use the runtime session that already owns the target's
+CDP attachment. Release leaves the tab open and preserves the current selection.
+A successful response acknowledges the clear command. Observe the page
+dimensions separately. The service request API accepts `viewport_release` as
+the action and the exact target ID in `params.targetId`.
+
 ```bash
 agent-browser set viewport <w> <h> [scale]  # Set viewport size (scale for retina, e.g. 2)
+agent-browser set viewport-release <target-id>  # Clear device metrics on an attached target
 agent-browser set device <name>       # Emulate device ("iPhone 14")
 agent-browser set geo <lat> <lng>     # Set geolocation
 agent-browser set offline [on|off]    # Toggle offline mode

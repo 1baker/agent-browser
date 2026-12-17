@@ -815,6 +815,19 @@ pub(crate) mod action_commands {
         {
             crate::native::service_probe::ensure_retained_service_tab_browser(cmd, state).await?;
         }
+        // Release-only handles preserve the page, so clear the existing session
+        // before retiring the handle. Physical close owns its own cleanup.
+        let preserve_tab = cmd.get("closePhysicalTab").and_then(Value::as_bool) == Some(false)
+            || handle.get("cleanupPolicy").and_then(Value::as_str) == Some("release_only");
+        if preserve_tab {
+            if let Some((target_id, manager)) = handle
+                .get("targetId")
+                .and_then(Value::as_str)
+                .zip(state.browser.as_mut())
+            {
+                manager.release_tracked_viewport(target_id).await?;
+            }
+        }
         let physical_tab_close =
             release_physical_tab_for_handle(handle, state, cmd.get("closePhysicalTab")).await;
         let released_at = OffsetDateTime::now_utc()

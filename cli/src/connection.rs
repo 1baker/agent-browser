@@ -1427,6 +1427,13 @@ fn connect(session: &str) -> Result<Connection, String> {
 pub(crate) fn send_existing_no_launch(mut cmd: Value, session: &str) -> Result<Response, String> {
     cmd["noLaunch"] = Value::Bool(true);
     crate::native::actions::validate_no_launch_command(&cmd)?;
+    send_to_current_existing_daemon(cmd, session)
+}
+
+pub(crate) fn send_to_current_existing_daemon(
+    cmd: Value,
+    session: &str,
+) -> Result<Response, String> {
     let stream = connect(session).map_err(|_| NO_LAUNCH_SESSION_ABSENT)?;
     let exact_build = running_daemon_uses_current_executable(session) == Some(true)
         || fs::read_to_string(get_executable_sha_path(session)).is_ok_and(|published| {
