@@ -32,6 +32,7 @@ mod runtime_replacement;
 mod runtime_retention;
 mod sanitize_audit;
 mod session_supervisor;
+mod stream_view;
 #[cfg(test)]
 mod test_utils;
 mod upgrade;
@@ -2285,6 +2286,12 @@ fn main() {
         }
     }
     let (clean, no_launch) = flags::clean_args_with_no_launch(&args);
+    if let [command, subcommand, options @ ..] = clean.as_slice() {
+        if command == "stream" && subcommand == "view" {
+            stream_view::run(&args, options);
+            return;
+        }
+    }
     if no_launch {
         if let Err(error) = agent_env::load_env_file() {
             eprintln!("{} {}", color::warning_indicator(), error);

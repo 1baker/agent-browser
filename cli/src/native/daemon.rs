@@ -1045,7 +1045,7 @@ impl OrdinaryDispatchFence {
         {
             return Err("ordinary_host_lane_mismatch");
         }
-        if super::actions::no_launch_requested(command) {
+        if super::actions::no_launch_requested(command) && !terminal_stream_status(command) {
             super::actions::validate_no_launch_command(command)?;
         }
         if !super::actions::ordinary_host_allows_action(command) {
@@ -2395,6 +2395,10 @@ async fn run_socket_server(
     Ok(())
 }
 
+fn terminal_stream_status(command: &Value) -> bool {
+    command["action"] == "stream_status" && command["existing_only"] == true
+}
+
 async fn handle_connection<S>(
     stream: S,
     router: RuntimeHostRouter,
@@ -2512,6 +2516,39 @@ async fn handle_connection<S>(
                         continue;
                     }
                 };
+                // The terminal viewer observes only an existing stream. Bypass
+                // lane construction, configuration changes and page dispatch.
+                if terminal_stream_status(&cmd) {
+                    let result = if cmd
+                        .get(crate::runtime_host::RUNTIME_HOST_LANE_CONFIG_FIELD)
+                        .is_some()
+                    {
+                        Err("stream view: lane config is not accepted")
+                    } else {
+                        router
+                            .lanes
+                            .get(&lane_session)
+                            .and_then(|lane| lane.stream_server)
+                            .filter(|server| !server.is_shutting_down())
+                            .map(|server| server.port())
+                            .ok_or("stream view: no active stream for session")
+                    };
+                    let response = match result {
+                        Ok(port) => serde_json::json!({
+                            "id": cmd["id"], "success": true,
+                            "data": {"enabled": true, "port": port},
+                        }),
+                        Err(error) => serde_json::json!({
+                            "id": cmd["id"], "success": false, "error": error,
+                        }),
+                    };
+                    let mut response = serialize_daemon_response(response).await;
+                    response.push('\n');
+                    if writer.write_all(response.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 // A guarded request may only enter an already registered lane.
                 // Ordinary routing can construct a lane or recover its browser.
                 if super::actions::no_launch_requested(&cmd) {
@@ -5388,6 +5425,89 @@ mod tests {
                 .starts_with("operator_focus_"),
             "the direct owner must still refuse an invalid signed focus: {response}"
         );
+    }
+
+    #[tokio::test]
+    async fn stream_view_status_requires_an_existing_lane() {
+        let env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_RUNTIME_HOST"]);
+        env.set("AGENT_BROWSER_RUNTIME_HOST", "1");
+        let home = std::env::temp_dir().join(format!("ab-s0-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&home).unwrap();
+        let router = owner_prepare_router(&home, "fixture");
+        let (client, server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(handle_connection(
+            server,
+            router.clone(),
+            "fixture",
+            None,
+            None,
+            Arc::new(Notify::new()),
+            Arc::new("fixture-auth".into()),
+        ));
+        let mut client = BufReader::new(client);
+        let reserved = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+        let mut responses = Vec::new();
+        for (session, existing, config) in [
+            ("absent", true, None),
+            ("configured", true, Some(port)),
+            ("present", false, None),
+            ("present", true, None),
+        ] {
+            let mut command = crate::runtime_host::attach_lane(
+                serde_json::json!({
+                    "id": "s0", "action": "stream_status",
+                    "existing_only": existing, "noLaunch": existing, "_agentBrowserAuthToken": "fixture-auth",
+                }),
+                session,
+            );
+            if let Some(stream_port) = config {
+                command = crate::runtime_host::attach_lane_config(
+                    command,
+                    &crate::runtime_host::RuntimeLaneConfig {
+                        stream_port: Some(stream_port),
+                        ..Default::default()
+                    },
+                );
+            }
+            client
+                .get_mut()
+                .write_all(format!("{command}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), client.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            responses.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+        let missing_lanes = ["absent", "configured"].map(|name| {
+            (
+                router.lanes.get(name).is_none(),
+                !home.join(format!("{name}.stream")).exists(),
+            )
+        });
+        let listener_free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
+        drop(client);
+        task.await.unwrap();
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+        assert_eq!(
+            responses[0]["error"],
+            "stream view: no active stream for session"
+        );
+        assert_eq!(
+            responses[1]["error"],
+            "stream view: lane config is not accepted"
+        );
+        assert_eq!(missing_lanes, [(true, true); 2]);
+        assert!(listener_free);
+        assert_eq!(responses[2]["success"], true);
+        assert_eq!(responses[3]["success"], true);
+        assert!(responses[2]["data"]["port"].as_u64().is_some());
+        assert_eq!(responses[2]["data"]["port"], responses[3]["data"]["port"]);
     }
 
     #[tokio::test]

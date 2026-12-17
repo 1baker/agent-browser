@@ -597,6 +597,18 @@ agent-browser stream disable          # Stop runtime streaming and remove the .s
 
 Streaming is enabled automatically for all sessions. Use these commands to check status, re-enable on a specific port, or disable streaming.
 
+To watch an existing session in an interactive Unix terminal with Sixel support,
+use the same build as the running daemon:
+
+```bash
+agent-browser --session test-s0 stream view
+```
+
+In plain English: the viewer displays the session's current tab in the pane.
+It refits the next image after a resize and clears the display when you press
+Ctrl-C. Run `stream view --help` for `--fps`, `--stale-ms`, and `--cell-px`.
+The viewer provides no agent-facing frame API and persists no frame data.
+
 ## Capture a service-owned desktop
 
 Use `desktop capture` to observe the full operating-system desktop that

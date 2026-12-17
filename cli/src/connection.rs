@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -832,10 +831,20 @@ fn daemon_version_matches(session: &str) -> bool {
 }
 
 fn file_sha256(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    Ok(format!("{:x}", hasher.finalize()))
+    // Keep executable proof within connection deadlines even for large debug
+    // binaries, without allocating a buffer the size of the executable.
+    let read_error = |error| format!("Failed to read {}: {error}", path.display());
+    let mut file = fs::File::open(path).map_err(read_error)?;
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(hex::encode(digest.finish().as_ref())),
+            Ok(count) => digest.update(&buffer[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(read_error(error)),
+        }
+    }
 }
 
 fn current_executable_sha256() -> Result<String, String> {
@@ -1586,6 +1595,28 @@ fn existing_owner_exchange(
         return Err("manager_effect_policy_response_mismatch".into());
     }
     Ok(response)
+}
+
+#[cfg(unix)]
+pub(crate) fn stream_view_status(session: &str) -> Result<Response, String> {
+    // An older daemon can ignore existing_only and create a lane. Prove that
+    // the target supports the guard before sending the ordinary action name.
+    let exact_build = running_daemon_uses_current_executable(session) == Some(true)
+        || fs::read_to_string(get_executable_sha_path(session)).is_ok_and(|published| {
+            current_executable_sha256().is_ok_and(|current| published.trim() == current)
+        });
+    if !exact_build {
+        return Err("stream view: existing stream guard unavailable".into());
+    }
+    let stream = connect(session)?;
+    let command = serde_json::json!({
+        "id": crate::commands::gen_id(), "action": "stream_status",
+        "existing_only": true, "noLaunch": true,
+    });
+    let token = load_daemon_auth_token(session)?;
+    let command =
+        with_daemon_auth_token(crate::runtime_host::attach_lane(command, session), token)?;
+    send_authenticated_command(stream, &command)
 }
 
 pub(crate) fn send_command_once(cmd: &Value, session: &str) -> Result<Response, String> {
