@@ -522,3 +522,8 @@ processes have a reading. Treat external displays, unowned browsers, and browser
 `service` by the operator's private `services.json` as observation only. A
 configured service browser reports its owner in `ownerSession`.
 The default disposable session inactivity limit is 30 minutes.
+
+### Human terminal viewing
+
+`agent-browser stream view` is an operator command for an interactive Sixel
+terminal. For agent observations, use the browser observation tools above.

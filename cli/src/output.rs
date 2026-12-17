@@ -119,6 +119,11 @@ fn format_storage_text(data: &serde_json::Value) -> Option<String> {
     Some(format!("{}: {}", key, format_storage_value(value)))
 }
 
+pub(crate) fn stream_status_endpoint(data: &serde_json::Value) -> Option<String> {
+    let port = data.get("port")?.as_u64()?;
+    Some(format!("ws://127.0.0.1:{port}"))
+}
+
 fn format_stream_status_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
     match action {
         Some("stream_disable") => data
@@ -132,7 +137,7 @@ fn format_stream_status_text(action: Option<&str>, data: &serde_json::Value) -> 
                 return Some("Streaming disabled".to_string());
             }
 
-            let port = data.get("port").and_then(|v| v.as_u64())?;
+            let endpoint = stream_status_endpoint(data)?;
             let connected = data
                 .get("connected")
                 .and_then(|v| v.as_bool())
@@ -143,7 +148,7 @@ fn format_stream_status_text(action: Option<&str>, data: &serde_json::Value) -> 
                 .unwrap_or(false);
 
             Some(format!(
-                "Streaming enabled on ws://127.0.0.1:{port}\nConnected: {connected}\nScreencasting: {screencasting}"
+                "Streaming enabled on {endpoint}\nConnected: {connected}\nScreencasting: {screencasting}"
             ))
         }
         _ => None,
@@ -7059,6 +7064,22 @@ Examples:
 "##
         }
 
+        "stream view" => {
+            r##"
+agent-browser stream view - Watch an existing session in an interactive Sixel terminal
+
+Usage:
+  agent-browser --session test-s0 stream view [--fps 1-15] [--stale-ms 250-5000] [--cell-px WxH]
+
+Defaults: --fps 5, --stale-ms 1500, --cell-px 10x20 (each dimension 4-64).
+Use the same build as the session daemon. Press Ctrl-C to exit.
+A resize refits the next frame to the pane.
+After the last frame, the viewer clears the image and shows a pause message
+by --stale-ms plus 250 ms when terminal output is writable.
+Frames go only to the interactive terminal. The viewer sends no input.
+"##
+        }
+
         // === Runtime streaming ===
         "stream" => {
             r##"
@@ -7068,6 +7089,7 @@ Usage:
   agent-browser stream enable [--port <port>]
   agent-browser stream disable
   agent-browser stream status
+  agent-browser stream view [--fps <fps>] [--stale-ms <ms>] [--cell-px <WxH>]
 
 Enables or disables the session-scoped WebSocket stream server without restarting
 an already-running daemon. If --port is omitted, agent-browser binds an
@@ -7961,6 +7983,7 @@ Streaming:
   stream enable [--port <n>] Start runtime WebSocket streaming for this session
   stream disable             Stop runtime WebSocket streaming
   stream status              Show streaming status and active port
+  stream view                Watch an existing session in a Sixel terminal
 
 Desktop observation:
   desktop capture --browser-id <id>

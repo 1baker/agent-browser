@@ -1588,6 +1588,28 @@ fn existing_owner_exchange(
     Ok(response)
 }
 
+#[cfg(unix)]
+pub(crate) fn stream_view_status(session: &str) -> Result<Response, String> {
+    // An older daemon can ignore existing_only and create a lane. Prove that
+    // the target supports the guard before sending the ordinary action name.
+    let exact_build = running_daemon_uses_current_executable(session) == Some(true)
+        || fs::read_to_string(get_executable_sha_path(session)).is_ok_and(|published| {
+            current_executable_sha256().is_ok_and(|current| published.trim() == current)
+        });
+    if !exact_build {
+        return Err("stream view: existing stream guard unavailable".into());
+    }
+    let stream = connect(session)?;
+    let command = serde_json::json!({
+        "id": crate::commands::gen_id(), "action": "stream_status",
+        "existing_only": true, "noLaunch": true,
+    });
+    let token = load_daemon_auth_token(session)?;
+    let command =
+        with_daemon_auth_token(crate::runtime_host::attach_lane(command, session), token)?;
+    send_authenticated_command(stream, &command)
+}
+
 pub(crate) fn send_command_once(cmd: &Value, session: &str) -> Result<Response, String> {
     let stream = connect(session)?;
     let authenticated = attach_daemon_auth_token(cmd, session)?;

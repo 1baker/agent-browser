@@ -3919,6 +3919,20 @@ Every session automatically starts a WebSocket stream server on an OS-assigned p
 agent-browser stream status
 ```
 
+To watch the current tab of an existing session, run this in an interactive
+Unix terminal with Sixel support. The viewer and daemon must use the same build.
+
+```bash
+agent-browser --session test-s0 stream view
+```
+
+In plain English: the pane displays the session's frames as images. Resize the
+pane to refit the next frame, or press Ctrl-C to return to the prompt.
+Use `stream view --help` for the frame rate, stale-frame limit, and fallback
+cell size. With tmux, enable Sixel for the matching outer terminal type, for
+example `set -as terminal-features 'xterm*:sixel'` on a Sixel-capable terminal.
+The viewer provides no agent-facing frame API and persists no frame data.
+
 To bind to a specific port, set `AGENT_BROWSER_STREAM_PORT`:
 
 ```bash
