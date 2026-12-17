@@ -38,8 +38,11 @@ pub(crate) mod action_commands {
         mgr.set_emulated_media(media, features).await?;
         Ok(json!({ "set" : true }))
     }
-    pub(crate) async fn handle_device(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    pub(crate) async fn handle_device(
+        cmd: &Value,
+        state: &mut DaemonState,
+    ) -> Result<Value, String> {
+        let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
         let name = cmd
             .get("name")
             .or_else(|| cmd.get("device"))
@@ -182,8 +185,11 @@ pub(crate) mod action_commands {
             "deviceScaleFactor" : scale, "mobile" : mobile, }
         ))
     }
-    pub(crate) async fn handle_viewport(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    pub(crate) async fn handle_viewport(
+        cmd: &Value,
+        state: &mut DaemonState,
+    ) -> Result<Value, String> {
+        let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
         let width = cmd.get("width").and_then(|v| v.as_i64()).unwrap_or(1280) as i32;
         let height = cmd.get("height").and_then(|v| v.as_i64()).unwrap_or(720) as i32;
         let scale = cmd
@@ -200,6 +206,22 @@ pub(crate) mod action_commands {
             mobile }
         ))
     }
+    pub(crate) async fn handle_viewport_release(
+        cmd: &Value,
+        state: &mut DaemonState,
+    ) -> Result<Value, String> {
+        let target_id = cmd["targetId"]
+            .as_str()
+            .filter(|target| !target.trim().is_empty())
+            .ok_or("viewport_release_target_required")?;
+        let manager = state
+            .browser
+            .as_mut()
+            .ok_or("viewport_release_browser_unavailable")?;
+        manager.release_viewport(target_id).await?;
+        Ok(json!({"targetId": target_id, "deviceMetricsCleared": true}))
+    }
+
     pub(crate) async fn handle_user_agent(
         cmd: &Value,
         state: &DaemonState,

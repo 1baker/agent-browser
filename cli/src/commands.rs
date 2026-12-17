@@ -6595,6 +6595,7 @@ fn parse_mouse(rest: &[&str], id: &str) -> Result<Value, ParseError> {
 fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     const VALID: &[&str] = &[
         "viewport",
+        "viewport-release",
         "device",
         "geo",
         "geolocation",
@@ -6606,6 +6607,15 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     ];
 
     match rest.first().copied() {
+        Some("viewport-release") => match rest {
+            [_, target_id] if !target_id.trim().is_empty() => {
+                Ok(json!({"id": id, "action": "viewport_release", "targetId": target_id}))
+            }
+            _ => Err(ParseError::MissingArguments {
+                context: "set viewport-release".to_string(),
+                usage: "set viewport-release <target-id>",
+            }),
+        },
         Some("viewport") => {
             let w_str = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
                 context: "set viewport".to_string(),
@@ -8369,6 +8379,17 @@ mod tests {
         assert_eq!(cmd["action"], "emulatemedia");
         assert_eq!(cmd["colorScheme"], "light");
         assert_eq!(cmd["reducedMotion"], "reduce");
+    }
+
+    #[test]
+    fn viewport_release_requires_exactly_one_target_id() {
+        let cmd =
+            parse_command(&args("set viewport-release test-target"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "viewport_release");
+        assert_eq!(cmd["targetId"], "test-target");
+        for command in ["set viewport-release", "set viewport-release first second"] {
+            assert!(parse_command(&args(command), &default_flags()).is_err());
+        }
     }
 
     #[test]

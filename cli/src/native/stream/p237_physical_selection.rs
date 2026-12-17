@@ -224,7 +224,7 @@ async fn physical_service_selection_preserves_distinct_desktops() {
             let (target,title) = &targets[index][tab_index];
             if retained {
                 let mut guard = daemons.lock().await;
-                if let Some(manager) = guard[index].browser.as_mut() { manager.relinquish_browser_for_handoff(); }
+                if let Some(manager) = guard[index].browser.as_mut() { manager.relinquish_browser_for_handoff().await; }
                 crate::native::service_probe::reattach_verified_retained_target(
                     &format!("browser-{index}"), &format!("profile-{index}"), target, &mut guard[index]
                 ).await?;
@@ -362,7 +362,7 @@ async fn physical_service_selection_preserves_distinct_desktops() {
     for daemon in daemons.lock().await.iter_mut() {
         if let Some(manager) = daemon.browser.as_mut() {
             if retained {
-                manager.relinquish_browser_for_handoff();
+                manager.relinquish_browser_for_handoff().await;
             } else {
                 manager.close().await.unwrap();
             }

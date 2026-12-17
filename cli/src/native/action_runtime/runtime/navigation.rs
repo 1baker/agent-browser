@@ -1560,7 +1560,7 @@ pub(crate) async fn handle_runtime_handoff_finalize(
             "runtime_handoff_finalize_browser_missing: old browser is unavailable".to_string(),
         );
     };
-    manager.relinquish_browser_for_handoff();
+    manager.relinquish_browser_for_handoff().await;
     state.browser = None;
     state.screencasting = false;
     state.reset_input_state();
@@ -1704,7 +1704,7 @@ pub(crate) async fn handle_runtime_handoff_rollback(
     let manager = state.browser.as_mut().ok_or_else(|| {
         "runtime_handoff_rollback_browser_missing: candidate browser is unavailable".to_string()
     })?;
-    manager.relinquish_browser_for_handoff();
+    manager.relinquish_browser_for_handoff().await;
     state.browser = None;
     state.screencasting = false;
     state.reset_input_state();
@@ -2370,7 +2370,7 @@ async fn handle_close_with_context(
                 .await;
         }
         if close_behavior == CloseBehavior::Detach && manager_profile.is_some() {
-            mgr.detach_runtime_browser()?;
+            mgr.detach_runtime_browser().await?;
         } else {
             let outcome = mgr.close_with_outcome().await?;
             shutdown_outcome.polite_close_attempted |= outcome.polite_close_attempted;

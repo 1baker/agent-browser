@@ -2325,7 +2325,7 @@ async fn close_browser(state: &mut DaemonState) {
         let close_behavior = shutdown_close_behavior(state.runtime_owner_binding.as_ref());
         if close_behavior == CloseBehavior::Detach {
             if let Some(manager) = state.browser.as_mut() {
-                manager.relinquish_browser_for_handoff();
+                manager.relinquish_browser_for_handoff().await;
             }
             state.browser = None;
             return;

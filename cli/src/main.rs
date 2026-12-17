@@ -2834,6 +2834,24 @@ fn main() {
         flags.runtime_profile.as_deref(),
     );
 
+    if cmd["action"] == "viewport_release" {
+        let response = connection::send_to_current_existing_daemon(cmd, &flags.session)
+            .unwrap_or_else(|error| connection::Response {
+                success: false,
+                error: Some(error),
+                ..Default::default()
+            });
+        print_response_with_opts(
+            &response,
+            Some("viewport_release"),
+            &OutputOptions::from_flags(&flags),
+        );
+        if !response.success {
+            exit(1);
+        }
+        return;
+    }
+
     if cmd["action"] == "runtime_adopt" {
         let result = (|| {
             if !flags.session_is_explicit {

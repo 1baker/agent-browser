@@ -2119,6 +2119,7 @@ fn run_browser_worker(
                             }
                             Ok(())
                         } else {
+                            manager.release_tracked_viewports_before_disconnect().await;
                             close_reattached_browser(manager, browser.pid).await
                         }
                     }),
@@ -2298,7 +2299,9 @@ fn run_browser_worker(
                 session_name,
                 command,
                 reply,
-            } if super::actions::no_launch_requested(&command) => {
+            } if super::actions::no_launch_requested(&command)
+                || command["action"] == "viewport_release" =>
+            {
                 let result = runtime.block_on(execute_existing_managed_no_launch(
                     browsers.get_mut(&browser.id),
                     &browser,
@@ -2500,7 +2503,11 @@ fn run_browser_worker(
                             }
                         }
                     }
-                    original_retirement_effect(&scope, tab.as_ref(), apply).await
+                    let owning_manager = browsers
+                        .get_mut(&scope.browser.id)
+                        .and_then(|state| state.browser.as_mut())
+                        .filter(|manager| manager.get_cdp_url() == scope.browser.cdp_endpoint);
+                    original_retirement_effect(&scope, tab.as_ref(), apply, owning_manager).await
                 });
                 if release_original_cache && result.as_ref().is_ok_and(|settled| *settled) {
                     browsers.remove(&scope.browser.id);
@@ -2512,7 +2519,7 @@ fn run_browser_worker(
     }
     for state in browsers.values_mut() {
         if let Some(manager) = state.browser.as_mut() {
-            manager.relinquish_browser_for_handoff();
+            runtime.block_on(manager.relinquish_browser_for_handoff());
         }
     }
 }
@@ -2818,6 +2825,10 @@ async fn execute_existing_managed_no_launch(
         return Err("no_launch_target_absent");
     }
 
+    if command["action"] == "viewport_release" && command["targetId"] != tab.target_id {
+        return Err("viewport_release_target_not_owned");
+    }
+
     let previous_id = std::mem::replace(&mut state.session_id, session_id);
     let previous_name = state.session_name.replace(session_name);
     let previous_owner = state.runtime_owner_binding.take();
@@ -3082,6 +3093,7 @@ async fn original_retirement_effect(
     scope: &agent_browser_service_model::BrowserIdleRetirementScope,
     tab: Option<&ManagedBrowserTab>,
     apply: bool,
+    owning_manager: Option<&mut BrowserManager>,
 ) -> Result<bool, String> {
     if tab.is_some_and(|tab| {
         !scope.tabs.iter().any(|original| {
@@ -3139,6 +3151,15 @@ async fn original_retirement_effect(
         if !apply {
             return Ok(false);
         }
+        if let Some(owner) = owning_manager {
+            if owner
+                .release_tracked_viewport(&tab.target_id)
+                .await
+                .is_err()
+            {
+                eprintln!("Device metrics clear was not acknowledged before tab retirement");
+            }
+        }
         // The existing target-release owner proves disappearance and preserves
         // every physical peer. Background attachment never activates a peer.
         manager
@@ -3150,6 +3171,9 @@ async fn original_retirement_effect(
             Some(targets) if !targets.contains(&tab.target_id) => Ok(true),
             Some(_) => Err("browser_session_idle_effect_readback_unavailable".into()),
         };
+    }
+    if let Some(owner) = owning_manager {
+        owner.release_tracked_viewports_before_disconnect().await;
     }
     let _close_reply = manager
         .client

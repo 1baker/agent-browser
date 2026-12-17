@@ -2854,7 +2854,15 @@ async fn handle_connection<S>(
                         }
                     }
                 }
-                let lane = match router.lane(&lane_session, lane_config).await {
+                let lane_result = if action.as_deref() == Some("viewport_release") {
+                    router
+                        .lanes
+                        .get(&lane_session)
+                        .ok_or_else(|| "viewport_release_session_unavailable".to_string())
+                } else {
+                    router.lane(&lane_session, lane_config).await
+                };
+                let lane = match lane_result {
                     Ok(lane) => lane,
                     Err(error) => {
                         let mut response = serde_json::to_string(&serde_json::json!({

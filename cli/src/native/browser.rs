@@ -569,6 +569,7 @@ pub struct BrowserManager {
     visited_origins: HashSet<String>,
     bootstrap_mode: CdpBootstrapMode,
     eager_session_ids: HashSet<String>,
+    viewport_override_sessions: HashMap<String, String>,
 }
 
 const LIGHTPANDA_CDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -598,6 +599,7 @@ impl BrowserManager {
             visited_origins: HashSet::new(),
             bootstrap_mode: CdpBootstrapMode::Eager,
             eager_session_ids: HashSet::new(),
+            viewport_override_sessions: HashMap::new(),
         }
     }
 
@@ -752,6 +754,7 @@ impl BrowserManager {
                 visited_origins: HashSet::new(),
                 bootstrap_mode,
                 eager_session_ids: HashSet::new(),
+                viewport_override_sessions: HashMap::new(),
             };
             manager.discover_and_attach_targets().await?;
             manager
@@ -843,6 +846,7 @@ impl BrowserManager {
             visited_origins: HashSet::new(),
             bootstrap_mode: CdpBootstrapMode::Eager,
             eager_session_ids: HashSet::new(),
+            viewport_override_sessions: HashMap::new(),
         };
         manager
             .discover_and_attach_targets_with_activation(false)
@@ -908,6 +912,7 @@ impl BrowserManager {
             visited_origins: HashSet::new(),
             bootstrap_mode: CdpBootstrapMode::Eager,
             eager_session_ids: HashSet::new(),
+            viewport_override_sessions: HashMap::new(),
         };
         manager.enable_domains(&attached.session_id).await?;
         Ok(manager)
@@ -942,6 +947,7 @@ impl BrowserManager {
             visited_origins: HashSet::new(),
             bootstrap_mode: CdpBootstrapMode::Eager,
             eager_session_ids: HashSet::new(),
+            viewport_override_sessions: HashMap::new(),
         };
         manager
             .discover_and_attach_retained_targets_for_handoff(preferred_target_id)
@@ -984,6 +990,7 @@ impl BrowserManager {
             visited_origins: HashSet::new(),
             bootstrap_mode: CdpBootstrapMode::Eager,
             eager_session_ids: HashSet::new(),
+            viewport_override_sessions: HashMap::new(),
         };
 
         if direct_page {
@@ -1422,8 +1429,10 @@ impl BrowserManager {
     pub async fn reconnect_client(&mut self) -> Result<(), String> {
         let _activity = super::guarded_broker::private_receiver::command_guard(self)?;
         let previous_active_target = self.active_target_id().ok().map(|s| s.to_string());
+        self.release_tracked_viewports_before_disconnect().await;
         let new_client = Arc::new(self.client.reconnect_replacement(&self.ws_url).await?);
         self.client = new_client;
+        self.viewport_override_sessions.clear();
         self.pages.clear();
         self.active_page_index = 0;
 
@@ -1581,6 +1590,7 @@ impl BrowserManager {
         {
             return Err("runtime_lifecycle_close_not_approved".to_string());
         }
+        self.release_tracked_viewports_before_disconnect().await;
         if self.browser_process.is_some() {
             // Only send Browser.close when we launched the browser ourselves.
             // For external connections (--auto-connect, --cdp) we just disconnect
@@ -1652,7 +1662,7 @@ impl BrowserManager {
     /// Disconnect from a launched persistent runtime-profile browser without
     /// shutting it down. This intentionally relinquishes process ownership so
     /// the daemon can end while Chrome keeps running for later reuse.
-    pub fn detach_runtime_browser(&mut self) -> Result<(), String> {
+    pub async fn detach_runtime_browser(&mut self) -> Result<(), String> {
         let runtime_profile = self
             .browser_process
             .as_ref()
@@ -1660,13 +1670,14 @@ impl BrowserManager {
         if runtime_profile.is_none() {
             return Err("Can only leave open a launched managed runtime profile".to_string());
         }
-        self.relinquish_browser_for_handoff();
+        self.relinquish_browser_for_handoff().await;
         Ok(())
     }
 
     /// Relinquish an owned local browser, or disconnect from an already
     /// attached browser, without closing the browser process.
-    pub fn relinquish_browser_for_handoff(&mut self) {
+    pub async fn relinquish_browser_for_handoff(&mut self) {
+        self.release_tracked_viewports_before_disconnect().await;
         if let Some(mut process) = self.browser_process.take() {
             process.relinquish_for_handoff();
         }
@@ -2124,6 +2135,10 @@ impl BrowserManager {
         if before.len() <= 1 {
             return Err("Cannot close the last tab".to_string());
         }
+        // Closure can still settle the release if the owning CDP session vanished.
+        if self.release_tracked_viewport(target_id).await.is_err() {
+            eprintln!("Device metrics clear was not acknowledged before target close");
+        }
         let acknowledgement: Value = tokio::time::timeout(
             Duration::from_secs(2),
             self.client.send_command_typed(
@@ -2174,7 +2189,9 @@ impl BrowserManager {
             // observe here: never resend the close command or select a peer.
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        self.pages.remove(target_index);
+        let released_page = self.pages.remove(target_index);
+        self.viewport_override_sessions
+            .remove(&released_page.session_id);
         if target_index < self.active_page_index {
             self.active_page_index -= 1;
         }
@@ -2201,13 +2218,17 @@ impl BrowserManager {
     // -----------------------------------------------------------------------
 
     pub async fn set_viewport(
-        &self,
+        &mut self,
         width: i32,
         height: i32,
         device_scale_factor: f64,
         mobile: bool,
     ) -> Result<(), String> {
-        let session_id = self.active_session_id()?;
+        let session_id = self.active_session_id()?.to_owned();
+        let target_id = self.active_target_id()?.to_owned();
+        // Keep custody even if the setter's acknowledgement is lost.
+        self.viewport_override_sessions
+            .insert(session_id.clone(), target_id);
         self.client
             .send_command(
                 "Emulation.setDeviceMetricsOverride",
@@ -2217,7 +2238,7 @@ impl BrowserManager {
                     "deviceScaleFactor": device_scale_factor,
                     "mobile": mobile,
                 })),
-                Some(session_id),
+                Some(&session_id),
             )
             .await?;
 
@@ -2254,6 +2275,76 @@ impl BrowserManager {
         }
 
         Ok(())
+    }
+
+    /// Clear device metrics through this manager's existing CDP attachment.
+    /// Never select, attach, navigate or resize a browser window for this operation.
+    pub(crate) async fn release_viewport(&mut self, target_id: &str) -> Result<(), String> {
+        let attached_session = self
+            .page_session_for_target(target_id)
+            .ok_or("viewport_release_target_not_attached")?;
+        let mut sessions = self.tracked_viewport_sessions(target_id);
+        // Explicit release also supports an override applied before tracking.
+        if sessions.is_empty() {
+            sessions.push(attached_session.to_owned());
+        }
+        self.clear_viewport_sessions(sessions).await
+    }
+
+    fn tracked_viewport_sessions(&self, target_id: &str) -> Vec<String> {
+        self.viewport_override_sessions
+            .iter()
+            .filter(|(_, target)| target.as_str() == target_id)
+            .map(|(session, _)| session.clone())
+            .collect()
+    }
+
+    async fn request_clear_viewport(client: &CdpClient, session_id: &str) -> Result<(), String> {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client.send_command_no_params("Emulation.clearDeviceMetricsOverride", Some(session_id)),
+        )
+        .await
+        .map_err(|_| "viewport_release_acknowledgement_timeout".to_string())??;
+        Ok(())
+    }
+
+    pub(crate) async fn release_tracked_viewport(&mut self, target_id: &str) -> Result<(), String> {
+        let sessions = self.tracked_viewport_sessions(target_id);
+        self.clear_viewport_sessions(sessions).await
+    }
+
+    async fn clear_viewport_sessions(&mut self, sessions: Vec<String>) -> Result<(), String> {
+        let client = &self.client;
+        let results =
+            futures_util::future::join_all(sessions.into_iter().map(|session_id| async move {
+                let result = Self::request_clear_viewport(client, &session_id).await;
+                (session_id, result)
+            }))
+            .await;
+        let mut error = None;
+        for (session_id, result) in results {
+            match result {
+                Ok(()) => {
+                    self.viewport_override_sessions.remove(&session_id);
+                }
+                Err(reason) => {
+                    error.get_or_insert(reason);
+                }
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
+
+    pub(super) async fn release_tracked_viewports_before_disconnect(&mut self) {
+        let sessions = self.viewport_override_sessions.keys().cloned().collect();
+        if self.clear_viewport_sessions(sessions).await.is_err() {
+            eprintln!("Device metrics clear was not acknowledged before browser release");
+        }
+    }
+
+    pub(super) fn forget_detached_viewport_session(&mut self, session_id: &str) {
+        self.viewport_override_sessions.remove(session_id);
     }
 
     pub async fn set_user_agent(&self, user_agent: &str) -> Result<(), String> {
@@ -2631,6 +2722,8 @@ impl BrowserManager {
     pub fn remove_page_by_target_id(&mut self, target_id: &str) {
         if let Some(pos) = self.pages.iter().position(|p| p.target_id == target_id) {
             self.pages.remove(pos);
+            self.viewport_override_sessions
+                .retain(|_, target| target != target_id);
             self.update_active_page_if_needed();
         }
     }
@@ -2841,6 +2934,7 @@ async fn initialize_lightpanda_manager(
             visited_origins: HashSet::new(),
             bootstrap_mode: CdpBootstrapMode::Eager,
             eager_session_ids: HashSet::new(),
+            viewport_override_sessions: HashMap::new(),
         };
 
         match discover_and_attach_lightpanda_targets(&mut manager, deadline).await {
@@ -3511,6 +3605,12 @@ mod tests {
                                 "attached": *id == "owned"
                             })).collect::<Vec<_>>()})
                         }
+                        "Emulation.setDeviceMetricsOverride"
+                        | "Emulation.clearDeviceMetricsOverride" => {
+                            assert_eq!(command["sessionId"], "owned-session");
+                            json!({})
+                        }
+                        "Browser.getWindowForTarget" => json!({}),
                         "Target.closeTarget" => {
                             assert_eq!(command["params"]["targetId"], "owned");
                             json!({"success":close_ok})
@@ -3547,10 +3647,20 @@ mod tests {
                 visited_origins: HashSet::new(),
                 bootstrap_mode: CdpBootstrapMode::Eager,
                 eager_session_ids: HashSet::new(),
+                viewport_override_sessions: HashMap::new(),
             };
+            manager.set_viewport(1, 1, 1.0, false).await.unwrap();
             let result = manager.tab_close_target_id_for_release("owned").await;
             assert_eq!(result.is_ok(), expected_ok, "{result:?}");
             assert_eq!(manager.pages.is_empty(), expected_ok);
+            {
+                let recorded = commands.lock().unwrap();
+                assert_eq!(
+                    recorded[3]["method"],
+                    "Emulation.clearDeviceMetricsOverride"
+                );
+                assert_eq!(recorded[4]["method"], "Target.closeTarget");
+            }
             assert_eq!(
                 commands
                     .lock()
@@ -3671,6 +3781,7 @@ mod tests {
             visited_origins: HashSet::new(),
             bootstrap_mode: CdpBootstrapMode::NavigationMinimal,
             eager_session_ids: HashSet::new(),
+            viewport_override_sessions: HashMap::new(),
         };
 
         manager.ensure_eager_domains("session-1").await.unwrap();
@@ -3859,6 +3970,7 @@ mod tests {
             visited_origins: HashSet::new(),
             bootstrap_mode: CdpBootstrapMode::Eager,
             eager_session_ids: HashSet::new(),
+            viewport_override_sessions: HashMap::new(),
         };
 
         let error = manager

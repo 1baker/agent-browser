@@ -140,6 +140,39 @@ fn daemon_fixture(fixture: &Fixture, data: Value) -> std::thread::JoinHandle<Val
 }
 
 #[test]
+fn viewport_release_cli_uses_only_the_existing_owner_socket() {
+    let fixture = Fixture::new();
+    let args = [
+        "--session",
+        "dots-cli",
+        "--json",
+        "set",
+        "viewport-release",
+        "exact-target",
+    ];
+    let absent = fixture.cli(&args).output().unwrap();
+    assert!(!absent.status.success());
+    let absent: Value = serde_json::from_slice(&absent.stdout).unwrap();
+    assert_eq!(absent["error"], "no_launch_session_absent");
+    assert!(!fixture.root.join("dots-cli.pid").exists());
+    assert!(!fixture.root.join("dots-cli.sock").exists());
+
+    let peer = daemon_fixture(
+        &fixture,
+        json!({
+            "targetId":"exact-target", "deviceMetricsCleared":true
+        }),
+    );
+    let released = fixture.cli(&args).output().unwrap();
+    assert!(released.status.success(), "{released:?}");
+    let released: Value = serde_json::from_slice(&released.stdout).unwrap();
+    assert_eq!(released["data"]["deviceMetricsCleared"], true);
+    let request = peer.join().unwrap();
+    assert_eq!(request["action"], "viewport_release");
+    assert_eq!(request["targetId"], "exact-target");
+}
+
+#[test]
 fn no_launch_dots_batch_returns_existing_session_results() {
     let fixture = Fixture::new();
     let peer = daemon_fixture(

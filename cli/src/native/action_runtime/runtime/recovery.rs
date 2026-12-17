@@ -788,6 +788,15 @@ impl DaemonState {
                 mgr.remove_page_by_target_id(target_id);
             }
         }
+        if let Some(manager) = self.browser.as_mut() {
+            for session_id in drained
+                .detached_page_sessions
+                .iter()
+                .chain(&drained.detached_iframe_sessions)
+            {
+                manager.forget_detached_viewport_session(session_id);
+            }
+        }
         for (target_id, page_sid) in &drained.attached_page_sessions {
             if let Some(ref mut mgr) = self.browser {
                 let should_update =

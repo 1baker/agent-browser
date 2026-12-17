@@ -569,3 +569,108 @@ async fn no_launch_page_actions_rebind_only_an_existing_disconnected_child() {
     peer.abort();
     fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test]
+async fn viewport_release_clears_only_the_requested_target_on_its_own_session() {
+    use agent_browser_cdp::client::CdpClient;
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let _env = EnvGuard::new(&[]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let (observed_tx, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = socket.next().await {
+            let command: Value = serde_json::from_str(&text).unwrap();
+            let response = json!({"id": command["id"], "result": {}});
+            observed_tx.send(command).unwrap();
+            socket
+                .send(Message::Text(response.to_string()))
+                .await
+                .unwrap();
+        }
+    });
+    let client = Arc::new(CdpClient::connect(&endpoint).await.unwrap());
+    let mut manager = BrowserManager::recording_fixture(client);
+    manager.set_viewport(1, 1, 1.0, false).await.unwrap();
+    manager.add_page(PageInfo {
+        target_id: "peer-target".into(),
+        session_id: "peer-session".into(),
+        url: "about:blank".into(),
+        title: String::new(),
+        target_type: "page".into(),
+    });
+    assert_eq!(manager.active_session_id().unwrap(), "peer-session");
+    let applied = observed.try_recv().unwrap();
+    assert_eq!(applied["method"], "Emulation.setDeviceMetricsOverride");
+    assert_eq!(applied["sessionId"], "synthetic-page");
+    assert_eq!(applied["params"]["width"], 1);
+    assert_eq!(
+        observed.try_recv().unwrap()["method"],
+        "Browser.getWindowForTarget"
+    );
+
+    manager.set_viewport(320, 240, 1.0, false).await.unwrap();
+    let peer_override = observed.try_recv().unwrap();
+    assert_eq!(
+        peer_override["method"],
+        "Emulation.setDeviceMetricsOverride"
+    );
+    assert_eq!(peer_override["sessionId"], "peer-session");
+    assert_eq!(
+        observed.try_recv().unwrap()["method"],
+        "Browser.getWindowForTarget"
+    );
+
+    assert!(manager.update_page_session("synthetic-target", "replacement-page"));
+    let mut state = DaemonState::new();
+    state.browser = Some(manager);
+    let response = execute_command(
+        &json!({"id":"release", "action":"viewport_release", "targetId":"synthetic-target"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(response["success"], true, "{response}");
+    let clear = observed.try_recv().unwrap();
+    assert_eq!(clear["method"], "Emulation.clearDeviceMetricsOverride");
+    assert_eq!(clear["sessionId"], "synthetic-page");
+    assert!(
+        observed.try_recv().is_err(),
+        "release emitted another CDP command"
+    );
+
+    let unknown = execute_command(
+        &json!({"id":"missing", "action":"viewport_release", "targetId":"missing-target"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(unknown["success"], false, "{unknown}");
+    assert!(
+        observed.try_recv().is_err(),
+        "an unknown target emitted a CDP command"
+    );
+    assert_eq!(
+        state.browser.as_ref().unwrap().active_session_id().unwrap(),
+        "peer-session"
+    );
+    // Intentional detach clears the still-owned peer override exactly once.
+    let manager = state.browser.as_mut().unwrap();
+    manager.relinquish_browser_for_handoff().await;
+    let detach_clear = observed.try_recv().unwrap();
+    assert_eq!(
+        detach_clear["method"],
+        "Emulation.clearDeviceMetricsOverride"
+    );
+    assert_eq!(detach_clear["sessionId"], "peer-session");
+    assert!(
+        observed.try_recv().is_err(),
+        "detach emitted another CDP command"
+    );
+    assert_eq!(manager.page_count(), 2);
+    peer.abort();
+}
