@@ -755,6 +755,22 @@ fn apply_browser_session_manager_route(command: &mut serde_json::Value, flags: &
     let Some(action) = command.get("action").and_then(serde_json::Value::as_str) else {
         return false;
     };
+    if action == "window_new" {
+        // Only a registered ChromiumQ session opts out of the legacy window route.
+        let selected = flags.cli_session
+            && crate::runtime_host::admission_enabled()
+            && flags.cdp.is_none()
+            && flags.provider.is_none()
+            && !flags.auto_connect
+            && !flags.cli_profile
+            && !flags.cli_runtime_profile
+            && native::browser_session_host::retained_chromiumq_name_registered(&flags.session)
+                .unwrap_or(false);
+        if selected {
+            command["sessionName"] = json!(&flags.session);
+        }
+        return selected;
+    }
     if flags.cli_session
         && crate::runtime_host::admission_enabled()
         && native::browser_session_remote_view::remote_view_settings_present()
@@ -2911,7 +2927,24 @@ fn main() {
     } {
         flags.session = session;
     }
-    apply_browser_session_manager_route(&mut cmd, &flags);
+    let routed = apply_browser_session_manager_route(&mut cmd, &flags);
+    if routed && cmd["action"] == "window_new" {
+        let response =
+            send_cli_command(cmd, &flags, false).unwrap_or_else(|error| connection::Response {
+                success: false,
+                error: Some(error),
+                ..Default::default()
+            });
+        print_response_with_opts(
+            &response,
+            Some("window_new"),
+            &OutputOptions::from_flags(&flags),
+        );
+        if !response.success {
+            exit(1);
+        }
+        return;
+    }
 
     if cmd["action"] == "tab_new" {
         let name = native::browser_session_host::managed_command_session_name(&flags.session, &cmd);
@@ -4320,6 +4353,9 @@ fn send_cli_command(
     let action = command["action"].as_str().map(str::to_owned);
     let response = if no_launch {
         connection::send_existing_no_launch(command, &flags.session)
+    } else if action.as_deref() == Some("window_new") && command.get("sessionName").is_some() {
+        // An uncertain response must not replay creation or start another daemon.
+        connection::send_to_current_existing_daemon(command, &flags.session)
     } else {
         send_command(command, &flags.session)
     }?;

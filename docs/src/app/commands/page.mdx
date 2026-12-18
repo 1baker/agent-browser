@@ -552,6 +552,10 @@ agent-browser frame @e3               # Switch to iframe by element ref
 agent-browser frame main              # Back to main frame
 ```
 
+For a registered ChromiumQ session, `agent-browser --session <name> window new <url>`
+opens a separate window in the attached browser's default context and returns
+the new target ID. The command requires an existing attached worker.
+
 ### Iframe support
 
 Iframes are detected automatically during snapshots. `Iframe` nodes are resolved and their content is

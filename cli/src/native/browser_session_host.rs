@@ -267,8 +267,7 @@ fn pending_human_retention(command: &serde_json::Value) -> Result<Option<u64>, S
 
 /// One route definition shared by sockets, scheduler admission and execution.
 pub(crate) fn ordinary_managed_action(action: &str) -> bool {
-    !super::actions::action_skips_browser_launch(action)
-        && !matches!(action, "tab_switch" | "window_new")
+    !super::actions::action_skips_browser_launch(action) && action != "tab_switch"
 }
 
 pub(crate) fn managed_command_session_name(lane: &str, command: &serde_json::Value) -> String {
@@ -312,10 +311,18 @@ pub(crate) async fn shared_managed_request_selected(
         return Ok(false);
     }
     let viewport_release = action == "viewport_release";
+    let window_new = action == "window_new";
     tokio::task::spawn_blocking(move || {
         let host = shared
             .lock()
             .map_err(|_| "browser_session_host_lock_poisoned")?;
+        if window_new {
+            return Ok(command.get("sessionName").is_some()
+                || host
+                    .as_ref()
+                    .is_some_and(|host| chromiumq_name_registered(host.state(), &name))
+                || retained_chromiumq_name_registered(&name)?);
+        }
         if viewport_release {
             return Ok(host
                 .as_ref()
@@ -424,12 +431,17 @@ fn chromiumq_name_registered(state: &BrowserSessionState, name: &str) -> bool {
     })
 }
 
+pub(crate) fn retained_chromiumq_name_registered(name: &str) -> Result<bool, String> {
+    Ok(
+        BrowserSessionSqliteStore::default_session_state_read_only()?
+            .is_some_and(|state| chromiumq_name_registered(&state, name)),
+    )
+}
+
 /// A registered ChromiumQ name must use the managed route, even when a plain
 /// CLI invocation would otherwise inherit the generic startup profile.
 pub(crate) fn admit_generic_browser_prestart(name: &str) -> Result<(), String> {
-    if BrowserSessionSqliteStore::default_session_state_read_only()?
-        .is_some_and(|state| chromiumq_name_registered(&state, name))
-    {
+    if retained_chromiumq_name_registered(name)? {
         return Err(CHROMIUMQ_ATTACHMENT_UNRESOLVED.into());
     }
     Ok(())
@@ -931,7 +943,7 @@ pub(crate) async fn execute_shared_existing_no_launch(
         } else {
             shared.as_mut().ok_or("no_launch_browser_unavailable")?
         };
-        host.execute_existing_no_launch(&name, lane_owner_browser.as_deref(), command)
+        host.execute_attached_command(&name, lane_owner_browser.as_deref(), command)
     })
     .await
     .map_err(|_| "no_launch_browser_unavailable")?
@@ -940,7 +952,7 @@ pub(crate) async fn execute_shared_existing_no_launch(
 pub(crate) async fn execute_shared_managed_command(
     shared: SharedBrowserSessionHost,
     name: String,
-    command: serde_json::Value,
+    mut command: serde_json::Value,
 ) -> Result<Option<serde_json::Value>, String> {
     if command["action"] == "navigate"
         && optional_string(&command, "browserBuild").is_some()
@@ -952,6 +964,28 @@ pub(crate) async fn execute_shared_managed_command(
         let mut host = shared
             .lock()
             .map_err(|_| "browser_session_host_lock_poisoned")?;
+        if command["action"] == "window_new" {
+            let registered = host
+                .as_mut()
+                .filter(|host| chromiumq_name_registered(&host.persisted_state, &name));
+            let Some(host) = registered else {
+                if command.get("sessionName").is_some()
+                    || retained_chromiumq_name_registered(&name)?
+                {
+                    return Err(CHROMIUMQ_ATTACHMENT_UNRESOLVED.into());
+                }
+                return Ok(None);
+            };
+            require_managed_runtime_admission("window_new", &command)?;
+            if command.get("serviceTabHandle").is_some() {
+                return Err("browser_session_window_new_requires_session_scope".into());
+            }
+            // A separate window in the signed-in profile uses the default CDP context.
+            command["sameProfile"] = serde_json::Value::Bool(true);
+            return host
+                .execute_attached_command(&name, None, command)
+                .map(Some);
+        }
         if command["action"] == "viewport_release" {
             let Some(host) = host
                 .as_mut()
@@ -961,7 +995,7 @@ pub(crate) async fn execute_shared_managed_command(
             };
             require_managed_runtime_admission("viewport_release", &command)?;
             return host
-                .execute_existing_no_launch(&name, None, command)
+                .execute_attached_command(&name, None, command)
                 .map(Some);
         }
         if host.is_none() {
@@ -3262,7 +3296,7 @@ where
         Ok(response)
     }
 
-    fn execute_existing_no_launch(
+    fn execute_attached_command(
         &mut self,
         name: &str,
         lane_owner_browser: Option<&str>,
