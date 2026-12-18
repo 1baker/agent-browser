@@ -480,6 +480,9 @@ pub fn run_install_transactions_command(args: &[String]) {
                 if let Some(digest) = report.get("recoveryDigest").and_then(Value::as_str) {
                     println!("Recovery digest: {digest}");
                 }
+                if let Some(path) = report.get("dashboardPath").and_then(Value::as_str) {
+                    println!("Dashboard path: {path}");
+                }
                 if let Some(action) = report.get("nextSafeAction").and_then(Value::as_str) {
                     println!("Next safe action: {action}");
                 }
@@ -6477,18 +6480,7 @@ fn restart_stable_dashboard_ingress(
         false,
         "reload stable dashboard ingress generation",
     )?;
-    run_required(
-        "systemctl",
-        &[
-            "--user",
-            "restart",
-            "agent-browser-dashboard-backend.service",
-        ],
-        support_root,
-        command_env,
-        false,
-        "restart dashboard backend on selected generation",
-    )?;
+    restart_managed_dashboard_backend(support_root, command_env)?;
     run_required(
         "systemctl",
         &["--user", "restart", "agent-browser-dashboard.service"],
@@ -13152,16 +13144,38 @@ fn wait_for_dashboard_candidate_commit(
 /// Moves ingress from the proven shadow process to the managed candidate unit
 /// after the latter serves the identical runtime manifest. A presentation
 /// receipt is preserved when available, but is not an installation commit gate.
+fn managed_dashboard_port(public_port: u16) -> Result<u16, String> {
+    public_port
+        .checked_add(1)
+        .filter(|_| public_port > 0)
+        .ok_or_else(|| "managed dashboard backend port is unavailable".to_string())
+}
+
+fn restart_managed_dashboard_backend(
+    support_root: &Path,
+    command_env: &[(String, String)],
+) -> Result<(), String> {
+    run_required(
+        "systemctl",
+        &[
+            "--user",
+            "restart",
+            "agent-browser-dashboard-backend.service",
+        ],
+        support_root,
+        command_env,
+        false,
+        "restart dashboard backend on selected generation",
+    )
+}
+
 fn promote_dashboard_candidate_to_managed_backend(
     paths: &InstallPaths,
     args: &WorkstationInstallArgs,
     prepared: &mut PreparedPayloadTransaction,
 ) -> Result<(), String> {
     with_candidate_install_custody(paths, prepared, |_| Ok(()))?;
-    let managed_port = args
-        .dashboard_port
-        .checked_add(1)
-        .ok_or_else(|| "managed dashboard backend port is unavailable".to_string())?;
+    let managed_port = managed_dashboard_port(args.dashboard_port)?;
     let candidate = prepared
         .dashboard_candidate
         .as_ref()

@@ -5888,6 +5888,9 @@ Usage: agent-browser install [--with-deps] [--with-remote-view-privileges]
        agent-browser install doctor [--json]
        agent-browser install doctor --preflight --json [--expected-stable-binary-sha256 <hex>] [--dashboard-port <port>]
 
+Reconcile-forward dry run reports the dashboard path: shadow or managed_stage.
+Apply binds to that path through --expect-recovery-digest.
+
 Downloads and installs browser binaries required for automation. The doctor is
 no-launch and also reports service-status, runtime multiplicity, duplicate
 profile pressure, and remote-view privilege readiness. Warning-severity

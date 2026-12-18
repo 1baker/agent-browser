@@ -174,13 +174,14 @@ an accepted transaction, and released admission before restoring the dashboard.
 
 On Linux, a committed upgrade stopped by `post_commit_reconciliation_failed` can use
 `agent-browser install transactions reconcile-forward --help` for the guarded
-recovery command. The default dry run reports a recovery digest and leaves
-admission closed. Apply requires the same ledger and process pins and
-`--apply --expect-recovery-digest` with that digest. The command rebinds the lane
-supervisor to the authenticated candidate and promotes the ledger-selected
-dashboard shadow before opening admission. If the shadow is missing, unhealthy,
-or changed by another writer, admission stays closed. The runtime host and
-protected Chromium process keep running.
+recovery command. The default dry run reports a recovery digest and the
+dashboard path, `shadow` or `managed_stage`, while leaving admission closed.
+Apply requires the same ledger and process pins and
+`--apply --expect-recovery-digest` with that digest. After rebinding the lane
+supervisor, the command promotes the verified shadow or stages and promotes
+the selected generation's managed dashboard backend if no shadow is recorded.
+A staging failure, verification failure, or ingress conflict leaves admission
+closed. The runtime host and protected Chromium process keep running.
 
 For the exact two-host committed forward-adoption recovery, use a reviewed standalone controller with the guarded `install transactions resume --forward-host-recovery <absolute-reviewed-request.json>` path and the operator packet. Stop on a process, selector, unit or ingress mismatch, or an uncertain effect. Obtain operator approval for the exact live sequence. Run the same command with `--qualify-only` first and require a passing JSON preflight before seeking approval for recovery.
 
