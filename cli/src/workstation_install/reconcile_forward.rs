@@ -1,7 +1,9 @@
 //! Forward-only repair of an already committed payload with a live runtime peer.
 
 use super::*;
-use crate::dashboard_ingress::{DashboardBackend, DashboardIngressRepository};
+use crate::dashboard_ingress::{
+    DashboardBackend, DashboardIngressRegistry, DashboardIngressRepository,
+};
 use crate::process_identity::{observe_process, BootEpochStatus, ProcessObservation};
 use crate::runtime_adoption::{
     RuntimeAdmissionDrain, RuntimeHostIdentityEvidence, UpgradeTransaction, UpgradeTransactionState,
@@ -125,6 +127,12 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<Value, String> {
 /// observations and reload results without touching the host's runtime.
 trait RecoveryHost {
     fn reload_user_units(&self) -> Result<(), String>;
+    fn managed_dashboard(
+        &self,
+        paths: &InstallPaths,
+        target: &ManagedDashboard<'_>,
+        recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<DashboardBackend, String>;
     fn peer(
         &self,
         socket_dir: &Path,
@@ -142,6 +150,30 @@ trait RecoveryHost {
 struct SystemRecoveryHost;
 
 impl RecoveryHost for SystemRecoveryHost {
+    fn managed_dashboard(
+        &self,
+        paths: &InstallPaths,
+        target: &ManagedDashboard<'_>,
+        recheck: &dyn Fn() -> Result<(), String>,
+    ) -> Result<DashboardBackend, String> {
+        if let Ok(backend) = target.observe() {
+            return Ok(backend);
+        }
+        recheck()?;
+        restart_managed_dashboard_backend(&paths.support_dir, &workstation_command_env(paths))
+            .map_err(|error| format!("reconcile_forward_dashboard_stage_failed:{error}"))?;
+        let started = std::time::Instant::now();
+        loop {
+            match target.observe() {
+                Ok(backend) => return Ok(backend),
+                Err(error) if started.elapsed() >= DASHBOARD_CANDIDATE_START_TIMEOUT => {
+                    return Err(error);
+                }
+                Err(_) => std::thread::sleep(DASHBOARD_CANDIDATE_POLL_INTERVAL),
+            }
+        }
+    }
+
     fn reload_user_units(&self) -> Result<(), String> {
         session_supervisor::reload_user_units()
     }
@@ -207,8 +239,18 @@ fn execute(
     require_lane_generation(&paths, &transaction, &executable, &manifests)?;
 
     let dashboard_state = dashboard.load()?;
-    let (shadow, needs_promotion) = recovery_shadow(&dashboard_state, &transaction)?;
-    verify_shadow(shadow, &executable, &transaction.candidate_binary_sha256)?;
+    let dashboard_plan = match recovery_shadow(&dashboard_state, &transaction) {
+        Some((backend, promote)) => {
+            verify_shadow(backend, &executable, &transaction.candidate_binary_sha256)?;
+            DashboardPlan::Shadow { backend, promote }
+        }
+        None => DashboardPlan::Managed(managed_dashboard_target(
+            &paths,
+            &transaction,
+            &executable,
+            &dashboard_state,
+        )?),
+    };
 
     let recheck_live = || {
         require_drain(&drain_path, &transaction)?;
@@ -243,8 +285,9 @@ fn execute(
             request.chrome_pid,
             &chrome_start_token,
             &manifests,
-            dashboard_state.revision,
-            shadow,
+            &dashboard_state,
+            dashboard_plan.label(),
+            dashboard_plan.port(),
         ))
         .map_err(|_| "reconcile_forward_digest_encoding_failed")?,
     );
@@ -265,6 +308,7 @@ fn execute(
         "historicalCensusDigest": transaction.runtime_census_digest,
         "recoveryDigest": recovery_digest,
         "admissionDraining": true,
+        "dashboardPath": dashboard_plan.label(),
     });
     let Some(expected) = &request.recovery_digest else {
         return Ok(report);
@@ -289,25 +333,59 @@ fn execute(
     probes
         .reload_user_units()
         .map_err(|error| format!("reconcile_forward_daemon_reload_failed:{error}"))?;
-    let selected_dashboard = if needs_promotion {
-        dashboard.commit_candidate_deployment_guarded(dashboard_state.revision, |current| {
-            if current != shadow {
-                return Err("reconcile_forward_dashboard_cas_conflict".into());
+    let (selected_dashboard, expected_dashboard) = match &dashboard_plan {
+        DashboardPlan::Shadow { backend, promote } => {
+            let selected = if *promote {
+                dashboard.commit_candidate_deployment_guarded(
+                    dashboard_state.revision,
+                    |current| {
+                        if current != *backend {
+                            return Err("reconcile_forward_dashboard_cas_conflict".into());
+                        }
+                        recheck_rebound()
+                    },
+                )?
+            } else {
+                dashboard_state.clone()
+            };
+            verify_shadow(backend, &executable, &transaction.candidate_binary_sha256)?;
+            (selected, (*backend).clone())
+        }
+        DashboardPlan::Managed(target) => {
+            let recheck_before_start = || {
+                recheck_rebound()?;
+                if dashboard.load().as_ref() != Ok(&dashboard_state) {
+                    return Err("reconcile_forward_dashboard_cas_conflict".into());
+                }
+                Ok(())
+            };
+            recheck_before_start()?;
+            let backend = probes.managed_dashboard(&paths, target, &recheck_before_start)?;
+            recheck_rebound()?;
+            let selected =
+                promote_managed_dashboard(dashboard, &dashboard_state, &backend, &recheck_rebound)?;
+            if target.observe()? != backend {
+                return Err("reconcile_forward_dashboard_verify_failed:manifest_changed".into());
             }
-            recheck_rebound()
-        })?
-    } else {
-        dashboard_state.clone()
+            (selected, backend)
+        }
     };
-    verify_shadow(shadow, &executable, &transaction.candidate_binary_sha256)?;
     recheck_rebound()?;
-    if selected_dashboard.selected_backend() != shadow || dashboard.load()? != selected_dashboard {
+    if selected_dashboard.selected_backend() != &expected_dashboard
+        || dashboard.load()? != selected_dashboard
+    {
         return Err("reconcile_forward_dashboard_cas_conflict".into());
     }
 
     let mut accepted = transaction.clone();
     accepted.stop_reason = None;
-    accepted.dashboard_validation_summary = Some("reconcile_forward_shadow_selected".into());
+    accepted.dashboard_validation_summary = Some(
+        match dashboard_plan {
+            DashboardPlan::Shadow { .. } => "reconcile_forward_shadow_selected",
+            DashboardPlan::Managed(_) => "reconcile_forward_managed_selected",
+        }
+        .into(),
+    );
     accepted.terminal_result = Some("accepted".into());
     persist_upgrade_transition(
         &ledger,
@@ -549,10 +627,144 @@ fn require_manifests(
     require_lane_generation(paths, transaction, executable, expected)
 }
 
+enum DashboardPlan<'a> {
+    Shadow {
+        backend: &'a DashboardBackend,
+        promote: bool,
+    },
+    Managed(ManagedDashboard<'a>),
+}
+
+impl DashboardPlan<'_> {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Shadow { .. } => "shadow",
+            Self::Managed(_) => "managed_stage",
+        }
+    }
+
+    fn port(&self) -> u16 {
+        match self {
+            Self::Shadow { backend, .. } => backend.port,
+            Self::Managed(target) => target.port,
+        }
+    }
+}
+
+struct ManagedDashboard<'a> {
+    generation: &'a str,
+    executable: &'a Path,
+    sha256: &'a str,
+    port: u16,
+}
+
+impl ManagedDashboard<'_> {
+    fn observe(&self) -> Result<DashboardBackend, String> {
+        crate::dashboard_ingress::observe_dashboard_backend(
+            self.port,
+            self.generation,
+            self.executable,
+            self.sha256,
+        )
+        .map_err(|error| format!("reconcile_forward_dashboard_verify_failed:{error}"))
+    }
+}
+
+fn managed_dashboard_target<'a>(
+    paths: &InstallPaths,
+    transaction: &'a UpgradeTransaction,
+    executable: &'a Path,
+    state: &DashboardIngressRegistry,
+) -> Result<ManagedDashboard<'a>, String> {
+    let generation = &transaction.candidate_generation_id;
+    let support = paths
+        .generations_dir
+        .join(generation)
+        .join("support/manifest.json");
+    let manifest = read_generation_support_manifest(&support)
+        .map_err(|error| format!("reconcile_forward_dashboard_stage_failed:{error}"))?;
+    let public_port = manifest["dashboardPort"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .ok_or("reconcile_forward_dashboard_stage_failed:invalid_dashboard_port")?;
+    let port = managed_dashboard_port(public_port)
+        .map_err(|error| format!("reconcile_forward_dashboard_stage_failed:{error}"))?;
+    let matches =
+        |backend: &DashboardBackend| backend.generation_id == *generation && backend.port == port;
+    if state
+        .candidate_backend()
+        .is_some_and(|backend| !matches(backend))
+    {
+        return Err("reconcile_forward_dashboard_stage_failed:conflicting_candidate".into());
+    }
+    if !matches(state.selected_backend())
+        && transaction.old_generation_id.as_deref()
+            != Some(state.selected_backend().generation_id.as_str())
+    {
+        return Err("reconcile_forward_dashboard_stage_failed:unexpected_selected_backend".into());
+    }
+    Ok(ManagedDashboard {
+        generation,
+        executable,
+        sha256: &transaction.candidate_binary_sha256,
+        port,
+    })
+}
+
+fn promote_managed_dashboard(
+    repository: &DashboardIngressRepository,
+    snapshot: &DashboardIngressRegistry,
+    backend: &DashboardBackend,
+    recheck: &dyn Fn() -> Result<(), String>,
+) -> Result<DashboardIngressRegistry, String> {
+    if repository.load().as_ref() != Ok(snapshot) {
+        return Err("reconcile_forward_dashboard_cas_conflict".into());
+    }
+    if snapshot.selected_backend() == backend && snapshot.candidate_backend().is_none() {
+        return Ok(snapshot.clone());
+    }
+    let staged = match snapshot.candidate_backend() {
+        Some(candidate) if candidate == backend => snapshot.clone(),
+        Some(_) => {
+            return Err("reconcile_forward_dashboard_verify_failed:staged_manifest_changed".into())
+        }
+        None => repository
+            .stage_candidate(snapshot.revision, backend.clone())
+            .map_err(|error| {
+                let code = if error.starts_with("dashboard ingress revision changed:") {
+                    "reconcile_forward_dashboard_cas_conflict"
+                } else {
+                    "reconcile_forward_dashboard_stage_failed"
+                };
+                format!("{code}:{error}")
+            })?,
+    };
+    recheck()?;
+    repository
+        .commit_candidate_deployment_guarded(staged.revision, |current| {
+            if current != backend {
+                return Err("reconcile_forward_dashboard_cas_conflict".into());
+            }
+            recheck()
+        })
+        .map_err(|error| {
+            let code = if error.starts_with("dashboard ingress revision changed:")
+                || error == "reconcile_forward_dashboard_cas_conflict"
+            {
+                "reconcile_forward_dashboard_cas_conflict"
+            } else if error.starts_with("reconcile_forward_") {
+                return error;
+            } else {
+                "reconcile_forward_dashboard_verify_failed"
+            };
+            format!("{code}:{error}")
+        })
+}
+
 fn recovery_shadow<'a>(
-    state: &'a crate::dashboard_ingress::DashboardIngressRegistry,
+    state: &'a DashboardIngressRegistry,
     transaction: &UpgradeTransaction,
-) -> Result<(&'a DashboardBackend, bool), String> {
+) -> Option<(&'a DashboardBackend, bool)> {
     let shadow_port = transaction
         .successor_fields
         .get("dashboardShadowPort")
@@ -563,9 +775,9 @@ fn recovery_shadow<'a>(
             && Some(backend.port) == shadow_port
     };
     match state.candidate_backend() {
-        Some(candidate) if matches_shadow(candidate) => Ok((candidate, true)),
-        None if matches_shadow(state.selected_backend()) => Ok((state.selected_backend(), false)),
-        _ => Err("reconcile_forward_dashboard_shadow_missing".into()),
+        Some(candidate) if matches_shadow(candidate) => Some((candidate, true)),
+        None if matches_shadow(state.selected_backend()) => Some((state.selected_backend(), false)),
+        _ => None,
     }
 }
 

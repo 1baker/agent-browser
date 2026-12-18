@@ -88,6 +88,7 @@ struct Fixture {
     supervisor: SessionSupervisorPaths,
     manifest: SessionSupervisorManifest,
     shadow: Shadow,
+    managed: Shadow,
     probes: FixtureProbes,
 }
 
@@ -120,6 +121,15 @@ impl Default for FixtureProbes {
 }
 
 impl RecoveryHost for FixtureProbes {
+    fn managed_dashboard(
+        &self,
+        _: &InstallPaths,
+        target: &ManagedDashboard<'_>,
+        _: &dyn Fn() -> Result<(), String>,
+    ) -> Result<DashboardBackend, String> {
+        target.observe()
+    }
+
     fn reload_user_units(&self) -> Result<(), String> {
         self.reload_calls.set(self.reload_calls.get() + 1);
         (self.on_reload)()
@@ -172,7 +182,13 @@ impl Fixture {
         fs::create_dir_all(executable.parent().unwrap()).unwrap();
         fs::create_dir_all(support.parent().unwrap()).unwrap();
         fs::write(&executable, b"candidate binary").unwrap();
-        fs::write(&support, b"candidate support").unwrap();
+        let sha256 = workstation_file_sha256(&executable).unwrap();
+        let managed = Shadow::new(&executable, &sha256);
+        fs::write(
+            &support,
+            serde_json::json!({"dashboardPort": managed.port - 1}).to_string(),
+        )
+        .unwrap();
         seal_generation_tree(&generation).unwrap();
         symlink(
             format!("generations/{GENERATION}"),
@@ -180,7 +196,6 @@ impl Fixture {
         )
         .unwrap();
 
-        let sha256 = workstation_file_sha256(&executable).unwrap();
         let mut transaction = new_upgrade_transaction(
             &install,
             GENERATION.into(),
@@ -301,6 +316,7 @@ impl Fixture {
             supervisor,
             manifest,
             shadow,
+            managed,
             probes: FixtureProbes::default(),
         }
     }
@@ -504,7 +520,7 @@ fn refuses_lane_executable_change() {
 }
 
 #[test]
-fn refuses_missing_shadow_without_rebinding() {
+fn refuses_apply_if_shadow_disappeared_after_dry_run() {
     let mut fixture = Fixture::new();
     fixture.pin_apply();
     let dashboard = fixture.dashboard.load().unwrap();
@@ -512,7 +528,7 @@ fn refuses_missing_shadow_without_rebinding() {
         .dashboard
         .rollback_candidate(dashboard.revision, GENERATION)
         .unwrap();
-    fixture.assert_refused("dashboard_shadow_missing");
+    fixture.assert_refused("recovery_digest_changed");
     assert_eq!(fixture.lane_manifest(), fixture.manifest);
 }
 
@@ -668,6 +684,100 @@ fn reload_failure_keeps_admission_closed_and_dashboard_unpromoted() {
     fixture.probes.on_reload = Box::new(|| Err("fixture systemd reload failed".into()));
     fixture.assert_refused("reconcile_forward_daemon_reload_failed");
     assert_eq!(fixture.probes.reload_calls.get(), 1);
+    assert_eq!(
+        fixture
+            .dashboard
+            .load()
+            .unwrap()
+            .selected_backend()
+            .generation_id,
+        "old"
+    );
+}
+
+fn remove_staged_shadow(fixture: &Fixture) {
+    let staged = fixture.dashboard.load().unwrap();
+    fixture
+        .dashboard
+        .rollback_candidate(staged.revision, GENERATION)
+        .unwrap();
+}
+
+#[test]
+fn missing_shadow_dry_run_selects_managed_path_without_staging() {
+    let mut fixture = Fixture::new();
+    remove_staged_shadow(&fixture);
+    let before = fixture.dashboard.load().unwrap();
+    assert_eq!(before.selected_backend().generation_id, "old");
+    assert!(before.candidate_backend().is_none());
+
+    let dry_run = fixture.pin_apply();
+    assert_eq!(dry_run["dashboardPath"], "managed_stage");
+    assert_eq!(dry_run["changed"], false);
+    assert_eq!(fixture.dashboard.load().unwrap(), before);
+    assert_eq!(fixture.probes.reload_calls.get(), 0);
+    assert!(Fixture::drain_path(&fixture.root).exists());
+
+    let apply = fixture.execute().unwrap();
+    assert_eq!(apply["state"], "accepted");
+    let ingress = fixture.dashboard.load().unwrap();
+    assert_eq!(ingress.selected_backend().generation_id, GENERATION);
+    assert_eq!(ingress.selected_backend().port, fixture.managed.port);
+    assert_eq!(ingress.revision, before.revision + 2);
+    assert!(ingress.candidate_backend().is_none());
+    assert!(!Fixture::drain_path(&fixture.root).exists());
+}
+
+#[test]
+fn managed_stage_failure_preserves_drain() {
+    let mut fixture = Fixture::new();
+    remove_staged_shadow(&fixture);
+    fixture.pin_apply();
+    let lock = fixture.root.join("dashboard-ingress.json.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    fixture.assert_refused("reconcile_forward_dashboard_stage_failed");
+    assert_eq!(
+        fixture
+            .dashboard
+            .load()
+            .unwrap()
+            .selected_backend()
+            .generation_id,
+        "old"
+    );
+}
+
+#[test]
+fn managed_backend_verify_failure_preserves_drain() {
+    let mut fixture = Fixture::new();
+    remove_staged_shadow(&fixture);
+    fixture.pin_apply();
+    fixture.managed.healthy.store(false, Ordering::Relaxed);
+    fixture.assert_refused("reconcile_forward_dashboard_verify_failed");
+    assert!(fixture
+        .dashboard
+        .load()
+        .unwrap()
+        .candidate_backend()
+        .is_none());
+}
+
+#[test]
+fn managed_backend_cas_conflict_preserves_drain() {
+    let mut fixture = Fixture::new();
+    remove_staged_shadow(&fixture);
+    fixture.pin_apply();
+    let dashboard = fixture.dashboard.clone();
+    *fixture.probes.on_peer.borrow_mut() = Box::new(move |_| {
+        let ingress = dashboard.load().unwrap();
+        if ingress.candidate_backend().is_some() {
+            dashboard
+                .rollback_candidate(ingress.revision, GENERATION)
+                .unwrap();
+        }
+    });
+    fixture.assert_refused("reconcile_forward_dashboard_cas_conflict");
     assert_eq!(
         fixture
             .dashboard
