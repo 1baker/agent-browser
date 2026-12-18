@@ -923,37 +923,41 @@ pub(crate) async fn refresh_shared_chromiumq_worker(
     shared: SharedBrowserSessionHost,
     name: String,
     command: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, super::remote_view::open::chromiumq::recovery::WorkerGate> {
     use super::remote_view::open::chromiumq::recovery::{
-        WorkerRefresh, WORKER_REFRESH_ACTION, WORKER_UNVERIFIED,
+        WorkerGate, WorkerRefresh, WORKER_REFRESH_ACTION,
     };
 
-    require_managed_runtime_admission(WORKER_REFRESH_ACTION, command)?;
+    require_managed_runtime_admission(WORKER_REFRESH_ACTION, command)
+        .map_err(|_| WorkerGate::Fence)?;
     let binding: WorkerRefresh =
-        serde_json::from_value(command["binding"].clone()).map_err(|_| WORKER_UNVERIFIED)?;
+        serde_json::from_value(command["binding"].clone()).map_err(|_| WorkerGate::Binding)?;
     if binding.session_name != name {
-        return Err(WORKER_UNVERIFIED.into());
+        return Err(WorkerGate::Binding);
     }
     tokio::task::spawn_blocking(move || {
-        let mut shared = shared.try_lock().map_err(|_| WORKER_UNVERIFIED)?;
-        let host = shared.as_mut().ok_or(WORKER_UNVERIFIED)?;
-        host.refresh_before_ordinary_command()?;
-        binding.validate_registration(&host.persisted_state)?;
+        let mut shared = shared.try_lock().map_err(|_| WorkerGate::HostLock)?;
+        let host = shared.as_mut().ok_or(WorkerGate::ManagerOwned)?;
+        host.refresh_before_ordinary_command()
+            .map_err(|_| WorkerGate::Binding)?;
+        binding
+            .validate_registration(&host.persisted_state)
+            .map_err(|_| WorkerGate::Binding)?;
         if host.state != host.persisted_state
             || host.effects.pending_launch_intent().is_some()
             || !host.effects.pending_idle_retirement_ids().is_empty()
         {
-            return Err(WORKER_UNVERIFIED.into());
+            return Err(WorkerGate::Binding);
         }
         let acknowledgement = binding.acknowledgement();
         host.retained_broker_runtime
             .as_ref()
-            .ok_or(WORKER_UNVERIFIED)?
+            .ok_or(WorkerGate::ManagerOwned)?
             .refresh_chromiumq_attachment(binding)?;
         Ok(acknowledgement)
     })
     .await
-    .map_err(|_| WORKER_UNVERIFIED)?
+    .map_err(|_| WorkerGate::HostLock)?
 }
 
 /// Route only to the already loaded owner of this exact named managed session.
@@ -4921,7 +4925,10 @@ mod tests {
             let failure: Value =
                 serde_json::from_str(stdout.lines().find(|line| line.starts_with('{')).unwrap())
                     .unwrap();
-            assert_eq!(failure["error"], "chromiumq_attachment_worker_unverified");
+            assert_eq!(
+                failure["error"],
+                "chromiumq_attachment_worker_unverified:socket"
+            );
             assert!(!marker.exists());
             assert!(!root.0.join("runtime-host.sock").exists());
             assert_eq!(

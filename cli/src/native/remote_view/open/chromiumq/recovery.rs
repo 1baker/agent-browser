@@ -22,7 +22,80 @@ const BINDING_CHANGED: &str = "chromiumq_attachment_binding_changed";
 const TARGETS_UNAVAILABLE: &str = "chromiumq_attachment_target_inventory_unavailable";
 
 pub(crate) const WORKER_REFRESH_ACTION: &str = "__chromiumq_attachment_refresh";
-pub(crate) const WORKER_UNVERIFIED: &str = "chromiumq_attachment_worker_unverified";
+const WORKER_UNVERIFIED: &str = "chromiumq_attachment_worker_unverified";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WorkerGate {
+    Socket,
+    Build,
+    Auth,
+    Send,
+    Ack,
+    Route,
+    Fence,
+    NoLaunch,
+    LaneConfig,
+    HostLock,
+    ManagerOwned,
+    Endpoint,
+    Pid,
+    ProcessIdentity,
+    Binding,
+    Timeout,
+}
+
+impl WorkerGate {
+    pub(crate) fn code(self) -> String {
+        let suffix = match self {
+            Self::Socket => "socket",
+            Self::Build => "build",
+            Self::Auth => "auth",
+            Self::Send => "send",
+            Self::Ack => "ack",
+            Self::Route => "route",
+            Self::Fence => "fence",
+            Self::NoLaunch => "no_launch",
+            Self::LaneConfig => "lane_config",
+            Self::HostLock => "host_lock",
+            Self::ManagerOwned => "manager_owned",
+            Self::Endpoint => "endpoint",
+            Self::Pid => "pid",
+            Self::ProcessIdentity => "process_identity",
+            Self::Binding => "binding",
+            Self::Timeout => "timeout",
+        };
+        format!("{WORKER_UNVERIFIED}:{suffix}")
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        use serde::de::value::{Error, StrDeserializer};
+        use serde::Deserialize;
+        let suffix = code.strip_prefix(WORKER_UNVERIFIED)?.strip_prefix(':')?;
+        Self::deserialize(StrDeserializer::<Error>::new(suffix)).ok()
+    }
+}
+
+fn verify_worker_acknowledgement(
+    response: crate::connection::Response,
+    id: &str,
+    expected: &Value,
+) -> Result<(), WorkerGate> {
+    if response.id.as_deref() != Some(id) {
+        return Err(WorkerGate::Ack);
+    }
+    if !response.success {
+        return Err(response
+            .error
+            .as_deref()
+            .and_then(WorkerGate::from_code)
+            .unwrap_or(WorkerGate::Ack));
+    }
+    if response.data.as_ref() != Some(expected) {
+        return Err(WorkerGate::Ack);
+    }
+    Ok(())
+}
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -66,17 +139,13 @@ pub(crate) fn recover(session_name: &str, handoff_id: Option<&str>) -> Result<Va
     let (report, refresh) = publish_recovery(session_name, handoff_id)?;
     if let Some(refresh) = refresh {
         let id = uuid::Uuid::new_v4().to_string();
-        let response = crate::connection::send_to_current_existing_daemon(
+        let response = crate::connection::send_to_current_existing_daemon_classified(
             json!({"id": id, "action": WORKER_REFRESH_ACTION, "binding": refresh}),
             session_name,
         )
-        .map_err(|_| WORKER_UNVERIFIED)?;
-        if !response.success
-            || response.id.as_deref() != Some(&id)
-            || response.data.as_ref() != Some(&refresh.acknowledgement())
-        {
-            return Err(WORKER_UNVERIFIED.into());
-        }
+        .map_err(|(gate, _)| gate.code())?;
+        verify_worker_acknowledgement(response, &id, &refresh.acknowledgement())
+            .map_err(WorkerGate::code)?;
     }
     Ok(report)
 }
@@ -549,5 +618,64 @@ pub(crate) fn preserve_attachment_after_tab_change(
         ) {
             next.remote_view_tab_handoffs = repaired.remote_view_tab_handoffs;
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_ack_tests {
+    use super::*;
+    use crate::connection::Response;
+
+    #[test]
+    fn chromiumq_refresh_refusal_accepts_only_allowlisted_correlated_ack_errors() {
+        let expected = json!({"targetId":"fixture"});
+        for (id, error, gate) in [
+            (
+                "request",
+                "chromiumq_attachment_worker_unverified:binding",
+                WorkerGate::Binding,
+            ),
+            (
+                "other",
+                "chromiumq_attachment_worker_unverified:binding",
+                WorkerGate::Ack,
+            ),
+            (
+                "request",
+                "chromiumq_attachment_worker_unverified:binding:private-payload",
+                WorkerGate::Ack,
+            ),
+            (
+                "request",
+                "raw error carrying a private payload",
+                WorkerGate::Ack,
+            ),
+        ] {
+            assert_eq!(
+                verify_worker_acknowledgement(
+                    Response {
+                        id: Some(id.into()),
+                        error: Some(error.into()),
+                        ..Response::default()
+                    },
+                    "request",
+                    &expected
+                ),
+                Err(gate)
+            );
+        }
+        assert_eq!(
+            verify_worker_acknowledgement(
+                Response {
+                    success: true,
+                    id: Some("request".into()),
+                    data: Some(json!({"targetId":"other"})),
+                    ..Response::default()
+                },
+                "request",
+                &expected
+            ),
+            Err(WorkerGate::Ack)
+        );
     }
 }

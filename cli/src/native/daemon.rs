@@ -2399,6 +2399,15 @@ fn terminal_stream_status(command: &Value) -> bool {
     command["action"] == "stream_status" && command["existing_only"] == true
 }
 
+fn chromiumq_worker_refusal(
+    id: &Value,
+    gate: super::remote_view::open::chromiumq::recovery::WorkerGate,
+) -> Value {
+    let error = gate.code();
+    eprintln!("{error}");
+    serde_json::json!({"id":id, "success":false, "error":error})
+}
+
 async fn handle_connection<S>(
     stream: S,
     router: RuntimeHostRouter,
@@ -2461,15 +2470,20 @@ async fn handle_connection<S>(
                     }
                 };
 
+                use super::remote_view::open::chromiumq::recovery::{
+                    WorkerGate, WORKER_REFRESH_ACTION,
+                };
+                let worker_refresh = cmd["action"] == WORKER_REFRESH_ACTION;
                 let authenticated = cmd
                     .get(DAEMON_AUTH_FIELD)
                     .and_then(|v| v.as_str())
                     .is_some_and(|token| token == daemon_auth_token.as_str());
                 if !authenticated {
-                    let err = serde_json::json!({
-                        "success": false,
-                        "error": "Unauthorized daemon command",
-                    });
+                    let err = if worker_refresh {
+                        chromiumq_worker_refusal(&cmd["id"], WorkerGate::Auth)
+                    } else {
+                        serde_json::json!({"success":false, "error":"Unauthorized daemon command"})
+                    };
                     let mut resp = serde_json::to_string(&err).unwrap_or_default();
                     resp.push('\n');
                     let _ = writer.write_all(resp.as_bytes()).await;
@@ -2483,12 +2497,12 @@ async fn handle_connection<S>(
                     if let Err(error) =
                         fence.check_command(&router.socket_dir, fallback_session, &cmd)
                     {
-                        let mut response = serde_json::json!({
-                            "id": cmd["id"],
-                            "success": false,
-                            "error": error,
-                        })
-                        .to_string();
+                        let response = if worker_refresh {
+                            chromiumq_worker_refusal(&cmd["id"], WorkerGate::Fence)
+                        } else {
+                            serde_json::json!({"id":cmd["id"], "success":false, "error":error})
+                        };
+                        let mut response = response.to_string();
                         response.push('\n');
                         if writer.write_all(response.as_bytes()).await.is_err() {
                             break;
@@ -2506,43 +2520,42 @@ async fn handle_connection<S>(
                 {
                     Ok(session) => session,
                     Err(error) => {
-                        let mut response = serde_json::to_string(&serde_json::json!({
-                            "success": false,
-                            "error": error,
-                        }))
-                        .unwrap_or_default();
+                        let response = if worker_refresh {
+                            chromiumq_worker_refusal(&cmd["id"], WorkerGate::Route)
+                        } else {
+                            serde_json::json!({"success":false, "error":error})
+                        };
+                        let mut response = response.to_string();
                         response.push('\n');
                         let _ = writer.write_all(response.as_bytes()).await;
                         continue;
                     }
                 };
-                use super::remote_view::open::chromiumq::recovery::{
-                    WORKER_REFRESH_ACTION, WORKER_UNVERIFIED,
-                };
-                if cmd["action"] == WORKER_REFRESH_ACTION {
-                    let result = if explicit_lane
-                        && router.ordinary_dispatch_fence.is_none()
-                        && !super::actions::no_launch_requested(&cmd)
-                        && cmd
-                            .get(crate::runtime_host::RUNTIME_HOST_LANE_CONFIG_FIELD)
-                            .is_none()
+                if worker_refresh {
+                    let result = if !explicit_lane {
+                        Err(WorkerGate::Route)
+                    } else if router.ordinary_dispatch_fence.is_some() {
+                        Err(WorkerGate::Fence)
+                    } else if super::actions::no_launch_requested(&cmd) {
+                        Err(WorkerGate::NoLaunch)
+                    } else if cmd
+                        .get(crate::runtime_host::RUNTIME_HOST_LANE_CONFIG_FIELD)
+                        .is_some()
                     {
+                        Err(WorkerGate::LaneConfig)
+                    } else {
                         super::browser_session_host::refresh_shared_chromiumq_worker(
                             router.browser_sessions.clone(),
                             lane_session,
                             &cmd,
                         )
                         .await
-                    } else {
-                        Err(WORKER_UNVERIFIED.into())
                     };
                     let response = match result {
                         Ok(data) => {
-                            serde_json::json!({"id": cmd["id"], "success": true, "data": data})
+                            serde_json::json!({"id":cmd["id"], "success":true, "data":data})
                         }
-                        Err(_) => {
-                            serde_json::json!({"id": cmd["id"], "success": false, "error": WORKER_UNVERIFIED})
-                        }
+                        Err(gate) => chromiumq_worker_refusal(&cmd["id"], gate),
                     };
                     let mut serialized = serialize_daemon_response(response).await;
                     serialized.push('\n');
@@ -5570,6 +5583,84 @@ mod tests {
         assert_eq!(responses[3]["success"], true);
         assert!(responses[2]["data"]["port"].as_u64().is_some());
         assert_eq!(responses[2]["data"]["port"], responses[3]["data"]["port"]);
+    }
+
+    #[tokio::test]
+    async fn chromiumq_refresh_refusal_reports_route_gate() {
+        let home = std::env::temp_dir().join(format!("ab-refresh-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&home).unwrap();
+        let router = owner_prepare_router(&home, "fixture");
+        let host = super::super::browser_session_host::effect_policy_fixture_host(
+            Default::default(),
+            Default::default(),
+        );
+        *router.browser_sessions.lock().unwrap() = Some(host);
+        let (client, server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(handle_connection(
+            server,
+            router.clone(),
+            "fixture",
+            None,
+            None,
+            Arc::new(Notify::new()),
+            Arc::new("fixture-auth".into()),
+        ));
+        let mut client = BufReader::new(client);
+        let root = serde_json::json!({
+            "id":"refresh", "action":"__chromiumq_attachment_refresh",
+            "_agentBrowserAuthToken":"fixture-auth",
+        });
+        let mut malformed = root.clone();
+        malformed[crate::runtime_host::RUNTIME_HOST_LANE_FIELD] = serde_json::json!("invalid/lane");
+        let mut binding = root.clone();
+        binding[crate::runtime_host::RUNTIME_HOST_LANE_FIELD] = serde_json::json!("fixture");
+        binding["binding"] = serde_json::json!({
+            "browser":{"id":"fixture-browser", "profileId":"fixture", "pid":1,
+                "cdpEndpoint":"ws://127.0.0.1:1/devtools/browser/fixture",
+                "activeSessionIds":["fixture-session"]},
+            "process":{"pid":1,"startToken":"fixture-token"},
+            "session_id":"fixture-session", "handoff_id":"fixture-handoff",
+            "target_id":"fixture-target", "session_name":"fixture",
+        });
+        let mut no_launch = binding.clone();
+        no_launch["noLaunch"] = serde_json::json!(true);
+        let mut lane_config = binding.clone();
+        lane_config[crate::runtime_host::RUNTIME_HOST_LANE_CONFIG_FIELD] = serde_json::json!({});
+        let mut auth = root.clone();
+        auth["_agentBrowserAuthToken"] = serde_json::json!("incorrect-fixture-auth");
+        let mut responses = Vec::new();
+        for command in [root, malformed, binding, no_launch, lane_config, auth] {
+            client
+                .get_mut()
+                .write_all(format!("{command}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), client.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            responses.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+        drop(client);
+        task.await.unwrap();
+        router.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+        for (response, gate) in responses.iter().zip([
+            "route",
+            "route",
+            "binding",
+            "no_launch",
+            "lane_config",
+            "auth",
+        ]) {
+            assert_eq!(response["id"], "refresh");
+            assert_eq!(response["success"], false);
+            assert_eq!(
+                response["error"],
+                format!("chromiumq_attachment_worker_unverified:{gate}")
+            );
+        }
     }
 
     #[tokio::test]

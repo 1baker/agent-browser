@@ -1,3 +1,4 @@
+use crate::native::remote_view::open::chromiumq::recovery::WorkerGate;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -1439,18 +1440,27 @@ pub(crate) fn send_to_current_existing_daemon(
     cmd: Value,
     session: &str,
 ) -> Result<Response, String> {
-    let stream = connect(session).map_err(|_| NO_LAUNCH_SESSION_ABSENT)?;
+    send_to_current_existing_daemon_classified(cmd, session).map_err(|(_, error)| error)
+}
+
+pub(crate) fn send_to_current_existing_daemon_classified(
+    cmd: Value,
+    session: &str,
+) -> Result<Response, (WorkerGate, String)> {
+    let stream =
+        connect(session).map_err(|_| (WorkerGate::Socket, NO_LAUNCH_SESSION_ABSENT.into()))?;
     let exact_build = running_daemon_uses_current_executable(session) == Some(true)
         || fs::read_to_string(get_executable_sha_path(session)).is_ok_and(|published| {
             current_executable_sha256().is_ok_and(|current| published.trim() == current)
         });
     if !daemon_version_matches(session) || !exact_build {
-        return Err("no_launch_daemon_build_unproven".into());
+        return Err((WorkerGate::Build, "no_launch_daemon_build_unproven".into()));
     }
-    let token = load_daemon_auth_token(session)?;
+    let token = load_daemon_auth_token(session).map_err(|error| (WorkerGate::Auth, error))?;
     let authenticated =
-        with_daemon_auth_token(crate::runtime_host::attach_lane(cmd, session), token)?;
-    send_authenticated_command(stream, &authenticated)
+        with_daemon_auth_token(crate::runtime_host::attach_lane(cmd, session), token)
+            .map_err(|error| (WorkerGate::Auth, error))?;
+    send_authenticated_command_classified(stream, &authenticated)
 }
 
 pub fn send_command(cmd: Value, session: &str) -> Result<Response, String> {
@@ -1638,24 +1648,33 @@ pub(crate) fn send_command_once(cmd: &Value, session: &str) -> Result<Response, 
 }
 
 fn send_authenticated_command(
-    mut stream: Connection,
+    stream: Connection,
     authenticated: &Value,
 ) -> Result<Response, String> {
+    send_authenticated_command_classified(stream, authenticated).map_err(|(_, error)| error)
+}
+
+fn send_authenticated_command_classified(
+    mut stream: Connection,
+    authenticated: &Value,
+) -> Result<Response, (WorkerGate, String)> {
     stream.set_read_timeout(Some(Duration::from_secs(300))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
 
-    let mut line = serde_json::to_string(authenticated).map_err(|err| err.to_string())?;
+    let mut line =
+        serde_json::to_string(authenticated).map_err(|err| (WorkerGate::Send, err.to_string()))?;
     line.push('\n');
     stream
         .write_all(line.as_bytes())
-        .map_err(|err| format!("Failed to send: {err}"))?;
+        .map_err(|err| (WorkerGate::Send, format!("Failed to send: {err}")))?;
 
     let mut reader = BufReader::new(stream);
     let mut response = String::new();
     reader
         .read_line(&mut response)
-        .map_err(|err| format!("Failed to read: {err}"))?;
-    serde_json::from_str(&response).map_err(|err| format!("Invalid response: {err}"))
+        .map_err(|err| (WorkerGate::Send, format!("Failed to read: {err}")))?;
+    serde_json::from_str(&response)
+        .map_err(|err| (WorkerGate::Ack, format!("Invalid response: {err}")))
 }
 
 /// A stale or inaccessible default endpoint never authorizes a different route.
@@ -1953,6 +1972,29 @@ fn read_managed_preflight_metadata(path: &Path, uid: u32) -> Result<String, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn chromiumq_refresh_refusal_reports_malformed_wire_ack_gate() {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut peer = BufReader::new(peer);
+            let mut request = String::new();
+            peer.read_line(&mut request).unwrap();
+            let request: Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(request["id"], "fixture-refresh");
+            peer.get_mut().write_all(b"not-json\n").unwrap();
+        });
+        let Err((gate, _)) = send_authenticated_command_classified(
+            Connection::Unix(client),
+            &serde_json::json!({"id":"fixture-refresh"}),
+        ) else {
+            panic!("malformed wire response was accepted");
+        };
+        server.join().unwrap();
+        assert_eq!(gate, WorkerGate::Ack);
+    }
+
     use crate::test_utils::EnvGuard;
 
     #[cfg(target_os = "linux")]
