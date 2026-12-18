@@ -2147,6 +2147,16 @@ fn attachment_recovery_args(
     Some(Ok(AttachmentRecovery::Run { session, handoff }))
 }
 
+fn run_attachment_recovery(session: &str, handoff: Option<&str>) {
+    match native::remote_view::open::chromiumq::recovery::recover(session, handoff) {
+        Ok(result) => println!("{result}"),
+        Err(error) => {
+            print_json_error(error);
+            exit(2);
+        }
+    }
+}
+
 fn main() {
     if env::args_os().skip(1).any(|arg| arg == "--qualify-only") {
         workstation_install::run_qualify_only(env::args_os().skip(1));
@@ -2212,13 +2222,7 @@ fn main() {
                 print_command_help("recover-attachment");
             }
             Ok(AttachmentRecovery::Run { session, handoff }) => {
-                match native::remote_view::open::chromiumq::recovery::recover(session, handoff) {
-                    Ok(result) => println!("{result}"),
-                    Err(error) => {
-                        print_json_error(error);
-                        exit(2);
-                    }
-                }
+                run_attachment_recovery(session, handoff);
             }
             Err(error) => {
                 print_json_error(error);

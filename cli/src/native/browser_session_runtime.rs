@@ -647,6 +647,11 @@ fn bound_baker_jpeg(mut jpeg: String) -> Option<(u32, u32, String)> {
 }
 
 enum BrowserRuntimeCommand {
+    RefreshChromiumQ {
+        binding: Box<super::remote_view::open::chromiumq::recovery::WorkerRefresh>,
+        deadline: std::time::Instant,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     #[cfg(target_os = "linux")]
     CaptureBakerView {
         browser: ManagedBrowserInstance,
@@ -853,6 +858,21 @@ pub(crate) struct RetainedBrokerRuntime {
 }
 
 impl RetainedBrokerRuntime {
+    pub(super) fn refresh_chromiumq_attachment(
+        &self,
+        binding: super::remote_view::open::chromiumq::recovery::WorkerRefresh,
+    ) -> Result<(), String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::RefreshChromiumQ {
+                binding: Box::new(binding),
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(4),
+                reply,
+            },
+            receiver,
+        )
+    }
+
     pub(crate) fn inspect_effect_policy(
         &self,
         browser: ManagedBrowserInstance,
@@ -1984,6 +2004,18 @@ fn run_browser_worker(
                     let _ = reply.send(Ok(previous));
                 }
             }
+            BrowserRuntimeCommand::RefreshChromiumQ {
+                binding,
+                deadline,
+                reply,
+            } => {
+                let result = runtime.block_on(refresh_registered_chromiumq(
+                    &mut browsers,
+                    &binding,
+                    deadline,
+                ));
+                let _ = reply.send(result);
+            }
             BrowserRuntimeCommand::IsLive { browser, reply } => {
                 let result = runtime.block_on(recorded_browser_is_live(&mut browsers, &browser));
                 let _ = reply.send(result);
@@ -2860,7 +2892,7 @@ async fn recorded_browser_is_live(
         let manager = if browser.profile_id == super::remote_view::open::chromiumq::PROFILE
             && browser.desktop.is_some()
         {
-            reattach_registered_chromiumq(browser).await?
+            reattach_registered_chromiumq(browser, None).await?
         } else {
             match attach_recorded_browser(browser).await {
                 Ok(manager) => manager,
@@ -2920,10 +2952,53 @@ pub(super) async fn attach_verified_browser_endpoint(
     BrowserManager::connect_cdp_background(endpoint, client).await
 }
 
+/// Explicit recovery is the only caller that replaces a stale managed
+/// ChromiumQ connection. No-launch dispatch continues using its current cache.
+async fn refresh_registered_chromiumq(
+    browsers: &mut HashMap<String, DaemonState>,
+    binding: &super::remote_view::open::chromiumq::recovery::WorkerRefresh,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    use super::remote_view::open::chromiumq::recovery::WORKER_UNVERIFIED;
+
+    let browser = &binding.browser;
+    if let Some(state) = browsers.get(&browser.id) {
+        if !state.browser_session_manager_owned
+            || state.browser.as_ref().is_none_or(|manager| {
+                manager.get_cdp_url() != browser.cdp_endpoint
+                    || manager.browser_pid().is_some_and(|pid| pid != browser.pid)
+            })
+        {
+            return Err(WORKER_UNVERIFIED.into());
+        }
+    }
+    let mut refreshed = tokio::time::timeout_at(
+        deadline.into(),
+        reattach_registered_chromiumq(browser, Some(binding)),
+    )
+    .await
+    .map_err(|_| WORKER_UNVERIFIED)??;
+    refreshed.select_attached_page(&binding.target_id)?;
+    if std::time::Instant::now() >= deadline {
+        return Err(WORKER_UNVERIFIED.into());
+    }
+
+    let state = browsers
+        .entry(browser.id.clone())
+        .or_insert_with(DaemonState::new);
+    match state.browser.as_mut() {
+        Some(manager) => manager.replace_verified_transport(refreshed),
+        None => state.browser = Some(refreshed),
+    }
+    state.browser_session_manager_owned = true;
+    Ok(())
+}
+
 /// Rebuild the worker's CDP connection from the exact published chromiumQ
 /// process and a live target bound to one of its managed sessions.
 async fn reattach_registered_chromiumq(
     browser: &ManagedBrowserInstance,
+    binding: Option<&super::remote_view::open::chromiumq::recovery::WorkerRefresh>,
 ) -> Result<BrowserManager, String> {
     use super::browser_launch_custody_store::published_process_identity;
     use super::browser_session_store::BrowserSessionSqliteStore;
@@ -2943,6 +3018,12 @@ async fn reattach_registered_chromiumq(
     let recorded = published_process_identity(store.remote_view_read_connection(), browser)
         .map_err(|_| "chromiumq_managed_process_unregistered")?
         .ok_or("chromiumq_managed_process_unregistered")?;
+    if let Some(binding) = binding {
+        if binding.process != recorded {
+            return Err("chromiumq_process_identity_mismatch".into());
+        }
+        binding.validate_registration(&store.load_session_state()?)?;
+    }
     let processes = chromiumq::profile_processes(&path)?;
     let [process] = processes.as_slice() else {
         return Err("chromiumq_profile_process_changed: rerun chromiumQ".into());
@@ -2963,7 +3044,16 @@ async fn reattach_registered_chromiumq(
     if state.browsers.get(&browser.id) != Some(browser) {
         return Err("chromiumq_managed_session_missing_or_ambiguous".into());
     }
-    chromiumq::select_attachment(&state, browser, |id| manager.has_target(id))?;
+    let attachment = chromiumq::select_attachment(&state, browser, |id| manager.has_target(id))?;
+    if let Some(binding) = binding {
+        binding.validate_registration(&state)?;
+        if attachment.session.id != binding.session_id
+            || attachment.handoff.id != binding.handoff_id
+            || !manager.has_target(&binding.target_id)
+        {
+            return Err("chromiumq_attachment_binding_changed".into());
+        }
+    }
     Ok(manager)
 }
 

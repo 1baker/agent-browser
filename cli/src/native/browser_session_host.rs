@@ -917,6 +917,45 @@ impl DefaultBrowserSessionHost {
     }
 }
 
+/// Refresh only the initialized managed worker addressed by an explicit
+/// recovery command. This must never enter ordinary session admission.
+pub(crate) async fn refresh_shared_chromiumq_worker(
+    shared: SharedBrowserSessionHost,
+    name: String,
+    command: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use super::remote_view::open::chromiumq::recovery::{
+        WorkerRefresh, WORKER_REFRESH_ACTION, WORKER_UNVERIFIED,
+    };
+
+    require_managed_runtime_admission(WORKER_REFRESH_ACTION, command)?;
+    let binding: WorkerRefresh =
+        serde_json::from_value(command["binding"].clone()).map_err(|_| WORKER_UNVERIFIED)?;
+    if binding.session_name != name {
+        return Err(WORKER_UNVERIFIED.into());
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut shared = shared.try_lock().map_err(|_| WORKER_UNVERIFIED)?;
+        let host = shared.as_mut().ok_or(WORKER_UNVERIFIED)?;
+        host.refresh_before_ordinary_command()?;
+        binding.validate_registration(&host.persisted_state)?;
+        if host.state != host.persisted_state
+            || host.effects.pending_launch_intent().is_some()
+            || !host.effects.pending_idle_retirement_ids().is_empty()
+        {
+            return Err(WORKER_UNVERIFIED.into());
+        }
+        let acknowledgement = binding.acknowledgement();
+        host.retained_broker_runtime
+            .as_ref()
+            .ok_or(WORKER_UNVERIFIED)?
+            .refresh_chromiumq_attachment(binding)?;
+        Ok(acknowledgement)
+    })
+    .await
+    .map_err(|_| WORKER_UNVERIFIED)?
+}
+
 /// Route only to the already loaded owner of this exact named managed session.
 pub(crate) async fn execute_shared_existing_no_launch(
     shared: SharedBrowserSessionHost,
@@ -4225,6 +4264,23 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn chromiumq_fresh_hosts_attach_same_managed_browser() {
+        chromiumq_fixture("chromiumq_fresh_hosts_attach_same_managed_browser");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recover_attachment_preserves_registered_no_launch_and_navigation() {
+        chromiumq_fixture("recover_attachment_preserves_registered_no_launch_and_navigation");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recover_attachment_refuses_unverified_worker() {
+        chromiumq_fixture("recover_attachment_refuses_unverified_worker");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn chromiumq_fixture(case: &str) {
         use serde_json::{json, Value};
         use std::io::{BufRead, BufReader};
         use std::process::{Child, Command, Stdio};
@@ -4232,8 +4288,9 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         const CHILD_MODE: &str = "AB_CHROMIUMQ_FIXTURE_CHILD_MODE";
-        const TEST: &str =
-            "native::browser_session_host::tests::chromiumq_fresh_hosts_attach_same_managed_browser";
+        let test = format!("native::browser_session_host::tests::{case}");
+        let post_recovery = case.starts_with("recover_attachment_");
+        let missing_worker = case == "recover_attachment_refuses_unverified_worker";
         const HANDOFF: &str = "fixture-handoff";
         use super::super::remote_view::open::chromiumq::SESSION;
         if let Ok(mode) = std::env::var(CHILD_MODE) {
@@ -4289,11 +4346,158 @@ mod tests {
                         json!({"currentTabId":host.state.sessions["fixture-session"].current_tab_id}),
                     )
                 }
+                "recover-registered" => {
+                    let args =
+                        ["--session", SESSION, "recover-attachment", "--json"].map(str::to_owned);
+                    let Some(Ok(crate::AttachmentRecovery::Run { session, handoff })) =
+                        crate::attachment_recovery_args(&args)
+                    else {
+                        panic!("default recovery arguments were refused");
+                    };
+                    crate::run_attachment_recovery(session, handoff);
+                    return;
+                }
+                "continued-after-recovery" => {
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+                    use super::super::remote_view::open::chromiumq;
+
+                    let store = BrowserSessionSqliteStore::default_sqlite().unwrap();
+                    let mut catalog = store.load_profile_catalog().unwrap().catalog;
+                    catalog.profiles.insert(
+                        chromiumq::PROFILE.into(),
+                        BrowserProfileCatalogEntry {
+                            id: chromiumq::PROFILE.into(),
+                            name: chromiumq::PROFILE.into(),
+                            user_data_dir: chromiumq::configured_profile_path(None)
+                                .unwrap()
+                                .into_os_string()
+                                .into_string()
+                                .unwrap(),
+                            kind: agent_browser_service_model::BrowserProfileKind::Named,
+                        },
+                    );
+                    store.save_profile_catalog(&catalog).unwrap();
+
+                    let mut host = load_default_browser_session_host().unwrap();
+                    let browser = host.state.browsers["fixture-browser"].clone();
+                    let _ = host.manager().unwrap();
+                    assert_eq!(host.effects.browser_is_live(&browser), Ok(true));
+                    let socket_dir = crate::connection::get_socket_path(SESSION)
+                        .parent()
+                        .unwrap()
+                        .to_path_buf();
+                    fs::write(
+                        socket_dir.join("runtime-host.pid"),
+                        std::process::id().to_string(),
+                    )
+                    .unwrap();
+                    fs::write(
+                        socket_dir.join("runtime-host.version"),
+                        env!("CARGO_PKG_VERSION"),
+                    )
+                    .unwrap();
+                    fs::write(
+                        socket_dir.join("runtime-host.token"),
+                        "public-synthetic-cache-auth",
+                    )
+                    .unwrap();
+                    let flags = crate::flags::parse_flags(&["--session".into(), SESSION.into()]);
+                    let list = crate::parse_cli_command(
+                        &["tab".into(), "list".into(), "--verbose".into()],
+                        &flags,
+                        true,
+                    )
+                    .unwrap();
+                    let batch = json!({"id":"post-recovery-list","action":"dependent_batch",
+                        "commands":[list],"noLaunch":true,"bail":true,"includeTimings":true});
+                    let mut navigate = crate::parse_cli_command(
+                        &["open".into(), "https://fixture.example.test/page".into()],
+                        &flags,
+                        false,
+                    )
+                    .unwrap();
+                    assert!(crate::apply_browser_session_manager_route(
+                        &mut navigate,
+                        &flags
+                    ));
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let results = runtime.block_on(async {
+                        let fixture = crate::native::daemon::RetainedBrokerSocketFixture::new(
+                            socket_dir,
+                            "host-default",
+                            host,
+                        );
+                        let listener = tokio::net::UnixListener::bind(
+                            crate::connection::get_socket_path(SESSION),
+                        )
+                        .unwrap();
+                        let refresh_router = fixture.clone();
+                        let refresh_server = tokio::spawn(async move {
+                            let (socket, _) = listener.accept().await.unwrap();
+                            refresh_router.serve(socket).await;
+                        });
+                        let child = tokio::task::spawn_blocking(move || {
+                            Command::new(std::env::current_exe().unwrap())
+                                .args(["--exact", &test, "--nocapture"])
+                                .env(CHILD_MODE, "recover-registered")
+                                .output()
+                                .unwrap()
+                        })
+                        .await
+                        .unwrap();
+                        assert!(child.status.success(), "{child:?}");
+                        refresh_server.await.unwrap();
+                        let stdout = String::from_utf8(child.stdout).unwrap();
+                        let report: Value = serde_json::from_str(
+                            stdout.lines().find(|line| line.starts_with('{')).unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(report["sessionId"], SESSION);
+                        assert_eq!(report["targetId"], "fixture-target");
+                        assert_eq!(report["liveHandoffCount"], 1);
+
+                        let (client, socket) = tokio::net::UnixStream::pair().unwrap();
+                        let server = tokio::spawn(async move { fixture.serve(socket).await });
+                        let mut client = tokio::io::BufReader::new(client);
+                        let mut results = Vec::new();
+                        for (lane, request) in [
+                            ("unregistered-fixture", batch.clone()),
+                            (SESSION, batch),
+                            (SESSION, navigate),
+                        ] {
+                            let mut request = crate::runtime_host::attach_lane(request, lane);
+                            request["_agentBrowserAuthToken"] =
+                                json!("public-synthetic-cache-auth");
+                            client
+                                .write_all(format!("{request}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            let mut line = String::new();
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(30),
+                                client.read_line(&mut line),
+                            )
+                            .await
+                            .unwrap()
+                            .unwrap();
+                            results.push(serde_json::from_str::<Value>(&line).unwrap());
+                        }
+                        drop(client);
+                        server.await.unwrap();
+                        results
+                    });
+                    Ok(json!(results))
+                }
                 "recover" | "recover-unknown-override" => {
-                    super::super::remote_view::open::chromiumq::recovery::recover(
+                    super::super::remote_view::open::chromiumq::recovery::publish_recovery(
                         "fixture-session",
                         (mode == "recover-unknown-override").then_some("unowned-handoff"),
                     )
+                    .map(|(report, _)| report)
                 }
                 "runtime-new" | "runtime-close" => {
                     let action = if mode == "runtime-new" {
@@ -4495,6 +4699,8 @@ mod tests {
                 serde_json::from_str(include_str!("chromiumq-retained-recovery.fixture.json"))
                     .unwrap();
             let mut created = 0_u32;
+            let mut disconnect_first_worker = post_recovery;
+            let mut fixture_page_url = "about:blank".to_owned();
             let mut png = std::io::Cursor::new(Vec::new());
             image::DynamicImage::new_rgb8(2, 2)
                 .write_to(&mut png, image::ImageFormat::Png)
@@ -4586,6 +4792,15 @@ mod tests {
                                     assert!(server_runtime_targets.lock().unwrap().remove(id), "closed a peer target");
                                     json!({"success":true})
                                 }
+                                "Page.navigate" if post_recovery => {
+                                    assert_eq!(command["sessionId"], "cdp-fixture-target");
+                                    fixture_page_url = command["params"]["url"].as_str().unwrap().into();
+                                    json!({"frameId":"fixture-frame"})
+                                }
+                                "Target.getTargetInfo" if post_recovery => json!({"targetInfo":{
+                                    "targetId":"fixture-target","type":"page","title":"Fixture",
+                                    "url":fixture_page_url,"attached":true,
+                                }}),
                                 "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"fixture-frame"}}}),
                                 "Page.createIsolatedWorld" => json!({"executionContextId":37}),
                                 "Runtime.evaluate" => {
@@ -4602,6 +4817,11 @@ mod tests {
                             socket.send(Message::Text(json!({
                                 "id":command["id"], "result":result
                             }).to_string())).await.unwrap();
+                            if method == "Browser.getVersion" && disconnect_first_worker {
+                                disconnect_first_worker = false;
+                                socket.close(None).await.unwrap();
+                                break;
+                            }
                         }
                         continue;
                     }
@@ -4645,9 +4865,9 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-        let call_in = |mode: &str, home: &Path| {
-            let child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
+        let child_in = |mode: &str, home: &Path| {
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
                 .env_clear()
                 .env("HOME", home)
                 .env("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1")
@@ -4674,7 +4894,10 @@ mod tests {
                 .env("AGENT_BROWSER_EXECUTABLE_PATH", &launcher)
                 .env("AB_LAUNCH_MARKER", &marker)
                 .output()
-                .unwrap();
+                .unwrap()
+        };
+        let call_in = |mode: &str, home: &Path| {
+            let child = child_in(mode, home);
             assert!(
                 child.status.success(),
                 "{}{}",
@@ -4690,6 +4913,78 @@ mod tests {
             .unwrap()
         };
         let call = |mode| call_in(mode, &root.0);
+        if missing_worker {
+            assert_eq!(call("publish-before-restart"), json!({"published":true}));
+            let child = child_in("recover-registered", &root.0);
+            assert_eq!(child.status.code(), Some(2), "{child:?}");
+            let stdout = String::from_utf8(child.stdout).unwrap();
+            let failure: Value =
+                serde_json::from_str(stdout.lines().find(|line| line.starts_with('{')).unwrap())
+                    .unwrap();
+            assert_eq!(failure["error"], "chromiumq_attachment_worker_unverified");
+            assert!(!marker.exists());
+            assert!(!root.0.join("runtime-host.sock").exists());
+            assert_eq!(
+                commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|method| *method == "Target.getTargets")
+                    .count(),
+                2,
+                "failure must occur after the live inventory is verified twice"
+            );
+            drop(std::net::TcpStream::connect(address).unwrap());
+            network.join().unwrap();
+            return;
+        }
+        if post_recovery {
+            assert_eq!(call("publish-before-restart"), json!({"published":true}));
+            let results = call("continued-after-recovery");
+            assert!(
+                !marker.exists(),
+                "post-recovery request tried to launch a browser"
+            );
+            assert_eq!(results[0]["error"], "no_launch_session_absent", "{results}");
+            assert_eq!(
+                results[1]["data"]["results"][0]["result"]["tabs"][0]["targetId"], "fixture-target",
+                "{results}"
+            );
+            assert_eq!(results[2]["success"], true, "{results}");
+            assert_eq!(
+                results[2]["browserSession"]["targetId"], "fixture-target",
+                "{results}"
+            );
+            assert_eq!(
+                results[2]["data"]["url"],
+                "https://fixture.example.test/page"
+            );
+            let trace = commands.lock().unwrap();
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|method| *method == "Page.navigate")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|method| *method == "Target.activateTarget")
+                    .count(),
+                1
+            );
+            assert!(!trace
+                .iter()
+                .any(|method| matches!(method.as_str(), "Browser.close" | "Target.createTarget")));
+            drop(trace);
+            assert!(browser_process.0.try_wait().unwrap().is_none());
+            assert!(runtime_targets.lock().unwrap().is_empty());
+            // An empty request stops the fixture listener.
+            drop(std::net::TcpStream::connect(address).unwrap());
+            network.join().unwrap();
+            return;
+        }
         let unavailable_home = TempDirectory::new();
         let unavailable = |mode| call_in(mode, &unavailable_home.0);
         assert_eq!(
