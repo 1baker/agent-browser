@@ -1353,6 +1353,62 @@ fn sha256_text(value: &str) -> String {
 /// sources. The adapters retain only opaque join keys and digests. A caller
 /// must collect a second round and pass both to `build_stable_runtime_census`
 /// before admission drain or payload mutation.
+/// Observe recovery inputs without replaying Service State or querying Chrome.
+#[cfg(target_os = "linux")]
+pub(crate) fn observe_recovery_census_digest(
+    supervisor: &crate::session_supervisor::SessionSupervisorPaths,
+    socket_dir: &std::path::Path,
+) -> Result<String, String> {
+    use crate::native::service_store::JsonServiceStateStore;
+    use crate::process_identity::{observe_process, ProcessObservation};
+
+    let state =
+        JsonServiceStateStore::new(JsonServiceStateStore::default_path()?).observe_committed()?;
+    let supervisor_health =
+        crate::session_supervisor::session_supervisor_health_at(supervisor, socket_dir);
+    let daemons = crate::install::active_runtime_inventory_at(
+        socket_dir,
+        None,
+        Some(crate::runtime_host::RUNTIME_HOST_ENDPOINT_KEY),
+    );
+    let observed_pids = |rows: &Value, field: &str| {
+        rows.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row[field].as_u64().and_then(|pid| u32::try_from(pid).ok()))
+            .collect::<Vec<_>>()
+    };
+    let pids = state
+        .browsers
+        .values()
+        .filter_map(|browser| browser.pid)
+        .chain(observed_pids(&supervisor_health["sessions"], "mainPid"))
+        .chain(observed_pids(&daemons["runtimes"], "pid"))
+        .collect::<BTreeSet<_>>();
+    let identities = pids
+        .into_iter()
+        .map(|pid| {
+            let identity = match observe_process(pid) {
+                ProcessObservation::Observed(identity) => {
+                    (identity.start_token, identity.executable_path)
+                }
+                ProcessObservation::Missing => (None, None),
+                ProcessObservation::Failed { .. } => {
+                    return Err("reconcile_forward_census_process_unobservable")
+                }
+            };
+            Ok((pid, identity))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    source_revision(&(
+        supervisor_health,
+        daemons,
+        service_browser_readback(&state)?,
+        profile_owner_readback(&state)?,
+        identities,
+    ))
+}
+
 pub(crate) fn collect_host_runtime_census_round() -> Result<RuntimeCensusRound, String> {
     use crate::native::service_store::{JsonServiceStateStore, ServiceStateStore};
 

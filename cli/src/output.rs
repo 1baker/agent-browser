@@ -5877,6 +5877,7 @@ Usage: agent-browser install [--with-deps] [--with-remote-view-privileges]
        agent-browser install workstation backup [--json]
        agent-browser install transactions list [--json]
        agent-browser install transactions inspect --transaction-id <id> [--json]
+       agent-browser install transactions reconcile-forward --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256> --expect-candidate-pid <pid> --expect-start-token <token> --protect-chrome-pid <pid> [--dry-run | --apply --expect-recovery-digest <sha256>] [--json]
        agent-browser install transactions preflight --transaction <upgrade-uuid> --expected-revision <n> --route-profile <name> --session <name> --scenario cold-local --json
        agent-browser install transactions <resume|rollback|close|recover-cold-host> --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> [--json]
        agent-browser install transactions resume --transaction-id <id> --expected-revision <revision> --candidate-generation <generation> --census-digest <sha256|none> --forward-host-recovery <absolute-reviewed-request.json> [--qualify-only] [--json]

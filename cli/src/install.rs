@@ -2336,9 +2336,16 @@ fn install_doctor_issues(inputs: InstallDoctorIssueInputs<'_>) -> Vec<serde_json
 /// Read daemon socket, PID, executable, and stream metadata without mutating
 /// any runtime. Runtime adoption uses this as one bounded census source.
 pub(crate) fn active_runtime_inventory(expected_sha256: Option<&str>) -> serde_json::Value {
-    let socket_dir = get_socket_dir();
+    active_runtime_inventory_at(&get_socket_dir(), expected_sha256, None)
+}
+
+pub(crate) fn active_runtime_inventory_at(
+    socket_dir: &Path,
+    expected_sha256: Option<&str>,
+    known_endpoint: Option<&str>,
+) -> serde_json::Value {
     let mut sessions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    if let Ok(entries) = fs::read_dir(&socket_dir) {
+    if let Ok(entries) = fs::read_dir(socket_dir) {
         for entry in entries.flatten() {
             let file_name = entry.file_name().to_string_lossy().to_string();
             let Some((session, extension)) = file_name.rsplit_once('.') else {
@@ -2379,10 +2386,9 @@ pub(crate) fn active_runtime_inventory(expected_sha256: Option<&str>) -> serde_j
             .ok()
             .and_then(|value| value.trim().parse::<u16>().ok());
         let stream_reachable = stream_port.map(local_port_reachable);
-        let daemon_identity_path = socket_dir.join(format!(
-            "{}.identity.json",
-            crate::runtime_host::endpoint_key(&session)
-        ));
+        let endpoint =
+            known_endpoint.unwrap_or_else(|| crate::runtime_host::endpoint_key(&session));
+        let daemon_identity_path = socket_dir.join(format!("{endpoint}.identity.json"));
         let pid_os_running = pid.is_some_and(pid_is_running);
         let pid_running = pid.is_some_and(|pid| {
             if !pid_os_running {
@@ -2391,7 +2397,7 @@ pub(crate) fn active_runtime_inventory(expected_sha256: Option<&str>) -> serde_j
             if !daemon_identity_path.is_file() {
                 return true;
             }
-            crate::connection::load_daemon_process_identity(&session)
+            crate::connection::read_daemon_process_identity_at(&daemon_identity_path)
                 .ok()
                 .filter(|identity| identity.pid == pid)
                 .is_some_and(|identity| {

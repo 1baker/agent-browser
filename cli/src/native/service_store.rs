@@ -319,6 +319,21 @@ impl JsonServiceStateStore {
         default_service_state_path()
     }
 
+    /// Observe committed state without replaying an unfinished transaction.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn observe_committed(&self) -> Result<ServiceState, String> {
+        let journal = service_state_transaction_path(&self.path);
+        let require_clear = || match fs::symlink_metadata(&journal) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err("service_state_transaction_pending".to_string()),
+            Err(error) => Err(format!("service_state_transaction_unobservable:{error}")),
+        };
+        require_clear()?;
+        let state = self.load_without_recovery()?;
+        require_clear()?;
+        Ok(state)
+    }
+
     #[cfg(test)]
     fn path(&self) -> &Path {
         &self.path

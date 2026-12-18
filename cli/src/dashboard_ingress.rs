@@ -423,6 +423,14 @@ impl DashboardIngressRepository {
         &self,
         expected_revision: u64,
     ) -> Result<DashboardIngressRegistry, String> {
+        self.commit_candidate_deployment_guarded(expected_revision, |_| Ok(()))
+    }
+
+    pub(crate) fn commit_candidate_deployment_guarded(
+        &self,
+        expected_revision: u64,
+        recheck: impl FnOnce(&DashboardBackend) -> Result<(), String>,
+    ) -> Result<DashboardIngressRegistry, String> {
         let _lock = acquire_ingress_lock(&self.path)?;
         let mut registry = load_registry(&self.path)?;
         require_revision(&registry, expected_revision)?;
@@ -430,6 +438,7 @@ impl DashboardIngressRepository {
             .candidate_backend()
             .ok_or_else(|| "dashboard candidate is not staged".to_string())?;
         validate_dashboard_backend(candidate)?;
+        recheck(candidate)?;
         registry.commit_candidate_deployment()?;
         write_registry_atomic(&self.path, &registry)?;
         Ok(registry)

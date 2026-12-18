@@ -710,6 +710,16 @@ For a failed supervisor takeover with both recorded hosts exited, follow the
 Use guarded resume with `--exited-cold-recovery --qualify-only` to check the
 transaction and listener state before applying an approved recovery packet.
 
+On Linux, a committed upgrade stopped by `post_commit_reconciliation_failed` can use
+`agent-browser install transactions reconcile-forward --help` for the guarded
+recovery command. The default dry run reports a recovery digest and leaves
+admission closed. Apply requires the same ledger and process pins and
+`--apply --expect-recovery-digest` with that digest. The command rebinds the lane
+supervisor to the authenticated candidate and promotes the ledger-selected
+dashboard shadow before opening admission. If the shadow is missing, unhealthy,
+or changed by another writer, admission stays closed. The runtime host and
+protected Chromium process keep running.
+
 For a committed forward adoption with two qualified runtime hosts, the reviewed recovery controller may run `install transactions resume` with `--forward-host-recovery <absolute-reviewed-request.json>`. See the [production recovery packet](docs/dev/receipts/2074-production-runtime-host-install-packet.md) for the reviewed inputs and stop conditions. Run the guarded command with `--qualify-only` first for a JSON report of the read-only preflight.
 
 Every mismatch fails compare-and-swap without changing the selected generation

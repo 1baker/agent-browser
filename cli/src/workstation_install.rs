@@ -61,6 +61,8 @@ mod exited_cold;
 #[cfg(target_os = "linux")]
 mod forward_host_recovery;
 #[cfg(target_os = "linux")]
+mod reconcile_forward;
+#[cfg(target_os = "linux")]
 pub(crate) use forward_host_recovery::verify_forward_runtime_process;
 mod current_selection;
 mod progress;
@@ -375,6 +377,16 @@ pub fn run_install_transactions_command(args: &[String]) {
                 let transaction_id = parse_install_transaction_id(args, "inspect")?;
                 inspect_install_transaction(&root, &transaction_id)
             }
+            "reconcile-forward" => {
+                #[cfg(target_os = "linux")]
+                {
+                    reconcile_forward::run(&root, args)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err("reconcile_forward_requires_linux".into())
+                }
+            }
             "adopt-forward" => {
                 let (guard, replacement, settings) = parse_forward_adoption_guard(args)?;
                 let _lock = WorkstationLock::acquire(&root)?;
@@ -465,6 +477,9 @@ pub fn run_install_transactions_command(args: &[String]) {
                         .and_then(Value::as_str)
                         .unwrap_or("unknown"),
                 );
+                if let Some(digest) = report.get("recoveryDigest").and_then(Value::as_str) {
+                    println!("Recovery digest: {digest}");
+                }
                 if let Some(action) = report.get("nextSafeAction").and_then(Value::as_str) {
                     println!("Next safe action: {action}");
                 }
@@ -520,7 +535,7 @@ fn parse_install_transaction_mutation_guard(
             "--candidate-generation" => Some(&mut candidate_generation_id),
             "--census-digest" => Some(&mut census),
             "install" | "transactions" | "resume" | "rollback" | "close" | "adopt-forward"
-            | "recover-cold-host" | "--json" => None,
+            | "recover-cold-host" | "reconcile-forward" | "--json" => None,
             unknown => {
                 return Err(format!(
                     "Unknown install transactions {operation} argument: {unknown}"
@@ -2024,6 +2039,10 @@ fn install_transaction_safe_actions(
     use crate::runtime_adoption::UpgradeTransactionState::*;
     if install_transaction_requires_forward_completion(transaction).unwrap_or(true) {
         return match transaction.state {
+            #[cfg(target_os = "linux")]
+            OperatorRecoveryRequired if reconcile_forward::eligible(transaction) => {
+                vec!["inspect", "reconcile-forward"]
+            }
             OperatorRecoveryRequired if forward_adoption_eligible(transaction) => {
                 vec!["inspect", "resume", "adopt-forward"]
             }

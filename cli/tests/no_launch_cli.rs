@@ -1394,3 +1394,75 @@ fn recover_attachment_cli_help_and_missing_store_do_not_start_a_runtime() {
     assert_eq!(result["error"], "chromiumq_attachment_store_unavailable");
     assert!(!fixture.root.join(".agent-browser").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reconcile_forward_dry_run_reads_ledger_without_creating_workstation_lock() {
+    let fixture = Fixture::new();
+    let adoption = fixture.root.join(".agent-browser/runtime-adoption");
+    let ledger = adoption.join("transactions/upgrade-reconcile-fixture.json");
+    fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    let original = b"{}";
+    fs::write(&ledger, original).unwrap();
+    let digest = "a".repeat(64);
+    let output = fixture
+        .cli(&[
+            "install",
+            "transactions",
+            "reconcile-forward",
+            "--json",
+            "--transaction-id",
+            "upgrade-reconcile-fixture",
+            "--expected-revision",
+            "13",
+            "--candidate-generation",
+            "fixture",
+            "--census-digest",
+            &digest,
+            "--expect-candidate-pid",
+            "4102",
+            "--expect-start-token",
+            "linux:fixture:4102",
+            "--protect-chrome-pid",
+            "4103",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("install_transaction_invalid:"),
+        "{response}"
+    );
+    assert_eq!(fs::read(ledger).unwrap(), original);
+    assert!(!fixture.root.join(".agent-browser/convergence").exists());
+}
+
+#[test]
+fn reconcile_forward_help_lists_recovery_guards() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .cli(&["install", "transactions", "reconcile-forward", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    let usage = help
+        .lines()
+        .find(|line| line.contains("install transactions reconcile-forward "))
+        .expect("reconcile-forward usage is missing");
+    for flag in [
+        "--expected-revision",
+        "--census-digest",
+        "--expect-candidate-pid",
+        "--expect-start-token",
+        "--protect-chrome-pid",
+        "--dry-run",
+        "--expect-recovery-digest",
+    ] {
+        assert!(usage.contains(flag), "missing {flag}: {usage}");
+    }
+}

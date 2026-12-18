@@ -495,6 +495,16 @@ field is null:
 agent-browser install transactions rollback --transaction-id upgrade-... --expected-revision 7 --candidate-generation 0.28.0-... --census-digest &lt;sha256&gt; --json
 ```
 
+On Linux, a committed upgrade stopped by `post_commit_reconciliation_failed` can use
+`agent-browser install transactions reconcile-forward --help` for the guarded
+recovery command. The default dry run reports a recovery digest and leaves
+admission closed. Apply requires the same ledger and process pins and
+`--apply --expect-recovery-digest` with that digest. The command rebinds the lane
+supervisor to the authenticated candidate and promotes the ledger-selected
+dashboard shadow before opening admission. If the shadow is missing, unhealthy,
+or changed by another writer, admission stays closed. The runtime host and
+protected Chromium process keep running.
+
 Any compare-and-swap mismatch is zero-effect and requires a fresh inspect.
 Close is available only for a proven zero-effect terminal transaction. There
 is a mixed-version compatibility boundary: the durable enum remains an
