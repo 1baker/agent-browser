@@ -849,6 +849,33 @@ impl RuntimeHostIngressRepository {
         })
     }
 
+    /// Drop an already-exited fallback only after the caller requalifies the
+    /// unchanged selected backend and fallback under the ingress lock.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retire_exited_fallback(
+        &self,
+        expected: &RuntimeHostIngressRegistry,
+        verify: impl FnOnce() -> Result<(), String>,
+    ) -> Result<RuntimeHostIngressRegistry, String> {
+        self.mutate(expected.revision, |registry| {
+            if registry != expected
+                || registry.active_transaction_id.is_some()
+                || registry.candidate_backend.is_some()
+                || registry.fallback_backend.is_none()
+            {
+                return Err("runtime_host_takeover_recovery_ingress_changed".into());
+            }
+            registry.require_current_boot_epoch()?;
+            verify()?;
+            registry.fallback_backend = None;
+            registry.revision = registry
+                .revision
+                .checked_add(1)
+                .ok_or("runtime_host_ingress_revision_exhausted")?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn refresh_selected_backend_identity(
         &self,
         expected_revision: u64,

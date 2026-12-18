@@ -63,6 +63,8 @@ mod forward_host_recovery;
 #[cfg(target_os = "linux")]
 mod reconcile_forward;
 #[cfg(target_os = "linux")]
+mod restarted_candidate;
+#[cfg(target_os = "linux")]
 pub(crate) use forward_host_recovery::verify_forward_runtime_process;
 mod current_selection;
 mod progress;
@@ -1337,22 +1339,19 @@ fn resume_install_transaction(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(registry) = restarted_candidate::resume_selection(&transaction)? {
+        require_forward_resume_effect_receipt(&transaction)?;
+        return restarted_candidate::resume(root, path, transaction, registry);
+    }
+
     if matches!(
         transaction.state,
         UpgradeTransactionState::OperatorRecoveryRequired
             | UpgradeTransactionState::FailedPreservedOldGeneration
     ) && install_transaction_requires_forward_completion(&transaction)?
     {
-        if crate::runtime_replacement::plan_from_upgrade_transaction(&transaction)?.is_some() {
-            let receipt =
-                crate::runtime_replacement::effect_receipt_from_upgrade_transaction(&transaction)?
-                    .ok_or_else(|| {
-                        "runtime_replacement_forward_resume_receipt_missing".to_string()
-                    })?;
-            if receipt.state == crate::runtime_replacement::RuntimeReplacementEffectState::Planned {
-                return Err("runtime_replacement_forward_resume_effect_missing".to_string());
-            }
-        }
+        require_forward_resume_effect_receipt(&transaction)?;
         let drain_path = root.join(".agent-browser/runtime-adoption/admission-drain.json");
         if interrupted_supervisor_takeover(&transaction) {
             let registry =
@@ -1518,6 +1517,20 @@ fn resume_install_transaction(
         "action": "resume",
         "transaction": install_transaction_summary(&prepared.transaction),
     }))
+}
+
+fn require_forward_resume_effect_receipt(
+    transaction: &crate::runtime_adoption::UpgradeTransaction,
+) -> Result<(), String> {
+    if crate::runtime_replacement::plan_from_upgrade_transaction(transaction)?.is_some() {
+        let receipt =
+            crate::runtime_replacement::effect_receipt_from_upgrade_transaction(transaction)?
+                .ok_or("runtime_replacement_forward_resume_receipt_missing")?;
+        if receipt.state == crate::runtime_replacement::RuntimeReplacementEffectState::Planned {
+            return Err("runtime_replacement_forward_resume_effect_missing".into());
+        }
+    }
+    Ok(())
 }
 
 fn validate_install_transaction_candidate(
@@ -13435,6 +13448,12 @@ fn finalize_runtime_handoffs(prepared: &mut PreparedPayloadTransaction) -> Resul
         crate::runtime_host_ingress::RuntimeHostIngressRepository::default_path(),
     );
     let registry = repository.load()?;
+    #[cfg(target_os = "linux")]
+    if restarted_candidate::rebind_recorded(&prepared.transaction) {
+        // A rebound candidate completes without entering the signal-capable
+        // ordinary source-retirement path, including after a registry race.
+        return restarted_candidate::verify_rebound(&prepared.transaction, &registry);
+    }
     let source_host_retirement_recorded =
         source_runtime_host_retirement_is_recorded(&prepared.transaction);
     let source_backend = match registry.fallback_backend() {
@@ -27489,17 +27508,23 @@ exit 83
     #[cfg(target_os = "linux")]
     #[test]
     fn guarded_resume_replaces_the_dashboard_listener_and_preserves_the_protected_endpoint() {
-        guarded_supervisor_recovery_fixture(false);
+        guarded_supervisor_recovery_fixture(false, false);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn exited_cold_resume_replaces_distinct_departed_dashboard_listener() {
-        guarded_supervisor_recovery_fixture(true);
+        guarded_supervisor_recovery_fixture(true, false);
     }
 
     #[cfg(target_os = "linux")]
-    fn guarded_supervisor_recovery_fixture(cold: bool) {
+    #[test]
+    fn interrupted_takeover_resume_accepts_verified_restarted_candidate() {
+        guarded_supervisor_recovery_fixture(false, true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn guarded_supervisor_recovery_fixture(cold: bool, restarted: bool) {
         use crate::runtime_host_ingress::RuntimeHostTopology;
         use std::net::{TcpListener, TcpStream};
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -27588,7 +27613,14 @@ exit 83
         transaction.candidate_generation_id = staged.generation_id.clone();
         transaction.candidate_binary_sha256 = staged.binary_sha256.clone();
         transaction.candidate_support_manifest_sha256 = staged.support_manifest_sha256.clone();
-        transaction.stop_reason = Some("resume_transaction_acceptance_failed".into());
+        transaction.stop_reason = Some(
+            if restarted {
+                "accepted_supervisor_transition_failed"
+            } else {
+                "resume_transaction_acceptance_failed"
+            }
+            .into(),
+        );
         transaction.runtime_handoffs.clear();
         transaction
             .checkpoints
@@ -27811,7 +27843,15 @@ serve(unix)
                     backend,
                 )
             };
-        let (mut dashboard_host, mut candidate, backend) = spawn_host("dashboard-service-backend");
+        let (mut dashboard_host, mut candidate, mut backend) =
+            spawn_host("dashboard-service-backend");
+        if restarted {
+            dashboard_host.0.kill().unwrap();
+            dashboard_host.0.wait().unwrap();
+            let (current, _, current_backend) = spawn_host("production-fixture");
+            dashboard_host = current;
+            backend = current_backend;
+        }
         if cold {
             candidate.pid = i32::MAX as u32 - 1;
             candidate.process_start_token = format!(
@@ -27830,7 +27870,7 @@ serve(unix)
                 old_host: Some(RuntimeHostIdentityEvidence {
                     // The warm fixture uses the protected process's numeric
                     // PID with an earlier token from the same boot.
-                    pid: if cold {
+                    pid: if cold || restarted {
                         i32::MAX as u32
                     } else {
                         std::process::id()
@@ -27842,6 +27882,11 @@ serve(unix)
                     ),
                     executable_path: None,
                     observation_only: false,
+                    socket_identity: if restarted {
+                        "unix:1:101".into()
+                    } else {
+                        candidate.socket_identity.clone()
+                    },
                     ..candidate.clone()
                 }),
                 candidate_host: Some(candidate),
@@ -27853,33 +27898,60 @@ serve(unix)
         let selected = registry.initialize(backend.clone()).unwrap();
         let prior_id = uuid::Uuid::new_v4();
         let takeover_path = root.join(".agent-browser/runtime-adoption/supervisor-takeover.json");
-        let prior_pid = i32::MAX as u32 - 1;
+        let retired_candidate = transaction
+            .runtime_host_convergence
+            .as_ref()
+            .unwrap()
+            .candidate_host
+            .as_ref()
+            .unwrap();
+        let prior_pid = if restarted {
+            retired_candidate.pid
+        } else {
+            i32::MAX as u32 - 1
+        };
+        let prior_start_token = if restarted {
+            retired_candidate.process_start_token.clone()
+        } else {
+            format!(
+                "{}:1",
+                crate::process_identity::current_boot_epoch().unwrap()
+            )
+        };
         let prior_backend = RuntimeHostBackend {
             pid: prior_pid,
-            socket_identity: "unix:1:100".into(),
+            socket_identity: if restarted {
+                retired_candidate.socket_identity.clone()
+            } else {
+                "unix:1:100".into()
+            },
             ..backend.clone()
         };
         let prior_backend = serde_json::to_value(prior_backend).unwrap();
         assert!(prior_backend["startToken"].is_null());
-        write_private_json_atomic(&takeover_path, &serde_json::json!({
-            "schemaVersion": "agent-browser.runtime-host-supervisor-takeover.v1",
-            "transactionId": format!("runtime-host-takeover-{prior_id}"),
-            "revision": 7,
-            "state": "operator_recovery_required",
-            "planDigest": "d".repeat(64),
-            "sourceBackend": prior_backend,
-            "sourceProcessIdentity": {
-                "pid": prior_pid,
-                "startToken": format!("{}:1", crate::process_identity::current_boot_epoch().unwrap()),
-            },
-            "supervisorManifestDigest": "b".repeat(64),
-            "createdAt": runtime_adoption_timestamp(),
-            "updatedAt": runtime_adoption_timestamp(),
-            "replacementPid": null,
-            "acceptedIngressRevision": null,
-            "failure": "replacement_readiness_or_ingress_adoption_failed",
-            "parentAdmissionTransactionId": transaction.transaction_id,
-        })).unwrap();
+        write_private_json_atomic(
+            &takeover_path,
+            &serde_json::json!({
+                "schemaVersion": "agent-browser.runtime-host-supervisor-takeover.v1",
+                "transactionId": format!("runtime-host-takeover-{prior_id}"),
+                "revision": 7,
+                "state": "operator_recovery_required",
+                "planDigest": "d".repeat(64),
+                "sourceBackend": prior_backend,
+                "sourceProcessIdentity": {
+                    "pid": prior_pid,
+                    "startToken": prior_start_token,
+                },
+                "supervisorManifestDigest": "b".repeat(64),
+                "createdAt": runtime_adoption_timestamp(),
+                "updatedAt": runtime_adoption_timestamp(),
+                "replacementPid": null,
+                "acceptedIngressRevision": null,
+                "failure": "replacement_readiness_or_ingress_adoption_failed",
+                "parentAdmissionTransactionId": transaction.transaction_id,
+            }),
+        )
+        .unwrap();
         crate::dashboard_ingress::DashboardIngressRepository::new(
             root.join("dashboard-ingress.json"),
         )
@@ -27943,6 +28015,172 @@ esac
             candidate_generation_id: staged.generation_id.clone(),
             census_digest: transaction.runtime_census_digest.clone(),
         };
+        if restarted {
+            let old = transaction
+                .runtime_host_convergence
+                .as_ref()
+                .unwrap()
+                .old_host
+                .as_ref()
+                .unwrap();
+            let fallback = RuntimeHostBackend {
+                generation_id: old.generation_id.clone(),
+                binary_sha256: old.binary_sha256.clone(),
+                pid: old.pid,
+                socket_dir: root.join("exited-runtime"),
+                socket_identity: old.socket_identity.clone(),
+                host_id: "exited-fixture".into(),
+                ..backend.clone()
+            };
+            let mut value = serde_json::to_value(&selected).unwrap();
+            value["fallbackBackend"] = serde_json::to_value(&fallback).unwrap();
+            write_private_json_atomic(&ingress, &value).unwrap();
+            fs::write(&unit_pid_path, backend.pid.to_string()).unwrap();
+            fs::write(root.join("forbid-unit-stop"), "").unwrap();
+            let dashboard_path = root.join("dashboard-ingress.json");
+            let mut dashboard: Value =
+                serde_json::from_slice(&fs::read(&dashboard_path).unwrap()).unwrap();
+            dashboard["fallbackBackend"] =
+                serde_json::to_value(crate::dashboard_ingress::DashboardBackend::new(
+                    &old.generation_id,
+                    4850,
+                    "b".repeat(64),
+                ))
+                .unwrap();
+            write_private_json_atomic(&dashboard_path, &dashboard).unwrap();
+            let dashboard_before = fs::read(&dashboard_path).unwrap();
+            let _lock = WorkstationLock::acquire(root).unwrap();
+            let snapshot = || {
+                [
+                    &fixture.ledger,
+                    &fixture.drain,
+                    &ingress,
+                    &takeover_path,
+                    &dashboard_path,
+                ]
+                .map(|path| fs::read(path).unwrap())
+            };
+            let refuse = |reason| {
+                let before = snapshot();
+                assert_eq!(
+                    resume_install_transaction(root, &guard).unwrap_err(),
+                    reason
+                );
+                assert_eq!(snapshot(), before);
+            };
+            let changed = "runtime_host_takeover_recovery_candidate_changed";
+            for (field, wrong) in [
+                ("binarySha256", serde_json::json!("f".repeat(64))),
+                ("generationId", serde_json::json!("wrong-generation")),
+                ("socketDir", serde_json::json!(root.join("wrong-socket"))),
+            ] {
+                let mut bad = value.clone();
+                bad["selectedBackend"][field] = wrong;
+                write_private_json_atomic(&ingress, &bad).unwrap();
+                refuse(changed);
+            }
+            let mut bad = value.clone();
+            bad["fallbackBackend"]["pid"] = serde_json::json!(old.pid - 10);
+            write_private_json_atomic(&ingress, &bad).unwrap();
+            refuse(changed);
+            write_private_json_atomic(&ingress, &value).unwrap();
+
+            let extra = socket_dir.parent().unwrap().join("unrelated.sock");
+            let competing = std::os::unix::net::UnixListener::bind(&extra).unwrap();
+            refuse("runtime_host_takeover_recovery_listener_unproven");
+            drop(competing);
+            fs::remove_file(extra).unwrap();
+
+            fs::write(&unit_pid_path, std::process::id().to_string()).unwrap();
+            refuse("runtime_host_takeover_recovery_supervisor_changed");
+            fs::write(&unit_pid_path, backend.pid.to_string()).unwrap();
+
+            let crate::process_identity::ProcessObservation::Observed(live) = &protected_process
+            else {
+                panic!("fixture process identity unavailable");
+            };
+            let mut bad = transaction.clone();
+            let candidate = bad
+                .runtime_host_convergence
+                .as_mut()
+                .unwrap()
+                .candidate_host
+                .as_mut()
+                .unwrap();
+            candidate.pid = live.pid;
+            candidate.process_start_token = live.start_token.clone().unwrap();
+            write_private_json_atomic(&fixture.ledger, &bad).unwrap();
+            refuse(changed);
+            write_private_json_atomic(&fixture.ledger, &transaction).unwrap();
+
+            let identity_path = socket_dir.join("runtime-host.identity.json");
+            let identity_bytes = fs::read(&identity_path).unwrap();
+            let mut stale_identity: Value = serde_json::from_slice(&identity_bytes).unwrap();
+            stale_identity["startToken"] = serde_json::json!(prior_start_token);
+            write_private_json_atomic(&identity_path, &stale_identity).unwrap();
+            refuse("forward_recovery_process_identity_changed");
+            fs::write(&identity_path, &identity_bytes).unwrap();
+
+            // If post-commit dashboard validation is temporarily unavailable,
+            // retain the new binding and the drain for the next guarded resume.
+            let service_state_before = fs::read(&fixture.state).unwrap();
+            let mut wrong_dashboard = dashboard.clone();
+            wrong_dashboard["selectedBackend"] = dashboard["fallbackBackend"].clone();
+            wrong_dashboard["fallbackBackend"] = Value::Null;
+            write_private_json_atomic(&dashboard_path, &wrong_dashboard).unwrap();
+            assert_eq!(
+                resume_install_transaction(root, &guard).unwrap_err(),
+                "post_commit_candidate_dashboard_generation_unproven"
+            );
+            assert!(fixture.drain.is_file());
+            let checkpoint = fixture.read();
+            let binding = checkpoint
+                .runtime_host_convergence
+                .unwrap()
+                .candidate_host
+                .unwrap();
+            assert_eq!(binding.pid, backend.pid);
+            assert_eq!(binding.socket_identity, backend.socket_identity);
+            assert!(registry.observe().unwrap().fallback_backend().is_none());
+            fs::write(&dashboard_path, &dashboard_before).unwrap();
+
+            let retry = InstallTransactionMutationGuard {
+                expected_revision: checkpoint.revision,
+                ..guard
+            };
+            let result = resume_install_transaction(root, &retry).unwrap();
+            assert_eq!(result["transaction"]["state"], "accepted");
+            assert!(!fixture.drain.exists());
+            let after = registry.observe().unwrap();
+            assert_eq!(after.selected_backend(), &backend);
+            assert!(after.fallback_backend().is_none());
+            assert_eq!(fs::read(&dashboard_path).unwrap(), dashboard_before);
+            let status = workstation_upgrade_status_for_root(root).unwrap();
+            assert_eq!(status["ready"], true);
+            assert_eq!(status["admissionDraining"], false);
+            assert_eq!(status["readiness"]["dashboardIngressReady"], true);
+            assert_eq!(
+                status["dashboardIngress"]["presentationReceipt"],
+                Value::Null
+            );
+            assert!(converge_prior_install_before_new_apply(root, false)
+                .unwrap()
+                .is_none());
+            let child_ledger: Value =
+                serde_json::from_slice(&fs::read(&takeover_path).unwrap()).unwrap();
+            assert_eq!(child_ledger["state"], "accepted");
+            assert_eq!(child_ledger["replacementPid"], backend.pid);
+            assert!(!request.exists());
+            assert!(!root.join("unexpected-unit-action").exists());
+            assert!(dashboard_host.0.try_wait().unwrap().is_none());
+            assert_eq!(fs::read(&fixture.state).unwrap(), service_state_before);
+            assert_eq!(
+                crate::process_identity::observe_process(protected_pid),
+                protected_process
+            );
+            assert!(TcpStream::connect(protected_endpoint).is_ok());
+            return;
+        }
         let request_args = |pin: Option<&Value>| {
             let mut args = [
                 "install",

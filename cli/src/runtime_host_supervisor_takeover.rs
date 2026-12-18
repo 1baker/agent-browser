@@ -1143,7 +1143,7 @@ pub(crate) fn supersede_exited_takeover(
     expected_ingress: &crate::runtime_host_ingress::RuntimeHostIngressRegistry,
     revalidate: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    supersede_takeover(parent, expected_ingress, false, revalidate)
+    supersede_takeover(parent, expected_ingress, SupersessionKind::Warm, revalidate)
 }
 
 #[cfg(target_os = "linux")]
@@ -1152,13 +1152,31 @@ pub(crate) fn archive_cold_supersession(
     expected_ingress: &crate::runtime_host_ingress::RuntimeHostIngressRegistry,
     revalidate: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    supersede_takeover(parent, expected_ingress, true, revalidate)
+    supersede_takeover(parent, expected_ingress, SupersessionKind::Cold, revalidate)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SupersessionKind {
+    Warm,
+    #[cfg(target_os = "linux")]
+    Cold,
+    #[cfg(target_os = "linux")]
+    Restarted,
+}
+
+impl SupersessionKind {
+    fn is_cold(self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self == Self::Cold;
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
 }
 
 fn supersede_takeover(
     parent: &crate::runtime_adoption::UpgradeTransaction,
     expected_ingress: &crate::runtime_host_ingress::RuntimeHostIngressRegistry,
-    cold: bool,
+    kind: SupersessionKind,
     revalidate: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let _lock = acquire_takeover_lock()?;
@@ -1185,16 +1203,16 @@ fn supersede_takeover(
         || previous.source_backend.binary_sha256 != selected.binary_sha256
         || previous.source_backend.socket_dir != selected.socket_dir
         || previous.source_backend.topology != selected.topology
-        || (!cold
-            && (previous.source_backend.pid == selected.pid
-                || previous.source_backend.socket_identity == selected.socket_identity))
+        || (!kind.is_cold() && previous.source_backend.pid == selected.pid)
+        || (kind == SupersessionKind::Warm
+            && previous.source_backend.socket_identity == selected.socket_identity)
         || previous.source_backend.pid != previous.source_process_identity.pid
     {
         return Err("takeover_supersession_evidence_mismatch".into());
     }
     let source_exit = supersession_source_exit(&previous.source_process_identity)
         .ok_or("takeover_supersession_source_exit_unproven")?;
-    if cold {
+    if kind.is_cold() {
         verify_cold_prior(&previous, parent, &registry)?;
     } else {
         let mut blockers = Vec::new();
@@ -1386,6 +1404,59 @@ pub(crate) fn complete_cold_supersession(
     {
         return Err("exited_cold_supervisor_receipt_unproven".into());
     }
+    write_accepted_supersession(parent, published, prior, receipt, &unit)
+}
+
+/// Complete the failed takeover record using the already-supervised exact
+/// replacement. The workstation caller owns the drain and verifies the peer.
+#[cfg(target_os = "linux")]
+pub(crate) fn complete_restarted_supersession(
+    parent: &crate::runtime_adoption::UpgradeTransaction,
+    published: &crate::runtime_host_ingress::RuntimeHostIngressRegistry,
+    revalidate: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    {
+        let _lock = acquire_takeover_lock()?;
+        let current = read_transaction()?;
+        if current.state == SupervisorTakeoverState::Accepted
+            && current.parent_admission_transaction_id.as_deref() == Some(&parent.transaction_id)
+            && current.replacement_pid == Some(published.selected_backend().pid)
+            && current.accepted_ingress_revision == Some(published.revision)
+        {
+            return revalidate();
+        }
+    }
+    supersede_takeover(parent, published, SupersessionKind::Restarted, &revalidate)?;
+    let _lock = acquire_takeover_lock()?;
+    let mut prior = read_transaction()?;
+    require_matching_takeover_archive(&prior)?;
+    let receipt = prior
+        .supersession
+        .take()
+        .ok_or("takeover_supersession_receipt_missing")?;
+    let unit = crate::session_supervisor::runtime_host_supervisor_configuration()?;
+    if prior.state != SupervisorTakeoverState::SupersededSourceExited
+        || prior.parent_admission_transaction_id.as_deref() != Some(&parent.transaction_id)
+        || receipt.ingress_revision != published.revision
+        || &receipt.selected_backend != published.selected_backend()
+        || unit.active_state != "active"
+        || unit.sub_state != "running"
+        || unit.main_pid != Some(published.selected_backend().pid)
+    {
+        return Err("restarted_candidate_supervisor_receipt_unproven".into());
+    }
+    revalidate()?;
+    write_accepted_supersession(parent, published, prior, receipt, &unit)
+}
+
+#[cfg(target_os = "linux")]
+fn write_accepted_supersession(
+    parent: &crate::runtime_adoption::UpgradeTransaction,
+    published: &crate::runtime_host_ingress::RuntimeHostIngressRegistry,
+    mut prior: SupervisorTakeoverTransaction,
+    receipt: TakeoverSupersession,
+    unit: &RuntimeHostSupervisorObservation,
+) -> Result<(), String> {
     prior.transaction_id = receipt.replacement_transaction_id;
     prior.revision = 1;
     prior.state = SupervisorTakeoverState::Accepted;
@@ -1397,7 +1468,7 @@ pub(crate) fn complete_cold_supersession(
     ))?;
     prior.created_at = current_timestamp();
     prior.updated_at = prior.created_at.clone();
-    prior.replacement_pid = Some(selected.pid);
+    prior.replacement_pid = Some(published.selected_backend().pid);
     prior.accepted_ingress_revision = Some(published.revision);
     prior.failure = None;
     write_transaction(&prior)
