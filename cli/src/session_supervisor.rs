@@ -875,7 +875,7 @@ fn rebind_supervisors(executable: &Path, require_inactive: bool) -> Result<Value
         write_manifest_and_unit(&paths, manifest)?;
     }
     write_selected_runtime_drop_in(&paths, &selected.socket_dir)?;
-    run_systemctl(&["--user", "daemon-reload"])?;
+    reload_user_units()?;
     run_systemctl(&["--user", "enable", &unit])?;
     Ok(json!({
         "schemaVersion": SUPERVISOR_SCHEMA_VERSION,
@@ -1577,6 +1577,10 @@ fn parse_systemd_properties(text: &str) -> std::collections::BTreeMap<String, St
         .filter_map(|line| line.split_once('='))
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect()
+}
+
+pub(crate) fn reload_user_units() -> Result<(), String> {
+    run_systemctl(&["--user", "daemon-reload"])
 }
 
 fn run_systemctl(args: &[&str]) -> Result<(), String> {

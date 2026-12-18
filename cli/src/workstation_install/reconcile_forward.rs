@@ -117,13 +117,14 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<Value, String> {
         &ingress,
         &dashboard,
         &session_supervisor::default_paths()?,
-        &SystemProbes,
+        &SystemRecoveryHost,
     )
 }
 
 /// The recovery writes use the normal repositories. Fixtures supply bounded
-/// observations without running a browser or consulting the host's Service State.
-trait Probes {
+/// observations and reload results without touching the host's runtime.
+trait RecoveryHost {
+    fn reload_user_units(&self) -> Result<(), String>;
     fn peer(
         &self,
         socket_dir: &Path,
@@ -138,9 +139,13 @@ trait Probes {
     ) -> Result<String, String>;
 }
 
-struct SystemProbes;
+struct SystemRecoveryHost;
 
-impl Probes for SystemProbes {
+impl RecoveryHost for SystemRecoveryHost {
+    fn reload_user_units(&self) -> Result<(), String> {
+        session_supervisor::reload_user_units()
+    }
+
     fn peer(
         &self,
         socket_dir: &Path,
@@ -182,7 +187,7 @@ fn execute(
     ingress: &RuntimeHostIngressRepository,
     dashboard: &DashboardIngressRepository,
     supervisor: &SessionSupervisorPaths,
-    probes: &impl Probes,
+    probes: &impl RecoveryHost,
 ) -> Result<Value, String> {
     let (ledger, transaction) = load_guarded_install_transaction(root, &request.guard)?;
     if !eligible(&transaction) {
@@ -281,6 +286,9 @@ fn execute(
         require_manifests(supervisor, &paths, &transaction, &executable, &rebound)
     };
     recheck_rebound()?;
+    probes
+        .reload_user_units()
+        .map_err(|error| format!("reconcile_forward_daemon_reload_failed:{error}"))?;
     let selected_dashboard = if needs_promotion {
         dashboard.commit_candidate_deployment_guarded(dashboard_state.revision, |current| {
             if current != shadow {
@@ -431,7 +439,7 @@ fn require_runtime_peer(
     registry: &RuntimeHostIngressRegistry,
     transaction: &UpgradeTransaction,
     candidate: &RuntimeHostIdentityEvidence,
-    probes: &impl Probes,
+    probes: &impl RecoveryHost,
 ) -> Result<(), String> {
     let backend = registry.selected_backend();
     if registry.boot_epoch_status() != BootEpochStatus::Current

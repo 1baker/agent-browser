@@ -99,6 +99,8 @@ struct FixtureProbes {
     chrome_calls: Cell<usize>,
     on_peer: RefCell<Box<dyn FnMut(usize)>>,
     peer_calls: Cell<usize>,
+    reload_calls: Cell<usize>,
+    on_reload: Box<dyn Fn() -> Result<(), String>>,
 }
 
 impl Default for FixtureProbes {
@@ -111,11 +113,18 @@ impl Default for FixtureProbes {
             chrome_calls: Cell::new(0),
             on_peer: RefCell::new(Box::new(|_| {})),
             peer_calls: Cell::new(0),
+            reload_calls: Cell::new(0),
+            on_reload: Box::new(|| Ok(())),
         }
     }
 }
 
-impl Probes for FixtureProbes {
+impl RecoveryHost for FixtureProbes {
+    fn reload_user_units(&self) -> Result<(), String> {
+        self.reload_calls.set(self.reload_calls.get() + 1);
+        (self.on_reload)()
+    }
+
     fn peer(&self, _: &Path, _: &RuntimeHostIdentityEvidence) -> Result<(), String> {
         let call = self.peer_calls.get() + 1;
         self.peer_calls.set(call);
@@ -584,19 +593,19 @@ fn exact_peer_probe_checks_kernel_pid_start_token_and_executable_hash() {
         socket_identity: format!("unix:{}:{}", metadata.dev(), metadata.ino()),
         observation_only: true,
     };
-    SystemProbes.peer(&root, &candidate).unwrap();
+    SystemRecoveryHost.peer(&root, &candidate).unwrap();
     let (mut accepted, _) = listener.accept().unwrap();
     let mut sent = [0; 1];
     assert_eq!(std::io::Read::read(&mut accepted, &mut sent).unwrap(), 0);
     candidate.pid += 1;
     assert_eq!(
-        SystemProbes.peer(&root, &candidate).unwrap_err(),
+        SystemRecoveryHost.peer(&root, &candidate).unwrap_err(),
         "forward_finalize_connected_peer_mismatch",
     );
     candidate.pid = pid;
     candidate.process_start_token.push('x');
     assert_eq!(
-        SystemProbes.peer(&root, &candidate).unwrap_err(),
+        SystemRecoveryHost.peer(&root, &candidate).unwrap_err(),
         "forward_recovery_process_identity_changed",
     );
     fs::remove_dir_all(root).unwrap();
@@ -629,5 +638,43 @@ fn apply_requires_a_dry_run_digest() {
     assert_eq!(
         parse(&args).err().unwrap(),
         "--apply requires --expect-recovery-digest <sha256>",
+    );
+}
+
+#[test]
+fn reloads_user_units_after_rebind_and_before_dashboard_promotion() {
+    let mut fixture = Fixture::new();
+    let supervisor = fixture.supervisor.clone();
+    let dashboard = fixture.dashboard.clone();
+    let drain = Fixture::drain_path(&fixture.root);
+    let expected_sha = fixture.transaction.candidate_binary_sha256.clone();
+    fixture.probes.on_reload = Box::new(move || {
+        let manifests = session_supervisor::supervised_manifests(&supervisor)?;
+        assert_eq!(manifests[0].executable_sha256, expected_sha);
+        assert_eq!(dashboard.load()?.selected_backend().generation_id, "old");
+        assert!(drain.exists());
+        Ok(())
+    });
+    fixture.pin_apply();
+    assert_eq!(fixture.probes.reload_calls.get(), 0);
+    assert_eq!(fixture.execute().unwrap()["state"], "accepted");
+    assert_eq!(fixture.probes.reload_calls.get(), 1);
+}
+
+#[test]
+fn reload_failure_keeps_admission_closed_and_dashboard_unpromoted() {
+    let mut fixture = Fixture::new();
+    fixture.pin_apply();
+    fixture.probes.on_reload = Box::new(|| Err("fixture systemd reload failed".into()));
+    fixture.assert_refused("reconcile_forward_daemon_reload_failed");
+    assert_eq!(fixture.probes.reload_calls.get(), 1);
+    assert_eq!(
+        fixture
+            .dashboard
+            .load()
+            .unwrap()
+            .selected_backend()
+            .generation_id,
+        "old"
     );
 }
