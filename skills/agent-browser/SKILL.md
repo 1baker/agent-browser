@@ -30,6 +30,10 @@ untouched. Use the returned tab IDs to identify the viewers.
 The host must have `AGENT_BROWSER_AUTHELIA_HOST` set to the HTTPS sign-in
 hostname, such as `example.org`.
 
+For a registered ChromiumQ session, `agent-browser --session <name> window new <url>`
+opens a separate window in the attached browser's default context and returns
+the new target ID. The command requires an existing attached worker.
+
 ## Observation exports
 
 Browser observation exports automatically redact email addresses, tokens, phone

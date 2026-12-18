@@ -1400,6 +1400,7 @@ async fn attached_managed_fixture(
             let command: Value = serde_json::from_str(&text).unwrap();
             observed.lock().unwrap().push(command.clone());
             let result = match command["method"].as_str().unwrap() {
+                "Target.createTarget" => json!({"targetId":"new-window-target"}),
                 "Target.getTargets" => json!({"targetInfos":[
                     {"targetId":TARGET,"type":"page","url":URL,"title":"Fixture target","attached":true},
                     {"targetId":"other","type":"page","url":"https://example.test/other","title":"Other target","attached":true}
@@ -1483,6 +1484,90 @@ async fn send_managed_fixture_command(
     .unwrap()
     .unwrap();
     serde_json::from_str(&line).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_window_new_uses_attached_chromiumq_worker() {
+    use crate::native::{browser_session_host, daemon::RetainedBrokerSocketFixture};
+    use std::os::unix::fs::PermissionsExt;
+
+    const WINDOW_URL: &str = "https://example.test/new-window";
+    let root = TempRoot::new();
+    let env = fixture_environment(&root);
+    let executable = root.0.join("unexpected-browser-launch");
+    std::fs::write(&executable, "#!/bin/sh\ntouch \"$0.started\"\nexit 1\n").unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    env.set(
+        "AGENT_BROWSER_EXECUTABLE_PATH",
+        executable.to_str().unwrap(),
+    );
+    let (host, _, _, packets, cdp_server) =
+        attached_managed_fixture(&root, crate::native::remote_view::open::chromiumq::PROFILE).await;
+    let fixture = RetainedBrokerSocketFixture::new(root.0.clone(), "host-default", host);
+    let (client, socket) = tokio::net::UnixStream::pair().unwrap();
+    let server = tokio::spawn(async move { fixture.serve(socket).await });
+    let mut client = tokio::io::BufReader::new(client);
+
+    let flags = crate::flags::parse_flags(&["--session".into(), LANE.into()]);
+    let args = ["window".into(), "new".into(), WINDOW_URL.into()];
+    let mut command = crate::parse_cli_command(&args, &flags, false).unwrap();
+    if !crate::apply_browser_session_manager_route(&mut command, &flags) {
+        browser_session_host::admit_generic_browser_prestart(LANE)
+            .expect("registered window new should bypass generic prestart");
+        panic!("registered window new did not select the attached worker");
+    }
+    assert!(crate::command_skips_browser_launch_for_prestart(&command));
+    let before = packets.lock().unwrap().len();
+    let mut guarded = command.clone();
+    guarded["noLaunch"] = json!(true);
+    let refused = send_managed_fixture_command(&mut client, LANE, guarded).await;
+    assert_eq!(refused["success"], false, "{refused}");
+
+    let response = send_managed_fixture_command(&mut client, LANE, command.clone()).await;
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(
+        response["data"]["targetId"], "new-window-target",
+        "{response}"
+    );
+    {
+        let packets = packets.lock().unwrap();
+        let observed = &packets[before..];
+        assert!(observed
+            .iter()
+            .all(|p| p["method"] != "Target.createBrowserContext"));
+        let created: Vec<_> = observed
+            .iter()
+            .filter(|p| p["method"] == "Target.createTarget")
+            .collect();
+        assert_eq!(created.len(), 1, "{observed:?}");
+        assert_eq!(
+            created[0]["params"],
+            json!({"newWindow":true,"url":WINDOW_URL})
+        );
+    }
+    assert!(browser_session_host::admit_generic_browser_prestart(LANE).is_err());
+    let mut switch = crate::parse_cli_command(&["tab".into(), "0".into()], &flags, false).unwrap();
+    assert!(!crate::apply_browser_session_manager_route(
+        &mut switch,
+        &flags
+    ));
+
+    let legacy_flags = crate::flags::parse_flags(&["--session".into(), "unregistered".into()]);
+    let mut legacy = crate::parse_cli_command(&args, &legacy_flags, false).unwrap();
+    assert!(!crate::apply_browser_session_manager_route(
+        &mut legacy,
+        &legacy_flags
+    ));
+    assert!(!crate::command_skips_browser_launch_for_prestart(&legacy));
+    assert_ne!(legacy["sameProfile"], true);
+
+    cdp_server.abort();
+    assert!(cdp_server.await.unwrap_err().is_cancelled());
+    let stale = send_managed_fixture_command(&mut client, LANE, command).await;
+    assert_eq!(stale["success"], false, "{stale}");
+    assert!(!executable.with_extension("started").exists());
+    drop(client);
+    server.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

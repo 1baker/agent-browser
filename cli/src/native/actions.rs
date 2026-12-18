@@ -1436,7 +1436,9 @@ async fn execute_command_after_navigation_admission(
             }
         }
     }
+    // Managed window creation is dispatched on the already attached worker.
     let skip_launch = action == "viewport_release"
+        || (action == "window_new" && state.guarded_managed_tab.is_some())
         || action_skips_browser_launch(action)
         || native_handle_command
         || (action == "evaluate" && cmd.get("serviceTabHandle").is_some());

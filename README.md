@@ -1895,6 +1895,10 @@ agent-browser window new              # New window
 agent-browser window new <url> --same-profile  # New window in the current profile
 ```
 
+For a registered ChromiumQ session, `agent-browser --session <name> window new <url>`
+opens a separate window in the attached browser's default context and returns
+the new target ID. The command requires an existing attached worker.
+
 ### Frames
 
 ```bash

@@ -5359,7 +5359,8 @@ agent-browser window - Manage browser windows
 
 Usage: agent-browser window <operation> [args]
 
-Manage browser windows.
+Manage browser windows. For a registered ChromiumQ session, new uses the
+attached browser's default context and returns the new target ID.
 
 Operations:
   new [url]            Open new browser window

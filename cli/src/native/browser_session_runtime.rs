@@ -2300,9 +2300,12 @@ fn run_browser_worker(
                 command,
                 reply,
             } if super::actions::no_launch_requested(&command)
-                || command["action"] == "viewport_release" =>
+                || matches!(
+                    command["action"].as_str(),
+                    Some("viewport_release" | "window_new")
+                ) =>
             {
-                let result = runtime.block_on(execute_existing_managed_no_launch(
+                let result = runtime.block_on(execute_attached_managed_command(
                     browsers.get_mut(&browser.id),
                     &browser,
                     tab,
@@ -2799,7 +2802,7 @@ fn prepare_retained_cache(
 
 /// Enter the existing policy and child admission checks on an already attached
 /// worker client. Ordinary preparation can attach, activate or clear a target.
-async fn execute_existing_managed_no_launch(
+async fn execute_attached_managed_command(
     state: Option<&mut DaemonState>,
     browser: &ManagedBrowserInstance,
     tab: ManagedBrowserTab,
