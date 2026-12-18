@@ -87,6 +87,7 @@ function makePage(fixture) {
             return {
                 setStart(node) { textNode = node; },
                 setEnd() {},
+                selectNodeContents(node) { textNode = node; },
                 getClientRects() {
                     const { left, top, width, height } = textNode.parentElement.getBoundingClientRect();
                     return [{ left, top, right: left + width, bottom: top + height }];
@@ -173,6 +174,7 @@ function makePage(fixture) {
     const textNodes = parts.map((data, index) => ({
         nodeType: 3,
         data,
+        isConnected: true,
         parentElement: index === 0 && tag !== "iframe" ? element : makeElement("span"),
     }));
     if (tag === "input" || tag === "textarea") {
@@ -185,7 +187,14 @@ function makePage(fixture) {
     const nodes = rendersText
         ? textNodes.flatMap(text => [text.parentElement, text])
         : [element];
-    const rendered = () => rendersText ? textNodes.map(node => node.data).join(fixture.separator ?? "") : "";
+    for (const text of textNodes) {
+        text.parentElement.childNodes = [text];
+        text.parentElement.isConnected = true;
+    }
+    const rendered = () => rendersText
+        ? textNodes.filter(node => node.parentElement.style.getPropertyValue("visibility") !== "hidden")
+            .map(node => node.data).join(fixture.separator ?? "")
+        : "";
     const extra = (fixture.elements ?? []).map(spec => {
         const node = makeElement(spec.localName);
         if (spec.localName === "input" || spec.localName === "textarea") {
@@ -220,6 +229,7 @@ function evaluate(fixture, expression, duringCapture, configure) {
     let restore;
     const context = vm.createContext({
         document: page.document,
+        location: { href: "https://archive-fixture.example/page" },
         ...page.realm,
         NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4 },
         setTimeout: callback => { restore = callback; },
@@ -229,7 +239,7 @@ function evaluate(fixture, expression, duringCapture, configure) {
     context.getComputedStyle ??= page.document.defaultView.getComputedStyle;
     const report = vm.runInContext(expression, context);
     if (report.ok) duringCapture?.(page);
-    return { ...page, report, restore: () => restore?.() };
+    return { ...page, context, report, restore: () => restore?.() };
 }
 
 if (require.main === module) {

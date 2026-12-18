@@ -795,3 +795,60 @@ test("recaptures a focused editor after verified rollback and refuses persistent
         assert.equal(screenshots, outcome === "recovers" ? 1 : 0, outcome);
     }
 });
+
+test("continuous detector animation is masked and the capture window is restored", t => {
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    for (const viewportOnly of [false, true]) {
+        for (const outcome of ["capture", "outside drift", "geometry drift"]) {
+            const captureScript = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, ${viewportOnly})`;
+            const page = evaluate({ parts: ["Timer 0", "Placeholder 0", "Stable"] }, captureScript, undefined,
+                ({ document, realm }) => {
+                    const [, , , placeholder, , stable] = document.nodes;
+                    const editor = placeholder.parentElement;
+                    realm.back(Object.assign(editor, { isContentEditable: true }));
+                    realm.back(Object.assign(document, { activeElement: editor }));
+                    if (outcome === "outside drift") stable.parentElement.childNodes.push({ nodeType: 8 });
+                });
+            assert.equal(page.report.ok, true);
+            const [, timerNode, , placeholder, , stable] = page.document.nodes;
+            const timerParent = timerNode.parentElement;
+            const editor = placeholder.parentElement;
+            // The page's 4 ms interval keeps running independently of the sanitizer.
+            let tick = 0;
+            const timer = setInterval(() => {
+                timerNode.data = `Timer ${++tick}`;
+                placeholder.data = `Placeholder ${tick % 2}`;
+                if (outcome === "outside drift") stable.data = `Outside ${tick}`;
+            }, 4);
+            t.mock.timers.tick(4);
+            const restore = page.context.restoreFixture;
+            const result = restore.applyDetector([null, null, null]);
+            if (outcome === "geometry drift") {
+                const originalRect = timerParent.getBoundingClientRect();
+                timerParent.getBoundingClientRect = () => ({ ...originalRect, width: originalRect.width + 1 });
+            }
+            t.mock.timers.tick(4);
+            clearInterval(timer);
+            let captures = 0;
+            if (!result.reason && restore.checkDetector() === true) {
+                captures++;
+                assert.equal(page.rendered(), "Stable");
+                assert.equal(timerParent.style.getPropertyValue("opacity"), "0");
+                assert.equal(editor.style.getPropertyValue("opacity"), "0");
+                assert.equal(page.overlays.size, 2);
+                for (const overlay of page.overlays) {
+                    assert.equal(overlay.style.getPropertyValue("background-color"), "rgb(128, 128, 128)");
+                }
+            }
+            assert.equal(captures, outcome === "capture" ? 1 : 0, result.guard);
+            if (outcome === "outside drift") assert.equal(result.guard, "edits_not_intact");
+            else assert.deepEqual(Array.from(result.masked), [0, 1]);
+            assert.equal(restore(), outcome !== "geometry drift");
+            assert.equal(page.overlays.size, 0);
+            assert.equal(timerParent.getAttribute("style"), null);
+            assert.equal(editor.getAttribute("style"), null);
+            assert.equal(page.document.activeElement, editor);
+            assert.match(page.rendered(), /Timer [12]Placeholder [01]/);
+        }
+    }
+});

@@ -1051,6 +1051,8 @@ const FINAL_GROWTH_PER_SPAN: usize = 16;
 struct DetectorProjection {
     rendered: String,
     positions: Option<Vec<(usize, usize)>>,
+    #[serde(default)]
+    masked: Vec<usize>,
 }
 
 fn detector_dom_detail(reason: Option<&str>) -> &'static str {
@@ -1489,6 +1491,14 @@ where
         }
         let projection: DetectorProjection =
             serde_json::from_value(checked).map_err(|_| detector_failure(UNMASKABLE, detail))?;
+        // Fully covered leaves stay in the edit index space but contribute
+        // no text to the residual detector input.
+        for &index in &projection.masked {
+            current
+                .get_mut(index)
+                .ok_or_else(|| final_error(UNMASKABLE))?
+                .clear();
+        }
         let mut ranges = projection_ranges(
             &projection.rendered,
             projection.positions.as_deref(),
@@ -1515,6 +1525,29 @@ where
             if !findings.is_empty() {
                 let directory = directory.ok_or_else(|| final_error(QUEUE_ERROR))?;
                 suggestion_queue::record(directory, site, &findings).map_err(final_error)?;
+            }
+            if !projection.masked.is_empty() {
+                // Detector and suggestion-queue work can yield to page mutations.
+                // Recheck opaque coverage and the rest of the scope before asking
+                // for pixels. The regular post-capture check still runs.
+                let checked = evaluate(format!(
+                    "globalThis[{}]?.checkDetector?.()",
+                    json!(capture.key),
+                ))
+                .await
+                .map_err(|error| {
+                    if error == ISOLATED_WORLD_UNAVAILABLE {
+                        CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE)
+                    } else {
+                        detector_failure(UNMASKABLE, DETECTOR_APPLY_REFUSED)
+                    }
+                })?;
+                if checked != Value::Bool(true) {
+                    return Err(detector_failure(
+                        UNMASKABLE,
+                        detector_dom_detail(checked.as_str()),
+                    ));
+                }
             }
             if capture.started.elapsed() >= DETECTOR_TOTAL_BUDGET {
                 return Err(detector_failure(UNAVAILABLE, UNAVAILABLE));
@@ -2455,6 +2488,80 @@ mod tests {
             }
             #[cfg(not(unix))]
             let _ = (&diagnostic, logged);
+        }
+    }
+
+    #[tokio::test]
+    async fn sanitizer_detector_checks_opaque_coverage_before_capture_and_restores_on_error() {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let config = TestConfig::new();
+        for outside_drift in [false, true] {
+            let checks = Cell::new(0);
+            let restores = Cell::new(0);
+            let captures = Cell::new(0);
+            let detector_calls = AtomicUsize::new(0);
+            let detector = |_: &str, text: &str| {
+                if detector_calls.fetch_add(1, Ordering::Relaxed) < 2 {
+                    assert!(text.contains("Synthetic timer text"));
+                } else {
+                    assert_eq!(
+                        text.split_whitespace().collect::<Vec<_>>(),
+                        ["Stable", "Stable"]
+                    );
+                }
+                Ok(Vec::new())
+            };
+            let evaluate = |expression: String| {
+                let value = if expression.starts_with("(() => { const restore =") {
+                    restores.set(restores.get() + 1);
+                    json!(true)
+                } else if expression.ends_with("?.checkDetector?.()") {
+                    checks.set(checks.get() + 1);
+                    if outside_drift {
+                        json!(DETECTOR_SCOPE_CHANGED)
+                    } else {
+                        json!(true)
+                    }
+                } else if expression.ends_with("?.applyDetector?.([null,null])") {
+                    json!({"rendered": "Stable", "positions": [[1, 0]], "masked": [0]})
+                } else {
+                    json!({
+                        "ok": true, "expected": [], "originals": [], "text": "Synthetic timer text Stable",
+                        "rendered": "Synthetic timer text Stable", "nodes": ["Synthetic timer text", "Stable"],
+                        "positions": [[0, 0], [1, 21]],
+                    })
+                };
+                std::future::ready(Ok(value))
+            };
+            let failure = capture_with_detector(
+                &sanitizer,
+                config.directory(),
+                &evaluate,
+                async {
+                    captures.set(captures.get() + 1);
+                    assert_eq!(checks.get(), 1);
+                    Err("synthetic_capture_error".into())
+                },
+                None,
+                true,
+                Some(&detector),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(restores.get(), 1);
+            assert_eq!(detector_calls.load(Ordering::Relaxed), 3);
+            if outside_drift {
+                assert_eq!(failure.detail, DETECTOR_SCOPE_CHANGED);
+                assert_eq!(captures.get(), 0);
+                assert_eq!(checks.get(), 1);
+            } else {
+                assert_eq!(failure.error, "synthetic_capture_error");
+                assert_eq!(captures.get(), 1);
+                assert_eq!(checks.get(), 2);
+            }
         }
     }
 
