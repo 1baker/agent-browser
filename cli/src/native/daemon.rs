@@ -2549,8 +2549,9 @@ async fn handle_connection<S>(
                     }
                     continue;
                 }
-                // A guarded request may only enter an already registered lane.
-                // Ordinary routing can construct a lane or recover its browser.
+                // Guarded dispatch cannot construct a lane or recover a browser.
+                // A registered chromiumQ session can already have a managed
+                // worker even when it has no generic runtime lane.
                 if super::actions::no_launch_requested(&cmd) {
                     let refusal = super::actions::validate_no_launch_command(&cmd);
                     let response = match (refusal, router.lanes.get(&lane_session)) {
@@ -2570,6 +2571,24 @@ async fn handle_connection<S>(
                             lane.control_plane
                                 .submit_from_connection(cmd, &connection_instance_id)
                                 .await
+                        }
+                        (Ok(()), None)
+                            if explicit_lane
+                                && router.ordinary_dispatch_fence.is_none()
+                                && super::actions::no_launch_listing_only(&cmd) =>
+                        {
+                            let id = cmd["id"].clone();
+                            super::browser_session_host::execute_shared_existing_no_launch(
+                                router.browser_sessions.clone(),
+                                lane_session,
+                                None,
+                                Some(super::remote_view::open::chromiumq::PROFILE),
+                                cmd,
+                            )
+                            .await
+                            .unwrap_or_else(|error| {
+                                serde_json::json!({"id": id, "success": false, "error": error})
+                            })
                         }
                         (result, _) => serde_json::json!({
                             "id": cmd["id"],

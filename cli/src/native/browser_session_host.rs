@@ -910,6 +910,7 @@ pub(crate) async fn execute_shared_existing_no_launch(
     shared: SharedBrowserSessionHost,
     name: String,
     lane_owner_browser: Option<String>,
+    required_profile: Option<&'static str>,
     command: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     tokio::task::spawn_blocking(move || {
@@ -917,7 +918,19 @@ pub(crate) async fn execute_shared_existing_no_launch(
             std::sync::TryLockError::WouldBlock => "no_launch_admission_busy",
             std::sync::TryLockError::Poisoned(_) => "no_launch_browser_unavailable",
         })?;
-        let host = shared.as_mut().ok_or("no_launch_browser_unavailable")?;
+        let host = if let Some(profile) = required_profile {
+            shared
+                .as_mut()
+                .filter(|host| {
+                    host.persisted_state
+                        .sessions
+                        .values()
+                        .any(|session| session.name == name && session.profile_id == profile)
+                })
+                .ok_or(crate::connection::NO_LAUNCH_SESSION_ABSENT)?
+        } else {
+            shared.as_mut().ok_or("no_launch_browser_unavailable")?
+        };
         host.execute_existing_no_launch(&name, lane_owner_browser.as_deref(), command)
     })
     .await

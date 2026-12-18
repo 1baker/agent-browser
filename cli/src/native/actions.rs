@@ -755,6 +755,7 @@ async fn execute_command_with_target_custody(
                             .runtime_owner_binding
                             .as_ref()
                             .map(|binding| binding.claim.logical_browser_id.clone()),
+                        None,
                         cmd.clone(),
                     )
                     .await
