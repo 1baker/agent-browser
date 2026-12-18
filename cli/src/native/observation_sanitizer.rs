@@ -578,7 +578,14 @@ async fn evaluate(
 struct CaptureFailure {
     error: String,
     detail: String,
-    retry_capture: bool,
+    retry_capture: CaptureRetry,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureRetry {
+    None,
+    PreEdit,
+    FocusedEditor,
 }
 
 impl CaptureFailure {
@@ -586,7 +593,7 @@ impl CaptureFailure {
         Self {
             error: error.into(),
             detail: stage.into(),
-            retry_capture: false,
+            retry_capture: CaptureRetry::None,
         }
     }
 
@@ -929,6 +936,7 @@ where
     let capture_lock = DOM_CAPTURE.lock().await;
     let started = std::time::Instant::now();
     let mut retries = 0;
+    let mut retried_focused_editor = false;
     let (key, observation) = loop {
         let key = format!("__agent_browser_redact_{}", uuid::Uuid::new_v4().simple());
         let expression = sanitizer.sanitize_screenshot_dom(&key, detector.is_some(), viewport_only);
@@ -982,7 +990,9 @@ where
         match detector_result {
             Ok(()) => break (key, observation),
             Err(error) => {
-                if !error.retry_capture
+                let focused_editor = error.retry_capture == CaptureRetry::FocusedEditor;
+                if error.retry_capture == CaptureRetry::None
+                    || retried_focused_editor
                     || retries == DETECTOR_CAPTURE_RETRIES
                     || started.elapsed() >= DETECTOR_NODE_BUDGET
                 {
@@ -999,6 +1009,7 @@ where
                     return Err(error);
                 }
                 retries += 1;
+                retried_focused_editor = focused_editor;
             }
         }
     };
@@ -1464,7 +1475,16 @@ where
             write_detector_diagnostic(&format!("sanitizer_detector_guard {record}"));
             let mut failure = detector_failure(UNMASKABLE, detail);
             failure.retry_capture =
-                round == 0 && (guard.starts_with("check:") || guard == "edits_not_intact");
+                if round == 0 && (guard.starts_with("check:") || guard == "edits_not_intact") {
+                    CaptureRetry::PreEdit
+                } else if round == 0
+                    && guard == "post_apply_edit_mismatch"
+                    && checked.get("focusedEditorMismatch") == Some(&Value::Bool(true))
+                {
+                    CaptureRetry::FocusedEditor
+                } else {
+                    CaptureRetry::None
+                };
             return Err(failure);
         }
         let projection: DetectorProjection =
@@ -2253,14 +2273,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sanitizer_detector_recaptures_after_pre_edit_text_drift() {
+    async fn sanitizer_detector_recaptures_after_verified_drift() {
+        for (guard, focused) in [
+            ("check:text_check_failed", false),
+            ("post_apply_edit_mismatch", true),
+        ] {
+            assert_recapture_after_verified_drift(guard, focused).await;
+        }
+    }
+
+    async fn assert_recapture_after_verified_drift(guard: &str, focused: bool) {
         use base64::Engine;
         use std::cell::{Cell, RefCell};
 
         if isolated_test_home(
             concat!(
                 module_path!(),
-                "::sanitizer_detector_recaptures_after_pre_edit_text_drift"
+                "::sanitizer_detector_recaptures_after_verified_drift"
             ),
             None,
         )
@@ -2289,7 +2318,11 @@ mod tests {
                 json!(true)
             } else if expression.contains("?.applyDetector?.(") {
                 if attempt == 1 {
-                    json!({"reason": DETECTOR_APPLY_REFUSED, "guard": "check:text_check_failed"})
+                    json!({
+                        "reason": DETECTOR_APPLY_REFUSED,
+                        "guard": guard,
+                        "focusedEditorMismatch": focused,
+                    })
                 } else {
                     json!({"rendered": "Updated fixture", "positions": [[0, 0]]})
                 }
@@ -2350,15 +2383,17 @@ mod tests {
         };
         let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
         let diagnostic = home.join(".local/state/agent-browser/sanitizer-detector.log");
-        for (guard, cleanup_ok, attempts, retry_cleanups, logged) in [
-            ("check:text_check_failed", true, 3, 2, true),
-            ("edits_not_intact", false, 1, 1, true),
-            ("edits_length", true, 1, 0, true),
-            ("post_apply_edit_mismatch", true, 1, 0, true),
-            ("post_apply_node_disconnected", true, 1, 0, true),
-            ("post_apply_rendered_text_changed", true, 1, 0, true),
-            ("post_apply_check_failed", true, 1, 0, true),
-            ("check:unexpected_fixture_value", true, 1, 0, false),
+        for (guard, focused, cleanup_ok, attempts, retry_cleanups, logged) in [
+            ("check:text_check_failed", false, true, 3, 2, true),
+            ("edits_not_intact", false, false, 1, 1, true),
+            ("edits_length", false, true, 1, 0, true),
+            ("post_apply_edit_mismatch", false, true, 1, 0, true),
+            ("post_apply_edit_mismatch", true, true, 2, 1, true),
+            ("post_apply_edit_mismatch", true, false, 1, 1, true),
+            ("post_apply_node_disconnected", true, true, 1, 0, true),
+            ("post_apply_rendered_text_changed", false, true, 1, 0, true),
+            ("post_apply_check_failed", false, true, 1, 0, true),
+            ("check:unexpected_fixture_value", false, true, 1, 0, false),
         ] {
             let collections = Cell::new(0);
             let cleanups = Cell::new(0);
@@ -2371,7 +2406,11 @@ mod tests {
                     strict_restores.set(strict_restores.get() + 1);
                     json!(true)
                 } else if expression.contains("?.applyDetector?.(") {
-                    json!({"reason": DETECTOR_APPLY_REFUSED, "guard": guard})
+                    json!({
+                        "reason": DETECTOR_APPLY_REFUSED,
+                        "guard": guard,
+                        "focusedEditorMismatch": focused,
+                    })
                 } else {
                     collections.set(collections.get() + 1);
                     let text = format!("Unstable fixture {}", collections.get());

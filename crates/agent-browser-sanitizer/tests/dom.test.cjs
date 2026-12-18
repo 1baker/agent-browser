@@ -50,7 +50,7 @@ function fixture(parts = ["fixture@example.test and ACS"], configure = () => {},
         setTimeout: callback => { timer = callback; },
         clearTimeout: () => {},
     });
-    configure({ document, nodes, context });
+    configure({ document, nodes, context, back: realm.back });
     const report = vm.runInContext(`${script.trim()}(${JSON.stringify(patterns)}, "restoreFixture", "(?!)", "(?!)", ${detect}, ${viewportOnly})`, context);
     return { report, text: nodes[0], rendered, original, context, restore: () => timer?.() };
 }
@@ -741,4 +741,57 @@ test("successive detector edits are checked and restored in reverse order", () =
     text.data = "[pending] and [pending]";
     assert.equal(context.restoreFixture(), true);
     assert.equal(rendered(), "Tiv and Nel");
+});
+
+test("recaptures a focused editor after verified rollback and refuses persistent drift", () => {
+    for (const outcome of ["recovers", "persistent", "uncertain", "unfocused", "mixed"]) {
+        let text = "Initial synthetic editor value";
+        let screenshots = 0;
+        for (let pass = 0; pass < 2; pass++) {
+            const originalOutside = " synthetic outside value";
+            const capture = fixture([text, originalOutside], ({ document, nodes, back }) => {
+                const editor = nodes[0].parentElement;
+                editor.isContentEditable = true;
+                back(editor);
+                if (outcome !== "unfocused") {
+                    document.activeElement = editor;
+                    back(document);
+                }
+                if (pass === 0 || outcome === "persistent") {
+                    Object.defineProperty(nodes[0], "data", {
+                        get: () => text,
+                        set() {
+                            if (outcome === "uncertain") text = "Unverified synthetic mutation";
+                            if (outcome === "mixed") nodes[1].data = " outside drift";
+                        },
+                    });
+                }
+            }, true);
+            const apply = capture.context.restoreFixture.applyDetector([
+                "[pending]", outcome === "mixed" ? null : " [pending]",
+            ]);
+            if (apply.reason) {
+                assert.equal(apply.guard, "post_apply_edit_mismatch");
+                assert.equal(apply.focusedEditorMismatch,
+                    ["unfocused", "mixed"].includes(outcome) ? undefined : true);
+                if (pass === 0 && apply.focusedEditorMismatch) {
+                    const restored = capture.context.restoreFixture.beforeDetectorRetry();
+                    assert.equal(restored, outcome !== "uncertain");
+                    if (restored) {
+                        assert.equal(capture.rendered(), text + originalOutside);
+                        text = "New synthetic editor value";
+                        continue;
+                    }
+                }
+                capture.context.restoreFixture?.();
+                break;
+            }
+            assert.equal(capture.context.restoreFixture.checkDetector(), true);
+            assert.equal(capture.rendered(), "[pending] [pending]");
+            screenshots++;
+            assert.equal(capture.context.restoreFixture(), true);
+            break;
+        }
+        assert.equal(screenshots, outcome === "recovers" ? 1 : 0, outcome);
+    }
 });

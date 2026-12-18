@@ -4,15 +4,20 @@ const fixtures = require("./fixtures.json");
 
 // Model native slots independently of own-property shadows such as named form controls.
 function domRealm(rects = () => [1]) {
-    const Node = { TEXT_NODE: 3, prototype: {} };
+    const Node = { TEXT_NODE: 3, prototype: {
+        contains(node) { return this === node || this === node.parentElement; },
+    } };
     const Element = { prototype: { getClientRects: rects } };
     const Document = { prototype: {} };
+    const HTMLElement = { prototype: {} };
     const HTMLInputElement = { prototype: {} };
     const HTMLTextAreaElement = { prototype: {} };
     const slots = [
         [Node.prototype, "ownerDocument"],
         [Element.prototype, "localName"],
         [Document.prototype, "defaultView"],
+        [Document.prototype, "activeElement"],
+        [HTMLElement.prototype, "isContentEditable"],
         [HTMLInputElement.prototype, "type"],
         [HTMLInputElement.prototype, "value"],
         [HTMLInputElement.prototype, "placeholder"],
@@ -39,7 +44,7 @@ function domRealm(rects = () => [1]) {
         }
         return node;
     };
-    return { Node, Element, Document, HTMLInputElement, HTMLTextAreaElement, back };
+    return { Node, Element, Document, HTMLElement, HTMLInputElement, HTMLTextAreaElement, back };
 }
 
 function makePage(fixture) {
