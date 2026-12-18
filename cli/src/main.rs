@@ -662,6 +662,7 @@ fn apply_existing_lane_profile_to_flags(
     command: &serde_json::Value,
     state: &native::service_model::ServiceState,
 ) -> Result<(), String> {
+    native::browser_session_host::admit_generic_browser_prestart(&flags.session)?;
     // An explicit runtime-profile selector loads its configured userDataDir
     // before CLI provenance is recorded. For a canonical route with retained
     // owner evidence, that path is a startup default rather than an explicit
@@ -5342,6 +5343,73 @@ mod tests {
             .as_deref(),
             Some("work")
         );
+    }
+
+    #[test]
+    fn registered_chromiumq_refuses_generic_prestart() {
+        use crate::native::browser_session_store::BrowserSessionSqliteStore;
+        use agent_browser_service_model::{BrowserSessionState, ManagedBrowserSession};
+
+        let name = "chromiumq-fixture";
+        let mut inventory = BrowserSessionState::default();
+        inventory.sessions.insert(
+            "fixture-session".into(),
+            ManagedBrowserSession {
+                id: "fixture-session".into(),
+                name: name.into(),
+                profile_id: native::remote_view::open::chromiumq::PROFILE.into(),
+                browser_id: "missing-browser".into(),
+                created_at_ms: 1,
+                last_activity_at_ms: 1,
+                expires_at_ms: 10,
+                current_tab_id: None,
+            },
+        );
+        BrowserSessionSqliteStore::default_sqlite()
+            .unwrap()
+            .save_session_state(&inventory)
+            .unwrap();
+
+        let mut flags =
+            parse_flags(&["--session".into(), name.into(), "tab".into(), "list".into()]);
+        let command = json!({"action":"tab_list"});
+        let service_state = native::service_model::ServiceState::default();
+        assert_eq!(
+            apply_existing_lane_profile_to_flags(&mut flags, &command, &service_state)
+                .unwrap_err()
+                .split(':')
+                .next(),
+            Some("chromiumq_attachment_unresolved")
+        );
+
+        flags.session = "ordinary-fixture".into();
+        apply_existing_lane_profile_to_flags(&mut flags, &command, &service_state).unwrap();
+    }
+
+    #[test]
+    fn registered_chromiumq_managed_route_bypasses_generic_prestart() {
+        let guard = EnvGuard::new(&[
+            crate::runtime_host::RUNTIME_HOST_ENV,
+            "AGENT_BROWSER_REMOTE_VIEW_ORIGIN",
+        ]);
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "1");
+        guard.set("AGENT_BROWSER_REMOTE_VIEW_ORIGIN", "http://127.0.0.1:19103");
+        let mut flags = parse_flags(&[
+            "agent-browser".into(),
+            "--session".into(),
+            "chromiumq-fixture".into(),
+            "tab".into(),
+            "list".into(),
+        ]);
+        flags.runtime_profile = Some("default".into());
+        flags.profile = Some("/startup/default/user-data".into());
+        let mut command = json!({"action":"tab_list"});
+
+        assert!(apply_browser_session_manager_route(&mut command, &flags));
+        assert_eq!(command["sessionName"], "chromiumq-fixture");
+        assert!(command.get("runtimeProfile").is_none());
+        assert!(command.get("profile").is_none());
+        assert!(command_skips_browser_launch_for_prestart(&command));
     }
 
     #[test]
