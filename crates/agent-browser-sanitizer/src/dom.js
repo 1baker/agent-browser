@@ -544,6 +544,7 @@
             const sameNodes = (left, right) => left.length === right.length
                 && left.every((node, index) => node === right[index]);
             const indexes = new Map(detectorNodes.map((node, index) => [node, index]));
+            const masked = new Set();
             const inScannedScope = () => !viewportOnly
                 || detectorViewport(false).nodes.every(node => indexes.has(node));
             const refused = reason => ({ reason });
@@ -563,8 +564,48 @@
                 && checks.every(([reason, check]) => reason === "text_check_failed" || check());
             let effective = before;
             let after;
-            const editsIntact = () => detectorNodes.every((node, index) =>
-                node.isConnected && node.data === effective[index]);
+            const intact = (node, index) =>
+                node.isConnected && (masked.has(index) || node.data === effective[index]);
+            const maskDrift = () => {
+                const drift = [];
+                for (const [index, node] of detectorNodes.entries()) {
+                    if (intact(node, index)) continue;
+                    const parent = node.parentElement;
+                    // Only cover a connected, single-text leaf. Other changes
+                    // still need the normal refusal and retry path.
+                    const coversText = () => node.isConnected && parent?.isConnected
+                        && node.parentElement === parent && parent.childNodes?.length === 1
+                        && parent.childNodes[0] === node && ["span", "p", "div"].includes(localName.call(parent));
+                    if (!coversText() || !visible(parent)) return false;
+                    const rect = parent.getBoundingClientRect();
+                    if (![rect.left, rect.top, rect.width, rect.height].every(Number.isFinite)
+                        || rect.width <= 0 || rect.height <= 0) return false;
+                    drift.push({ index, parent, coversText });
+                }
+                if (viewportOnly) {
+                    const current = detectorViewport();
+                    if (!sameNodes(current.nodes, detectorNodes)) return false;
+                    // Match the original projection with only the eligible
+                    // text substitutions, preserving all other scope checks.
+                    const expected = [];
+                    let end = 0;
+                    for (const { index } of drift) {
+                        const offset = scoped.offsets[index];
+                        expected.push(joinedBefore.slice(end, offset), detectorNodes[index].data);
+                        end = offset + before[index].length;
+                    }
+                    expected.push(joinedBefore.slice(end));
+                    if (current.rendered !== expected.join("")) return false;
+                }
+                for (const { index, parent, coversText } of drift) {
+                    const kind = "detector_text";
+                    suppressStyle(parent, { transition: "none", visibility: "hidden", opacity: "0" });
+                    paintMediaMask(parent, kind);
+                    checks.push([`mask_check_failed:${kind}`, coversText]);
+                    masked.add(index);
+                }
+                return true;
+            };
             let beforeRetry = false;
             restore.beforeDetectorRetry = () => beforeRetry && globalThis[key] === restore
                 && finishRestore(true);
@@ -575,7 +616,7 @@
             const checkApplied = () => {
                 if (globalThis[key] !== restore) return "post_apply_check_failed";
                 const mismatched = detectorNodes.findIndex((node, index) =>
-                    !node.isConnected || node.data !== effective[index]);
+                    !intact(node, index));
                 if (mismatched !== -1) {
                     return detectorNodes[mismatched].isConnected
                         ? "post_apply_edit_mismatch" : "post_apply_node_disconnected";
@@ -604,8 +645,9 @@
                     if (globalThis[key] !== restore) return refused("detector_apply_refused");
                     const failed = checks.find(([, check]) => !check());
                     if (failed) return preEditDrift(`check:${failed[0]}`);
-                    if (!editsIntact()) return preEditDrift("edits_not_intact");
-                    if (viewportOnly) {
+                    if (!detectorNodes.every(intact)) {
+                        if (!attempt(maskDrift)) return preEditDrift("edits_not_intact");
+                    } else if (viewportOnly) {
                         const current = detectorViewport();
                         if (!sameNodes(current.nodes, detectorNodes)
                             || current.rendered !== joinedBefore) return scopeChanged();
@@ -613,7 +655,7 @@
                 }
                 for (let index = 0; index < edits.length; index++) {
                     const next = edits[index];
-                    if (next === null) continue;
+                    if (next === null || masked.has(index)) continue;
                     const node = detectorNodes[index];
                     const previous = effective[index];
                     undo.push(() => {
@@ -644,7 +686,7 @@
                     const nodeIndex = indexes.get(node);
                     return nodeIndex === undefined ? [] : [[nodeIndex, scopedAfter.offsets[index]]];
                 }) : null;
-                return { rendered, positions };
+                return { rendered, positions, ...(masked.size ? { masked: [...masked] } : {}) };
             };
             return {
                 ok: true, expected: [...expected], viewportExpected, originals: [...originals],
