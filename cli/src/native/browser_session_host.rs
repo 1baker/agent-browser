@@ -418,6 +418,23 @@ const CHROMIUMQ_ATTACHMENT_UNRESOLVED: &str =
 const CHROMIUMQ_LAST_TAB_CLOSED: &str =
     "chromiumq_attachment_unresolved: run chromiumQ --json, then use its sessionName with agent-browser --session";
 
+fn chromiumq_name_registered(state: &BrowserSessionState, name: &str) -> bool {
+    state.sessions.values().any(|session| {
+        session.name == name && session.profile_id == super::remote_view::open::chromiumq::PROFILE
+    })
+}
+
+/// A registered ChromiumQ name must use the managed route, even when a plain
+/// CLI invocation would otherwise inherit the generic startup profile.
+pub(crate) fn admit_generic_browser_prestart(name: &str) -> Result<(), String> {
+    if BrowserSessionSqliteStore::default_session_state_read_only()?
+        .is_some_and(|state| chromiumq_name_registered(&state, name))
+    {
+        return Err(CHROMIUMQ_ATTACHMENT_UNRESOLVED.into());
+    }
+    Ok(())
+}
+
 fn chromiumq_recovery_required_after_last_tab(state: &BrowserSessionState, name: &str) -> bool {
     use agent_browser_service_model::BrowserTabEndReason;
 
@@ -1421,7 +1438,7 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         exact_executable: Option<&str>,
         fresh: bool,
     ) -> Result<OpenBrowserSessionResult, String> {
-        if self.chromiumq_name_registered(&request.session_name) {
+        if chromiumq_name_registered(&self.state, &request.session_name) {
             return Err(CHROMIUMQ_ATTACHMENT_UNRESOLVED.into());
         }
         let existing_task = self
@@ -2776,13 +2793,6 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         ))
     }
 
-    fn chromiumq_name_registered(&self, name: &str) -> bool {
-        self.state.sessions.values().any(|session| {
-            session.name == name
-                && session.profile_id == super::remote_view::open::chromiumq::PROFILE
-        })
-    }
-
     fn require_chromiumq_attachment(&mut self, session_id: &str) -> Result<(), String> {
         let Some(session) =
             self.state.sessions.get(session_id).filter(|session| {
@@ -3450,7 +3460,7 @@ where
                 .map(str::to_string)
         };
         let profile_id = requested_profile.as_deref();
-        if self.chromiumq_name_registered(session_name)
+        if chromiumq_name_registered(&self.state, session_name)
             && profile_id.is_some_and(|id| id != super::remote_view::open::chromiumq::PROFILE)
         {
             return Err(CHROMIUMQ_ATTACHMENT_UNRESOLVED.into());
@@ -3832,7 +3842,7 @@ where
         }) {
             return Err("browser_session_tab_creation_readback_required".into());
         }
-        if self.chromiumq_name_registered(session_name) {
+        if chromiumq_name_registered(&self.state, session_name) {
             let session_id = existing
                 .as_deref()
                 .filter(|id| {
