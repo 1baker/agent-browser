@@ -11,7 +11,7 @@ use crate::native::{
 use agent_browser_cdp::client::CdpClient;
 use agent_browser_service_model::{
     retain_remote_view_tab_handoff_at, BrowserProfileCatalog, BrowserSessionState,
-    ManagedBrowserInstance, ManagedBrowserTab, RemoteViewTabHandoff,
+    ManagedBrowserInstance, ManagedBrowserTab, RecordedProcessIdentity, RemoteViewTabHandoff,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -21,9 +21,72 @@ use std::time::Duration;
 const BINDING_CHANGED: &str = "chromiumq_attachment_binding_changed";
 const TARGETS_UNAVAILABLE: &str = "chromiumq_attachment_target_inventory_unavailable";
 
-/// Repair through the native owner's publication fence without starting a
-/// runtime or using a browser manager that can activate or create tabs.
+pub(crate) const WORKER_REFRESH_ACTION: &str = "__chromiumq_attachment_refresh";
+pub(crate) const WORKER_UNVERIFIED: &str = "chromiumq_attachment_worker_unverified";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkerRefresh {
+    pub browser: ManagedBrowserInstance,
+    pub process: RecordedProcessIdentity,
+    pub session_id: String,
+    pub handoff_id: String,
+    pub target_id: String,
+    pub session_name: String,
+}
+
+impl WorkerRefresh {
+    pub(crate) fn validate_registration(&self, state: &BrowserSessionState) -> Result<(), String> {
+        let (session_id, browser) = recovery_registration(state, &self.session_name)?;
+        let (session, tab) =
+            registered_current_tab(state, browser, session_id).ok_or(BINDING_CHANGED)?;
+        if session_id != self.session_id
+            || session.expires_at_ms <= current_unix_ms()
+            || state.idle_closed_browsers.contains_key(&browser.id)
+            || browser != &self.browser
+            || tab.target_id != self.target_id
+            || !linked_tabs(state, browser, session_id)
+                .any(|(link, linked_tab)| link.id == self.handoff_id && linked_tab.id == tab.id)
+        {
+            return Err(BINDING_CHANGED.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn acknowledgement(&self) -> Value {
+        json!({
+            "sessionId": self.session_id,
+            "handoffId": self.handoff_id,
+            "targetId": self.target_id,
+        })
+    }
+}
+
 pub(crate) fn recover(session_name: &str, handoff_id: Option<&str>) -> Result<Value, String> {
+    let (report, refresh) = publish_recovery(session_name, handoff_id)?;
+    if let Some(refresh) = refresh {
+        let id = uuid::Uuid::new_v4().to_string();
+        let response = crate::connection::send_to_current_existing_daemon(
+            json!({"id": id, "action": WORKER_REFRESH_ACTION, "binding": refresh}),
+            session_name,
+        )
+        .map_err(|_| WORKER_UNVERIFIED)?;
+        if !response.success
+            || response.id.as_deref() != Some(&id)
+            || response.data.as_ref() != Some(&refresh.acknowledgement())
+        {
+            return Err(WORKER_UNVERIFIED.into());
+        }
+    }
+    Ok(report)
+}
+
+/// Publish only the durable attachment change. The worker acknowledgement is
+/// collected after dropping the store and the publication-time CDP client.
+pub(crate) fn publish_recovery(
+    session_name: &str,
+    handoff_id: Option<&str>,
+) -> Result<(Value, Option<WorkerRefresh>), String> {
     let mut store = BrowserSessionSqliteStore::open_existing_for_attachment_recovery(
         &BrowserSessionSqliteStore::default_sqlite_path()?,
     )?;
@@ -43,7 +106,8 @@ pub(crate) fn recover(session_name: &str, handoff_id: Option<&str>) -> Result<Va
     {
         return settle_absent_registration(
             &mut store, &state, session_id, browser, &profile, &recorded,
-        );
+        )
+        .map(|report| (report, None));
     }
     let process = verify_profile_process(&profile, browser, &recorded)?;
 
@@ -89,7 +153,15 @@ pub(crate) fn recover(session_name: &str, handoff_id: Option<&str>) -> Result<Va
         }
         Ok(())
     })?;
-    Ok(report)
+    let refresh = WorkerRefresh {
+        browser: browser.clone(),
+        process: recorded,
+        session_id: session_id.to_owned(),
+        handoff_id: report["handoffId"].as_str().ok_or(BINDING_CHANGED)?.into(),
+        target_id: report["targetId"].as_str().ok_or(BINDING_CHANGED)?.into(),
+        session_name: session_name.to_owned(),
+    };
+    Ok((report, Some(refresh)))
 }
 
 /// The same profile lock as chromiumq open covers inspection and publication.

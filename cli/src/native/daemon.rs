@@ -2516,6 +2516,41 @@ async fn handle_connection<S>(
                         continue;
                     }
                 };
+                use super::remote_view::open::chromiumq::recovery::{
+                    WORKER_REFRESH_ACTION, WORKER_UNVERIFIED,
+                };
+                if cmd["action"] == WORKER_REFRESH_ACTION {
+                    let result = if explicit_lane
+                        && router.ordinary_dispatch_fence.is_none()
+                        && !super::actions::no_launch_requested(&cmd)
+                        && cmd
+                            .get(crate::runtime_host::RUNTIME_HOST_LANE_CONFIG_FIELD)
+                            .is_none()
+                    {
+                        super::browser_session_host::refresh_shared_chromiumq_worker(
+                            router.browser_sessions.clone(),
+                            lane_session,
+                            &cmd,
+                        )
+                        .await
+                    } else {
+                        Err(WORKER_UNVERIFIED.into())
+                    };
+                    let response = match result {
+                        Ok(data) => {
+                            serde_json::json!({"id": cmd["id"], "success": true, "data": data})
+                        }
+                        Err(_) => {
+                            serde_json::json!({"id": cmd["id"], "success": false, "error": WORKER_UNVERIFIED})
+                        }
+                    };
+                    let mut serialized = serialize_daemon_response(response).await;
+                    serialized.push('\n');
+                    if writer.write_all(serialized.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 // The terminal viewer observes only an existing stream. Bypass
                 // lane construction, configuration changes and page dispatch.
                 if terminal_stream_status(&cmd) {

@@ -1426,6 +1426,17 @@ impl BrowserManager {
         self.reattach_active_page_session().await
     }
 
+    /// Install CDP session state from a verified background attachment while
+    /// retaining the existing manager's process custody and browser settings.
+    pub(super) fn replace_verified_transport(&mut self, replacement: Self) {
+        self.client = replacement.client;
+        self.pages = replacement.pages;
+        self.active_page_index = replacement.active_page_index;
+        self.bootstrap_mode = replacement.bootstrap_mode;
+        self.eager_session_ids = replacement.eager_session_ids;
+        self.viewport_override_sessions.clear();
+    }
+
     pub async fn reconnect_client(&mut self) -> Result<(), String> {
         let _activity = super::guarded_broker::private_receiver::command_guard(self)?;
         let previous_active_target = self.active_target_id().ok().map(|s| s.to_string());
