@@ -2,6 +2,9 @@
     const getter = (prototype, property) => Object.getOwnPropertyDescriptor(prototype, property).get;
     const ownerDocument = getter(Node.prototype, "ownerDocument");
     const defaultView = getter(Document.prototype, "defaultView");
+    const activeElement = getter(Document.prototype, "activeElement");
+    const isContentEditable = getter(HTMLElement.prototype, "isContentEditable");
+    const contains = Node.prototype.contains;
     const localName = getter(Element.prototype, "localName");
     const inputType = getter(HTMLInputElement.prototype, "type");
     const inputValue = getter(HTMLInputElement.prototype, "value");
@@ -548,6 +551,16 @@
             const scopeChanged = () => refused("detector_scope_changed");
             const renderedNow = () => roots.filter(root => root.nodeType === 9)
                 .map(root => root.body.innerText);
+            const focusedEditor = activeElement.call(document);
+            const editorContains = node => contains.call(focusedEditor, node);
+            const editorMismatch = () =>
+                focusedEditor && focusedEditor === activeElement.call(document)
+                && (localName.call(focusedEditor) === "textarea"
+                    || attempt(() => isContentEditable.call(focusedEditor) === true))
+                && detectorNodes.every((node, index) =>
+                    node.isConnected && (node.data === effective[index] || editorContains(node)))
+                && inScannedScope()
+                && checks.every(([reason, check]) => reason === "text_check_failed" || check());
             let effective = before;
             let after;
             const editsIntact = () => detectorNodes.every((node, index) =>
@@ -583,7 +596,8 @@
                 if (!Array.isArray(edits) || edits.length !== before.length) {
                     return applyRefused("edits_length");
                 }
-                if (after) {
+                const firstApply = after === undefined;
+                if (!firstApply) {
                     const checked = checkApplied();
                     if (checked !== true) return postApplyRefused(checked);
                 } else {
@@ -617,7 +631,13 @@
                         ? checked : "detector_apply_refused";
                 };
                 const checked = checkApplied();
-                if (checked !== true) return postApplyRefused(checked);
+                if (checked !== true) {
+                    if (firstApply && checked === "post_apply_edit_mismatch" && attempt(editorMismatch)) {
+                        beforeRetry = true;
+                        return { ...applyRefused(checked), focusedEditorMismatch: true };
+                    }
+                    return postApplyRefused(checked);
+                }
                 const scopedAfter = viewportOnly ? detectorViewport() : null;
                 const rendered = scopedAfter ? scopedAfter.rendered : after.join("\n");
                 const positions = scopedAfter ? scopedAfter.nodes.flatMap((node, index) => {
