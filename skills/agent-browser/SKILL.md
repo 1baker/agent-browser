@@ -172,6 +172,16 @@ listener remains, stop for the approved operator packet. Use the same guards
 for the authorized apply after a passing preflight. Confirm a unit-owned host,
 an accepted transaction, and released admission before restoring the dashboard.
 
+On Linux, a committed upgrade stopped by `post_commit_reconciliation_failed` can use
+`agent-browser install transactions reconcile-forward --help` for the guarded
+recovery command. The default dry run reports a recovery digest and leaves
+admission closed. Apply requires the same ledger and process pins and
+`--apply --expect-recovery-digest` with that digest. The command rebinds the lane
+supervisor to the authenticated candidate and promotes the ledger-selected
+dashboard shadow before opening admission. If the shadow is missing, unhealthy,
+or changed by another writer, admission stays closed. The runtime host and
+protected Chromium process keep running.
+
 For the exact two-host committed forward-adoption recovery, use a reviewed standalone controller with the guarded `install transactions resume --forward-host-recovery <absolute-reviewed-request.json>` path and the operator packet. Stop on a process, selector, unit or ingress mismatch, or an uncertain effect. Obtain operator approval for the exact live sequence. Run the same command with `--qualify-only` first and require a passing JSON preflight before seeking approval for recovery.
 
 For a native Remote View workstation pass `--remote-view-settings <file>` when

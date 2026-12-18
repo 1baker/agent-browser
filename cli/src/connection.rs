@@ -256,11 +256,16 @@ pub(crate) enum DaemonIdentityReadError {
 pub(crate) fn read_daemon_process_identity(
     session: &str,
 ) -> Result<RecordedProcessIdentity, DaemonIdentityReadError> {
-    let path = get_daemon_identity_path(session);
-    let bytes = fs::read(&path).map_err(|error| {
+    read_daemon_process_identity_at(&get_daemon_identity_path(session))
+}
+
+pub(crate) fn read_daemon_process_identity_at(
+    path: &Path,
+) -> Result<RecordedProcessIdentity, DaemonIdentityReadError> {
+    let bytes = fs::read(path).map_err(|error| {
         let message = format!("daemon process identity is unavailable: {error}");
         if error.kind() == std::io::ErrorKind::NotFound
-            && fs::symlink_metadata(&path)
+            && fs::symlink_metadata(path)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
             DaemonIdentityReadError::Missing(message)

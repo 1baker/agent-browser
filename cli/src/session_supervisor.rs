@@ -552,7 +552,7 @@ fn validate_install_request(request: &InstallRequest) -> Result<(), String> {
     Ok(())
 }
 
-fn default_paths() -> Result<SessionSupervisorPaths, String> {
+pub(crate) fn default_paths() -> Result<SessionSupervisorPaths, String> {
     if let Some(root) = env::var_os("AGENT_BROWSER_SESSION_SUPERVISOR_ROOT") {
         let root = PathBuf::from(root);
         return Ok(SessionSupervisorPaths {
@@ -875,7 +875,7 @@ fn rebind_supervisors(executable: &Path, require_inactive: bool) -> Result<Value
         write_manifest_and_unit(&paths, manifest)?;
     }
     write_selected_runtime_drop_in(&paths, &selected.socket_dir)?;
-    run_systemctl(&["--user", "daemon-reload"])?;
+    reload_user_units()?;
     run_systemctl(&["--user", "enable", &unit])?;
     Ok(json!({
         "schemaVersion": SUPERVISOR_SCHEMA_VERSION,
@@ -886,6 +886,43 @@ fn rebind_supervisors(executable: &Path, require_inactive: bool) -> Result<Value
         "browserLaunched": false,
         "unitStarted": false,
     }))
+}
+
+/// Update the next-start configuration while the authenticated host keeps running.
+#[cfg(target_os = "linux")]
+pub(crate) fn rebind_running_candidate_manifests(
+    paths: &SessionSupervisorPaths,
+    expected: &[SessionSupervisorManifest],
+    executable: &Path,
+    executable_sha256: &str,
+    socket_dir: &Path,
+    recheck: impl Fn() -> Result<(), String>,
+) -> Result<Vec<SessionSupervisorManifest>, String> {
+    let executable_path = executable
+        .to_str()
+        .ok_or("reconcile_forward_invalid_executable")?;
+    let mut rebound = expected.to_vec();
+    for manifest in &mut rebound {
+        manifest.executable_path = executable_path.to_owned();
+        manifest.executable_sha256 = executable_sha256.to_owned();
+        validate_manifest(manifest)?;
+    }
+    let mut current = expected.to_vec();
+    let verify = |expected: &[SessionSupervisorManifest]| -> Result<(), String> {
+        recheck()?;
+        if supervised_manifests(paths)? != expected {
+            return Err("reconcile_forward_lane_executable_changed".into());
+        }
+        Ok(())
+    };
+    for (index, after) in rebound.iter().enumerate() {
+        verify(&current)?;
+        write_manifest_and_unit(paths, after)?;
+        current[index] = after.clone();
+    }
+    verify(&rebound)?;
+    write_selected_runtime_drop_in(paths, socket_dir)?;
+    Ok(rebound)
 }
 
 /// A completed workstation transaction may rebind stale lane manifests to the
@@ -1113,7 +1150,7 @@ fn run_supervised_lane(paths: &SessionSupervisorPaths, session: &str) -> Result<
     }))
 }
 
-fn supervised_manifests(
+pub(crate) fn supervised_manifests(
     paths: &SessionSupervisorPaths,
 ) -> Result<Vec<SessionSupervisorManifest>, String> {
     if !paths.manifest_dir.is_dir() {
@@ -1218,13 +1255,20 @@ fn status_report(
     paths: &SessionSupervisorPaths,
     session: &str,
 ) -> Result<SessionSupervisorStatus, String> {
+    status_report_at(paths, session, &get_socket_dir())
+}
+
+fn status_report_at(
+    paths: &SessionSupervisorPaths,
+    session: &str,
+    socket_dir: &Path,
+) -> Result<SessionSupervisorStatus, String> {
     let path = manifest_path(paths, session);
     let manifest_result = load_manifest(&path);
     let systemd = observe_systemd_unit(session);
-    let published_stream_port =
-        fs::read_to_string(get_socket_dir().join(format!("{session}.stream")))
-            .ok()
-            .and_then(|value| value.trim().parse::<u16>().ok());
+    let published_stream_port = fs::read_to_string(socket_dir.join(format!("{session}.stream")))
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok());
     let stream_port = manifest_result
         .as_ref()
         .ok()
@@ -1262,6 +1306,23 @@ pub(crate) fn session_supervisor_health_json() -> Value {
 }
 
 fn session_supervisor_health_for_paths(paths: &SessionSupervisorPaths) -> Value {
+    session_supervisor_health_with(paths, |session| status_report(paths, session))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn session_supervisor_health_at(
+    paths: &SessionSupervisorPaths,
+    socket_dir: &Path,
+) -> Value {
+    session_supervisor_health_with(paths, |session| {
+        status_report_at(paths, session, socket_dir)
+    })
+}
+
+fn session_supervisor_health_with(
+    paths: &SessionSupervisorPaths,
+    observe: impl Fn(&str) -> Result<SessionSupervisorStatus, String>,
+) -> Value {
     if !paths.manifest_dir.is_dir() {
         return json!({
             "schemaVersion": "agent-browser.session-supervisor-health.v1",
@@ -1289,7 +1350,7 @@ fn session_supervisor_health_for_paths(paths: &SessionSupervisorPaths) -> Value 
     names.dedup();
     let sessions = names
         .iter()
-        .map(|session| status_report(paths, session).map(|status| json!(status)))
+        .map(|session| observe(session).map(|status| json!(status)))
         .collect::<Result<Vec<_>, _>>()
         .unwrap_or_else(|error| {
             vec![json!({
@@ -1516,6 +1577,10 @@ fn parse_systemd_properties(text: &str) -> std::collections::BTreeMap<String, St
         .filter_map(|line| line.split_once('='))
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect()
+}
+
+pub(crate) fn reload_user_units() -> Result<(), String> {
+    run_systemctl(&["--user", "daemon-reload"])
 }
 
 fn run_systemctl(args: &[&str]) -> Result<(), String> {
