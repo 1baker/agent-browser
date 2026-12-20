@@ -179,7 +179,7 @@ pub fn spawn_recording_task(
                 _ = interval.tick() => {}
             }
 
-            let capture = async {
+            let capture = || async {
                 let result: CaptureScreenshotResult = client
                     .send_command_typed("Page.captureScreenshot", &params, Some(&session_id))
                     .await?;

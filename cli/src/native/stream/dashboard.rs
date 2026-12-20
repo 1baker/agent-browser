@@ -3418,11 +3418,11 @@ async fn capture_foreign_cdp_screenshot(
     )
     .await
     .map_err(|_| "Timed out connecting to CDP page WebSocket".to_string())??;
-    let capture = async {
+    let capture = || async {
         let result = client
             .send_command_with_timeout(
                 "Page.captureScreenshot",
-                Some(params),
+                Some(params.clone()),
                 None,
                 DASHBOARD_CDP_SCREENSHOT_TIMEOUT,
             )
