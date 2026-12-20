@@ -586,6 +586,7 @@ enum CaptureRetry {
     None,
     PreEdit,
     FocusedEditor,
+    ViewportProjection,
 }
 
 impl CaptureFailure {
@@ -1012,15 +1013,23 @@ where
         } else {
             Ok(Vec::new())
         };
+        let can_retry = || {
+            !recaptured
+                && !retried_focused_editor
+                && retries < DETECTOR_CAPTURE_RETRIES
+                && started.elapsed() < DETECTOR_NODE_BUDGET
+        };
+        let can_recapture = || retries == 0 && can_retry();
         let detector_originals = match detector_originals {
             Ok(originals) => originals,
             Err(error) => {
-                let focused_editor = error.retry_capture == CaptureRetry::FocusedEditor;
-                if error.retry_capture == CaptureRetry::None
-                    || retried_focused_editor
-                    || retries == DETECTOR_CAPTURE_RETRIES
-                    || started.elapsed() >= DETECTOR_NODE_BUDGET
-                {
+                let viewport_projection = error.retry_capture == CaptureRetry::ViewportProjection;
+                let retry_allowed = match error.retry_capture {
+                    CaptureRetry::None => false,
+                    CaptureRetry::ViewportProjection => can_recapture(),
+                    CaptureRetry::PreEdit | CaptureRetry::FocusedEditor => can_retry(),
+                };
+                if !retry_allowed {
                     let _ = evaluate(Sanitizer::restore_dom(&key)).await;
                     return Err(error);
                 }
@@ -1033,8 +1042,12 @@ where
                 {
                     return Err(error);
                 }
+                if viewport_projection {
+                    log_recapture(&key, "viewport_projection");
+                    recaptured = true;
+                }
                 retries += 1;
-                retried_focused_editor = focused_editor;
+                retried_focused_editor = error.retry_capture == CaptureRetry::FocusedEditor;
                 continue;
             }
         };
@@ -1045,7 +1058,16 @@ where
             ))
             .await;
             if let Some(failure) = detector_capture_check(&key, "pre_capture", &checked) {
-                let _ = evaluate(Sanitizer::restore_dom(&key)).await;
+                let restored = evaluate(Sanitizer::restore_dom(&key)).await;
+                if checked.as_ref().ok().and_then(Value::as_str) == Some("viewport_projection")
+                    && can_recapture()
+                    && restore_allows_recapture(&restored)
+                {
+                    log_recapture(&key, "viewport_projection");
+                    recaptured = true;
+                    retries += 1;
+                    continue;
+                }
                 return Err(failure);
             }
         }
@@ -1082,29 +1104,30 @@ where
                 "sanitizer_dom_restore restore_failed:{}",
                 outcome.reason
             ));
-            // A rule-text reset can also appear as a detector edit mismatch.
-            // Either way, the fresh attempt must pass both checks on new pixels.
-            if outcome.retry
-                && !recaptured
-                && !retried_focused_editor
-                && retries < DETECTOR_CAPTURE_RETRIES
-                && started.elapsed() < DETECTOR_NODE_BUDGET
-                && matches!(&captured, Ok(Ok(_)))
-                && (checked.as_ref().ok() == Some(&Value::Bool(true))
-                    || outcome.mask_text
-                        && checked.as_ref().ok().and_then(Value::as_str)
-                            == Some("post_apply_edit_mismatch"))
-            {
-                write_detector_diagnostic(&format!(
-                    "sanitizer_dom_restore recapture_started:{key}"
-                ));
+        }
+        let guard_failure = detector_capture_check(&key, "post_capture", &checked);
+        let post_edit_mismatch =
+            checked.as_ref().ok().and_then(Value::as_str) == Some("post_apply_edit_mismatch");
+        let retry_restore = outcome.as_ref().filter(|outcome| {
+            outcome.retry && (guard_failure.is_none() || outcome.mask_text && post_edit_mismatch)
+        });
+        // Every refused capture is discarded. A fresh attempt must pass the
+        // normal detector, restoration, and image checks on its own pixels.
+        if can_recapture() && matches!(&captured, Ok(Ok(_))) {
+            let reason = if post_edit_mismatch && restore_allows_recapture(&restored) {
+                Some("post_apply_edit_mismatch")
+            } else {
+                retry_restore.map(|outcome| outcome.reason)
+            };
+            if let Some(reason) = reason {
+                log_recapture(&key, reason);
                 recaptured = true;
-                mask_reset_text = outcome.mask_text;
+                mask_reset_text = retry_restore.is_some_and(|outcome| outcome.mask_text);
                 retries += 1;
                 continue;
             }
         }
-        if let Some(failure) = detector_capture_check(&key, "post_capture", &checked) {
+        if let Some(failure) = guard_failure {
             return Err(failure);
         }
         if restored.as_ref().ok() != Some(&Value::Bool(true)) {
@@ -1165,13 +1188,27 @@ fn restore_failure(outcome: &Value) -> Option<RestoreFailure<'_>> {
     })
 }
 
+fn restore_allows_recapture(restored: &Result<Value, String>) -> bool {
+    restored.as_ref().ok().is_some_and(|value| {
+        value == &Value::Bool(true)
+            || restore_failure(value)
+                .is_some_and(|failure| !matches!(failure.reason, "missing" | "undo:failed"))
+    })
+}
+
+fn log_recapture(key: &str, reason: &str) {
+    write_detector_diagnostic(&format!(
+        "sanitizer_dom_restore recapture_started:{reason} captureId={key}"
+    ));
+}
+
 fn scope_detail_record(key: &str, detail: &Value) -> Option<Value> {
     let fields = detail.as_object()?;
     let failed_checks = detail["failedChecks"].as_array()?;
     let scope_failure = detail["scopeFailure"].as_str()?;
     // Validate the entire record before logging. No arbitrary page fields or
     // arbitrary strings may survive, even alongside otherwise valid fields.
-    if fields.len() != 11
+    if fields.len() != 12
         || [
             "rescannable",
             "textOwnershipLoss",
@@ -1184,6 +1221,7 @@ fn scope_detail_record(key: &str, detail: &Value) -> Option<Value> {
         || [
             "textResetToOriginal",
             "parentStyleRewritten",
+            "scopeUnderRewrittenStyle",
             "supersededChecks",
             "duplicateStyleRegistrations",
         ]
@@ -1758,7 +1796,9 @@ where
         if let Some(guard) = detector_apply_guard(&checked) {
             log_detector_guard(capture.key, "apply", guard);
             let mut failure = detector_failure(UNMASKABLE, detail);
-            failure.retry_capture = if round == 0
+            failure.retry_capture = if round == 0 && guard == "viewport_projection" {
+                CaptureRetry::ViewportProjection
+            } else if round == 0
                 && (guard.starts_with("check:")
                     || guard == "edits_not_intact"
                     || MASK_DRIFT_GUARDS.contains(&guard))
@@ -2834,6 +2874,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transient_detector_guards_share_one_recapture() {
+        use base64::Engine;
+        use std::cell::Cell;
+
+        let Some(home) = isolated_test_home(
+            concat!(
+                module_path!(),
+                "::transient_detector_guards_share_one_recapture"
+            ),
+            None,
+        ) else {
+            return;
+        };
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let pixels = base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!("test_fixtures/sanitizer/blank.png"));
+        let diagnostic = home.join(".local/state/agent-browser/sanitizer-detector.log");
+        for (first, second, expected_captures) in [
+            ("pre_capture", "", 1),
+            ("apply", "", 1),
+            ("post_capture", "", 2),
+            ("pre_capture", "pre_capture", 0),
+            ("apply", "apply", 0),
+            ("post_capture", "post_capture", 2),
+            ("apply", "post_capture", 1),
+            ("post_capture", "apply", 1),
+            ("pre_capture", "restore", 1),
+            ("restore", "pre_capture", 1),
+            ("restore", "restore", 2),
+            ("legacy_apply", "post_capture", 1),
+            ("post_capture", "legacy_apply", 1),
+        ] {
+            let attempts = Cell::new(0);
+            let cleanups = Cell::new(0);
+            let captures = Cell::new(0);
+            let stage = || if attempts.get() == 1 { first } else { second };
+            let evaluate = |expression: String| {
+                let value = if expression.ends_with(r#"?.checkDetector?.("pre_capture")"#) {
+                    if stage() == "pre_capture" {
+                        json!("viewport_projection")
+                    } else {
+                        json!(true)
+                    }
+                } else if expression.ends_with("?.checkDetector?.()") {
+                    if stage() == "post_capture" {
+                        json!("post_apply_edit_mismatch")
+                    } else {
+                        json!(true)
+                    }
+                } else if expression.starts_with("(() => { const restore =") {
+                    cleanups.set(cleanups.get() + 1);
+                    if stage() == "restore" {
+                        json!({"reason": "undo:page_rewrote", "undo": false, "retry": true,
+                            "scopeVerified": false, "scopeDetail": {"scopeFailure": "text_node"}})
+                    } else {
+                        json!(true)
+                    }
+                } else if expression.contains("?.applyDetector?.(") {
+                    match stage() {
+                        "apply" => {
+                            json!({"reason": DETECTOR_APPLY_REFUSED, "guard": "viewport_projection"})
+                        }
+                        "legacy_apply" => {
+                            json!({"reason": DETECTOR_APPLY_REFUSED, "guard": "edits_not_intact"})
+                        }
+                        _ => json!({"rendered": "Stable fixture", "positions": [[0, 0]]}),
+                    }
+                } else {
+                    assert_eq!(cleanups.get(), attempts.get());
+                    attempts.set(attempts.get() + 1);
+                    json!({
+                        "ok": true, "expected": [], "originals": [], "text": "Stable fixture",
+                        "rendered": "Stable fixture", "nodes": ["Stable fixture"], "positions": [[0, 0]],
+                    })
+                };
+                std::future::ready(Ok(value))
+            };
+            let result = capture_with_detector(
+                &sanitizer,
+                None,
+                &evaluate,
+                || async {
+                    captures.set(captures.get() + 1);
+                    Ok(if stage().is_empty() {
+                        pixels.clone()
+                    } else {
+                        "refused pixels".into()
+                    })
+                },
+                None,
+                true,
+                Some(&|_: &str, _: &str| Ok(Vec::new())),
+            )
+            .await;
+            if second.is_empty() {
+                assert_eq!(
+                    result
+                        .unwrap_or_else(|error| panic!("{first}: {error:?}"))
+                        .0,
+                    pixels
+                );
+            } else {
+                assert!(result.is_err(), "{first} followed by {second}");
+            }
+            assert_eq!(attempts.get(), 2, "{first} followed by {second}");
+            assert_eq!(cleanups.get(), 2);
+            assert_eq!(captures.get(), expected_captures);
+            #[cfg(unix)]
+            {
+                let log = std::fs::read_to_string(&diagnostic).unwrap();
+                let reason = match first {
+                    "pre_capture" | "apply" => "viewport_projection",
+                    "post_capture" => "post_apply_edit_mismatch",
+                    "restore" => "undo:page_rewrote",
+                    "legacy_apply" => "",
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    log.matches("recapture_started:").count(),
+                    usize::from(!reason.is_empty())
+                );
+                if !reason.is_empty() {
+                    assert!(log.contains(&format!("recapture_started:{reason} ")));
+                }
+                assert!(!log.contains("Stable fixture"));
+                assert!(!log.contains("refused pixels"));
+                std::fs::remove_file(&diagnostic).unwrap();
+            }
+            #[cfg(not(unix))]
+            let _ = &diagnostic;
+        }
+    }
+
+    #[tokio::test]
     async fn sanitizer_detector_capture_guard_logs_phase_without_page_text() {
         use std::cell::Cell;
 
@@ -2858,7 +3032,7 @@ mod tests {
             let restored = Cell::new(false);
             let evaluate = |expression: String| {
                 let result = if expression.ends_with(r#"?.checkDetector?.("pre_capture")"#) {
-                    assert!(!captured.get());
+                    assert!(!captured.get() || restored.get());
                     if phase == "pre_capture" {
                         json!(guard)
                     } else {
@@ -2906,7 +3080,12 @@ mod tests {
                     .filter_map(|line| line.strip_prefix("sanitizer_detector_guard "))
                     .map(|record| serde_json::from_str::<Value>(record).unwrap())
                     .collect::<Vec<_>>();
-                assert_eq!(rows.len(), usize::from(logged));
+                let expected = if phase == "post_capture" {
+                    2
+                } else {
+                    usize::from(logged)
+                };
+                assert_eq!(rows.len(), expected);
                 if logged {
                     assert_eq!(rows[0]["phase"], phase);
                     assert_eq!(rows[0]["guard"], guard);
@@ -3205,7 +3384,7 @@ mod tests {
         let valid = json!({
             "rescannable": true, "textOwnershipLoss": false, "styleOwnershipLoss": true,
             "replacementScopeClean": false, "failedChecks": ["text_check_failed"],
-            "scopeFailure": "not_run",
+            "scopeFailure": "not_run", "scopeUnderRewrittenStyle": 0,
             "retry": false, "textResetToOriginal": 0, "parentStyleRewritten": 0,
             "supersededChecks": 1, "duplicateStyleRegistrations": 4,
         });
@@ -3221,6 +3400,8 @@ mod tests {
             ("url", json!("https://fixture-private.example/")),
             ("scopeFailure", json!("fixture private text")),
             ("scopeFailure", json!(null)),
+            ("scopeUnderRewrittenStyle", json!("fixture private text")),
+            ("scopeUnderRewrittenStyle", json!(17)),
             (
                 "failedChecks",
                 json!(["mask_check_failed:detector_text:fixture private text"]),
@@ -3289,7 +3470,7 @@ mod tests {
         let scope_detail = json!({
             "rescannable": true, "textOwnershipLoss": false, "styleOwnershipLoss": true,
             "replacementScopeClean": false, "failedChecks": [],
-            "scopeFailure": "body_text",
+            "scopeFailure": "body_text", "scopeUnderRewrittenStyle": 0,
             "retry": false, "textResetToOriginal": 0, "parentStyleRewritten": 0,
             "supersededChecks": 0, "duplicateStyleRegistrations": 0,
         });
@@ -3553,7 +3734,7 @@ mod tests {
             "scopeDetail": {
                 "rescannable": false, "textOwnershipLoss": false, "styleOwnershipLoss": true,
                 "replacementScopeClean": false, "failedChecks": vec!["text_check_failed"; 4],
-                "scopeFailure": "not_run", "retry": true,
+                "scopeFailure": "not_run", "scopeUnderRewrittenStyle": 0, "retry": true,
                 "textResetToOriginal": 4, "parentStyleRewritten": 4,
                 "supersededChecks": 0, "duplicateStyleRegistrations": 0,
             },

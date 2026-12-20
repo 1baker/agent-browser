@@ -99,7 +99,7 @@ test("reports one payload-free detail when a text undo throws", () => {
         undo: false,
         scopeDetail: {
             rescannable: true, textOwnershipLoss: false, styleOwnershipLoss: false,
-            replacementScopeClean: false, failedChecks: [], scopeFailure: "not_run",
+            replacementScopeClean: false, failedChecks: [], scopeFailure: "not_run", scopeUnderRewrittenStyle: 0,
             retry: false, textResetToOriginal: 0, parentStyleRewritten: 0,
             supersededChecks: 0, duplicateStyleRegistrations: 0,
         },
@@ -230,7 +230,7 @@ test("reports a redacted text reset after the report as integrity drift with suc
         retry: false,
         scopeDetail: {
             rescannable: false, textOwnershipLoss: false, styleOwnershipLoss: false,
-            replacementScopeClean: false, failedChecks: ["text_check_failed"], scopeFailure: "not_run",
+            replacementScopeClean: false, failedChecks: ["text_check_failed"], scopeFailure: "not_run", scopeUnderRewrittenStyle: 0,
             retry: false, textResetToOriginal: 1, parentStyleRewritten: 0,
             supersededChecks: 0, duplicateStyleRegistrations: 0,
         },
@@ -268,7 +268,7 @@ test("offers a fresh capture when four styled divs are rewritten and their text 
     assert.deepEqual(JSON.parse(JSON.stringify(outcome.scopeDetail)), {
         rescannable: false, textOwnershipLoss: false, styleOwnershipLoss: true,
         replacementScopeClean: false, failedChecks: Array(4).fill("text_check_failed"),
-        scopeFailure: "not_run", retry: true, textResetToOriginal: 4, parentStyleRewritten: 4,
+        scopeFailure: "not_run", scopeUnderRewrittenStyle: 0, retry: true, textResetToOriginal: 4, parentStyleRewritten: 4,
         supersededChecks: 0, duplicateStyleRegistrations: 0,
     });
 });
@@ -418,7 +418,7 @@ test("qualifies a reset text leaf and reuses an opaque overlay on the fresh capt
         retry: true,
         scopeDetail: {
             rescannable: false, textOwnershipLoss: false, styleOwnershipLoss: false,
-            replacementScopeClean: false, failedChecks: ["text_check_failed"], scopeFailure: "not_run",
+            replacementScopeClean: false, failedChecks: ["text_check_failed"], scopeFailure: "not_run", scopeUnderRewrittenStyle: 0,
             retry: true, textResetToOriginal: 1, parentStyleRewritten: 0,
             supersededChecks: 0, duplicateStyleRegistrations: 0,
         },
@@ -1035,6 +1035,37 @@ for (const [scenario, change, expectedFailure] of [
     });
 }
 
+test("rescans after style ownership loss and a real scope refusal", () => {
+    for (const underRewrittenStyle of [0, 4]) {
+        const original = "Synthetic scope original";
+        const expression = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, false)`;
+        const page = evaluate({ parts: [original, "Stable fixture text"] }, expression);
+        const restore = page.context.restoreFixture;
+        const [leaf] = page.elements;
+        const other = page.document.nodes[3].parentElement;
+        page.document.nodes[1].data += " after animation";
+        assert.deepEqual(Array.from(restore.applyDetector([null, null]).masked), [0]);
+        leaf.style.setProperty("color", "red", "");
+        const parent = underRewrittenStyle ? leaf : other;
+        for (let index = 0; index < (underRewrittenStyle ? underRewrittenStyle - 1 : 1); index++) {
+            // A previously scanned leaf gains new text outside the detector's edit set.
+            const node = { nodeType: 3, data: original, isConnected: true, parentElement: parent };
+            parent.childNodes.push(node);
+            page.document.nodes.push(node);
+        }
+        const outcome = restore.outcome([original]);
+        assert.equal(outcome.reason, "undo:page_rewrote");
+        assert.equal(outcome.scopeVerified, false);
+        assert.equal(outcome.scopeDetail.failedChecks.length, 0);
+        assert.equal(outcome.scopeDetail.styleOwnershipLoss, true);
+        assert.equal(outcome.scopeDetail.scopeFailure, "text_node");
+        assert.equal(outcome.retry, true);
+        assert.equal(outcome.scopeDetail.retry, true);
+        assert.equal(outcome.scopeDetail.scopeUnderRewrittenStyle, underRewrittenStyle);
+        assert.ok(!JSON.stringify(outcome).includes(original));
+    }
+});
+
 test("a CSSOM restore mismatch is a hard failure", () => {
     const page = evaluate({
         text: "Clean fixture text",
@@ -1053,7 +1084,7 @@ test("a CSSOM restore mismatch is a hard failure", () => {
         reason: "undo:failed", undo: false,
         scopeDetail: {
             rescannable: true, textOwnershipLoss: false, styleOwnershipLoss: false,
-            replacementScopeClean: false, failedChecks: [], scopeFailure: "not_run",
+            replacementScopeClean: false, failedChecks: [], scopeFailure: "not_run", scopeUnderRewrittenStyle: 0,
             retry: false, textResetToOriginal: 0, parentStyleRewritten: 0,
             supersededChecks: 0, duplicateStyleRegistrations: 0,
         },
@@ -1072,7 +1103,7 @@ test("reports changed masks as a restore failure and preserves unrelated page ed
         reason: "undo:page_rewrote", undo: false, scopeVerified: false, retry: true,
         scopeDetail: {
             rescannable: false, textOwnershipLoss: false, styleOwnershipLoss: true,
-            replacementScopeClean: false, failedChecks: ["mask_check_failed:media"], scopeFailure: "not_run",
+            replacementScopeClean: false, failedChecks: ["mask_check_failed:media"], scopeFailure: "not_run", scopeUnderRewrittenStyle: 0,
             retry: true, textResetToOriginal: 0, parentStyleRewritten: 0,
             supersededChecks: 0, duplicateStyleRegistrations: 0,
         },

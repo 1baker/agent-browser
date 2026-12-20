@@ -175,17 +175,21 @@
         const shouldVerifyScope = rescannable
             && (textOwnershipLoss || styleOwnershipLoss)
             && (!styleOwnershipLoss || failed.length === 0);
-        const scopeFailure = shouldVerifyScope
-            ? attempt(() => verifyReplacementScope(captureOriginals)) || "scan_error"
-            : "not_run";
+        const scope = shouldVerifyScope
+            ? attempt(() => verifyReplacementScope(captureOriginals, rewrittenStyles))
+            : null;
+        const scopeFailure = shouldVerifyScope ? scope?.reason ?? "scan_error" : "not_run";
         const scopeVerified = shouldVerifyScope && scopeFailure === "none";
+        const styleScopeRefusal = styleOwnershipLoss && shouldVerifyScope && !scopeVerified
+            && scopeFailure !== "scan_error";
         const resetText = failed.filter(([reason]) => reason === "text_check_failed");
-        const retry = failed.length > 0 && (!resetText.length
-            || resetText.every(([, , eligibleReset]) => attempt(() => eligibleReset?.()) === true));
+        const retry = styleScopeRefusal || (failed.length > 0 && (!resetText.length
+            || resetText.every(([, , eligibleReset]) => attempt(() => eligibleReset?.()) === true)));
         const scopeDetail = {
             rescannable, textOwnershipLoss, styleOwnershipLoss, replacementScopeClean: scopeVerified,
             failedChecks: failed.slice(0, 16).map(([reason]) => reason),
             scopeFailure,
+            scopeUnderRewrittenStyle: scope?.underRewrittenStyle ?? 0,
             retry,
             textResetToOriginal: Math.min(16, resetText.filter(([, , , , text]) =>
                 text && attempt(() => text.node[text.property] === text.previous) === true).length),
@@ -566,49 +570,76 @@
     };
     // Re-read the live scope before undo can put original text back. A known
     // root or protected surface may still be covered by its existing mask.
-    const verifyReplacementScope = (detectorOriginals = []) => {
+    const verifyReplacementScope = (detectorOriginals = [], rewrittenStyles) => {
         const tokens = [...originals, ...detectorOriginals].map(value => value.toLowerCase());
         const clean = value => typeof value === "string" && [value, joinSplitLines(value)].every(text => {
             const folded = text.toLowerCase();
             return !hasMatch(text) && tokens.every(token => !folded.includes(token));
         });
         const knownRoots = new Set(roots);
-        for (const root of roots) {
-            const frame = frameOwners.get(root);
-            if (frame && (!frame.isConnected || frame.contentDocument !== root)) return "frame";
-            if (maskedDocuments.has(root)) continue;
-            if (root.nodeType === 9 && !clean(root.body?.innerText)) return "body_text";
-            const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
-            let text = "";
-            for (let node; (node = walker.nextNode());) {
-                if (node.isConnected === false) continue;
-                if (node.nodeType === Node.TEXT_NODE) {
-                    if (node.parentElement?.closest("script,style,noscript,template")) continue;
-                    const parent = node.parentElement;
-                    const paintCheck = maskedTextLeaves.get(parent);
-                    if (paintCheck && leafGuard(parent) === null && parent.childNodes.length === 1
-                        && hiddenFromPaint(parent) && paintCheck()) continue;
-                    if (!clean(node.data)) return "text_node";
-                    text += node.data;
+        const scan = report => {
+            for (const root of roots) {
+                const frame = frameOwners.get(root);
+                if (frame && (!frame.isConnected || frame.contentDocument !== root)) {
+                    if (report("frame", frame)) return;
                     continue;
                 }
-                if (node.shadowRoot && !knownRoots.has(node.shadowRoot)) return "shadow";
-                const tag = localName.call(node);
-                const type = tag === "input" ? inputType.call(node) : null;
-                const covered = maskedElements.has(node) && hiddenFromPaint(node);
-                if (isFrame(tag) && !knownRoots.has(node.contentDocument) && !covered) return "frame";
-                if (tag === "textarea"
-                    && (!clean(textareaValue.call(node)) || !clean(textareaPlaceholder.call(node)))) return "textarea";
-                if (tag === "input" && type !== "password"
-                    && (!clean(inputValue.call(node)) || !clean(inputPlaceholder.call(node)))) return "input";
-                if (!covered && (["canvas", "img", "image", "video", "object", "embed"].includes(tag)
-                    || type === "image")) return "media";
-                if (imageSources(computed(node)).length) return "css_image";
-                if (["::before", "::after"].some(pseudo => generated(computed(node, pseudo).content))) return "pseudo";
+                if (maskedDocuments.has(root)) continue;
+                if (!reason && root.nodeType === 9 && !clean(root.body?.innerText) && report("body_text")) return;
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+                let text = "";
+                for (let node; (node = walker.nextNode());) {
+                    if (node.isConnected === false) continue;
+                    if (node.nodeType === Node.TEXT_NODE) {
+                        if (node.parentElement?.closest("script,style,noscript,template")) continue;
+                        const parent = node.parentElement;
+                        const paintCheck = maskedTextLeaves.get(parent);
+                        if (paintCheck && leafGuard(parent) === null && parent.childNodes.length === 1
+                            && hiddenFromPaint(parent) && paintCheck()) continue;
+                        if (!clean(node.data) && report("text_node", node)) return;
+                        if (!reason) text += node.data;
+                        continue;
+                    }
+                    const failure = elementScopeFailure(node);
+                    if (failure && report(failure, node)) return;
+                }
+                if (!reason && !clean(text) && report("accumulated_text")) return;
             }
-            if (!clean(text)) return "accumulated_text";
-        }
-        return "none";
+        };
+        const elementScopeFailure = node => {
+            if (node.shadowRoot && !knownRoots.has(node.shadowRoot)) return "shadow";
+            const tag = localName.call(node);
+            const type = tag === "input" ? inputType.call(node) : null;
+            const covered = maskedElements.has(node) && hiddenFromPaint(node);
+            if (isFrame(tag) && !knownRoots.has(node.contentDocument) && !covered) return "frame";
+            if (tag === "textarea"
+                && (!clean(textareaValue.call(node)) || !clean(textareaPlaceholder.call(node)))) return "textarea";
+            if (tag === "input" && type !== "password"
+                && (!clean(inputValue.call(node)) || !clean(inputPlaceholder.call(node)))) return "input";
+            if (!covered && (["canvas", "img", "image", "video", "object", "embed"].includes(tag)
+                || type === "image")) return "media";
+            if (imageSources(computed(node)).length) return "css_image";
+            if (["::before", "::after"].some(pseudo => generated(computed(node, pseudo).content))) return "pseudo";
+            return null;
+        };
+        let reason;
+        const failingNodes = new Set();
+        const scanned = attempt(() => {
+            scan((failure, node) => {
+                // Keep the first refusal authoritative. If style was rewritten,
+                // continue only to count failing nodes, with no payload output.
+                reason ??= failure;
+                if (!rewrittenStyles.size) return true;
+                for (let ancestor = node; ancestor; ancestor = ancestor.parentElement) {
+                    if (!rewrittenStyles.has(ancestor)) continue;
+                    failingNodes.add(node);
+                    break;
+                }
+                return failingNodes.size >= 16;
+            });
+            return true;
+        });
+        return { reason: reason ?? (scanned ? "none" : "scan_error"), underRewrittenStyle: failingNodes.size };
     };
     const traversalClasses = ["TypeError", "SecurityError", "InvalidStateError", "NotSupportedError", "RangeError"];
     let reason;
