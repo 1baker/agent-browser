@@ -555,6 +555,8 @@ The default disposable session inactivity limit is 30 minutes.
 `agent-browser stream view` is an operator command for an interactive Sixel
 terminal. On an enabled retained managed session, it uses the authenticated
 daemon lookup to display the active page. Closing the last viewer stops the
-screencast. For troubleshooting, use the lookup reason printed by the viewer
-and the list in `stream view --help`. For agent observations, use the browser
+screencast. For registered chromiumQ, the operator runs managed `tab list`
+for the session, then `chromiumq --check`, before opening the viewer. For
+troubleshooting, use the reason printed by the viewer and the list in
+`stream view --help`. For agent observations, use the browser
 observation tools above.

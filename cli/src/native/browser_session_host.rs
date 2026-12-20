@@ -1,5 +1,6 @@
 //! Durable host for the ordinary Browser Session Manager path.
 
+use crate::stream_view::LookupFailure;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -48,15 +49,16 @@ impl RetainedStreamTarget {
         shared: &SharedBrowserSessionHost,
         lane: &str,
         profile: Option<&str>,
-    ) -> Result<Option<Self>, String> {
+    ) -> Result<Option<Self>, LookupFailure> {
         let owner = shared
             .lock()
-            .map_err(|_| "retained_stream_owner_unavailable")?;
+            .map_err(|_| LookupFailure::RetainedOwnerUnavailable)?;
         let Some(owner) = owner.as_ref() else {
-            let registered = BrowserSessionSqliteStore::default_session_state_read_only()?
+            let registered = BrowserSessionSqliteStore::default_session_state_read_only()
+                .map_err(|_| LookupFailure::RetainedStoreUnavailable)?
                 .is_some_and(|state| state.sessions.values().any(|row| row.name == lane));
             return if registered {
-                Err("retained_stream_owner_unavailable".into())
+                Err(LookupFailure::RetainedOwnerUnavailable)
             } else {
                 Ok(None)
             };
@@ -70,19 +72,19 @@ impl RetainedStreamTarget {
             return Ok(None);
         };
         if sessions.next().is_some() || profile.is_some_and(|id| id != session.profile_id) {
-            return Err("retained_stream_lane_mismatch".into());
+            return Err(LookupFailure::RetainedLaneMismatch);
         }
         let browser = owner
             .persisted_state
             .browsers
             .get(&session.browser_id)
-            .ok_or("retained_stream_owner_unavailable")?
+            .ok_or(LookupFailure::RetainedOwnerUnavailable)?
             .clone();
         let tab = session
             .current_tab_id
             .as_ref()
             .and_then(|id| owner.persisted_state.tabs.get(id))
-            .ok_or("retained_stream_target_unavailable")?
+            .ok_or(LookupFailure::RetainedTargetUnavailable)?
             .clone();
         let target = Self {
             host: shared.clone(),
@@ -93,9 +95,13 @@ impl RetainedStreamTarget {
             tab,
         };
         if !target.matches_owner(owner)
-            || owner.persistence.load_session_state()? != owner.persisted_state
+            || owner
+                .persistence
+                .load_session_state()
+                .map_err(|_| LookupFailure::RetainedStoreUnavailable)?
+                != owner.persisted_state
         {
-            return Err("retained_stream_target_changed".into());
+            return Err(LookupFailure::RetainedTargetChanged);
         }
         Ok(Some(target))
     }
@@ -4452,13 +4458,78 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_stream_viewer_warmup_uses_existing_owner() {
+        chromiumq_fixture("retained_stream_viewer_warmup_uses_existing_owner");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn check_retained_stream_warmup(socket_dir: PathBuf, host: DefaultBrowserSessionHost) {
+        use super::super::{daemon::RetainedBrokerSocketFixture, remote_view::open::chromiumq};
+        use tokio::{io::BufReader, net::UnixStream};
+
+        let fixture = RetainedBrokerSocketFixture::new(socket_dir.clone(), "default", host);
+        *fixture.shared_host().lock().unwrap() = None;
+        let (client, socket) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move { fixture.serve(socket).await });
+        let mut client = BufReader::new(client);
+        let stream_file = socket_dir.join(format!("{}.stream", chromiumq::SESSION));
+        let cold = retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+        assert_eq!(cold["error"], "lane_absent");
+        assert!(!stream_file.exists());
+
+        let tabs = retained_stream_fixture_exchange(&mut client, "tab_list", false).await;
+        assert_eq!(tabs["success"], true, "{tabs}");
+        assert_eq!(tabs["browserSession"]["tabId"], "fixture-tab");
+        let stream_before = fs::read(&stream_file).ok();
+        let check = tokio::task::spawn_blocking(chromiumq::check)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(check["action"], "attach");
+        assert_eq!(check["session"], chromiumq::SESSION);
+        let status = retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+        assert_eq!(
+            status["success"], true,
+            "warm viewer lookup failed: {status}"
+        );
+        assert!(status["data"]["terminalTicket"].is_string());
+        assert!(stream_before.is_some());
+        assert_eq!(fs::read(&stream_file).ok(), stream_before);
+
+        // A warm-up without explicit configuration must allow ordinary
+        // dispatch to commit its later profile binding without rebinding the stream.
+        let config = crate::runtime_host::RuntimeLaneConfig {
+            runtime_profile: Some("different-profile".into()),
+            session_name: Some(chromiumq::SESSION.into()),
+            ..Default::default()
+        };
+        let request = crate::runtime_host::attach_lane_config(
+            crate::runtime_host::attach_lane(
+                serde_json::json!({
+                    "id": "commit-config",
+                    "action": "stream_status",
+                    "_agentBrowserAuthToken": "public-synthetic-cache-auth",
+                }),
+                chromiumq::SESSION,
+            ),
+            &config,
+        );
+        let ordinary = retained_stream_fixture_exchange_command(&mut client, request).await;
+        assert_eq!(ordinary["success"], true);
+        assert_eq!(ordinary["data"]["port"], status["data"]["port"]);
+        let changed = retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+        assert_eq!(changed["error"], "retained_lane_mismatch");
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
     async fn retained_stream_fixture_exchange(
         client: &mut tokio::io::BufReader<tokio::net::UnixStream>,
         action: &str,
         existing_only: bool,
     ) -> serde_json::Value {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-
         let request = crate::runtime_host::attach_lane(
             serde_json::json!({
                 "id": action,
@@ -4469,6 +4540,16 @@ mod tests {
             }),
             super::super::remote_view::open::chromiumq::SESSION,
         );
+        retained_stream_fixture_exchange_command(client, request).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn retained_stream_fixture_exchange_command(
+        client: &mut tokio::io::BufReader<tokio::net::UnixStream>,
+        request: serde_json::Value,
+    ) -> serde_json::Value {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
         client
             .write_all(format!("{request}\n").as_bytes())
             .await
@@ -4556,16 +4637,83 @@ mod tests {
         assert_eq!(existing["data"]["port"], ordinary["data"]["port"]);
         assert!(crate::stream_view::viewer_request(&existing["data"]).is_ok());
 
-        // Simulate an unavailable retained owner without changing the router lane.
-        *retained_owner.lock().unwrap() = None;
+        // Keep the lane and listener fixed while varying the retained lookup's inputs.
+        let saved = retained_owner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .persisted_state
+            .clone();
+        for reason in [
+            "retained_lane_mismatch",
+            "retained_target_unavailable",
+            "retained_target_changed",
+        ] {
+            {
+                let mut guard = retained_owner.lock().unwrap();
+                let owner = guard.as_mut().unwrap();
+                match reason {
+                    "retained_lane_mismatch" => {
+                        owner
+                            .persisted_state
+                            .sessions
+                            .get_mut(SESSION)
+                            .unwrap()
+                            .profile_id = "different-profile".into();
+                    }
+                    "retained_target_unavailable" => {
+                        owner
+                            .persisted_state
+                            .sessions
+                            .get_mut(SESSION)
+                            .unwrap()
+                            .current_tab_id = None;
+                    }
+                    "retained_target_changed" => {
+                        owner
+                            .state
+                            .sessions
+                            .get_mut(SESSION)
+                            .unwrap()
+                            .current_tab_id = None;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let refusal =
+                retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+            assert_eq!(refusal["success"], false);
+            assert_eq!(refusal["error"], reason);
+            let mut guard = retained_owner.lock().unwrap();
+            let owner = guard.as_mut().unwrap();
+            owner.persisted_state = saved.clone();
+            owner.state = saved.clone();
+        }
+
+        let owner = retained_owner.lock().unwrap().take().unwrap();
         let unavailable =
             retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
         let ordinary = retained_stream_fixture_exchange(&mut client, "stream_status", false).await;
-        drop(client);
-        view_task.await.unwrap();
         assert_eq!(ordinary["data"]["enabled"], true);
         assert_eq!(unavailable["success"], false);
-        assert_eq!(unavailable["error"], "retained_target_unavailable");
+        assert_eq!(unavailable["error"], "retained_owner_unavailable");
+
+        // Malformed disposable state must not expose the underlying SQLite error.
+        *retained_owner.lock().unwrap() = Some(owner);
+        rusqlite::Connection::open(BrowserSessionSqliteStore::default_sqlite_path().unwrap())
+            .unwrap()
+            .execute(
+                "UPDATE state_documents SET json = 'invalid' WHERE kind = ?1",
+                [super::super::browser_session_store::SESSION_STATE_DOCUMENT],
+            )
+            .unwrap();
+        let unavailable =
+            retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+        assert_eq!(unavailable["success"], false);
+        assert_eq!(unavailable["error"], "retained_store_unavailable");
+        drop(client);
+        view_task.await.unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -4764,6 +4912,7 @@ mod tests {
         const CHILD_MODE: &str = "AB_CHROMIUMQ_FIXTURE_CHILD_MODE";
         let test = format!("native::browser_session_host::tests::{case}");
         let stream_viewer = case == "retained_stream_viewer_receives_frame_after_attach";
+        let warmup = case == "retained_stream_viewer_warmup_uses_existing_owner";
         let compare_stream_status = case == "retained_stream_view_status_matches_ordinary_status";
         let post_recovery = case.starts_with("recover_attachment_");
         let missing_worker = case == "recover_attachment_refuses_unverified_worker";
@@ -4833,7 +4982,7 @@ mod tests {
                     crate::run_attachment_recovery(session, handoff);
                     return;
                 }
-                "stream-viewer" | "stream-status" => {
+                "stream-viewer" | "stream-status" | "stream-warmup" => {
                     let store = BrowserSessionSqliteStore::default_sqlite().unwrap();
                     let mut catalog = store.load_profile_catalog().unwrap().catalog;
                     let chromiumq = super::super::remote_view::open::chromiumq::PROFILE;
@@ -4856,18 +5005,24 @@ mod tests {
                     store.save_profile_catalog(&catalog).unwrap();
                     let mut host = load_default_browser_session_host().unwrap();
                     let browser = host.state.browsers["fixture-browser"].clone();
-                    let _ = host.manager().unwrap();
-                    assert_eq!(host.effects.browser_is_live(&browser), Ok(true));
+                    if mode != "stream-warmup" {
+                        let _ = host.manager().unwrap();
+                        assert_eq!(host.effects.browser_is_live(&browser), Ok(true));
+                    }
                     let socket_dir = crate::connection::get_socket_dir();
                     tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                         .unwrap()
                         .block_on(async {
-                            if mode == "stream-status" {
-                                compare_retained_stream_status(socket_dir, host).await;
-                            } else {
-                                check_retained_stream_viewer(socket_dir, host).await;
+                            match mode.as_str() {
+                                "stream-status" => {
+                                    compare_retained_stream_status(socket_dir, host).await
+                                }
+                                "stream-warmup" => {
+                                    check_retained_stream_warmup(socket_dir, host).await
+                                }
+                                _ => check_retained_stream_viewer(socket_dir, host).await,
                             }
                         });
                     Ok(json!({"streamViewer": true}))
@@ -5230,26 +5385,32 @@ mod tests {
                     retained_stream_fixture_jpeg(),
                 )
             });
-            let target_ids = || {
+            let census_new_targets = server_new_targets.clone();
+            let census_runtime_targets = server_runtime_targets.clone();
+            let target_ids = move || {
                 if server_use_recovery_census.load(Ordering::Relaxed) {
                     return serde_json::from_value(relationships["targets"].clone()).unwrap();
                 }
-                let mut targets = (1..=server_new_targets.load(Ordering::Relaxed))
+                let mut targets = (1..=census_new_targets.load(Ordering::Relaxed))
                     .map(|index| format!("target-{index}"))
                     .collect::<Vec<_>>();
                 if server_target_present.load(Ordering::Relaxed) {
                     targets.push("fixture-target".into());
                 }
-                targets.extend(server_runtime_targets.lock().unwrap().iter().cloned());
+                targets.extend(census_runtime_targets.lock().unwrap().iter().cloned());
                 targets
             };
 
             runtime.block_on(async {
+                let mut retained_workers = tokio::task::JoinSet::new();
                 loop {
                     let (socket, _) = listener.accept().await.unwrap();
                     let mut reader = tokio::io::BufReader::new(socket);
                     let mut request = String::new();
                     if reader.read_line(&mut request).await.unwrap() == 0 {
+                        while let Some(worker) = retained_workers.join_next().await {
+                            worker.unwrap();
+                        }
                         return;
                     }
                     let mut header = String::new();
@@ -5273,6 +5434,16 @@ mod tests {
                         }
                     }
                     if request.starts_with("GET /devtools/browser/fixture ") {
+                        let target_ids = target_ids.clone();
+                        let server_commands = server_commands.clone();
+                        let server_browser_pid = server_browser_pid.clone();
+                        let server_drop_current = server_drop_current.clone();
+                        let server_new_targets = server_new_targets.clone();
+                        let server_runtime_targets = server_runtime_targets.clone();
+                        let png = png.clone();
+                        let jpeg = jpeg.clone();
+                        let mut page_url = fixture_page_url.clone();
+                        let serve = async move {
                         let accept_key = derive_accept_key(websocket_key.unwrap().as_bytes());
                         reader.write_all(format!(
                             "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept_key}\r\n\r\n"
@@ -5315,12 +5486,12 @@ mod tests {
                                 }
                                 "Page.navigate" if post_recovery => {
                                     assert_eq!(command["sessionId"], "cdp-fixture-target");
-                                    fixture_page_url = command["params"]["url"].as_str().unwrap().into();
+                                    page_url = command["params"]["url"].as_str().unwrap().into();
                                     json!({"frameId":"fixture-frame"})
                                 }
                                 "Target.getTargetInfo" if post_recovery => json!({"targetInfo":{
                                     "targetId":"fixture-target","type":"page","title":"Fixture",
-                                    "url":fixture_page_url,"attached":true,
+                                    "url":page_url,"attached":true,
                                 }}),
                                 "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"fixture-frame"}}}),
                                 "Page.createIsolatedWorld" => json!({"executionContextId":37}),
@@ -5362,6 +5533,15 @@ mod tests {
                                 socket.close(None).await.unwrap();
                                 break;
                             }
+                        }
+                            (created, disconnect_first_worker, page_url)
+                        };
+                        if warmup {
+                            // The real read-only check opens HTTP inventory while
+                            // the managed worker keeps its CDP websocket attached.
+                            retained_workers.spawn(serve);
+                        } else {
+                            (created, disconnect_first_worker, fixture_page_url) = serve.await;
                         }
                         continue;
                     }
@@ -5481,9 +5661,14 @@ mod tests {
             network.join().unwrap();
             return;
         }
-        if compare_stream_status {
+        if compare_stream_status || warmup {
             assert_eq!(call("publish-before-restart"), json!({"published":true}));
-            assert_eq!(call("stream-status"), json!({"streamViewer":true}));
+            let mode = if warmup {
+                "stream-warmup"
+            } else {
+                "stream-status"
+            };
+            assert_eq!(call(mode), json!({"streamViewer":true}));
             assert!(!marker.exists());
             assert!(!commands
                 .lock()
