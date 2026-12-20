@@ -177,6 +177,10 @@
             retry,
             textResetToOriginal: Math.min(16, resetText.filter(([, , , , text]) =>
                 text && attempt(() => text.node[text.property] === text.previous) === true).length),
+            supersededChecks: Math.min(16, failed.filter(([, , , ownership, text]) =>
+                text && textUndo.has(text.node) && textUndo.get(text.node) !== ownership).length),
+            duplicateStyleRegistrations: Math.min(16, styleOwnership.length
+                - new Set(styleOwnership.map(([node]) => node)).size),
             parentStyleRewritten: Math.min(16, resetText.filter(([, , , , text]) =>
                 text && rewrittenStyles.has(attempt(() => text.node.parentElement))).length),
         };
