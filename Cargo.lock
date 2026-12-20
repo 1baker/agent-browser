@@ -170,6 +170,7 @@ dependencies = [
 name = "agent-browser-sanitizer"
 version = "0.1.0"
 dependencies = [
+ "image",
  "regex",
  "regex-syntax",
  "serde",

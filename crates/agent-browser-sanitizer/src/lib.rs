@@ -7,14 +7,19 @@ use std::{
     borrow::Cow,
     collections::HashSet,
     future::Future,
-    io,
+    io::{self, Write},
     ops::Range,
     path::Path,
     process::Stdio,
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use tokio::{
+    io::AsyncWriteExt,
+    process::Command,
+    task::spawn_blocking,
+    time::{timeout, timeout_at, Instant},
+};
 
 mod literals;
 mod numeric;
@@ -716,18 +721,22 @@ impl Sanitizer {
             ));
         }
         self.verify_pixels(
-            local_ocr(screenshot),
+            local_ocr(screenshot, false),
             Duration::from_secs(15),
+            screenshot,
+            |crop| async move { local_ocr(&crop, true).await },
             expected,
             originals,
         )
         .await
     }
 
-    async fn verify_pixels(
+    async fn verify_pixels<RereadFuture: Future<Output = Result<String, &'static str>>>(
         &self,
         ocr: impl Future<Output = Result<String, &'static str>>,
         deadline: Duration,
+        screenshot: &[u8],
+        mut reread: impl FnMut(Vec<u8>) -> RereadFuture,
         expected: &[String],
         originals: &[String],
     ) -> Result<(), ScreenshotVerificationError> {
@@ -739,7 +748,107 @@ impl Sanitizer {
             .map_err(|code| {
                 ScreenshotVerificationError::new(code, "ocr_inconclusive:ocr_error", None)
             })?;
-        self.verify_ocr_detailed(&tsv, expected, originals)
+        let words = Self::parse_ocr(&tsv)?;
+        self.verify_ocr_text(&words, expected, originals)?;
+        let capture_tokens: HashSet<_> = originals
+            .iter()
+            .flat_map(|original| ocr::tokens(original))
+            .collect();
+        let is_near_original = |token: &[char]| {
+            self.original_tokens
+                .iter()
+                .chain(&capture_tokens)
+                .any(|original| ocr::within_two_edits(token, original))
+        };
+        let uncertain = self.uncertain_ocr_words(&words, is_near_original);
+        if uncertain.is_empty() {
+            return Ok(());
+        }
+        let reread_deadline = Instant::now() + Duration::from_secs(5);
+        let mut token_lengths = [0; 3];
+        for word in &uncertain {
+            for token in ocr::tokens(word.text) {
+                token_lengths[match token.len() {
+                    4..=7 => 0,
+                    8..=15 => 1,
+                    _ => 2,
+                }] += 1;
+            }
+        }
+        let _ = writeln!(
+            io::stderr(),
+            "sanitizer_ocr_reread uncertain_words={} token_lengths_4_to_7={} token_lengths_8_to_15={} token_lengths_16_and_up={}",
+            uncertain.len(),
+            token_lengths[0],
+            token_lengths[1],
+            token_lengths[2],
+        );
+        if uncertain.len() > 200 || Instant::now() >= reread_deadline {
+            return Err(Self::uncertain_ocr_error());
+        }
+
+        let result = timeout_at(reread_deadline, async {
+            let bytes = screenshot.to_vec();
+            let image = spawn_blocking(move || image::load_from_memory(&bytes).map(Arc::new))
+                .await
+                .ok()?
+                .ok()?;
+            for word in uncertain {
+                if Instant::now() >= reread_deadline {
+                    return None;
+                }
+                let image = Arc::clone(&image);
+                let bounds = word.bounds;
+                let crop = spawn_blocking(move || bounds.enlarged_png(&image))
+                    .await
+                    .ok()?
+                    .ok()?;
+                if Instant::now() >= reread_deadline {
+                    return None;
+                }
+                let tsv = reread(crop).await.ok()?;
+                let words = Self::parse_ocr(&tsv).ok()?;
+                self.verify_ocr_text(&words, &[], originals).ok()?;
+                if words.is_empty()
+                    || words.iter().any(|word| {
+                        let mut tokens = ocr::all_tokens(word.text).peekable();
+                        word.confidence < self.minimum_ocr_confidence
+                            || tokens.peek().is_none()
+                            || tokens.any(|token| is_near_original(&token))
+                    })
+                {
+                    return None;
+                }
+            }
+            Some(())
+        })
+        .await;
+        if Instant::now() >= reread_deadline || !matches!(result, Ok(Some(()))) {
+            return Err(Self::uncertain_ocr_error());
+        }
+        Ok(())
+    }
+
+    fn uncertain_ocr_error() -> ScreenshotVerificationError {
+        ScreenshotVerificationError::new(
+            INCONCLUSIVE,
+            "ocr_inconclusive:low_confidence_near_original",
+            None,
+        )
+    }
+
+    fn uncertain_ocr_words<'a, 'text>(
+        &self,
+        words: &'a [ocr::Word<'text>],
+        is_near_original: impl Fn(&[char]) -> bool,
+    ) -> Vec<&'a ocr::Word<'text>> {
+        words
+            .iter()
+            .filter(|word| {
+                word.confidence < self.minimum_ocr_confidence
+                    && ocr::tokens(word.text).any(|token| is_near_original(&token))
+            })
+            .collect()
     }
 
     /// Check screenshot text before pixel capture and report only a matched label.
@@ -796,9 +905,39 @@ impl Sanitizer {
             .map_err(|error| error.code)
     }
 
+    #[cfg(test)]
     fn verify_ocr_detailed(
         &self,
         tsv: &str,
+        expected: &[String],
+        originals: &[String],
+    ) -> Result<(), ScreenshotVerificationError> {
+        let words = Self::parse_ocr(tsv)?;
+        self.verify_ocr_text(&words, expected, originals)?;
+        let capture_tokens: HashSet<_> = originals
+            .iter()
+            .flat_map(|original| ocr::tokens(original))
+            .collect();
+        let uncertain = self.uncertain_ocr_words(&words, |token| {
+            self.original_tokens
+                .iter()
+                .chain(&capture_tokens)
+                .any(|original| ocr::within_two_edits(token, original))
+        });
+        if !uncertain.is_empty() {
+            return Err(Self::uncertain_ocr_error());
+        }
+        Ok(())
+    }
+
+    fn parse_ocr(tsv: &str) -> Result<Vec<ocr::Word<'_>>, ScreenshotVerificationError> {
+        ocr::parse_tsv(tsv)
+            .map_err(|code| ScreenshotVerificationError::new(code, "ocr_inconclusive:parse", None))
+    }
+
+    fn verify_ocr_text(
+        &self,
+        words: &[ocr::Word<'_>],
         expected: &[String],
         originals: &[String],
     ) -> Result<(), ScreenshotVerificationError> {
@@ -809,9 +948,6 @@ impl Sanitizer {
                 self.matched_placeholder(text),
             )
         };
-        let words = ocr::parse_tsv(tsv).map_err(|code| {
-            ScreenshotVerificationError::new(code, "ocr_inconclusive:parse", None)
-        })?;
         let recognized = words
             .iter()
             .map(|word| word.text)
@@ -837,30 +973,7 @@ impl Sanitizer {
         }
         Self::verify_expected(&recognized, expected).map_err(|code| {
             ScreenshotVerificationError::new(code, "ocr_inconclusive:expected_unseen", None)
-        })?;
-
-        let capture_tokens: HashSet<_> = originals
-            .iter()
-            .flat_map(|original| ocr::tokens(original))
-            .collect();
-        let uncertain = words
-            .iter()
-            .filter(|word| word.confidence < self.minimum_ocr_confidence)
-            .flat_map(|word| ocr::tokens(word.text))
-            .any(|token| {
-                self.original_tokens
-                    .iter()
-                    .chain(&capture_tokens)
-                    .any(|original| ocr::within_two_edits(&token, original))
-            });
-        if uncertain {
-            return Err(ScreenshotVerificationError::new(
-                INCONCLUSIVE,
-                "ocr_inconclusive:low_confidence_near_original",
-                None,
-            ));
-        }
-        Ok(())
+        })
     }
 }
 
@@ -916,10 +1029,14 @@ fn replace_matches<'text>(
     Some(next)
 }
 
-fn local_ocr_command() -> Command {
+fn local_ocr_command(single_line: bool) -> Command {
     let mut command = Command::new("tesseract");
+    command.args(["stdin", "stdout", "-l", "eng"]);
+    if single_line {
+        command.args(["--psm", "7"]);
+    }
     command
-        .args(["stdin", "stdout", "-l", "eng", "tsv"])
+        .arg("tsv")
         .env("OMP_THREAD_LIMIT", "1")
         .kill_on_drop(true)
         .stdin(Stdio::piped())
@@ -928,8 +1045,10 @@ fn local_ocr_command() -> Command {
     command
 }
 
-async fn local_ocr(screenshot: &[u8]) -> Result<String, &'static str> {
-    let mut child = local_ocr_command().spawn().map_err(|_| INCONCLUSIVE)?;
+async fn local_ocr(screenshot: &[u8], single_line: bool) -> Result<String, &'static str> {
+    let mut child = local_ocr_command(single_line)
+        .spawn()
+        .map_err(|_| INCONCLUSIVE)?;
     let mut input = child.stdin.take().ok_or(INCONCLUSIVE)?;
     let (_, output) = tokio::try_join!(
         async move { input.write_all(screenshot).await },
@@ -948,7 +1067,7 @@ mod tests {
 
     #[test]
     fn local_ocr_command_limits_openmp_threads() {
-        let command = local_ocr_command();
+        let command = local_ocr_command(false);
         assert_eq!(
             command
                 .as_std()
@@ -971,11 +1090,165 @@ mod tests {
         result
     }
 
+    fn synthetic_ocr_screenshot() -> Vec<u8> {
+        let source = image::GrayImage::from_fn(16, 16, |x, y| {
+            image::Luma([if x < 12 && y < 12 { 40 } else { 200 }])
+        });
+        let mut encoded = io::Cursor::new(Vec::new());
+        source
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        encoded.into_inner()
+    }
+
+    #[tokio::test]
+    async fn screenshot_ocr_rereads_uncertain_word() {
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let screenshot = synthetic_ocr_screenshot();
+        let initial = tsv(&[("fixture-arch1ve.example", 30.0), ("ordinary", 99.0)]);
+        let originals = ["fixture-archive.example".into()];
+        let mut calls = 0;
+        sanitizer
+            .verify_pixels(
+                async { Ok(initial) },
+                Duration::from_secs(1),
+                &screenshot,
+                |crop| {
+                    calls += 1;
+                    let enlarged = image::load_from_memory(&crop).unwrap().to_luma8();
+                    assert_eq!(enlarged.dimensions(), (36, 36));
+                    assert!(enlarged.pixels().all(|pixel| pixel[0] == 40));
+                    async { Ok(tsv(&[("Quarterly", 95.0)])) }
+                },
+                &[],
+                &originals,
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn screenshot_ocr_refuses_an_unverified_reread() {
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let screenshot = synthetic_ocr_screenshot();
+        let originals = ["fixture-archive.example".into()];
+        for reread in [
+            tsv(&[("Quarterly", 30.0)]),
+            tsv(&[("fixture-arch1ve.example", 99.0)]),
+            tsv(&[("Quarterly", 99.0), ("fixture-arch1ve.example", 99.0)]),
+            tsv(&[]),
+            "invalid TSV".into(),
+            tsv(&[("...", 99.0)]),
+        ] {
+            let error = sanitizer
+                .verify_pixels(
+                    async { Ok(tsv(&[("fixture-arch1ve.example", 30.0)])) },
+                    Duration::from_secs(1),
+                    &screenshot,
+                    |_| std::future::ready(Ok(reread.clone())),
+                    &[],
+                    &originals,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, INCONCLUSIVE);
+            assert_eq!(
+                error.reason,
+                "ocr_inconclusive:low_confidence_near_original"
+            );
+            assert_eq!(error.placeholder, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn screenshot_ocr_refuses_invalid_uncertain_word_geometry() {
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let screenshot = synthetic_ocr_screenshot();
+        let originals = ["fixture-archive.example".into()];
+        let invalid = tsv(&[("fixture-arch1ve.example", 30.0)])
+            .replace("\t0\t0\t10\t10\t", "\t12\t12\t10\t10\t");
+        let error = sanitizer
+            .verify_pixels(
+                async { Ok(invalid) },
+                Duration::from_secs(1),
+                &screenshot,
+                |_| -> std::future::Ready<_> { panic!("Invalid geometry must not reach OCR") },
+                &[],
+                &originals,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.reason,
+            "ocr_inconclusive:low_confidence_near_original"
+        );
+    }
+
+    #[tokio::test]
+    async fn screenshot_ocr_refuses_more_than_200_uncertain_boxes() {
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let initial = tsv(&[("fixture-arch1ve.example", 30.0); 201]);
+        let originals = ["fixture-archive.example".into()];
+        let error = sanitizer
+            .verify_pixels(
+                async { Ok(initial) },
+                Duration::from_secs(1),
+                &synthetic_ocr_screenshot(),
+                |_| -> std::future::Ready<_> { panic!("Box cap must apply before re-reading") },
+                &[],
+                &originals,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.reason,
+            "ocr_inconclusive:low_confidence_near_original"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn screenshot_ocr_rereads_share_one_deadline() {
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let screenshot = synthetic_ocr_screenshot();
+        let originals = ["fixture-archive.example".into()];
+        let mut calls = 0;
+        let error = sanitizer
+            .verify_pixels(
+                async { Ok(tsv(&[("fixture-arch1ve.example", 30.0); 2])) },
+                Duration::from_secs(1),
+                &screenshot,
+                |_| {
+                    calls += 1;
+                    async {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        Ok(tsv(&[("Quarterly", 99.0)]))
+                    }
+                },
+                &[],
+                &originals,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(calls, 2);
+        assert_eq!(
+            error.reason,
+            "ocr_inconclusive:low_confidence_near_original"
+        );
+    }
+
     #[tokio::test]
     async fn screenshot_ocr_timeout_reports_a_closed_reason() {
         let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
         let error = sanitizer
-            .verify_pixels(std::future::pending(), Duration::ZERO, &[], &[])
+            .verify_pixels(
+                std::future::pending(),
+                Duration::ZERO,
+                &[],
+                |_| std::future::ready(Err(INCONCLUSIVE)),
+                &[],
+                &[],
+            )
             .await
             .unwrap_err();
         assert_eq!(error.reason, "ocr_inconclusive:timeout");
@@ -987,7 +1260,14 @@ mod tests {
     async fn screenshot_ocr_engine_error_reports_a_closed_reason() {
         let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
         let error = sanitizer
-            .verify_pixels(async { Err(INCONCLUSIVE) }, Duration::ZERO, &[], &[])
+            .verify_pixels(
+                async { Err(INCONCLUSIVE) },
+                Duration::ZERO,
+                &[],
+                |_| std::future::ready(Err(INCONCLUSIVE)),
+                &[],
+                &[],
+            )
             .await
             .unwrap_err();
         assert_eq!(error.reason, "ocr_inconclusive:ocr_error");
