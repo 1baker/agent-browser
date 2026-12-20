@@ -132,7 +132,10 @@
             const current = node[property];
             return current !== next && current !== previous ? "undo:page_rewrote" : null;
         };
-        textUndo.set(node, ownership);
+        textUndo.set(node, {
+            property, ownership,
+            satisfied: () => node.isConnected === true && node[property] === next,
+        });
         registerUndo(property === "value" ? "value" : "text", node, () => {
             const reason = ownership();
             if (reason) return reason;
@@ -148,13 +151,22 @@
         clearTimeout(timer);
         delete globalThis[key];
         // Check before undo, but attempt every undo even on integrity failure.
-        const failed = checks.filter(([, check]) => !attempt(check));
-        // Check tuples retain rule-edit ownership while the map tracks the latest
-        // edit per node, which may be a detector edit. Keep both release gates.
+        const supersedingTextEdit = (ownership, text) => {
+            const latest = text && textUndo.get(text.node);
+            return latest && latest.property === text.property && latest.ownership !== ownership
+                ? latest : null;
+        };
+        const failed = checks.filter(([reason, check, , ownership, text]) => {
+            if (attempt(check)) return false;
+            // A still-applied later edit can account for the older rule value.
+            // Its own integrity check and reverse undo remain authoritative.
+            const latest = reason === "text_check_failed" && supersedingTextEdit(ownership, text);
+            return !latest || attempt(latest.satisfied) !== true;
+        });
         const rescannable = failed.every(([, , , ownership]) =>
             ownership && typeof attempt(ownership) === "string");
         const textOwnershipLoss = Array.from(textUndo.values())
-            .some(ownership => typeof attempt(ownership) === "string");
+            .some(({ ownership }) => typeof attempt(ownership) === "string");
         const rewrittenStyles = new Set();
         for (const [node, ownership] of styleOwnership) {
             if (attempt(ownership) === "undo:page_rewrote") rewrittenStyles.add(node);
@@ -178,7 +190,7 @@
             textResetToOriginal: Math.min(16, resetText.filter(([, , , , text]) =>
                 text && attempt(() => text.node[text.property] === text.previous) === true).length),
             supersededChecks: Math.min(16, failed.filter(([, , , ownership, text]) =>
-                text && textUndo.has(text.node) && textUndo.get(text.node) !== ownership).length),
+                supersedingTextEdit(ownership, text)).length),
             duplicateStyleRegistrations: Math.min(16, styleOwnership.length
                 - new Set(styleOwnership.map(([node]) => node)).size),
             parentStyleRewritten: Math.min(16, resetText.filter(([, , , , text]) =>

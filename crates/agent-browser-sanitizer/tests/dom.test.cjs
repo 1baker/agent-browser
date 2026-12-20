@@ -281,17 +281,11 @@ test("distinguishes rule-check ownership from the latest detector undo on the sa
     assert.equal(restore.applyDetector(["[email] and [person]"]).rendered, "[email] and [person]");
     assert.equal(restore.checkDetector(), true);
     const outcome = restore.outcome(["Sample Person"]);
-    const { scopeDetail } = outcome;
-    // The rule check sees a third value. The latest undo still owns that value.
-    assert.equal(scopeDetail.rescannable, true);
-    assert.equal(scopeDetail.textOwnershipLoss, false);
-    assert.equal(scopeDetail.scopeFailure, "not_run");
-    assert.equal(scopeDetail.textResetToOriginal, 0);
-    assert.equal(outcome.retry, false);
+    assert.deepEqual({ ...outcome }, { reason: "ok", undo: true });
     assert.equal(page.rendered(), original);
 });
 
-test("reports four overlapping edits and restores both style registrations in reverse", () => {
+test("restores four overlapping text edits and both style registrations in reverse", () => {
     const parts = Array.from({ length: 4 }, (_, index) => `owner${index}@example.test and Sample Person`);
     const replacements = parts.map(() => "[email] and [person]");
     const expression = `${script.trim()}(${JSON.stringify(legacyEmailPatterns)}, "restoreFixture", "(?!)", "(?!)", true, false)`;
@@ -346,18 +340,69 @@ test("reports four overlapping edits and restores both style registrations in re
     assert.equal(restore.checkDetector("post_capture"), "post_apply_edit_mismatch");
     firstText.data = replacements[0];
     const outcome = JSON.parse(JSON.stringify(restore.outcome(["Sample Person"])));
-    assert.deepEqual(outcome, {
-        reason: "integrity:text_check_failed", undo: true, retry: false,
-        scopeDetail: {
-            failedChecks: Array(4).fill("text_check_failed"), rescannable: true,
-            textOwnershipLoss: false, styleOwnershipLoss: true, textResetToOriginal: 0,
-            parentStyleRewritten: 0, retry: false, scopeFailure: "not_run", replacementScopeClean: false,
-            supersededChecks: 4, duplicateStyleRegistrations: 4,
-        },
-    });
+    assert.deepEqual(outcome, { reason: "ok", undo: true });
     assert.equal(page.rendered(), parts.join(""));
     assert.ok(page.elements.slice(1).every(node => node.getAttribute("style") === null));
 });
+
+for (const [scenario, scopeFailure] of [
+    ["clean", "none"],
+    ["original in a control", "input"],
+    ["latest edit rewritten", "not_run"],
+    ["latest edit disconnected", "not_run"],
+]) {
+    test(`checks replacement scope after four overlapping edits and style rewrites: ${scenario}`, () => {
+        const parts = Array.from({ length: 4 }, (_, index) => `owner${index}@example.test and Sample Person`);
+        const replacements = parts.map(() => "[email] and [person]");
+        const expression = `${script.trim()}(${JSON.stringify(legacyEmailPatterns)}, "restoreFixture", "(?!)", "(?!)", true, false)`;
+        const page = evaluate({
+            parts,
+            elements: [
+                ...Array.from({ length: 4 }, () => ({
+                    localName: "div", isConnected: true, backgroundImage: 'url("fixture.png")',
+                })),
+                { localName: "input", isConnected: true },
+            ],
+        }, expression);
+        assert.equal(page.report.ok, true);
+        const restore = page.context.restoreFixture;
+        assert.equal(restore.applyDetector(replacements).rendered, replacements.join(""));
+        const styles = page.elements.slice(1, 5);
+        for (const div of styles) {
+            assert.equal(div.style.getPropertyValue("background-image"), "none");
+            const declarations = JSON.parse(div.getAttribute("style"));
+            declarations.push(["color", ["red", ""]]);
+            div.setAttribute("style", JSON.stringify(declarations));
+        }
+        const firstText = page.document.nodes[1];
+        if (scenario === "original in a control") page.elements[5].placeholder = "Sample Person";
+        if (scenario === "latest edit rewritten") firstText.data = "Page-owned text";
+        if (scenario === "latest edit disconnected") firstText.isConnected = false;
+        assert.equal(restore.checkDetector("post_capture"), {
+            "latest edit rewritten": "post_apply_edit_mismatch",
+            "latest edit disconnected": "post_apply_node_disconnected",
+        }[scenario] ?? true);
+        const outcome = restore.outcome(["Sample Person"]);
+        assert.equal(outcome.reason, scenario === "latest edit disconnected"
+            ? "undo:disconnected" : "undo:page_rewrote");
+        assert.equal(outcome.undo, false);
+        assert.equal(outcome.scopeVerified, scopeFailure === "none");
+        assert.equal(outcome.scopeDetail.scopeFailure, scopeFailure);
+        assert.equal(outcome.scopeDetail.styleOwnershipLoss, true);
+        assert.equal(outcome.scopeDetail.duplicateStyleRegistrations, 0);
+        assert.equal(outcome.scopeDetail.textOwnershipLoss, scopeFailure === "not_run");
+        assert.deepEqual(Array.from(outcome.scopeDetail.failedChecks),
+            scopeFailure === "not_run" ? ["text_check_failed"] : []);
+        assert.equal(outcome.undoDetails.filter(detail =>
+            detail.kind === "style" && detail.error === "undo:page_rewrote" && detail.connected).length, 4);
+        assert.ok(styles.every(div => div.style.getPropertyValue("color") === "red"));
+        const expectedFirst = {
+            "latest edit rewritten": "Page-owned text",
+            "latest edit disconnected": replacements[0],
+        }[scenario] ?? parts[0];
+        assert.equal(page.rendered(), [expectedFirst, ...parts.slice(1)].join(""));
+    });
+}
 
 test("qualifies a reset text leaf and reuses an opaque overlay on the fresh capture", () => {
     const original = "fixture@example.test";
