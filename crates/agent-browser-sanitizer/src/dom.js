@@ -359,7 +359,7 @@
         return Array.from(range.getClientRects()).some(rect =>
             intersectsViewport(rect, defaultView.call(owner), withMargin));
     };
-    const detectorViewport = (withMargin = true) => {
+    const detectorProjection = (projectionRoots, viewport, withMargin = true) => {
         const nodes = [];
         const rendered = [];
         const offsets = [];
@@ -375,7 +375,7 @@
             }
             return blockContainers.get(element);
         };
-        for (const root of roots) {
+        for (const root of projectionRoots) {
             if (maskedDocuments.has(root)) continue;
             const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
             let line = "";
@@ -395,7 +395,7 @@
                 const parent = node.parentElement;
                 if (!parent || parent.closest("script,style,noscript,template")
                     || computed(parent).visibility !== "visible") continue;
-                if (!detectorTextMayPaint(node, withMargin)) {
+                if (viewport ? !detectorTextMayPaint(node, withMargin) : !getClientRects.call(parent).length) {
                     if (node.data.trim()) breakLine();
                     continue;
                 }
@@ -410,6 +410,7 @@
         }
         return { nodes, offsets, rendered: rendered.join("\n") };
     };
+    const detectorViewport = (withMargin = true) => detectorProjection(roots, true, withMargin);
     const viewportLabels = () => {
         const labels = new Set();
         for (const { node, replacements } of changes) {
@@ -609,8 +610,25 @@
             const applyRefused = guard => ({ reason: "detector_apply_refused", guard });
             const scopeChanged = () => refused("detector_scope_changed");
             const detectorDocuments = roots.filter(root => root.nodeType === 9 && !maskedDocuments.has(root));
+            const projections = () => viewportOnly ? [detectorViewport()]
+                : detectorDocuments.map(root => detectorProjection([root], false));
             const renderedNow = () => viewportOnly ? [detectorViewport().rendered]
                 : detectorDocuments.map(root => root.body.innerText);
+            const attributedPositions = (views, baseline) => {
+                const positions = new Map();
+                for (const [slot, view] of views.entries()) {
+                    // innerText can normalize spacing or include text this walk cannot
+                    // map, such as text from slotted content. Refuse attribution there.
+                    if (view.rendered !== baseline[slot]) continue;
+                    for (const [index, node] of view.nodes.entries()) {
+                        positions.set(node, { slot, offset: view.offsets[index] });
+                    }
+                }
+                return positions;
+            };
+            let detectorPositions = attributedPositions(scoped ? [scoped] : projections(), initialProjection);
+            const collapseAdjacent = values => values.filter((value, index) =>
+                index === 0 || value !== values[index - 1]);
             const parents = detectorNodes.map(node => node.parentElement);
             const focusedEditor = activeElement.call(document);
             const editorContains = node => contains.call(focusedEditor, node);
@@ -640,7 +658,7 @@
                     if (!drift.has(parent)) {
                         const padding = leafPadding(parent);
                         if (padding === null) return "zero_rect";
-                        drift.set(parent, { padding, indexes: [], text: "" });
+                        drift.set(parent, { padding, indexes: [] });
                     }
                 }
                 for (const [index, parent] of parents.entries()) {
@@ -650,18 +668,36 @@
                         return "disconnected";
                     }
                     leaf.indexes.push(index);
-                    leaf.text += effective[index];
                 }
-                // Remove only uniquely attributable leaf text from the accepted
-                // projection. If layout or unrelated text also changed, refuse.
                 const removals = baseline.map(() => []);
-                for (const [parent, { text }] of drift) {
-                    const slot = viewportOnly ? 0 : detectorDocuments.indexOf(ownerDocument.call(parent));
-                    const value = baseline[slot];
-                    if (!text || value === undefined) return "viewport_projection";
-                    const offset = value.indexOf(text);
-                    if (offset === -1 || offset !== value.lastIndexOf(text)) return "viewport_projection";
-                    removals[slot].push([offset, offset + text.length]);
+                for (const { indexes: covered } of drift.values()) {
+                    if (!covered.some(index => effective[index].length)) return "viewport_projection";
+                    for (const index of covered) {
+                        const position = detectorPositions.get(detectorNodes[index]);
+                        if (!position) return "viewport_projection";
+                        const { slot, offset } = position;
+                        const text = effective[index];
+                        if (baseline[slot].slice(offset, offset + text.length) !== text) {
+                            return "viewport_projection";
+                        }
+                        if (text.length) removals[slot].push([offset, offset + text.length]);
+                    }
+                }
+                const current = projections();
+                for (const [slot, view] of current.entries()) {
+                    if (!removals[slot].length) continue;
+                    const attributed = detectorNodes.filter(node => detectorPositions.get(node)?.slot === slot);
+                    const expectedParents = attributed.map(node => parents[indexes.get(node)]);
+                    const trackedParents = new Set(expectedParents);
+                    const currentParents = collapseAdjacent(view.nodes.map(node => node.parentElement)
+                        .filter(parent => trackedParents.has(parent)));
+                    const currentNodes = view.nodes.filter(node => detectorPositions.get(node)?.slot === slot);
+                    // Text nodes can be replaced under the same connected leaf, but
+                    // surviving nodes and their parents must keep their projection order.
+                    if (!sameNodes(currentParents, collapseAdjacent(expectedParents))
+                        || !sameNodes(currentNodes, attributed.filter(node => node.isConnected))) {
+                        return "viewport_projection";
+                    }
                 }
                 const expected = [];
                 for (const [slot, ranges] of removals.entries()) {
@@ -682,8 +718,10 @@
                     }
                 }
                 if (!inScannedScope()) return "detector_scope_changed";
-                return JSON.stringify(renderedNow()) === JSON.stringify(expected)
-                    ? expected : "viewport_projection";
+                const actual = renderedNow();
+                if (JSON.stringify(actual) !== JSON.stringify(expected)) return "viewport_projection";
+                detectorPositions = attributedPositions(projections(), expected);
+                return expected;
             };
             let beforeRetry = false;
             restore.beforeDetectorRetry = () => beforeRetry && globalThis[key] === restore
@@ -748,6 +786,8 @@
                 }
                 effective = effective.map((value, index) => edits[index] ?? value);
                 after = renderedNow();
+                const appliedViews = projections();
+                detectorPositions = attributedPositions(appliedViews, after);
                 restore.checkDetector = phase => {
                     if (phase === "pre_capture" && globalThis[key] === restore && !detectorNodes.every(intact)) {
                         const drift = attempt(() => maskDrift(after));
@@ -764,7 +804,7 @@
                     }
                     return postApplyRefused(checked);
                 }
-                const scopedAfter = viewportOnly ? detectorViewport() : null;
+                const scopedAfter = viewportOnly ? appliedViews[0] : null;
                 const rendered = scopedAfter ? scopedAfter.rendered : after.join("\n");
                 const positions = scopedAfter ? scopedAfter.nodes.flatMap((node, index) => {
                     const nodeIndex = indexes.get(node);
