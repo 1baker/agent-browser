@@ -193,7 +193,7 @@ test("a replacement cannot qualify when the connected scope contains an original
     assert.equal(page.report.ok, true);
     rewrite();
     const { undoDetails, truncated, ...outcome } = page.context.restoreFixture.outcome();
-    assert.equal(undoDetails[0].error, "returned_false");
+    assert.equal(undoDetails[0].error, "undo:page_rewrote");
     assert.equal(truncated, 0);
     assert.deepEqual(outcome, {
         reason: "undo:page_rewrote", undo: false, scopeVerified: false,
@@ -747,6 +747,62 @@ for (const [kind, element] of [
     }
 }
 
+for (const [keepSuppression, rewriteText, scopeVerified] of [
+    [true, false, true],
+    [false, false, false],
+    [true, true, false],
+]) {
+    test(`qualifies style rewrite scope=${scopeVerified} with suppression=${keepSuppression}, text rewrite=${rewriteText}`, () => {
+        const page = evaluate({
+            text: rewriteText ? "fixture@example.test" : "Clean fixture text",
+            elements: [{ localName: "div", backgroundImage: 'url("fixture.png")' }],
+        }, expression);
+        assert.equal(page.report.ok, true);
+        const div = page.elements[1];
+        div.isConnected = true;
+        const declarations = keepSuppression ? JSON.parse(div.getAttribute("style")) : [];
+        declarations.push(["color", ["red", ""]]);
+        div.setAttribute("style", JSON.stringify(declarations));
+        if (rewriteText) page.document.nodes.find(node => node.nodeType === 3).data = "Page-owned text";
+        const outcome = page.context.restoreFixture.outcome();
+        assert.equal(outcome.reason, "undo:page_rewrote");
+        assert.equal(outcome.undo, false);
+        assert.equal(outcome.scopeVerified, scopeVerified);
+        const detail = outcome.undoDetails.find(item => item.kind === "style");
+        assert.deepEqual({ ...detail }, {
+            kind: "style", error: "undo:page_rewrote", connected: true, tag: "div", ordinal: 0,
+        });
+        assert.equal(outcome.truncated, 0);
+        assert.equal(div.style.getPropertyValue("background-image"), "");
+        assert.equal(div.style.getPropertyValue("color"), "red");
+        if (rewriteText) {
+            assert.equal(page.rendered(), "Page-owned text");
+            assert.equal(outcome.undoDetails.find(item => item.kind === "text").error, "undo:page_rewrote");
+        }
+    });
+}
+
+test("a CSSOM restore mismatch is a hard failure", () => {
+    const page = evaluate({
+        text: "Clean fixture text",
+        elements: [{ localName: "div", backgroundImage: 'url("fixture.png")' }],
+    }, expression);
+    assert.equal(page.report.ok, true);
+    const div = page.elements[1];
+    div.isConnected = true;
+    const removeAttribute = div.removeAttribute;
+    div.removeAttribute = name => {
+        if (name !== "style") return removeAttribute(name);
+        div.style.setProperty("color", "red", "");
+        div.attributes.delete(name);
+    };
+    assert.deepEqual(JSON.parse(JSON.stringify(page.context.restoreFixture.outcome())), {
+        reason: "undo:failed", undo: false,
+        undoDetails: [{ kind: "style", error: "undo:style_mismatch", connected: true, tag: "div", ordinal: 0 }],
+        truncated: 0,
+    });
+});
+
 test("reports changed masks as a restore failure and preserves unrelated page edits", () => {
     const page = evaluate(mixedPage, mixedExpression, ({ elements }) => {
         elements[1].style.setProperty("color", "red", "");
@@ -754,8 +810,8 @@ test("reports changed masks as a restore failure and preserves unrelated page ed
     });
     assert.equal(page.report.ok, true);
     assert.deepEqual(JSON.parse(JSON.stringify(page.context.restoreFixture.outcome())), {
-        reason: "undo:failed", undo: false,
-        undoDetails: [{ kind: "style", error: "returned_false", connected: false, tag: "img", ordinal: 0 }],
+        reason: "undo:page_rewrote", undo: false, scopeVerified: false,
+        undoDetails: [{ kind: "style", error: "undo:page_rewrote", connected: false, tag: "img", ordinal: 0 }],
         truncated: 0,
     });
     assert.equal(page.overlays.size, 0);
