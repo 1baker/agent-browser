@@ -4536,7 +4536,7 @@ mod tests {
 
         let fixture = super::super::daemon::RetainedBrokerSocketFixture::new(
             socket_dir.clone(),
-            "host-default",
+            super::super::remote_view::open::chromiumq::SESSION,
             host,
         );
         let (client, socket) = UnixStream::pair().unwrap();
@@ -4551,9 +4551,11 @@ mod tests {
             "retained lane is unreachable: {tabs}"
         );
         let initial = retained_stream_fixture_exchange(&mut client, "stream_status", false).await;
+        assert_eq!(initial["data"]["enabled"], true, "{initial}");
         assert_eq!(initial["data"]["screencasting"], false, "{initial}");
         let status = retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
-        assert_eq!(status["success"], true);
+        assert_eq!(status["success"], true, "{status}");
+        assert_eq!(status["data"]["port"], initial["data"]["port"]);
         let port = status["data"]["port"].as_u64().unwrap();
         let port_hex = format!("{port:04X}");
         let listeners: Vec<_> = ["/proc/net/tcp", "/proc/net/tcp6"]

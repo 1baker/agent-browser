@@ -157,6 +157,7 @@ impl ControlRequest {
 
 enum WorkerMessage {
     Request(Box<ControlRequest>),
+    CurrentStream(oneshot::Sender<Option<Arc<super::stream::StreamServer>>>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -555,13 +556,12 @@ impl ControlPlaneHandle {
                     ServiceTerminalPhase::QueueAdmission,
                 );
             }
-            Err(mpsc::error::TrySendError::Full(WorkerMessage::Shutdown(_)))
-            | Err(mpsc::error::TrySendError::Closed(WorkerMessage::Shutdown(_))) => {
+            Err(_) => {
                 self.status.queue_depth.fetch_sub(1, Ordering::Relaxed);
                 return json!({
                     "id": id,
                     "success": false,
-                    "error": "Control plane worker rejected an internal shutdown message",
+                    "error": "Control plane worker rejected an internal message",
                     "data": {
                         "worker_state": self.status.worker_state().as_str(),
                         "browser_health": self.status.browser_health().as_str(),
@@ -623,6 +623,20 @@ impl ControlPlaneHandle {
                 "error": err,
             }),
         }
+    }
+
+    pub(super) async fn current_stream(
+        &self,
+    ) -> Result<Option<Arc<super::stream::StreamServer>>, &'static str> {
+        const UNAVAILABLE: &str = "stream view: stream lookup unavailable";
+        let (reply, result) = oneshot::channel();
+        self.tx
+            .try_send(WorkerMessage::CurrentStream(reply))
+            .map_err(|_| UNAVAILABLE)?;
+        tokio::time::timeout(Duration::from_secs(2), result)
+            .await
+            .map_err(|_| UNAVAILABLE)?
+            .map_err(|_| UNAVAILABLE)
     }
 
     pub async fn shutdown(&self) {
@@ -1584,8 +1598,7 @@ fn enqueue_due_monitor_run(
                 ServiceTerminalPhase::QueueAdmission,
             );
         }
-        Err(mpsc::error::TrySendError::Full(WorkerMessage::Shutdown(_)))
-        | Err(mpsc::error::TrySendError::Closed(WorkerMessage::Shutdown(_))) => {
+        Err(_) => {
             status.queue_depth.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -2267,6 +2280,9 @@ async fn run_worker(
                             .await;
                         }
                         status.set_state(WorkerState::Ready);
+                    }
+                    WorkerMessage::CurrentStream(reply) => {
+                        let _ = reply.send(state.stream_server.clone());
                     }
                     WorkerMessage::Shutdown(done_tx) => {
                         status.set_state(WorkerState::Closing);
