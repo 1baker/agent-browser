@@ -106,6 +106,25 @@
             return false;
         }
     };
+    // Keep names closed on both sides of the capture boundary. Custom element
+    // names and exception messages can contain page data.
+    const undoTags = new Set([
+        "a", "article", "body", "button", "canvas", "div", "em", "form", "html",
+        "iframe", "img", "input", "label", "li", "main", "p", "section", "span",
+        "strong", "style", "svg", "textarea", "video",
+    ]);
+    const domExceptionNames = new Set(["NotSupportedError", "InvalidStateError", "NoModificationAllowedError",
+        "NotFoundError", "SecurityError", "HierarchyRequestError"]);
+    const exceptionKind = exception => {
+        const constructor = attempt(() => exception?.constructor?.name);
+        if (constructor === "DOMException") {
+            const name = attempt(() => exception.name);
+            return domExceptionNames.has(name) ? "DOMException:" + name : "DOMException";
+        }
+        return ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError"].includes(constructor)
+            ? constructor : "other_exception";
+    };
+    const registerUndo = (kind, target, action) => undo.push({ kind, target, action });
     const registerTextUndo = (node, property, previous, next) => {
         const ownership = () => {
             if (node.isConnected === false) return "undo:disconnected";
@@ -113,7 +132,7 @@
             return current !== next && current !== previous ? "undo:page_rewrote" : null;
         };
         textUndo.set(node, ownership);
-        undo.push(() => {
+        registerUndo(property === "value" ? "value" : "text", node, () => {
             const reason = ownership();
             if (reason) return reason;
             if (node[property] !== next) return node[property] === previous;
@@ -137,15 +156,42 @@
         const resetText = failed.filter(([reason]) => reason === "text_check_failed");
         const retry = failed.length > 0 && (!resetText.length
             || resetText.every(([, , eligibleReset]) => attempt(() => eligibleReset?.()) === true));
-        const failures = undo.reverse().map(action => attempt(action)).filter(result => result !== true);
+        const failures = [];
+        const undoDetails = [];
+        let truncated = 0;
+        for (let ordinal = undo.length - 1; ordinal >= 0; ordinal--) {
+            const { kind, target, action } = undo[ordinal];
+            let result;
+            let error = "returned_false";
+            try {
+                result = action();
+            } catch (exception) {
+                result = false;
+                error = exceptionKind(exception);
+            }
+            if (result === true) continue;
+            failures.push(result);
+            if (undoDetails.length === 16) {
+                truncated++;
+                continue;
+            }
+            const tag = attempt(() =>
+                localName.call(target.nodeType === 3 ? target.parentElement : target).toLowerCase());
+            undoDetails.push({
+                kind, error, connected: attempt(() => target.isConnected) === true,
+                tag: undoTags.has(tag) ? tag : "other", ordinal,
+            });
+        }
         if (failures.some(reason => reason !== "undo:disconnected" && reason !== "undo:page_rewrote")) {
-            return { reason: "undo:failed", undo: false };
+            return { reason: "undo:failed", undo: false, undoDetails, truncated };
         }
         if (failures.length) {
             return {
                 reason: failures.includes("undo:disconnected") ? "undo:disconnected" : "undo:page_rewrote",
                 undo: false,
                 scopeVerified,
+                undoDetails,
+                truncated,
             };
         }
         if (!failed.length) return { reason: "ok", undo: true };
@@ -167,7 +213,7 @@
             name, node.style.getPropertyValue(name), node.style.getPropertyPriority(name),
         ]);
         let applied = previous;
-        undo.push(() => {
+        registerUndo("style", node, () => {
             if (node.getAttribute("style") !== applied) {
                 // Preserve page edits to unrelated declarations, but refuse the capture.
                 for (const [name, value, priority] of properties) {
@@ -193,7 +239,7 @@
         }
     };
     const appendTemporary = (parent, node) => {
-        undo.push(() => {
+        registerUndo("mask_remove", node, () => {
             node.remove();
             return node.parentNode === null;
         });
@@ -246,7 +292,7 @@
     const suppressPseudo = (node, pseudos) => {
         const attribute = "data-ab-" + key.toLowerCase();
         if (node.hasAttribute(attribute)) throw new Error("mask attribute already present");
-        undo.push(() => {
+        registerUndo("attribute", node, () => {
             node.removeAttribute(attribute);
             return !node.hasAttribute(attribute);
         });
@@ -258,7 +304,7 @@
             sheet.replaceSync(["before", "after"].map(pseudo =>
                 `[${attribute}~="${pseudo}"]::${pseudo} { transition: none !important; content: none !important; }`
             ).join("\n"));
-            undo.push(() => {
+            registerUndo("other", root, () => {
                 root.adoptedStyleSheets = root.adoptedStyleSheets.filter(current => current !== sheet);
                 return !root.adoptedStyleSheets.includes(sheet);
             });
