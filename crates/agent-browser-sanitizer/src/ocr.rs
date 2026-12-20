@@ -1,4 +1,46 @@
 use crate::INCONCLUSIVE;
+use image::{imageops::FilterType, DynamicImage, ImageFormat};
+use std::io::Cursor;
+
+#[derive(Clone, Copy)]
+pub(super) struct WordBox {
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+}
+
+impl WordBox {
+    pub(super) fn enlarged_png(self, image: &DynamicImage) -> Result<Vec<u8>, &'static str> {
+        const MARGIN: u32 = 2;
+        let right = self.left.checked_add(self.width).ok_or(INCONCLUSIVE)?;
+        let bottom = self.top.checked_add(self.height).ok_or(INCONCLUSIVE)?;
+        if self.width == 0 || self.height == 0 || right > image.width() || bottom > image.height() {
+            return Err(INCONCLUSIVE);
+        }
+        let left = self.left.saturating_sub(MARGIN);
+        let top = self.top.saturating_sub(MARGIN);
+        let width = right.saturating_add(MARGIN).min(image.width()) - left;
+        let height = bottom.saturating_add(MARGIN).min(image.height()) - top;
+        let enlarged_width = width.checked_mul(3).ok_or(INCONCLUSIVE)?;
+        let enlarged_height = height.checked_mul(3).ok_or(INCONCLUSIVE)?;
+        // OCR originally identified this as one word. Refuse oversized crops
+        // before allocating the enlarged pixels.
+        if u64::from(enlarged_width) * u64::from(enlarged_height) > 4_000_000 {
+            return Err(INCONCLUSIVE);
+        }
+        let enlarged = image.crop_imm(left, top, width, height).resize_exact(
+            enlarged_width,
+            enlarged_height,
+            FilterType::Triangle,
+        );
+        let mut output = Cursor::new(Vec::new());
+        enlarged
+            .write_to(&mut output, ImageFormat::Png)
+            .map_err(|_| INCONCLUSIVE)?;
+        Ok(output.into_inner())
+    }
+}
 
 pub(super) const HEADER: &str =
     "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext";
@@ -6,6 +48,7 @@ pub(super) const HEADER: &str =
 pub(super) struct Word<'a> {
     pub text: &'a str,
     pub confidence: f64,
+    pub bounds: WordBox,
     /// Page, block, paragraph and line numbers.
     pub line: [&'a str; 4],
 }
@@ -50,6 +93,12 @@ pub(super) fn parse_tsv(tsv: &str) -> Result<Vec<Word<'_>>, &'static str> {
                 words.push(Word {
                     text,
                     confidence,
+                    bounds: WordBox {
+                        left: coordinates[5].parse().map_err(|_| INCONCLUSIVE)?,
+                        top: coordinates[6].parse().map_err(|_| INCONCLUSIVE)?,
+                        width: coordinates[7].parse().map_err(|_| INCONCLUSIVE)?,
+                        height: coordinates[8].parse().map_err(|_| INCONCLUSIVE)?,
+                    },
                     line,
                 });
             }
@@ -65,11 +114,15 @@ pub(super) fn parse_tsv(tsv: &str) -> Result<Vec<Word<'_>>, &'static str> {
 
 /// Keep punctuation used inside emails, hostnames and site aliases.
 pub(super) fn tokens(text: &str) -> impl Iterator<Item = Vec<char>> + '_ {
+    all_tokens(text).filter(|token| token.len() >= 4)
+}
+
+pub(super) fn all_tokens(text: &str) -> impl Iterator<Item = Vec<char>> + '_ {
     text.split(|character: char| !character.is_alphanumeric() && !".@_-".contains(character))
         .map(|token| token.trim_matches(|character: char| !character.is_alphanumeric()))
         .filter_map(|token| {
             let normalized: Vec<_> = token.chars().flat_map(char::to_lowercase).collect();
-            (normalized.len() >= 4).then_some(normalized)
+            (!normalized.is_empty()).then_some(normalized)
         })
 }
 
