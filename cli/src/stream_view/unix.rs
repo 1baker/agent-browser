@@ -1,4 +1,4 @@
-use super::{Options, BLOCKED};
+use super::{LookupFailure, Options, BLOCKED};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use image::imageops::FilterType;
@@ -245,26 +245,54 @@ async fn write_bytes(terminal: &AsyncFd<File>, bytes: &[u8]) -> io::Result<()> {
 
 pub(crate) fn viewer_request(
     status: &serde_json::Value,
-) -> Option<tokio_tungstenite::tungstenite::handshake::client::Request> {
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, LookupFailure> {
     use crate::native::stream::{TERMINAL_PATH, TERMINAL_TICKET_HEADER};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-    let mut endpoint = crate::output::stream_status_endpoint(status)?;
-    match status.get("terminalTicket") {
-        None => endpoint.into_client_request().ok(),
-        Some(ticket) => {
-            let ticket = ticket.as_str()?;
-            if ticket.len() != 32 || !ticket.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return None;
-            }
-            endpoint.push_str(TERMINAL_PATH);
-            let mut request = endpoint.into_client_request().ok()?;
-            request
-                .headers_mut()
-                .insert(TERMINAL_TICKET_HEADER, ticket.parse().ok()?);
-            Some(request)
-        }
+    if status["enabled"] != true
+        || !status["port"]
+            .as_u64()
+            .is_some_and(|port| (1..=u16::MAX.into()).contains(&port))
+    {
+        return Err(LookupFailure::ResponseInvalid);
     }
+    let mut endpoint =
+        crate::output::stream_status_endpoint(status).ok_or(LookupFailure::ResponseInvalid)?;
+    let ticket = status
+        .get("terminalTicket")
+        .map(|ticket| {
+            ticket
+                .as_str()
+                .filter(|ticket| {
+                    ticket.len() == 32 && ticket.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                .and_then(|ticket| ticket.parse().ok())
+                .ok_or(LookupFailure::TicketInvalid)
+        })
+        .transpose()?;
+    if ticket.is_some() {
+        endpoint.push_str(TERMINAL_PATH);
+    }
+    let mut request = endpoint
+        .into_client_request()
+        .map_err(|_| LookupFailure::ResponseInvalid)?;
+    if let Some(ticket) = ticket {
+        request.headers_mut().insert(TERMINAL_TICKET_HEADER, ticket);
+    }
+    Ok(request)
+}
+
+fn response_request(
+    response: crate::connection::Response,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, LookupFailure> {
+    if !response.success {
+        return Err(response
+            .error
+            .as_deref()
+            .map(LookupFailure::from_peer)
+            .unwrap_or(LookupFailure::ResponseInvalid));
+    }
+    viewer_request(&response.data.ok_or(LookupFailure::ResponseInvalid)?)
 }
 
 async fn connect_and_read(
@@ -335,11 +363,10 @@ pub(super) async fn view(session: String, options: Options) -> Result<(), String
         result = timeout(CONNECTION_LIMIT, tokio::task::spawn_blocking(move || {
             crate::connection::stream_view_status(&session)
         })) => {
-            let response = result.ok().and_then(Result::ok).and_then(Result::ok);
-            response.filter(|response| response.success).and_then(|response| response.data)
-                .filter(|data| data["enabled"] == true)
-                .and_then(|data| viewer_request(&data))
-                .ok_or("stream view: no active stream for session")?
+            result.map_err(|_| LookupFailure::Transport.to_string())?
+                .map_err(|_| LookupFailure::LookupUnavailable.to_string())?
+                .and_then(response_request)
+                .map_err(|reason| reason.to_string())?
         }
     };
     let terminal = open_terminal().map_err(|_| "stream view: could not open stdout terminal")?;
@@ -474,6 +501,75 @@ async fn timer(at: Option<Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_view_reports_closed_lookup_failures() {
+        for code in [
+            "lane_absent",
+            "stream_absent",
+            "stream_shutting_down",
+            "lookup_unavailable",
+            "retained_target_unavailable",
+            "guard_unavailable",
+            "transport",
+            "auth",
+            "ticket_invalid",
+            "response_invalid",
+        ] {
+            let response = crate::connection::Response {
+                error: Some(code.into()),
+                ..Default::default()
+            };
+            let reason = response_request(response).unwrap_err();
+            assert_eq!(reason.to_string(), format!("stream view: {code}"));
+        }
+
+        for error in [None, Some("arbitrary peer payload".into())] {
+            let response = crate::connection::Response {
+                error,
+                ..Default::default()
+            };
+            assert_eq!(
+                response_request(response).unwrap_err(),
+                LookupFailure::ResponseInvalid
+            );
+        }
+    }
+
+    #[test]
+    fn stream_view_validates_endpoint_and_ticket_separately() {
+        use serde_json::json;
+
+        for data in [
+            None,
+            Some(json!({"port": 9223})),
+            Some(json!({"enabled": true})),
+            Some(json!({"enabled": true, "port": 0})),
+            Some(json!({"enabled": true, "port": 65536})),
+        ] {
+            let response = crate::connection::Response {
+                success: true,
+                data,
+                ..Default::default()
+            };
+            assert_eq!(
+                response_request(response).unwrap_err(),
+                LookupFailure::ResponseInvalid
+            );
+        }
+        for ticket in [json!(null), json!(7), json!("bad"), json!("z".repeat(32))] {
+            let status = json!({"enabled": true, "port": 9223, "terminalTicket": ticket});
+            assert_eq!(
+                viewer_request(&status).unwrap_err(),
+                LookupFailure::TicketInvalid
+            );
+        }
+
+        let status = json!({"enabled": true, "port": 9223, "host": "ignored.example.test"});
+        let request = viewer_request(&status).unwrap();
+        assert_eq!(request.uri().host(), Some("127.0.0.1"));
+        assert_eq!(request.uri().port_u16(), Some(9223));
+    }
 
     #[test]
     fn stream_view_sizing_precedence() {

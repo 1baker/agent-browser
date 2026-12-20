@@ -7090,6 +7090,9 @@ by --stale-ms plus 250 ms when terminal output is writable.
 Frames go only to the interactive terminal. The viewer sends no input.
 For an enabled retained managed session, the viewer shows its active page.
 The last terminal viewer to exit stops the retained screencast.
+Lookup failures print a reason code: lane_absent, stream_absent,
+stream_shutting_down, lookup_unavailable, retained_target_unavailable,
+guard_unavailable, transport, auth, ticket_invalid, or response_invalid.
 "##
         }
 

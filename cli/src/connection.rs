@@ -1620,7 +1620,11 @@ fn existing_owner_exchange(
 }
 
 #[cfg(unix)]
-pub(crate) fn stream_view_status(session: &str) -> Result<Response, String> {
+pub(crate) fn stream_view_status(
+    session: &str,
+) -> Result<Response, crate::stream_view::LookupFailure> {
+    use crate::stream_view::LookupFailure;
+
     // An older daemon can ignore existing_only and create a lane. Prove that
     // the target supports the guard before sending the ordinary action name.
     let exact_build = running_daemon_uses_current_executable(session) == Some(true)
@@ -1628,17 +1632,28 @@ pub(crate) fn stream_view_status(session: &str) -> Result<Response, String> {
             current_executable_sha256().is_ok_and(|current| published.trim() == current)
         });
     if !exact_build {
-        return Err("stream view: existing stream guard unavailable".into());
+        return Err(LookupFailure::GuardUnavailable);
     }
-    let stream = connect(session)?;
+    let stream = connect(session).map_err(|_| LookupFailure::Transport)?;
     let command = serde_json::json!({
         "id": crate::commands::gen_id(), "action": "stream_status",
         "existing_only": true, "noLaunch": true,
     });
-    let token = load_daemon_auth_token(session)?;
-    let command =
-        with_daemon_auth_token(crate::runtime_host::attach_lane(command, session), token)?;
-    send_authenticated_command(stream, &command)
+    let token = load_daemon_auth_token(session).map_err(|_| LookupFailure::Auth)?;
+    let command = with_daemon_auth_token(crate::runtime_host::attach_lane(command, session), token)
+        .map_err(|_| LookupFailure::Auth)?;
+    let response =
+        send_authenticated_command_classified(stream, &command).map_err(|(gate, _)| {
+            if gate == WorkerGate::Ack {
+                LookupFailure::ResponseInvalid
+            } else {
+                LookupFailure::Transport
+            }
+        })?;
+    if response.id.as_deref() != command["id"].as_str() {
+        return Err(LookupFailure::ResponseInvalid);
+    }
+    Ok(response)
 }
 
 pub(crate) fn send_command_once(cmd: &Value, session: &str) -> Result<Response, String> {
@@ -2289,6 +2304,36 @@ mod tests {
         options.allow_stale_daemon_handoff = true;
         assert!(ensure_daemon(session, &options).is_ok());
         assert!(get_socket_path(session).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stream_view_status_preserves_lookup_failure_boundaries() {
+        use crate::stream_view::LookupFailure;
+
+        let root = std::env::temp_dir().join(format!("ab-stream-view-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            crate::runtime_host::RUNTIME_HOST_ENV,
+        ]);
+        guard.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "1");
+        let session = "fixture-view";
+        assert_eq!(
+            stream_view_status(session).err(),
+            Some(LookupFailure::GuardUnavailable)
+        );
+
+        fs::write(get_pid_path(session), std::process::id().to_string()).unwrap();
+        assert_eq!(
+            stream_view_status(session).err(),
+            Some(LookupFailure::Transport)
+        );
+
+        let _listener = std::os::unix::net::UnixListener::bind(get_socket_path(session)).unwrap();
+        assert_eq!(stream_view_status(session).err(), Some(LookupFailure::Auth));
         fs::remove_dir_all(root).unwrap();
     }
 

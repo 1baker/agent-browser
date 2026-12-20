@@ -6,6 +6,54 @@ use std::time::Duration;
 
 const BLOCKED: &str = "terminal output blocked";
 
+/// The terminal lookup reports only these codes across the daemon boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LookupFailure {
+    LaneAbsent,
+    StreamAbsent,
+    StreamShuttingDown,
+    LookupUnavailable,
+    RetainedTargetUnavailable,
+    GuardUnavailable,
+    Transport,
+    Auth,
+    TicketInvalid,
+    ResponseInvalid,
+}
+
+impl LookupFailure {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::LaneAbsent => "lane_absent",
+            Self::StreamAbsent => "stream_absent",
+            Self::StreamShuttingDown => "stream_shutting_down",
+            Self::LookupUnavailable => "lookup_unavailable",
+            Self::RetainedTargetUnavailable => "retained_target_unavailable",
+            Self::GuardUnavailable => "guard_unavailable",
+            Self::Transport => "transport",
+            Self::Auth => "auth",
+            Self::TicketInvalid => "ticket_invalid",
+            Self::ResponseInvalid => "response_invalid",
+        }
+    }
+
+    #[cfg(unix)]
+    fn from_peer(code: &str) -> Self {
+        use serde::de::value::{Error, StrDeserializer};
+
+        <Self as serde::Deserialize>::deserialize(StrDeserializer::<Error>::new(code))
+            .unwrap_or(Self::ResponseInvalid)
+    }
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for LookupFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "stream view: {}", self.code())
+    }
+}
+
 struct Options {
     fps: u64,
     stale: Duration,

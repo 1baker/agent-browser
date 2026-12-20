@@ -4446,6 +4446,12 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_stream_view_status_matches_ordinary_status() {
+        chromiumq_fixture("retained_stream_view_status_matches_ordinary_status");
+    }
+
+    #[cfg(target_os = "linux")]
     async fn retained_stream_fixture_exchange(
         client: &mut tokio::io::BufReader<tokio::net::UnixStream>,
         action: &str,
@@ -4476,6 +4482,90 @@ mod tests {
         .unwrap()
         .unwrap();
         serde_json::from_str(&line).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn compare_retained_stream_status(socket_dir: PathBuf, host: DefaultBrowserSessionHost) {
+        use super::super::remote_view::open::chromiumq::{PROFILE, SESSION};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixStream;
+
+        let fixture =
+            super::super::daemon::RetainedBrokerSocketFixture::new(socket_dir, "default", host);
+        let (client, socket) = UnixStream::pair().unwrap();
+        let setup_fixture = fixture.clone();
+        let setup = tokio::spawn(async move { setup_fixture.serve(socket).await });
+        let mut client = BufReader::new(client);
+        let config = crate::runtime_host::RuntimeLaneConfig {
+            runtime_profile: Some(PROFILE.into()),
+            session_name: Some(SESSION.into()),
+            ..Default::default()
+        };
+        let warmup = crate::runtime_host::attach_lane_config(
+            crate::runtime_host::attach_lane(
+                serde_json::json!({
+                    "id": "warmup",
+                    "action": "stream_status",
+                    "_agentBrowserAuthToken": "public-synthetic-cache-auth",
+                }),
+                SESSION,
+            ),
+            &config,
+        );
+        client
+            .write_all(format!("{warmup}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_line(&mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let configured: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(configured["success"], true);
+        assert_eq!(configured["data"]["enabled"], true);
+        let warmed = retained_stream_fixture_exchange(&mut client, "tab_list", false).await;
+        assert_eq!(warmed["success"], true);
+        drop(client);
+        setup.await.unwrap();
+
+        let (client, socket) = UnixStream::pair().unwrap();
+        let status_fixture = fixture.clone();
+        let status_task = tokio::spawn(async move { status_fixture.serve(socket).await });
+        let mut client = BufReader::new(client);
+        let ordinary = retained_stream_fixture_exchange(&mut client, "stream_status", false).await;
+        drop(client);
+        status_task.await.unwrap();
+        assert_eq!(ordinary["success"], true);
+        assert_eq!(ordinary["data"]["enabled"], true);
+        assert_eq!(ordinary["data"]["connected"], false);
+        assert_eq!(ordinary["data"]["screencasting"], false);
+
+        let (client, socket) = UnixStream::pair().unwrap();
+        let retained_owner = fixture.shared_host();
+        let view_task = tokio::spawn(async move { fixture.serve(socket).await });
+        let mut client = BufReader::new(client);
+        let existing = retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+        assert_eq!(
+            existing["success"], true,
+            "existing-only stream lookup failed"
+        );
+        assert_eq!(existing["data"]["port"], ordinary["data"]["port"]);
+        assert!(crate::stream_view::viewer_request(&existing["data"]).is_ok());
+
+        // Simulate an unavailable retained owner without changing the router lane.
+        *retained_owner.lock().unwrap() = None;
+        let unavailable =
+            retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+        let ordinary = retained_stream_fixture_exchange(&mut client, "stream_status", false).await;
+        drop(client);
+        view_task.await.unwrap();
+        assert_eq!(ordinary["data"]["enabled"], true);
+        assert_eq!(unavailable["success"], false);
+        assert_eq!(unavailable["error"], "retained_target_unavailable");
     }
 
     #[cfg(target_os = "linux")]
@@ -4674,6 +4764,7 @@ mod tests {
         const CHILD_MODE: &str = "AB_CHROMIUMQ_FIXTURE_CHILD_MODE";
         let test = format!("native::browser_session_host::tests::{case}");
         let stream_viewer = case == "retained_stream_viewer_receives_frame_after_attach";
+        let compare_stream_status = case == "retained_stream_view_status_matches_ordinary_status";
         let post_recovery = case.starts_with("recover_attachment_");
         let missing_worker = case == "recover_attachment_refuses_unverified_worker";
         const HANDOFF: &str = "fixture-handoff";
@@ -4742,7 +4833,7 @@ mod tests {
                     crate::run_attachment_recovery(session, handoff);
                     return;
                 }
-                "stream-viewer" => {
+                "stream-viewer" | "stream-status" => {
                     let store = BrowserSessionSqliteStore::default_sqlite().unwrap();
                     let mut catalog = store.load_profile_catalog().unwrap().catalog;
                     let chromiumq = super::super::remote_view::open::chromiumq::PROFILE;
@@ -4772,7 +4863,13 @@ mod tests {
                         .enable_all()
                         .build()
                         .unwrap()
-                        .block_on(check_retained_stream_viewer(socket_dir, host));
+                        .block_on(async {
+                            if mode == "stream-status" {
+                                compare_retained_stream_status(socket_dir, host).await;
+                            } else {
+                                check_retained_stream_viewer(socket_dir, host).await;
+                            }
+                        });
                     Ok(json!({"streamViewer": true}))
                 }
                 "continued-after-recovery" => {
@@ -5380,6 +5477,19 @@ mod tests {
                 2,
                 "failure must occur after the live inventory is verified twice"
             );
+            drop(std::net::TcpStream::connect(address).unwrap());
+            network.join().unwrap();
+            return;
+        }
+        if compare_stream_status {
+            assert_eq!(call("publish-before-restart"), json!({"published":true}));
+            assert_eq!(call("stream-status"), json!({"streamViewer":true}));
+            assert!(!marker.exists());
+            assert!(!commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|method| method == "Page.startScreencast"));
             drop(std::net::TcpStream::connect(address).unwrap());
             network.join().unwrap();
             return;
