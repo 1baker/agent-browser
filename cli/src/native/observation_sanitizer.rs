@@ -1174,6 +1174,9 @@ fn log_restore_details(key: &str, outcome: &Value) {
         ) || !matches!(
             error,
             "returned_false"
+                | "undo:page_rewrote"
+                | "undo:style_mismatch"
+                | "undo:disconnected"
                 | "other_exception"
                 | "Error"
                 | "TypeError"
@@ -3146,6 +3149,19 @@ mod tests {
         ) else {
             return;
         };
+        let config = TestConfig::new();
+        let original = "+1 202-555-0142";
+        let detector = |_: &str, text: &str| {
+            Ok(text
+                .find(original)
+                .map(|start| site_detector::Span {
+                    start,
+                    end: start + original.len(),
+                    kind: site_detector::Kind::Person,
+                })
+                .into_iter()
+                .collect())
+        };
         let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
         let blank = base64::engine::general_purpose::STANDARD
             .encode(include_bytes!("test_fixtures/sanitizer/blank.png"));
@@ -3153,13 +3169,37 @@ mod tests {
             .encode(include_bytes!("test_fixtures/sanitizer/residual-phone.png"));
         let disconnect =
             json!({"reason": "undo:disconnected", "undo": false, "scopeVerified": true});
+        let style_rewrite = |scope_verified| {
+            json!({
+                "reason": "undo:page_rewrote", "undo": false, "scopeVerified": scope_verified,
+                "undoDetails": [
+                    {"kind": "style", "error": "undo:page_rewrote", "connected": true, "tag": "div", "ordinal": 0}
+                ],
+            })
+        };
         for (outcome, pixels, expected) in [
             (disconnect.clone(), &blank, Ok(())),
             (disconnect, &residual, Err("ocr_original_visible:[phone]")),
+            (style_rewrite(true), &blank, Ok(())),
             (
-                json!({"reason": "undo:page_rewrote", "undo": false, "scopeVerified": true}),
+                style_rewrite(true),
+                &residual,
+                Err("ocr_original_visible:[phone]"),
+            ),
+            (
+                style_rewrite(false),
                 &blank,
-                Ok(()),
+                Err("dom_redaction:restore_failed"),
+            ),
+            (
+                json!({
+                    "reason": "undo:failed", "undo": false,
+                    "undoDetails": [
+                        {"kind": "style", "error": "undo:style_mismatch", "connected": true, "tag": "div", "ordinal": 0}
+                    ],
+                }),
+                &blank,
+                Err("dom_redaction:restore_failed"),
             ),
             (
                 json!({"reason": "undo:disconnected", "undo": false, "scopeVerified": false}),
@@ -3195,13 +3235,25 @@ mod tests {
             let captures = Cell::new(0);
             let result = capture_with_detector(
                 &sanitizer,
-                None,
+                config.directory(),
                 &|expression| {
-                    std::future::ready(Ok(if expression.starts_with("(() => { const restore =") {
+                    let value = if expression.starts_with("(() => { const restore =") {
+                        assert!(expression.contains(original));
                         outcome.clone()
+                    } else if expression.ends_with("?.checkDetector?.()")
+                        || expression.ends_with(r#"?.checkDetector?.("pre_capture")"#)
+                    {
+                        json!(true)
+                    } else if expression.contains("?.applyDetector?.(") {
+                        assert!(expression.ends_with(r#"?.applyDetector?.(["[pending]"])"#));
+                        json!({"rendered": "[pending]", "positions": [[0, 0]]})
                     } else {
-                        json!({"ok": true, "expected": [], "originals": ["+1 202-555-0142"], "text": ""})
-                    }))
+                        json!({
+                            "ok": true, "expected": [], "originals": [], "text": "",
+                            "rendered": original, "nodes": [original], "positions": [[0, 0]],
+                        })
+                    };
+                    std::future::ready(Ok(value))
                 },
                 || async {
                     captures.set(captures.get() + 1);
@@ -3209,7 +3261,7 @@ mod tests {
                 },
                 None,
                 false,
-                None,
+                Some(&detector),
             )
             .await;
             assert_eq!(captures.get(), 1);
@@ -3234,6 +3286,9 @@ mod tests {
                     "undo:disconnected",
                     "undo:disconnected",
                     "undo:page_rewrote",
+                    "undo:page_rewrote",
+                    "undo:page_rewrote",
+                    "undo:failed",
                     "undo:disconnected",
                     "undo:disconnected",
                     "undo:failed",
@@ -3244,8 +3299,20 @@ mod tests {
                 .filter_map(|line| line.strip_prefix("sanitizer_dom_restore_detail "))
                 .map(|record| serde_json::from_str(record).unwrap())
                 .collect();
-            assert_eq!(details.len(), 1);
-            let mut detail = details.into_iter().next().unwrap();
+            assert_eq!(
+                details
+                    .iter()
+                    .map(|detail| detail["error"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                [
+                    "undo:page_rewrote",
+                    "undo:page_rewrote",
+                    "undo:page_rewrote",
+                    "undo:style_mismatch",
+                    "TypeError"
+                ]
+            );
+            let mut detail = details.into_iter().last().unwrap();
             let capture_id = detail.as_object_mut().unwrap().remove("captureId").unwrap();
             assert!(capture_id.as_str().is_some_and(|id| !id.is_empty()));
             assert_eq!(
@@ -3284,36 +3351,38 @@ mod tests {
         }
         let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
         let detector = |_: &str, _: &str| Ok(Vec::new());
-        let failure = capture_with_detector(
-            &sanitizer,
-            None,
-            &|expression| {
-                std::future::ready(Ok(
-                    if expression.ends_with(r#"?.checkDetector?.("pre_capture")"#) {
-                        json!(true)
-                    } else if expression.ends_with("?.checkDetector?.()") {
-                        json!("post_apply_rendered_text_changed")
-                    } else if expression.contains("?.applyDetector?.(") {
-                        json!({"rendered": ""})
-                    } else if expression.starts_with("(() => { const restore =") {
-                        json!({"reason": "undo:disconnected", "undo": false, "scopeVerified": true})
-                    } else {
-                        json!({
-                            "ok": true, "expected": [], "originals": [], "text": "",
-                            "nodes": [], "rendered": ""
-                        })
-                    },
-                ))
-            },
-            || async { Ok("must refuse before decoding".into()) },
-            None,
-            false,
-            Some(&detector),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(failure.error, UNMASKABLE);
-        assert_eq!(failure.detail, DETECTOR_APPLY_REFUSED);
+        for reason in ["undo:disconnected", "undo:page_rewrote"] {
+            let failure = capture_with_detector(
+                &sanitizer,
+                None,
+                &|expression| {
+                    std::future::ready(Ok(
+                        if expression.ends_with(r#"?.checkDetector?.("pre_capture")"#) {
+                            json!(true)
+                        } else if expression.ends_with("?.checkDetector?.()") {
+                            json!("post_apply_rendered_text_changed")
+                        } else if expression.contains("?.applyDetector?.(") {
+                            json!({"rendered": ""})
+                        } else if expression.starts_with("(() => { const restore =") {
+                            json!({"reason": reason, "undo": false, "scopeVerified": true})
+                        } else {
+                            json!({
+                                "ok": true, "expected": [], "originals": [], "text": "",
+                                "nodes": [], "rendered": ""
+                            })
+                        },
+                    ))
+                },
+                || async { Ok("must refuse before decoding".into()) },
+                None,
+                false,
+                Some(&detector),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(failure.error, UNMASKABLE);
+            assert_eq!(failure.detail, DETECTOR_APPLY_REFUSED);
+        }
     }
 
     #[tokio::test]

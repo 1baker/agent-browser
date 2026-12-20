@@ -20,6 +20,7 @@
     const undo = [];
     const checks = [];
     const textUndo = new Map();
+    const styleOwnership = [];
     const imageProperties = [
         "background-image", "mask-image", "border-image-source", "list-style-image",
         "-webkit-mask-box-image-source",
@@ -150,8 +151,12 @@
         const failed = checks.filter(([, check]) => !attempt(check));
         const rescannable = failed.every(([, , , ownership]) =>
             ownership && typeof attempt(ownership) === "string");
+        const textOwnershipLoss = Array.from(textUndo.values())
+            .some(ownership => typeof attempt(ownership) === "string");
+        const styleOwnershipLoss = styleOwnership.some(ownership => attempt(ownership) === "undo:page_rewrote");
         const scopeVerified = rescannable
-            && Array.from(textUndo.values()).some(ownership => typeof attempt(ownership) === "string")
+            && (textOwnershipLoss || styleOwnershipLoss)
+            && (!styleOwnershipLoss || failed.length === 0)
             && attempt(() => verifyReplacementScope(captureOriginals)) === true;
         const resetText = failed.filter(([reason]) => reason === "text_check_failed");
         const retry = failed.length > 0 && (!resetText.length
@@ -170,6 +175,8 @@
                 error = exceptionKind(exception);
             }
             if (result === true) continue;
+            if (result === "undo:page_rewrote" || result === "undo:style_mismatch"
+                || result === "undo:disconnected") error = result;
             failures.push(result);
             if (undoDetails.length === 16) {
                 truncated++;
@@ -213,22 +220,26 @@
             name, node.style.getPropertyValue(name), node.style.getPropertyPriority(name),
         ]);
         let applied = previous;
+        const ownership = () => node.getAttribute("style") !== applied ? "undo:page_rewrote" : null;
+        styleOwnership.push(ownership);
         registerUndo("style", node, () => {
-            if (node.getAttribute("style") !== applied) {
-                // Preserve page edits to unrelated declarations, but refuse the capture.
+            const reason = ownership();
+            if (reason) {
+                // Preserve page edits to unrelated declarations.
                 for (const [name, value, priority] of properties) {
                     if (node.style.getPropertyValue(name) !== declarations[name]
                         || node.style.getPropertyPriority(name) !== "important") continue;
                     if (value) node.style.setProperty(name, value, priority);
                     else node.style.removeProperty(name);
                 }
-                return false;
+                return reason;
             }
             // Restore the CSSOM too. A page policy can block style attribute parsing.
             node.style.cssText = originalCss;
             if (previous === null) node.removeAttribute("style");
             else node.setAttribute("style", previous);
-            return node.getAttribute("style") === previous && node.style.cssText === originalCss;
+            return node.getAttribute("style") === previous && node.style.cssText === originalCss
+                ? true : "undo:style_mismatch";
         });
         try {
             for (const [name, value] of Object.entries(declarations)) {
