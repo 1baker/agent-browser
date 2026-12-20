@@ -149,26 +149,37 @@
         delete globalThis[key];
         // Check before undo, but attempt every undo even on integrity failure.
         const failed = checks.filter(([, check]) => !attempt(check));
+        // Check tuples retain rule-edit ownership while the map tracks the latest
+        // edit per node, which may be a detector edit. Keep both release gates.
         const rescannable = failed.every(([, , , ownership]) =>
             ownership && typeof attempt(ownership) === "string");
         const textOwnershipLoss = Array.from(textUndo.values())
             .some(ownership => typeof attempt(ownership) === "string");
-        const styleOwnershipLoss = styleOwnership.some(ownership => attempt(ownership) === "undo:page_rewrote");
+        const rewrittenStyles = new Set();
+        for (const [node, ownership] of styleOwnership) {
+            if (attempt(ownership) === "undo:page_rewrote") rewrittenStyles.add(node);
+        }
+        const styleOwnershipLoss = rewrittenStyles.size > 0;
         const shouldVerifyScope = rescannable
             && (textOwnershipLoss || styleOwnershipLoss)
             && (!styleOwnershipLoss || failed.length === 0);
         const scopeFailure = shouldVerifyScope
             ? attempt(() => verifyReplacementScope(captureOriginals)) || "scan_error"
-            : "none";
+            : "not_run";
         const scopeVerified = shouldVerifyScope && scopeFailure === "none";
+        const resetText = failed.filter(([reason]) => reason === "text_check_failed");
+        const retry = failed.length > 0 && (!resetText.length
+            || resetText.every(([, , eligibleReset]) => attempt(() => eligibleReset?.()) === true));
         const scopeDetail = {
             rescannable, textOwnershipLoss, styleOwnershipLoss, replacementScopeClean: scopeVerified,
             failedChecks: failed.slice(0, 16).map(([reason]) => reason),
             scopeFailure,
+            retry,
+            textResetToOriginal: Math.min(16, resetText.filter(([, , , , text]) =>
+                text && attempt(() => text.node[text.property] === text.previous) === true).length),
+            parentStyleRewritten: Math.min(16, resetText.filter(([, , , , text]) =>
+                text && rewrittenStyles.has(attempt(() => text.node.parentElement))).length),
         };
-        const resetText = failed.filter(([reason]) => reason === "text_check_failed");
-        const retry = failed.length > 0 && (!resetText.length
-            || resetText.every(([, , eligibleReset]) => attempt(() => eligibleReset?.()) === true));
         const failures = [];
         const undoDetails = [];
         let truncated = 0;
@@ -198,13 +209,14 @@
             });
         }
         if (failures.some(reason => reason !== "undo:disconnected" && reason !== "undo:page_rewrote")) {
-            return { reason: "undo:failed", undo: false, undoDetails, truncated, scopeDetail };
+            return { reason: "undo:failed", undo: false, undoDetails, truncated, scopeDetail: { ...scopeDetail, retry: false } };
         }
         if (failures.length) {
             return {
                 reason: failures.includes("undo:disconnected") ? "undo:disconnected" : "undo:page_rewrote",
                 undo: false,
                 scopeVerified,
+                retry,
                 scopeDetail,
                 undoDetails,
                 truncated,
@@ -231,7 +243,7 @@
         ]);
         let applied = previous;
         const ownership = () => node.getAttribute("style") !== applied ? "undo:page_rewrote" : null;
-        styleOwnership.push(ownership);
+        styleOwnership.push([node, ownership]);
         registerUndo("style", node, () => {
             const reason = ownership();
             if (reason) {
@@ -695,7 +707,7 @@
             node[property] = next;
             checks.push(["text_check_failed", () => node[property] === next,
                 () => node[property] === previous && node.parentElement === parent
-                    && !leafGuard(parent) && leafPadding(parent) !== null, ownership]);
+                    && !leafGuard(parent) && leafPadding(parent) !== null, ownership, { node, property, previous }]);
         }
         const unmaskedText = maskedTextParents.size
             ? visibleText.filter(node => !maskedTextParents.has(node.parentElement)) : visibleText;
