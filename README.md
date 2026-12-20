@@ -3953,7 +3953,10 @@ pane to refit the next frame, or press Ctrl-C to return to the prompt.
 Use `stream view --help` for the frame rate, stale-frame limit, and fallback
 cell size. With tmux, enable Sixel for the matching outer terminal type, for
 example `set -as terminal-features 'xterm*:sixel'` on a Sixel-capable terminal.
-The viewer provides no agent-facing frame API and persists no frame data.
+For a retained managed session, enable streaming for that session and run
+`stream view`. The daemon authorizes the terminal connection, and the viewer
+shows the session’s active page until it closes or that page changes. Closing
+the last terminal viewer stops the screencast. Frames stay in memory.
 
 To bind to a specific port, set `AGENT_BROWSER_STREAM_PORT`:
 

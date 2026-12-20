@@ -647,6 +647,11 @@ fn bound_baker_jpeg(mut jpeg: String) -> Option<(u32, u32, String)> {
     Some((width, height, jpeg))
 }
 
+pub(crate) struct RetainedStreamPage {
+    pub(crate) client: std::sync::Arc<agent_browser_cdp::client::CdpClient>,
+    pub(crate) session_id: String,
+}
+
 enum BrowserRuntimeCommand {
     RefreshChromiumQ {
         binding: Box<WorkerRefresh>,
@@ -663,6 +668,11 @@ enum BrowserRuntimeCommand {
         tab: ManagedBrowserTab,
         request: super::manager_effect_policy::Request,
         reply: mpsc::Sender<Result<super::manager_effect_policy::WorkerView, String>>,
+    },
+    RetainedStreamPage {
+        browser: ManagedBrowserInstance,
+        tab: ManagedBrowserTab,
+        reply: mpsc::Sender<Result<RetainedStreamPage, String>>,
     },
     ObserveOwnedTargetUrl {
         browser: ManagedBrowserInstance,
@@ -1012,6 +1022,22 @@ impl RetainedBrokerRuntime {
         reply
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "broker_retained_worker_unavailable")?
+    }
+
+    pub(crate) fn retained_stream_page(
+        &self,
+        browser: ManagedBrowserInstance,
+        tab: ManagedBrowserTab,
+    ) -> Result<RetainedStreamPage, String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            BrowserRuntimeCommand::RetainedStreamPage {
+                browser,
+                tab,
+                reply,
+            },
+            receiver,
+        )
     }
 
     pub(crate) fn capture(
@@ -1708,6 +1734,42 @@ fn run_browser_worker(
                         }
                     }
                     super::manager_effect_policy::inspect_worker(state, &request)
+                })();
+                let _ = reply.send(result);
+            }
+            BrowserRuntimeCommand::RetainedStreamPage {
+                browser,
+                tab,
+                reply,
+            } => {
+                let result = (|| {
+                    if cache_preparations.contains_key(&browser.id)
+                        || tab.browser_id != browser.id
+                        || !browser.active_session_ids.contains(&tab.session_id)
+                    {
+                        return Err("retained_stream_target_changed".into());
+                    }
+                    let manager = browsers
+                        .get_mut(&browser.id)
+                        .filter(|state| state.browser_session_manager_owned)
+                        .and_then(|state| state.browser.as_mut())
+                        .ok_or("retained_stream_worker_unavailable")?;
+                    if manager.get_cdp_url() != browser.cdp_endpoint
+                        || manager.browser_pid().is_some_and(|pid| pid != browser.pid)
+                        || manager.poll_process_exit().is_some()
+                        || !recorded_browser_process_exists(&browser)
+                    {
+                        return Err("retained_stream_owner_changed".into());
+                    }
+                    let session_id = manager
+                        .page_session_for_target(&tab.target_id)
+                        .filter(|id| !id.is_empty())
+                        .ok_or("retained_stream_page_not_attached")?
+                        .to_owned();
+                    Ok(RetainedStreamPage {
+                        client: manager.client.clone(),
+                        session_id,
+                    })
                 })();
                 let _ = reply.send(result);
             }

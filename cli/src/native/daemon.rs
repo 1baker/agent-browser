@@ -1859,6 +1859,37 @@ impl RuntimeHostRouter {
             }),
         }
     }
+    async fn terminal_stream_endpoint(&self, lane: &str) -> Result<Value, &'static str> {
+        let registered = self
+            .lanes
+            .get(lane)
+            .ok_or("stream view: no active stream for session")?;
+        let server = registered
+            .stream_server
+            .filter(|server| !server.is_shutting_down())
+            .ok_or("stream view: no active stream for session")?;
+        let mut endpoint = serde_json::json!({"enabled": true, "port": server.port()});
+        if self.ordinary_dispatch_fence.is_none() {
+            let host = self.browser_sessions.clone();
+            let profile = registered.config.runtime_profile;
+            let lane = lane.to_owned();
+            let target = tokio::task::spawn_blocking(move || {
+                super::browser_session_host::RetainedStreamTarget::lookup(
+                    &host,
+                    &lane,
+                    profile.as_deref(),
+                )
+            })
+            .await
+            .map_err(|_| "stream view: retained lookup unavailable")?
+            .map_err(|_| "stream view: retained target unavailable")?;
+            if let Some(target) = target {
+                endpoint["terminalTicket"] = Value::String(server.issue_terminal_ticket(target)?);
+            }
+        }
+        Ok(endpoint)
+    }
+
     async fn try_handle_browser_session_handoff(&self, command: Value) -> Option<Value> {
         let id = command.get("id").cloned().unwrap_or(Value::Null);
         if super::browser_session_host::existing_native_task_handoff(&command) {
@@ -2573,18 +2604,11 @@ async fn handle_connection<S>(
                     {
                         Err("stream view: lane config is not accepted")
                     } else {
-                        router
-                            .lanes
-                            .get(&lane_session)
-                            .and_then(|lane| lane.stream_server)
-                            .filter(|server| !server.is_shutting_down())
-                            .map(|server| server.port())
-                            .ok_or("stream view: no active stream for session")
+                        router.terminal_stream_endpoint(&lane_session).await
                     };
                     let response = match result {
-                        Ok(port) => serde_json::json!({
-                            "id": cmd["id"], "success": true,
-                            "data": {"enabled": true, "port": port},
+                        Ok(endpoint) => serde_json::json!({
+                            "id": cmd["id"], "success": true, "data": endpoint,
                         }),
                         Err(error) => serde_json::json!({
                             "id": cmd["id"], "success": false, "error": error,

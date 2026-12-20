@@ -35,6 +35,7 @@ pub(super) async fn accept_loop(
     mut shutdown_rx: watch::Receiver<bool>,
     session_name: String,
     ordinary_admission: Option<OrdinaryStreamAdmission>,
+    terminal: Arc<super::terminal::TerminalStream>,
 ) {
     let session_name: Arc<str> = Arc::from(session_name);
     let ordinary_shutdown = ordinary_admission.as_ref().map(|_| watch::channel(false));
@@ -92,6 +93,7 @@ pub(super) async fn accept_loop(
                     connection_shutdown,
                     session_name.clone(),
                     ordinary,
+                    Arc::clone(&terminal),
                 );
                 if scoped {
                     ordinary_connections.spawn(connection);
@@ -164,6 +166,7 @@ async fn handle_connection(
     shutdown_rx: watch::Receiver<bool>,
     session_name: Arc<str>,
     ordinary: Option<OrdinaryClient>,
+    terminal: Arc<super::terminal::TerminalStream>,
 ) {
     if ordinary.is_none() {
         let mut buf = [0u8; 4096];
@@ -183,6 +186,10 @@ async fn handle_connection(
                 &client_slot,
             )
             .await;
+            return;
+        }
+        if request_path(&request) == Some(super::TERMINAL_PATH) {
+            terminal.serve(stream, shutdown_rx).await;
             return;
         }
         if let Some(proxy_port) = stream_proxy_port(&request) {
@@ -596,7 +603,7 @@ async fn handle_client_message(msg: &str, client: &CdpClient, session_id: Option
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Publication {
+pub(super) enum Publication {
     Continue,
     HeldBeforeWrite,
     HeldInFlight,
@@ -650,11 +657,11 @@ async fn publish<S: futures_util::Sink<Message> + Unpin>(
     .await
 }
 
-async fn send_projection<S: futures_util::Sink<Message> + Unpin>(
+pub(super) async fn send_projection<S: futures_util::Sink<Message> + Unpin, Lease>(
     socket: &mut S,
     message: Message,
     permitted: &impl Fn() -> bool,
-    projection: &impl Fn() -> Result<Box<dyn Send>, String>,
+    projection: &impl Fn() -> Result<Lease, String>,
 ) -> Publication {
     use std::{future::Future, task::Poll};
 

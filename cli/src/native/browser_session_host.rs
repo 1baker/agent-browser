@@ -32,6 +32,162 @@ pub(crate) type DefaultBrowserSessionHost = BrowserSessionHost<
 pub(crate) type SharedBrowserSessionHost =
     std::sync::Arc<std::sync::Mutex<Option<DefaultBrowserSessionHost>>>;
 
+/// A terminal lookup pins one retained session's current tab in the existing owner.
+#[derive(Clone)]
+pub(crate) struct RetainedStreamTarget {
+    host: SharedBrowserSessionHost,
+    owner_generation: String,
+    lane: String,
+    session_id: String,
+    browser: ManagedBrowserInstance,
+    tab: ManagedBrowserTab,
+}
+
+impl RetainedStreamTarget {
+    pub(crate) fn lookup(
+        shared: &SharedBrowserSessionHost,
+        lane: &str,
+        profile: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let owner = shared
+            .lock()
+            .map_err(|_| "retained_stream_owner_unavailable")?;
+        let Some(owner) = owner.as_ref() else {
+            let registered = BrowserSessionSqliteStore::default_session_state_read_only()?
+                .is_some_and(|state| state.sessions.values().any(|row| row.name == lane));
+            return if registered {
+                Err("retained_stream_owner_unavailable".into())
+            } else {
+                Ok(None)
+            };
+        };
+        let mut sessions = owner
+            .persisted_state
+            .sessions
+            .values()
+            .filter(|row| row.name == lane);
+        let Some(session) = sessions.next() else {
+            return Ok(None);
+        };
+        if sessions.next().is_some() || profile.is_some_and(|id| id != session.profile_id) {
+            return Err("retained_stream_lane_mismatch".into());
+        }
+        let browser = owner
+            .persisted_state
+            .browsers
+            .get(&session.browser_id)
+            .ok_or("retained_stream_owner_unavailable")?
+            .clone();
+        let tab = session
+            .current_tab_id
+            .as_ref()
+            .and_then(|id| owner.persisted_state.tabs.get(id))
+            .ok_or("retained_stream_target_unavailable")?
+            .clone();
+        let target = Self {
+            host: shared.clone(),
+            owner_generation: owner.instance_generation.clone(),
+            lane: lane.into(),
+            session_id: session.id.clone(),
+            browser,
+            tab,
+        };
+        if !target.matches_owner(owner)
+            || owner.persistence.load_session_state()? != owner.persisted_state
+        {
+            return Err("retained_stream_target_changed".into());
+        }
+        Ok(Some(target))
+    }
+
+    fn matches_owner(&self, owner: &DefaultBrowserSessionHost) -> bool {
+        owner.instance_generation == self.owner_generation
+            && self.matches_state(&owner.persisted_state)
+            && self.matches_state(&owner.state)
+    }
+
+    fn matches_state(&self, state: &BrowserSessionState) -> bool {
+        state
+            .sessions
+            .values()
+            .filter(|row| row.name == self.lane)
+            .count()
+            == 1
+            && state.sessions.get(&self.session_id).is_some_and(|session| {
+                session.name == self.lane
+                    && session.expires_at_ms > current_unix_ms()
+                    && session.browser_id == self.browser.id
+                    && session.profile_id == self.browser.profile_id
+                    && session.current_tab_id.as_ref() == Some(&self.tab.id)
+            })
+            && state.browsers.get(&self.browser.id).is_some_and(|browser| {
+                browser.pid == self.browser.pid
+                    && browser.cdp_endpoint == self.browser.cdp_endpoint
+                    && browser.profile_id == self.browser.profile_id
+                    && browser.active_session_ids.contains(&self.session_id)
+            })
+            && !state.idle_closed_browsers.contains_key(&self.browser.id)
+            && state.tabs.get(&self.tab.id).is_some_and(|tab| {
+                tab.session_id == self.session_id
+                    && tab.browser_id == self.browser.id
+                    && tab.target_id == self.tab.target_id
+            })
+    }
+
+    pub(crate) fn currentness(&self) -> Option<bool> {
+        match self.host.try_lock() {
+            Ok(host) => Some(host.as_ref().is_some_and(|owner| self.matches_owner(owner))),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => Some(false),
+        }
+    }
+
+    pub(crate) fn projection_owner(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<DefaultBrowserSessionHost>>, String> {
+        let owner = self
+            .host
+            .try_lock()
+            .map_err(|_| "retained_stream_owner_unavailable")?;
+        if owner.as_ref().is_some_and(|host| self.matches_owner(host)) {
+            Ok(owner)
+        } else {
+            Err("retained_stream_target_changed".into())
+        }
+    }
+
+    pub(crate) fn same_page(&self, other: &Self) -> bool {
+        self.owner_generation == other.owner_generation
+            && self.session_id == other.session_id
+            && self.browser.id == other.browser.id
+            && self.browser.pid == other.browser.pid
+            && self.browser.cdp_endpoint == other.browser.cdp_endpoint
+            && self.tab.id == other.tab.id
+            && self.tab.target_id == other.tab.target_id
+    }
+
+    pub(crate) fn attached_page(
+        &self,
+    ) -> Result<super::browser_session_runtime::RetainedStreamPage, String> {
+        let owner = self
+            .host
+            .lock()
+            .map_err(|_| "retained_stream_owner_unavailable")?;
+        let owner = owner
+            .as_ref()
+            .filter(|owner| self.matches_owner(owner))
+            .ok_or("retained_stream_target_changed")?;
+        if owner.persistence.load_session_state()? != owner.persisted_state {
+            return Err("retained_stream_target_changed".into());
+        }
+        owner
+            .retained_broker_runtime
+            .as_ref()
+            .ok_or("retained_stream_worker_unavailable")?
+            .retained_stream_page(self.browser.clone(), self.tab.clone())
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn effect_policy_fixture_host(
     state: BrowserSessionState,
@@ -4284,6 +4440,228 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_stream_viewer_receives_frame_after_attach() {
+        chromiumq_fixture("retained_stream_viewer_receives_frame_after_attach");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn retained_stream_fixture_exchange(
+        client: &mut tokio::io::BufReader<tokio::net::UnixStream>,
+        action: &str,
+        existing_only: bool,
+    ) -> serde_json::Value {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let request = crate::runtime_host::attach_lane(
+            serde_json::json!({
+                "id": action,
+                "action": action,
+                "existing_only": existing_only,
+                "noLaunch": existing_only,
+                "_agentBrowserAuthToken": "public-synthetic-cache-auth",
+            }),
+            super::super::remote_view::open::chromiumq::SESSION,
+        );
+        client
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.read_line(&mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn retained_stream_fixture_jpeg() -> Vec<u8> {
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        jpeg.into_inner()
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn check_retained_stream_viewer(socket_dir: PathBuf, host: DefaultBrowserSessionHost) {
+        use base64::Engine;
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{json, Value};
+        use tokio::io::BufReader;
+        use tokio::net::{TcpStream, UnixStream};
+        use tokio::time::{timeout, Duration};
+        use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
+
+        async fn receive_frame(
+            viewer: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+            jpeg: &[u8],
+        ) {
+            timeout(Duration::from_secs(3), async {
+                let mut active = false;
+                while let Some(message) = viewer.next().await {
+                    let data: Value = serde_json::from_str(message.unwrap().to_text().unwrap()).unwrap();
+                    if data["type"] == "status" {
+                        eprintln!("retained viewer status: {data}");
+                        active = data["connected"] == true && data["screencasting"] == true;
+                    } else if data["type"] == "frame" {
+                        let payload = base64::engine::general_purpose::STANDARD
+                            .decode(data["data"].as_str().unwrap()).unwrap();
+                        assert_eq!(payload, jpeg, "frame came from an unrelated CDP session");
+                        assert!(active, "frame arrived without active stream status");
+                        return;
+                    }
+                }
+                panic!("retained viewer closed instead of receiving the active page");
+            }).await.expect("retained tab list succeeded but the viewer did not receive a frame with an active screencast");
+        }
+
+        fn assert_frames_not_persisted(root: &Path, jpeg: &[u8], encoded: &[u8]) {
+            for entry in fs::read_dir(root).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    assert_frames_not_persisted(&entry.path(), jpeg, encoded);
+                } else if kind.is_file() {
+                    let bytes = fs::read(entry.path()).unwrap();
+                    assert!(!bytes.windows(jpeg.len()).any(|window| window == jpeg));
+                    assert!(!bytes.windows(encoded.len()).any(|window| window == encoded));
+                }
+            }
+        }
+
+        let fixture = super::super::daemon::RetainedBrokerSocketFixture::new(
+            socket_dir.clone(),
+            "host-default",
+            host,
+        );
+        let (client, socket) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move { fixture.serve(socket).await });
+        let mut client = BufReader::new(client);
+        let enabled = retained_stream_fixture_exchange(&mut client, "stream_enable", false).await;
+        assert_eq!(enabled["success"], true, "{enabled}");
+        assert_eq!(enabled["data"]["screencasting"], false, "{enabled}");
+        let tabs = retained_stream_fixture_exchange(&mut client, "tab_list", false).await;
+        assert_eq!(
+            tabs["success"], true,
+            "retained lane is unreachable: {tabs}"
+        );
+        let initial = retained_stream_fixture_exchange(&mut client, "stream_status", false).await;
+        assert_eq!(initial["data"]["screencasting"], false, "{initial}");
+        let status = retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+        assert_eq!(status["success"], true);
+        let port = status["data"]["port"].as_u64().unwrap();
+        let port_hex = format!("{port:04X}");
+        let listeners: Vec<_> = ["/proc/net/tcp", "/proc/net/tcp6"]
+            .into_iter()
+            .flat_map(|path| {
+                fs::read_to_string(path)
+                    .unwrap_or_default()
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| {
+                        let mut fields = line.split_whitespace().skip(1);
+                        let address = fields.next()?;
+                        let state = fields.nth(1)?;
+                        (state == "0A" && address.ends_with(&format!(":{port_hex}")))
+                            .then(|| address.to_owned())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(listeners, [format!("0100007F:{port_hex}")]);
+
+        let endpoint = crate::output::stream_status_endpoint(&status["data"]).unwrap();
+        let reserved = format!("{endpoint}{}", crate::native::stream::TERMINAL_PATH);
+        assert!(tokio_tungstenite::connect_async(reserved).await.is_err());
+        let request = crate::stream_view::viewer_request(&status["data"]).unwrap();
+        let (mut viewer, _) = tokio_tungstenite::connect_async(request.clone())
+            .await
+            .unwrap();
+        let jpeg = retained_stream_fixture_jpeg();
+        receive_frame(&mut viewer, &jpeg).await;
+        assert!(
+            tokio_tungstenite::connect_async(request).await.is_err(),
+            "ticket replay succeeded"
+        );
+
+        let active = retained_stream_fixture_exchange(&mut client, "stream_status", false).await;
+        assert_eq!(active["data"]["connected"], true, "{active}");
+        assert_eq!(active["data"]["screencasting"], true, "{active}");
+        let (mut bare, _) = tokio_tungstenite::connect_async(endpoint).await.unwrap();
+        assert!(timeout(Duration::from_millis(150), async {
+            while let Some(Ok(message)) = bare.next().await {
+                let data: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert_ne!(
+                    data["type"], "frame",
+                    "bare root viewer received a retained frame"
+                );
+                assert_ne!(data["connected"], true);
+            }
+        })
+        .await
+        .is_err());
+
+        let second_status =
+            retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+        let (mut second, _) = tokio_tungstenite::connect_async(
+            crate::stream_view::viewer_request(&second_status["data"]).unwrap(),
+        )
+        .await
+        .unwrap();
+        receive_frame(&mut second, &jpeg).await;
+        viewer
+            .send(Message::Text(
+                json!({"type":"input_mouse","eventType":"mousePressed",
+            "x":10,"y":20,"button":"left","clickCount":1})
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let closed = timeout(Duration::from_secs(3), viewer.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Close(Some(close)) = closed else {
+            panic!("input was not rejected");
+        };
+        assert_eq!(
+            close.code,
+            tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy
+        );
+        let remaining = retained_stream_fixture_exchange(&mut client, "stream_status", false).await;
+        assert_eq!(remaining["data"]["screencasting"], true, "{remaining}");
+        second.close(None).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let status =
+                    retained_stream_fixture_exchange(&mut client, "stream_status", false).await;
+                if status["data"]["screencasting"] == false {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("last terminal viewer did not stop the screencast");
+        bare.close(None).await.unwrap();
+        assert_frames_not_persisted(
+            &socket_dir,
+            &jpeg,
+            base64::engine::general_purpose::STANDARD
+                .encode(&jpeg)
+                .as_bytes(),
+        );
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
     fn chromiumq_fixture(case: &str) {
         use serde_json::{json, Value};
         use std::io::{BufRead, BufReader};
@@ -4293,6 +4671,7 @@ mod tests {
 
         const CHILD_MODE: &str = "AB_CHROMIUMQ_FIXTURE_CHILD_MODE";
         let test = format!("native::browser_session_host::tests::{case}");
+        let stream_viewer = case == "retained_stream_viewer_receives_frame_after_attach";
         let post_recovery = case.starts_with("recover_attachment_");
         let missing_worker = case == "recover_attachment_refuses_unverified_worker";
         const HANDOFF: &str = "fixture-handoff";
@@ -4360,6 +4739,39 @@ mod tests {
                     };
                     crate::run_attachment_recovery(session, handoff);
                     return;
+                }
+                "stream-viewer" => {
+                    let store = BrowserSessionSqliteStore::default_sqlite().unwrap();
+                    let mut catalog = store.load_profile_catalog().unwrap().catalog;
+                    let chromiumq = super::super::remote_view::open::chromiumq::PROFILE;
+                    catalog.profiles.insert(
+                        chromiumq.into(),
+                        BrowserProfileCatalogEntry {
+                            id: chromiumq.into(),
+                            name: chromiumq.into(),
+                            user_data_dir:
+                                super::super::remote_view::open::chromiumq::configured_profile_path(
+                                    None,
+                                )
+                                .unwrap()
+                                .into_os_string()
+                                .into_string()
+                                .unwrap(),
+                            kind: agent_browser_service_model::BrowserProfileKind::Named,
+                        },
+                    );
+                    store.save_profile_catalog(&catalog).unwrap();
+                    let mut host = load_default_browser_session_host().unwrap();
+                    let browser = host.state.browsers["fixture-browser"].clone();
+                    let _ = host.manager().unwrap();
+                    assert_eq!(host.effects.browser_is_live(&browser), Ok(true));
+                    let socket_dir = crate::connection::get_socket_dir();
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(check_retained_stream_viewer(socket_dir, host));
+                    Ok(json!({"streamViewer": true}))
                 }
                 "continued-after-recovery" => {
                     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -4713,6 +5125,12 @@ mod tests {
                 &base64::engine::general_purpose::STANDARD,
                 png.into_inner(),
             );
+            let jpeg = stream_viewer.then(|| {
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    retained_stream_fixture_jpeg(),
+                )
+            });
             let target_ids = || {
                 if server_use_recovery_census.load(Ordering::Relaxed) {
                     return serde_json::from_value(relationships["targets"].clone()).unwrap();
@@ -4821,6 +5239,25 @@ mod tests {
                             socket.send(Message::Text(json!({
                                 "id":command["id"], "result":result
                             }).to_string())).await.unwrap();
+                            if let Some(jpeg) = &jpeg {
+                                if method == "Page.startScreencast" {
+                                    assert_eq!(command["sessionId"], "cdp-fixture-target");
+                                    for (session, data, ack) in [
+                                        ("cdp-peer-target", "not-the-active-page", 4),
+                                        ("cdp-fixture-target", jpeg.as_str(), 5),
+                                    ] {
+                                        socket.send(Message::Text(json!({
+                                            "method":"Page.screencastFrame","sessionId":session,
+                                            "params":{"data":data,"sessionId":ack,"metadata":{"deviceWidth":2,"deviceHeight":2}}
+                                        }).to_string())).await.unwrap();
+                                    }
+                                } else if method == "Page.screencastFrameAck" {
+                                    assert_eq!(command["sessionId"], "cdp-fixture-target");
+                                    assert_eq!(command["params"]["sessionId"], 5);
+                                } else if method == "Page.stopScreencast" {
+                                    assert_eq!(command["sessionId"], "cdp-fixture-target");
+                                }
+                            }
                             if method == "Browser.getVersion" && disconnect_first_worker {
                                 disconnect_first_worker = false;
                                 socket.close(None).await.unwrap();
@@ -4941,6 +5378,38 @@ mod tests {
                 2,
                 "failure must occur after the live inventory is verified twice"
             );
+            drop(std::net::TcpStream::connect(address).unwrap());
+            network.join().unwrap();
+            return;
+        }
+        if stream_viewer {
+            assert_eq!(call("publish-before-restart"), json!({"published":true}));
+            assert_eq!(call("stream-viewer"), json!({"streamViewer":true}));
+            let methods = commands.lock().unwrap();
+            assert_eq!(
+                methods
+                    .iter()
+                    .filter(|method| *method == "Page.startScreencast")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                methods
+                    .iter()
+                    .filter(|method| *method == "Page.stopScreencast")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                methods
+                    .iter()
+                    .filter(|method| *method == "Page.screencastFrameAck")
+                    .count(),
+                1
+            );
+            assert!(!methods.iter().any(|method| method.starts_with("Input.")));
+            drop(methods);
+            assert!(!marker.exists());
             drop(std::net::TcpStream::connect(address).unwrap());
             network.join().unwrap();
             return;

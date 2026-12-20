@@ -27,6 +27,10 @@ Repeating `stream enable` with no port, port zero, or the current port returns t
 
 `stream status` returns the enabled state, active port, browser connection state, and whether screencasting is active. `stream disable` tears the server down and removes the session's `.stream` metadata file.
 
+## Watch a retained managed session
+
+Enable streaming for the session, then run `agent-browser --session <name> stream view` in a Sixel terminal. The terminal lookup authorizes a read-only loopback connection to the active page. Closing the last terminal viewer stops the screencast. Frames stay in memory.
+
 ## Service-owned CDP streams
 
 Service browser records can expose the same stream server through a `cdp_screencast` `viewStreams` entry for local headless, local headed, and attached CDP browsers. When ready, the stream includes `controlInput="cdp_input"` plus loopback `url`, `frameUrl`, and `externalUrl` values that the dashboard can embed from browser rows or tab details.

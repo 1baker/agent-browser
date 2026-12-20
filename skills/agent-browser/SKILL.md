@@ -548,4 +548,6 @@ The default disposable session inactivity limit is 30 minutes.
 ### Human terminal viewing
 
 `agent-browser stream view` is an operator command for an interactive Sixel
-terminal. For agent observations, use the browser observation tools above.
+terminal. On an enabled retained managed session, it uses the authenticated
+daemon lookup to display the active page. Closing the last viewer stops the
+screencast. For agent observations, use the browser observation tools above.

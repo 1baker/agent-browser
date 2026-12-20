@@ -91,11 +91,16 @@ pub(crate) mod action_commands {
             Some(server) => server.is_screencasting().await,
             None => false,
         };
+        let retained_screencasting = match state.stream_server.as_ref() {
+            Some(server) => server.retained_screencasting().await,
+            None => false,
+        };
         json!(
             { "enabled" : state.stream_server.is_some(), "port" : state.stream_server
             .as_ref().map(| server | Value::from(server.port())).unwrap_or(Value::Null),
-            "connected" : connected, "screencasting" : connected && (state.screencasting
-            || runtime_screencasting), }
+            "connected" : connected || retained_screencasting,
+            "screencasting" : retained_screencasting || (connected && (state.screencasting
+            || runtime_screencasting)), }
         )
     }
     /// Ensure streaming without replacing an existing listener for an omitted, zero, or matching port.
