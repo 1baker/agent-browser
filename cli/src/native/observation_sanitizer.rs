@@ -1171,7 +1171,7 @@ fn scope_detail_record(key: &str, detail: &Value) -> Option<Value> {
     let scope_failure = detail["scopeFailure"].as_str()?;
     // Validate the entire record before logging. No arbitrary page fields or
     // arbitrary strings may survive, even alongside otherwise valid fields.
-    if fields.len() != 9
+    if fields.len() != 11
         || [
             "rescannable",
             "textOwnershipLoss",
@@ -1181,9 +1181,15 @@ fn scope_detail_record(key: &str, detail: &Value) -> Option<Value> {
         ]
         .iter()
         .any(|field| !detail[*field].is_boolean())
-        || ["textResetToOriginal", "parentStyleRewritten"]
-            .iter()
-            .any(|field| !detail[*field].as_u64().is_some_and(|count| count <= 16))
+        || [
+            "textResetToOriginal",
+            "parentStyleRewritten",
+            "supersededChecks",
+            "duplicateStyleRegistrations",
+        ]
+        .iter()
+        .any(|field| !detail[*field].as_u64().is_some_and(|count| count <= 16))
+        || detail["supersededChecks"].as_u64()? > failed_checks.len() as u64
         || failed_checks.len() > 16
         || failed_checks
             .iter()
@@ -3198,9 +3204,10 @@ mod tests {
     fn scope_detail_rejects_malformed_and_payload_bearing_records() {
         let valid = json!({
             "rescannable": true, "textOwnershipLoss": false, "styleOwnershipLoss": true,
-            "replacementScopeClean": false, "failedChecks": [],
-            "scopeFailure": "body_text",
+            "replacementScopeClean": false, "failedChecks": ["text_check_failed"],
+            "scopeFailure": "not_run",
             "retry": false, "textResetToOriginal": 0, "parentStyleRewritten": 0,
+            "supersededChecks": 1, "duplicateStyleRegistrations": 4,
         });
         let mut expected = valid.clone();
         expected["captureId"] = json!("fixture-capture");
@@ -3225,6 +3232,10 @@ mod tests {
             ("textResetToOriginal", json!(17)),
             ("textResetToOriginal", json!(1.5)),
             ("parentStyleRewritten", json!(-1)),
+            ("supersededChecks", json!(2)),
+            ("supersededChecks", json!("fixture private text")),
+            ("duplicateStyleRegistrations", json!(17)),
+            ("duplicateStyleRegistrations", json!(1.5)),
             ("parentStyleRewritten", json!("fixture private text")),
         ] {
             let mut detail = valid.clone();
@@ -3280,6 +3291,7 @@ mod tests {
             "replacementScopeClean": false, "failedChecks": [],
             "scopeFailure": "body_text",
             "retry": false, "textResetToOriginal": 0, "parentStyleRewritten": 0,
+            "supersededChecks": 0, "duplicateStyleRegistrations": 0,
         });
         let style_rewrite = |scope_verified| {
             let detail = if scope_verified {
@@ -3543,6 +3555,7 @@ mod tests {
                 "replacementScopeClean": false, "failedChecks": vec!["text_check_failed"; 4],
                 "scopeFailure": "not_run", "retry": true,
                 "textResetToOriginal": 4, "parentStyleRewritten": 4,
+                "supersededChecks": 0, "duplicateStyleRegistrations": 0,
             },
         });
         for (first_restore, second_restore, expected_captures, success, mask_text) in [

@@ -101,6 +101,7 @@ test("reports one payload-free detail when a text undo throws", () => {
             rescannable: true, textOwnershipLoss: false, styleOwnershipLoss: false,
             replacementScopeClean: false, failedChecks: [], scopeFailure: "not_run",
             retry: false, textResetToOriginal: 0, parentStyleRewritten: 0,
+            supersededChecks: 0, duplicateStyleRegistrations: 0,
         },
         undoDetails: [{ kind: "text", error: "TypeError", connected: true, tag: "other", ordinal: 0 }],
         truncated: 0,
@@ -231,6 +232,7 @@ test("reports a redacted text reset after the report as integrity drift with suc
             rescannable: false, textOwnershipLoss: false, styleOwnershipLoss: false,
             replacementScopeClean: false, failedChecks: ["text_check_failed"], scopeFailure: "not_run",
             retry: false, textResetToOriginal: 1, parentStyleRewritten: 0,
+            supersededChecks: 0, duplicateStyleRegistrations: 0,
         },
     });
     assert.equal(text.data, original);
@@ -267,6 +269,7 @@ test("offers a fresh capture when four styled divs are rewritten and their text 
         rescannable: false, textOwnershipLoss: false, styleOwnershipLoss: true,
         replacementScopeClean: false, failedChecks: Array(4).fill("text_check_failed"),
         scopeFailure: "not_run", retry: true, textResetToOriginal: 4, parentStyleRewritten: 4,
+        supersededChecks: 0, duplicateStyleRegistrations: 0,
     });
 });
 
@@ -288,6 +291,74 @@ test("distinguishes rule-check ownership from the latest detector undo on the sa
     assert.equal(page.rendered(), original);
 });
 
+test("reports four overlapping edits and restores both style registrations in reverse", () => {
+    const parts = Array.from({ length: 4 }, (_, index) => `owner${index}@example.test and Sample Person`);
+    const replacements = parts.map(() => "[email] and [person]");
+    const expression = `${script.trim()}(${JSON.stringify(legacyEmailPatterns)}, "restoreFixture", "(?!)", "(?!)", true, false)`;
+    const page = evaluate({
+        parts,
+        elements: Array.from({ length: 4 }, () => ({ localName: "div", isConnected: true })),
+    }, expression, undefined, ({ document, elements }) => {
+        // Visit each standalone style target twice, with a different computed
+        // image property each time. Both visits use the real suppression path.
+        const styleTargets = new Set(elements.slice(1));
+        const walk = document.createTreeWalker;
+        document.createTreeWalker = root => {
+            const walker = walk(root);
+            let repeat;
+            return {
+                nextNode() {
+                    if (repeat) {
+                        const node = repeat;
+                        repeat = undefined;
+                        node.backgroundImage = "none";
+                        node.maskImage = 'url("fixture-mask.png")';
+                        return node;
+                    }
+                    const node = walker.nextNode();
+                    if (styleTargets.has(node)) {
+                        repeat = node;
+                        node.backgroundImage = 'url("fixture-background.png")';
+                        node.maskImage = "none";
+                    }
+                    return node;
+                },
+            };
+        };
+        const computed = document.defaultView.getComputedStyle;
+        document.defaultView.getComputedStyle = (node, pseudo) => {
+            const style = computed(node, pseudo);
+            if (!styleTargets.has(node) || pseudo) return style;
+            return {
+                ...style,
+                getPropertyValue: name => name === "mask-image"
+                    ? node.style.getPropertyValue(name) || node.maskImage
+                    : style.getPropertyValue(name),
+            };
+        };
+    });
+    assert.equal(page.report.ok, true);
+    const restore = page.context.restoreFixture;
+    assert.equal(restore.applyDetector(replacements).rendered, replacements.join(""));
+    assert.equal(restore.checkDetector("post_capture"), true);
+    const firstText = page.document.nodes[1];
+    firstText.data = "Unscanned fixture text";
+    assert.equal(restore.checkDetector("post_capture"), "post_apply_edit_mismatch");
+    firstText.data = replacements[0];
+    const outcome = JSON.parse(JSON.stringify(restore.outcome(["Sample Person"])));
+    assert.deepEqual(outcome, {
+        reason: "integrity:text_check_failed", undo: true, retry: false,
+        scopeDetail: {
+            failedChecks: Array(4).fill("text_check_failed"), rescannable: true,
+            textOwnershipLoss: false, styleOwnershipLoss: true, textResetToOriginal: 0,
+            parentStyleRewritten: 0, retry: false, scopeFailure: "not_run", replacementScopeClean: false,
+            supersededChecks: 4, duplicateStyleRegistrations: 4,
+        },
+    });
+    assert.equal(page.rendered(), parts.join(""));
+    assert.ok(page.elements.slice(1).every(node => node.getAttribute("style") === null));
+});
+
 test("qualifies a reset text leaf and reuses an opaque overlay on the fresh capture", () => {
     const original = "fixture@example.test";
     const patterns = JSON.stringify(legacyEmailPatterns);
@@ -304,6 +375,7 @@ test("qualifies a reset text leaf and reuses an opaque overlay on the fresh capt
             rescannable: false, textOwnershipLoss: false, styleOwnershipLoss: false,
             replacementScopeClean: false, failedChecks: ["text_check_failed"], scopeFailure: "not_run",
             retry: true, textResetToOriginal: 1, parentStyleRewritten: 0,
+            supersededChecks: 0, duplicateStyleRegistrations: 0,
         },
     });
     assert.equal(first.context.restoreFixture, undefined);
@@ -938,6 +1010,7 @@ test("a CSSOM restore mismatch is a hard failure", () => {
             rescannable: true, textOwnershipLoss: false, styleOwnershipLoss: false,
             replacementScopeClean: false, failedChecks: [], scopeFailure: "not_run",
             retry: false, textResetToOriginal: 0, parentStyleRewritten: 0,
+            supersededChecks: 0, duplicateStyleRegistrations: 0,
         },
         undoDetails: [{ kind: "style", error: "undo:style_mismatch", connected: true, tag: "div", ordinal: 0 }],
         truncated: 0,
@@ -956,6 +1029,7 @@ test("reports changed masks as a restore failure and preserves unrelated page ed
             rescannable: false, textOwnershipLoss: false, styleOwnershipLoss: true,
             replacementScopeClean: false, failedChecks: ["mask_check_failed:media"], scopeFailure: "not_run",
             retry: true, textResetToOriginal: 0, parentStyleRewritten: 0,
+            supersededChecks: 0, duplicateStyleRegistrations: 0,
         },
         undoDetails: [{ kind: "style", error: "undo:page_rewrote", connected: false, tag: "img", ordinal: 0 }],
         truncated: 0,
