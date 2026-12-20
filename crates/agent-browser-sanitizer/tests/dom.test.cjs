@@ -144,7 +144,7 @@ test("refuses detector edits if screenshot text changes between passes", () => {
     text.data = "Different Fixture";
     const refusal = context.restoreFixture.applyDetector(["[pending]"]);
     assert.equal(refusal.reason, "detector_apply_refused");
-    assert.equal(refusal.guard, "edits_not_intact");
+    assert.equal(refusal.guard, "disconnected");
     assert.equal(context.restoreFixture.beforeDetectorRetry(), true);
     assert.equal(context.restoreFixture, undefined);
     assert.equal(restore(), false);
@@ -735,7 +735,7 @@ test("successive detector edits are checked and restored in reverse order", () =
     assert.equal(context.restoreFixture.applyDetector(["[pending] and [pending]"]).rendered, "[pending] and [pending]");
     assert.equal(context.restoreFixture.checkDetector(), true);
     text.data = "Unscanned fixture";
-    assert.equal(context.restoreFixture.checkDetector(), "detector_apply_refused");
+    assert.equal(context.restoreFixture.checkDetector(), "post_apply_edit_mismatch");
     assert.equal(context.restoreFixture.applyDetector([null]).guard, "post_apply_edit_mismatch");
     assert.equal(context.restoreFixture.beforeDetectorRetry(), false);
     text.data = "[pending] and [pending]";
@@ -825,7 +825,7 @@ test("continuous detector animation is masked and the capture window is restored
             const result = restore.applyDetector([null, null, null]);
             if (outcome === "geometry drift") {
                 const originalRect = timerParent.getBoundingClientRect();
-                timerParent.getBoundingClientRect = () => ({ ...originalRect, width: originalRect.width + 1 });
+                timerParent.getBoundingClientRect = () => ({ ...originalRect, width: originalRect.width + 9 });
             }
             t.mock.timers.tick(4);
             clearInterval(timer);
@@ -841,7 +841,7 @@ test("continuous detector animation is masked and the capture window is restored
                 }
             }
             assert.equal(captures, outcome === "capture" ? 1 : 0, result.guard);
-            if (outcome === "outside drift") assert.equal(result.guard, "edits_not_intact");
+            if (outcome === "outside drift") assert.equal(result.guard, "multi_child");
             else assert.deepEqual(Array.from(result.masked), [0, 1]);
             assert.equal(restore(), outcome !== "geometry drift");
             assert.equal(page.overlays.size, 0);
@@ -851,4 +851,114 @@ test("continuous detector animation is masked and the capture window is restored
             assert.match(page.rendered(), /Timer [12]Placeholder [01]/);
         }
     }
+});
+
+test("covers a ticking strong countdown before capture and restores the leaf", () => {
+    for (const viewportOnly of [false, true]) {
+        const expression = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, ${viewportOnly})`;
+        const page = evaluate({ tag: "strong", parts: ["Sale ends 0", ":", "59"] }, expression,
+            undefined, ({ document, elements: [parent] }) => {
+                const siblings = document.nodes.filter(node => node.nodeType === 3);
+                for (const node of siblings) node.parentElement = parent;
+                parent.childNodes = siblings;
+                document.nodes = [parent, ...siblings];
+            });
+        assert.equal(page.report.ok, true);
+        const [parent, , , seconds] = page.document.nodes;
+        const restore = page.context.restoreFixture;
+        assert.equal(restore.applyDetector([null, null, null]).rendered, "Sale ends 0:59");
+        seconds.data = "58";
+        const box = parent.getBoundingClientRect();
+        parent.getBoundingClientRect = () => ({ ...box, width: box.width + 1 });
+        assert.equal(restore.checkDetector("pre_capture"), true);
+        assert.equal(parent.style.getPropertyValue("opacity"), "0");
+        assert.equal(page.overlays.size, 1);
+        const [overlay] = page.overlays;
+        assert.deepEqual(overlay.getBoundingClientRect(), {
+            left: 12, top: 2, width: 137, height: 56,
+        });
+        parent.getBoundingClientRect = () => ({ ...box, width: box.width + 2 });
+        assert.equal(restore.checkDetector(), true);
+        assert.equal(restore(), true);
+        assert.equal(page.rendered(), "Sale ends 0:58");
+    }
+});
+
+test("covers a replacement text node under the original connected leaf", () => {
+    for (const viewportOnly of [false, true]) {
+        const expression = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, ${viewportOnly})`;
+        const page = evaluate({ tag: "label", text: "Rotating placeholder" }, expression,
+            undefined, ({ document, elements: [parent] }) => {
+                Object.defineProperty(document.body, "innerText", {
+                    get: () => parent.style.getPropertyValue("visibility") === "hidden"
+                        ? "" : parent.childNodes[0].data,
+                });
+            });
+        const [parent, original] = page.document.nodes;
+        const restore = page.context.restoreFixture;
+        assert.equal(restore.applyDetector([null]).rendered, "Rotating placeholder");
+        original.isConnected = false;
+        original.parentElement = null;
+        const replacement = { nodeType: 3, data: "New placeholder", isConnected: true, parentElement: parent };
+        parent.childNodes = [replacement];
+        page.document.nodes[1] = replacement;
+        assert.equal(restore.checkDetector("pre_capture"), true);
+        assert.equal(restore.checkDetector(), true);
+        assert.equal(page.overlays.size, 1);
+        assert.equal(restore(), true);
+        assert.equal(page.document.body.innerText, "New placeholder");
+    }
+});
+
+test("refuses disallowed leaves before capture and unmasked drift after capture", () => {
+    const expression = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, false)`;
+    for (const [tag, phase, expected] of [
+        ["a", "pre_capture", "tag"],
+        ["strong", "pre_capture", "multi_child"],
+        ["strong", undefined, "post_apply_edit_mismatch"],
+    ]) {
+        const page = evaluate({ tag, text: "Changing fixture" }, expression, undefined,
+            ({ document, elements: [parent] }) => {
+                parent.childNodes.push(document.createElement("em"));
+            });
+        const restore = page.context.restoreFixture;
+        assert.equal(restore.applyDetector([null]).rendered, "Changing fixture");
+        page.document.nodes[1].data = "Changed fixture";
+        assert.equal(restore.checkDetector(phase), expected);
+        assert.equal(page.overlays.size, 0);
+        assert.equal(restore(), true);
+    }
+});
+
+test("checks viewport text without adopting unrelated visible text changes", () => {
+    const expression = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, true)`;
+    const page = evaluate({ parts: ["Countdown 59", "Offscreen fixture"] }, expression,
+        undefined, ({ document }) => {
+            document.nodes[2].getBoundingClientRect = () => ({
+                left: 20, top: 2000, width: 120, height: 40,
+            });
+        });
+    const [, countdown, offscreenParent, offscreen] = page.document.nodes;
+    const restore = page.context.restoreFixture;
+    assert.equal(restore.applyDetector([null]).rendered, "Countdown 59");
+    offscreen.data = "Updated outside viewport";
+    assert.equal(restore.checkDetector(), true);
+    countdown.data = "Countdown 58";
+    offscreenParent.getBoundingClientRect = () => ({ left: 20, top: 90, width: 120, height: 40 });
+    assert.equal(restore.checkDetector("pre_capture"), "detector_scope_changed");
+    assert.equal(restore(), true);
+});
+
+test("does not rebaseline unrelated full-page rendered text while masking drift", () => {
+    const expression = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, false)`;
+    let unrelated = "";
+    const page = evaluate({ text: "Countdown 59" }, expression, undefined, ({ document, rendered }) => {
+        Object.defineProperty(document.body, "innerText", { get: () => rendered() + unrelated });
+    });
+    const restore = page.context.restoreFixture;
+    assert.equal(restore.applyDetector([null]).rendered, "Countdown 59");
+    page.document.nodes[1].data = "Countdown 58";
+    unrelated = "Unscanned rendered text";
+    assert.equal(restore.checkDetector("pre_capture"), "viewport_projection");
+    assert.equal(restore(), true);
 });

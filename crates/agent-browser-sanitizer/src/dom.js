@@ -157,13 +157,13 @@
         });
         parent.appendChild(node);
     };
-    const paintMediaMask = (node, kind) => {
+    const paintMediaMask = (node, kind, padding = 0) => {
         const rect = node.getBoundingClientRect();
         // Round outwards so fractional CSS pixels cannot leave exposed edges.
-        const left = Math.floor(rect.left);
-        const top = Math.floor(rect.top);
-        const width = Math.ceil(rect.left + rect.width) - left;
-        const height = Math.ceil(rect.top + rect.height) - top;
+        const left = Math.floor(rect.left - padding);
+        const top = Math.floor(rect.top - padding);
+        const width = Math.ceil(rect.left + rect.width + padding) - left;
+        const height = Math.ceil(rect.top + rect.height + padding) - top;
         const owner = ownerDocument.call(node);
         const paintDocument = defaultView.call(owner) ? owner : document;
         const overlay = paintDocument.createElement("div");
@@ -539,7 +539,8 @@
         if (detect) {
             const scoped = viewportOnly ? detectorViewport() : null;
             const detectorNodes = scoped?.nodes ?? visibleText;
-            const joinedBefore = scoped?.rendered ?? rendered.join("\n");
+            const initialProjection = viewportOnly ? [scoped.rendered] : rendered;
+            const joinedBefore = initialProjection.join("\n");
             const before = detectorNodes.map(node => node.data);
             const sameNodes = (left, right) => left.length === right.length
                 && left.every((node, index) => node === right[index]);
@@ -550,8 +551,19 @@
             const refused = reason => ({ reason });
             const applyRefused = guard => ({ reason: "detector_apply_refused", guard });
             const scopeChanged = () => refused("detector_scope_changed");
-            const renderedNow = () => roots.filter(root => root.nodeType === 9)
-                .map(root => root.body.innerText);
+            const detectorDocuments = roots.filter(root => root.nodeType === 9 && !maskedDocuments.has(root));
+            const renderedNow = () => viewportOnly ? [detectorViewport().rendered]
+                : detectorDocuments.map(root => root.body.innerText);
+            const parents = detectorNodes.map(node => node.parentElement);
+            const leafTags = new Set(["span", "p", "div", "strong", "b", "em", "small", "time", "label"]);
+            const leafGuard = parent => {
+                if (!parent?.isConnected) return "disconnected";
+                if (!leafTags.has(localName.call(parent))) return "tag";
+                if (!parent.childNodes?.length
+                    || Array.from(parent.childNodes).some(child => child.nodeType !== Node.TEXT_NODE)
+                    || parent.shadowRoot) return "multi_child";
+                return null;
+            };
             const focusedEditor = activeElement.call(document);
             const editorContains = node => contains.call(focusedEditor, node);
             const editorMismatch = () =>
@@ -564,47 +576,73 @@
                 && checks.every(([reason, check]) => reason === "text_check_failed" || check());
             let effective = before;
             let after;
-            const intact = (node, index) =>
-                node.isConnected && (masked.has(index) || node.data === effective[index]);
-            const maskDrift = () => {
-                const drift = [];
+            const intact = (node, index) => masked.has(index)
+                ? !node.isConnected || node.parentElement === parents[index]
+                : node.isConnected && node.data === effective[index];
+            const maskDrift = baseline => {
+                const drift = new Map();
                 for (const [index, node] of detectorNodes.entries()) {
                     if (intact(node, index)) continue;
-                    const parent = node.parentElement;
-                    // Only cover a connected, single-text leaf. Other changes
-                    // still need the normal refusal and retry path.
-                    const coversText = () => node.isConnected && parent?.isConnected
-                        && node.parentElement === parent && parent.childNodes?.length === 1
-                        && parent.childNodes[0] === node && ["span", "p", "div"].includes(localName.call(parent));
-                    if (!coversText() || !visible(parent)) return false;
-                    const rect = parent.getBoundingClientRect();
-                    if (![rect.left, rect.top, rect.width, rect.height].every(Number.isFinite)
-                        || rect.width <= 0 || rect.height <= 0) return false;
-                    drift.push({ index, parent, coversText });
-                }
-                if (viewportOnly) {
-                    const current = detectorViewport();
-                    if (!sameNodes(current.nodes, detectorNodes)) return false;
-                    // Match the original projection with only the eligible
-                    // text substitutions, preserving all other scope checks.
-                    const expected = [];
-                    let end = 0;
-                    for (const { index } of drift) {
-                        const offset = scoped.offsets[index];
-                        expected.push(joinedBefore.slice(end, offset), detectorNodes[index].data);
-                        end = offset + before[index].length;
+                    const parent = parents[index];
+                    const guard = leafGuard(parent);
+                    if (guard) return guard;
+                    if ((node.isConnected && node.parentElement !== parent) || masked.has(index)) {
+                        return "disconnected";
                     }
-                    expected.push(joinedBefore.slice(end));
-                    if (current.rendered !== expected.join("")) return false;
+                    if (!drift.has(parent)) {
+                        const rect = parent.getBoundingClientRect();
+                        const padding = parseFloat(computed(parent).fontSize) / 2;
+                        if (!visible(parent) || ![rect.left, rect.top, rect.width, rect.height, padding]
+                            .every(Number.isFinite) || rect.width <= 0 || rect.height <= 0 || padding <= 0) {
+                            return "zero_rect";
+                        }
+                        drift.set(parent, { padding, indexes: [], text: "" });
+                    }
                 }
-                for (const { index, parent, coversText } of drift) {
+                for (const [index, parent] of parents.entries()) {
+                    const leaf = drift.get(parent);
+                    if (!leaf) continue;
+                    if (detectorNodes[index].isConnected && detectorNodes[index].parentElement !== parent) {
+                        return "disconnected";
+                    }
+                    leaf.indexes.push(index);
+                    leaf.text += effective[index];
+                }
+                // Remove only uniquely attributable leaf text from the accepted
+                // projection. If layout or unrelated text also changed, refuse.
+                const removals = baseline.map(() => []);
+                for (const [parent, { text }] of drift) {
+                    const slot = viewportOnly ? 0 : detectorDocuments.indexOf(ownerDocument.call(parent));
+                    const value = baseline[slot];
+                    if (!text || value === undefined) return "viewport_projection";
+                    const offset = value.indexOf(text);
+                    if (offset === -1 || offset !== value.lastIndexOf(text)) return "viewport_projection";
+                    removals[slot].push([offset, offset + text.length]);
+                }
+                const expected = [];
+                for (const [slot, ranges] of removals.entries()) {
+                    let offset = 0;
+                    let remaining = "";
+                    for (const [start, end] of ranges.sort(([a], [b]) => a - b)) {
+                        if (start < offset) return "viewport_projection";
+                        remaining += baseline[slot].slice(offset, start);
+                        offset = end;
+                    }
+                    expected.push(remaining + baseline[slot].slice(offset));
+                }
+                for (const [parent, { padding, indexes: covered }] of drift) {
                     const kind = "detector_text";
                     suppressStyle(parent, { transition: "none", visibility: "hidden", opacity: "0" });
-                    paintMediaMask(parent, kind);
-                    checks.push([`mask_check_failed:${kind}`, coversText]);
-                    masked.add(index);
+                    paintMediaMask(parent, kind, padding);
+                    checks.push([`mask_check_failed:${kind}`, () => !leafGuard(parent)]);
+                    for (const index of covered) {
+                        masked.add(index);
+                        indexes.delete(detectorNodes[index]);
+                    }
                 }
-                return true;
+                if (!inScannedScope()) return "detector_scope_changed";
+                return JSON.stringify(renderedNow()) === JSON.stringify(expected)
+                    ? expected : "viewport_projection";
             };
             let beforeRetry = false;
             restore.beforeDetectorRetry = () => beforeRetry && globalThis[key] === restore
@@ -621,10 +659,10 @@
                     return detectorNodes[mismatched].isConnected
                         ? "post_apply_edit_mismatch" : "post_apply_node_disconnected";
                 }
+                if (!inScannedScope()) return "detector_scope_changed";
                 if (JSON.stringify(renderedNow()) !== JSON.stringify(after)) {
                     return "post_apply_rendered_text_changed";
                 }
-                if (!inScannedScope()) return "detector_scope_changed";
                 if (!checks.every(([reason, check]) => reason === "text_check_failed" || check())) {
                     return "post_apply_check_failed";
                 }
@@ -646,7 +684,9 @@
                     const failed = checks.find(([, check]) => !check());
                     if (failed) return preEditDrift(`check:${failed[0]}`);
                     if (!detectorNodes.every(intact)) {
-                        if (!attempt(maskDrift)) return preEditDrift("edits_not_intact");
+                        const drift = attempt(() => maskDrift(initialProjection));
+                        if (drift === "detector_scope_changed") return scopeChanged();
+                        if (!Array.isArray(drift)) return preEditDrift(drift || "edits_not_intact");
                     } else if (viewportOnly) {
                         const current = detectorViewport();
                         if (!sameNodes(current.nodes, detectorNodes)
@@ -667,10 +707,13 @@
                 }
                 effective = effective.map((value, index) => edits[index] ?? value);
                 after = renderedNow();
-                restore.checkDetector = () => {
-                    const checked = checkApplied();
-                    return checked === true || checked === "detector_scope_changed"
-                        ? checked : "detector_apply_refused";
+                restore.checkDetector = phase => {
+                    if (phase === "pre_capture" && globalThis[key] === restore && !detectorNodes.every(intact)) {
+                        const drift = attempt(() => maskDrift(after));
+                        if (!Array.isArray(drift)) return drift || "post_apply_check_failed";
+                        after = drift;
+                    }
+                    return checkApplied();
                 };
                 const checked = checkApplied();
                 if (checked !== true) {
