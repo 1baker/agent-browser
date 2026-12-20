@@ -154,10 +154,18 @@
         const textOwnershipLoss = Array.from(textUndo.values())
             .some(ownership => typeof attempt(ownership) === "string");
         const styleOwnershipLoss = styleOwnership.some(ownership => attempt(ownership) === "undo:page_rewrote");
-        const scopeVerified = rescannable
+        const shouldVerifyScope = rescannable
             && (textOwnershipLoss || styleOwnershipLoss)
-            && (!styleOwnershipLoss || failed.length === 0)
-            && attempt(() => verifyReplacementScope(captureOriginals)) === true;
+            && (!styleOwnershipLoss || failed.length === 0);
+        const scopeFailure = shouldVerifyScope
+            ? attempt(() => verifyReplacementScope(captureOriginals)) || "scan_error"
+            : "none";
+        const scopeVerified = shouldVerifyScope && scopeFailure === "none";
+        const scopeDetail = {
+            rescannable, textOwnershipLoss, styleOwnershipLoss, replacementScopeClean: scopeVerified,
+            failedChecks: failed.slice(0, 16).map(([reason]) => reason),
+            scopeFailure,
+        };
         const resetText = failed.filter(([reason]) => reason === "text_check_failed");
         const retry = failed.length > 0 && (!resetText.length
             || resetText.every(([, , eligibleReset]) => attempt(() => eligibleReset?.()) === true));
@@ -190,13 +198,14 @@
             });
         }
         if (failures.some(reason => reason !== "undo:disconnected" && reason !== "undo:page_rewrote")) {
-            return { reason: "undo:failed", undo: false, undoDetails, truncated };
+            return { reason: "undo:failed", undo: false, undoDetails, truncated, scopeDetail };
         }
         if (failures.length) {
             return {
                 reason: failures.includes("undo:disconnected") ? "undo:disconnected" : "undo:page_rewrote",
                 undo: false,
                 scopeVerified,
+                scopeDetail,
                 undoDetails,
                 truncated,
             };
@@ -206,6 +215,7 @@
             reason: `integrity:${resetText.length ? "text_check_failed" : failed[0][0]}`,
             undo: true,
             retry,
+            scopeDetail,
         };
     };
     const restore = () => finishRestore().reason === "ok";
@@ -278,7 +288,7 @@
             overlay.style.setProperty(name, value, "important");
         }
         appendTemporary(paintDocument.documentElement, overlay);
-        checks.push([`mask_check_failed:${kind}`, () => {
+        const check = () => {
             const style = computed(node);
             const paint = computed(overlay);
             const box = overlay.getBoundingClientRect();
@@ -292,7 +302,9 @@
                 && source.left >= box.left && source.top >= box.top
                 && source.left + source.width <= box.left + box.width
                 && source.top + source.height <= box.top + box.height;
-        }]);
+        };
+        checks.push([`mask_check_failed:${kind}`, check]);
+        return check;
     };
     const imageSources = style => imageProperties.filter(name => {
         const value = style.getPropertyValue(name);
@@ -378,10 +390,11 @@
             .every(Number.isFinite) && rect.width > 0 && rect.height > 0 && padding > 0
             ? padding : null;
     };
+    const maskedTextLeaves = new Map();
     const maskTextLeaf = (parent, padding) => {
         const kind = "detector_text";
         suppressStyle(parent, { transition: "none", visibility: "hidden", opacity: "0" });
-        paintMediaMask(parent, kind, padding);
+        maskedTextLeaves.set(parent, paintMediaMask(parent, kind, padding));
         checks.push([`mask_check_failed:${kind}`, () => !leafGuard(parent)]);
     };
     const intersectsViewport = (rect, view, withMargin = false) => {
@@ -534,36 +547,40 @@
         const knownRoots = new Set(roots);
         for (const root of roots) {
             const frame = frameOwners.get(root);
-            if (frame && (!frame.isConnected || frame.contentDocument !== root)) return false;
+            if (frame && (!frame.isConnected || frame.contentDocument !== root)) return "frame";
             if (maskedDocuments.has(root)) continue;
-            if (root.nodeType === 9 && !clean(root.body?.innerText)) return false;
+            if (root.nodeType === 9 && !clean(root.body?.innerText)) return "body_text";
             const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
             let text = "";
             for (let node; (node = walker.nextNode());) {
                 if (node.isConnected === false) continue;
                 if (node.nodeType === Node.TEXT_NODE) {
                     if (node.parentElement?.closest("script,style,noscript,template")) continue;
-                    if (!clean(node.data)) return false;
+                    const parent = node.parentElement;
+                    const paintCheck = maskedTextLeaves.get(parent);
+                    if (paintCheck && leafGuard(parent) === null && parent.childNodes.length === 1
+                        && hiddenFromPaint(parent) && paintCheck()) continue;
+                    if (!clean(node.data)) return "text_node";
                     text += node.data;
                     continue;
                 }
-                if (node.shadowRoot && !knownRoots.has(node.shadowRoot)) return false;
+                if (node.shadowRoot && !knownRoots.has(node.shadowRoot)) return "shadow";
                 const tag = localName.call(node);
                 const type = tag === "input" ? inputType.call(node) : null;
                 const covered = maskedElements.has(node) && hiddenFromPaint(node);
-                if (isFrame(tag) && !knownRoots.has(node.contentDocument) && !covered) return false;
+                if (isFrame(tag) && !knownRoots.has(node.contentDocument) && !covered) return "frame";
                 if (tag === "textarea"
-                    && (!clean(textareaValue.call(node)) || !clean(textareaPlaceholder.call(node)))) return false;
+                    && (!clean(textareaValue.call(node)) || !clean(textareaPlaceholder.call(node)))) return "textarea";
                 if (tag === "input" && type !== "password"
-                    && (!clean(inputValue.call(node)) || !clean(inputPlaceholder.call(node)))) return false;
+                    && (!clean(inputValue.call(node)) || !clean(inputPlaceholder.call(node)))) return "input";
                 if (!covered && (["canvas", "img", "image", "video", "object", "embed"].includes(tag)
-                    || type === "image")) return false;
-                if (imageSources(computed(node)).length) return false;
-                if (["::before", "::after"].some(pseudo => generated(computed(node, pseudo).content))) return false;
+                    || type === "image")) return "media";
+                if (imageSources(computed(node)).length) return "css_image";
+                if (["::before", "::after"].some(pseudo => generated(computed(node, pseudo).content))) return "pseudo";
             }
-            if (!clean(text)) return false;
+            if (!clean(text)) return "accumulated_text";
         }
-        return true;
+        return "none";
     };
     const traversalClasses = ["TypeError", "SecurityError", "InvalidStateError", "NotSupportedError", "RangeError"];
     let reason;
