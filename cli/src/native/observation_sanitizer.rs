@@ -1074,6 +1074,9 @@ where
         if let Some(outcome) = &outcome {
             if let Ok(restored) = &restored {
                 log_restore_details(&key, restored);
+                if let Some(record) = scope_detail_record(&key, &restored["scopeDetail"]) {
+                    write_detector_diagnostic(&format!("sanitizer_dom_scope_detail {record}"));
+                }
             }
             write_detector_diagnostic(&format!(
                 "sanitizer_dom_restore restore_failed:{}",
@@ -1123,14 +1126,17 @@ struct RestoreFailure<'a> {
     scope_verified: bool,
 }
 
+fn is_restore_check_reason(check: &str) -> bool {
+    matches!(check, "text_check_failed" | "viewport_check_failed")
+        || check.starts_with("mask_check_failed:") && is_script_dom_reason(check)
+}
+
 fn restore_failure(outcome: &Value) -> Option<RestoreFailure<'_>> {
     let reason = outcome.get("reason")?.as_str()?;
     let undo = outcome.get("undo")?.as_bool()?;
     let integrity = if undo {
         let check = reason.strip_prefix("integrity:")?;
-        if !(matches!(check, "text_check_failed" | "viewport_check_failed")
-            || check.starts_with("mask_check_failed:") && is_script_dom_reason(check))
-        {
+        if !is_restore_check_reason(check) {
             return None;
         }
         true
@@ -1150,6 +1156,48 @@ fn restore_failure(outcome: &Value) -> Option<RestoreFailure<'_>> {
         scope_verified: matches!(reason, "undo:disconnected" | "undo:page_rewrote")
             && outcome["scopeVerified"] == Value::Bool(true),
     })
+}
+
+fn scope_detail_record(key: &str, detail: &Value) -> Option<Value> {
+    let fields = detail.as_object()?;
+    let failed_checks = detail["failedChecks"].as_array()?;
+    let scope_failure = detail["scopeFailure"].as_str()?;
+    // Validate the entire record before logging. No arbitrary page fields or
+    // arbitrary strings may survive, even alongside otherwise valid fields.
+    if fields.len() != 6
+        || [
+            "rescannable",
+            "textOwnershipLoss",
+            "styleOwnershipLoss",
+            "replacementScopeClean",
+        ]
+        .iter()
+        .any(|field| !detail[*field].is_boolean())
+        || failed_checks.len() > 16
+        || failed_checks
+            .iter()
+            .any(|check| !check.as_str().is_some_and(is_restore_check_reason))
+        || !matches!(
+            scope_failure,
+            "none"
+                | "scan_error"
+                | "frame"
+                | "body_text"
+                | "text_node"
+                | "textarea"
+                | "input"
+                | "media"
+                | "css_image"
+                | "pseudo"
+                | "shadow"
+                | "accumulated_text"
+        )
+    {
+        return None;
+    }
+    let mut record = fields.clone();
+    record.insert("captureId".to_owned(), json!(key));
+    Some(Value::Object(record))
 }
 
 fn log_restore_details(key: &str, outcome: &Value) {
@@ -3134,6 +3182,46 @@ mod tests {
         assert!(!refusals.to_string().contains("555-0142"));
     }
 
+    #[test]
+    fn scope_detail_rejects_malformed_and_payload_bearing_records() {
+        let valid = json!({
+            "rescannable": true, "textOwnershipLoss": false, "styleOwnershipLoss": true,
+            "replacementScopeClean": false, "failedChecks": [],
+            "scopeFailure": "body_text",
+        });
+        let mut expected = valid.clone();
+        expected["captureId"] = json!("fixture-capture");
+        assert_eq!(
+            scope_detail_record("fixture-capture", &valid),
+            Some(expected)
+        );
+
+        for (field, malformed) in [
+            ("attribute", json!("fixture private attribute")),
+            ("url", json!("https://fixture-private.example/")),
+            ("scopeFailure", json!("fixture private text")),
+            ("scopeFailure", json!(null)),
+            (
+                "failedChecks",
+                json!(["mask_check_failed:detector_text:fixture private text"]),
+            ),
+            ("failedChecks", json!(vec!["text_check_failed"; 17])),
+            ("failedChecks", json!([true])),
+            ("replacementScopeClean", json!("false")),
+        ] {
+            let mut detail = valid.clone();
+            detail[field] = malformed;
+            assert_eq!(
+                scope_detail_record("fixture-capture", &detail),
+                None,
+                "{field}"
+            );
+        }
+        let mut missing = valid;
+        missing.as_object_mut().unwrap().remove("rescannable");
+        assert_eq!(scope_detail_record("fixture-capture", &missing), None);
+    }
+
     #[tokio::test]
     async fn replacement_restore_returns_only_scope_verified_ocr_clean_pixels() {
         use std::cell::Cell;
@@ -3169,8 +3257,20 @@ mod tests {
             .encode(include_bytes!("test_fixtures/sanitizer/residual-phone.png"));
         let disconnect =
             json!({"reason": "undo:disconnected", "undo": false, "scopeVerified": true});
+        let scope_detail = json!({
+            "rescannable": true, "textOwnershipLoss": false, "styleOwnershipLoss": true,
+            "replacementScopeClean": false, "failedChecks": [],
+            "scopeFailure": "body_text",
+        });
         let style_rewrite = |scope_verified| {
+            let detail = if scope_verified {
+                // Invalid diagnostics must have no effect on the release decision.
+                json!({"scopeFailure": "fixture private text"})
+            } else {
+                scope_detail.clone()
+            };
             json!({
+                "scopeDetail": detail,
                 "reason": "undo:page_rewrote", "undo": false, "scopeVerified": scope_verified,
                 "undoDetails": [
                     {"kind": "style", "error": "undo:page_rewrote", "connected": true, "tag": "div", "ordinal": 0}
@@ -3294,6 +3394,18 @@ mod tests {
                     "undo:failed",
                 ]
             );
+            let scope_records: Vec<Value> = diagnostics
+                .lines()
+                .filter_map(|line| line.strip_prefix("sanitizer_dom_scope_detail "))
+                .map(|record| serde_json::from_str(record).unwrap())
+                .collect();
+            assert_eq!(scope_records.len(), 1);
+            let capture_id = scope_records[0]["captureId"].as_str().unwrap();
+            assert!(!capture_id.is_empty());
+            let mut expected_scope = scope_detail;
+            expected_scope["captureId"] = json!(capture_id);
+            assert_eq!(scope_records[0], expected_scope);
+            assert!(!diagnostics.contains("fixture private text"));
             let details: Vec<Value> = diagnostics
                 .lines()
                 .filter_map(|line| line.strip_prefix("sanitizer_dom_restore_detail "))
