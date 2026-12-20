@@ -19,6 +19,7 @@
     const pseudoRoots = new Set();
     const undo = [];
     const checks = [];
+    const textUndo = new Map();
     const imageProperties = [
         "background-image", "mask-image", "border-image-source", "list-style-image",
         "-webkit-mask-box-image-source",
@@ -95,6 +96,8 @@
         replace(value, expression, () => { found = true; });
         return found;
     });
+    const joinSplitLines = value =>
+        value.replace(/\s*\n\s*([@.])/g, "$1").replace(/([@.])\s*\n\s*/g, "$1");
     let pending = true;
     const attempt = action => {
         try {
@@ -103,18 +106,48 @@
             return false;
         }
     };
-    const finishRestore = () => {
+    const registerTextUndo = (node, property, previous, next) => {
+        const ownership = () => {
+            if (node.isConnected === false) return "undo:disconnected";
+            const current = node[property];
+            return current !== next && current !== previous ? "undo:page_rewrote" : null;
+        };
+        textUndo.set(node, ownership);
+        undo.push(() => {
+            const reason = ownership();
+            if (reason) return reason;
+            if (node[property] !== next) return node[property] === previous;
+            node[property] = previous;
+            return node[property] === previous;
+        });
+        return ownership;
+    };
+    const finishRestore = (captureOriginals) => {
         if (!pending) return { reason: "missing", undo: false };
         pending = false;
         clearTimeout(timer);
         delete globalThis[key];
         // Check before undo, but attempt every undo even on integrity failure.
         const failed = checks.filter(([, check]) => !attempt(check));
+        const rescannable = failed.every(([, , , ownership]) =>
+            ownership && typeof attempt(ownership) === "string");
+        const scopeVerified = rescannable
+            && Array.from(textUndo.values()).some(ownership => typeof attempt(ownership) === "string")
+            && attempt(() => verifyReplacementScope(captureOriginals)) === true;
         const resetText = failed.filter(([reason]) => reason === "text_check_failed");
         const retry = failed.length > 0 && (!resetText.length
             || resetText.every(([, , eligibleReset]) => attempt(() => eligibleReset?.()) === true));
-        const restored = undo.reverse().map(action => attempt(action)).every(Boolean);
-        if (!restored) return { reason: "undo", undo: false };
+        const failures = undo.reverse().map(action => attempt(action)).filter(result => result !== true);
+        if (failures.some(reason => reason !== "undo:disconnected" && reason !== "undo:page_rewrote")) {
+            return { reason: "undo:failed", undo: false };
+        }
+        if (failures.length) {
+            return {
+                reason: failures.includes("undo:disconnected") ? "undo:disconnected" : "undo:page_rewrote",
+                undo: false,
+                scopeVerified,
+            };
+        }
         if (!failed.length) return { reason: "ok", undo: true };
         return {
             reason: `integrity:${resetText.length ? "text_check_failed" : failed[0][0]}`,
@@ -251,7 +284,9 @@
     };
     const frameOwners = new Map();
     const maskedDocuments = new Set();
+    const maskedElements = new Set();
     const maskElement = (node, kind) => {
+        maskedElements.add(node);
         masks.push([kind, () => suppressStyle(node, {
             transition: "none", visibility: "hidden", opacity: "0",
         })]);
@@ -431,6 +466,48 @@
         maskedDocuments.add(root);
         return true;
     };
+    // Re-read the live scope before undo can put original text back. A known
+    // root or protected surface may still be covered by its existing mask.
+    const verifyReplacementScope = (detectorOriginals = []) => {
+        const tokens = [...originals, ...detectorOriginals].map(value => value.toLowerCase());
+        const clean = value => typeof value === "string" && [value, joinSplitLines(value)].every(text => {
+            const folded = text.toLowerCase();
+            return !hasMatch(text) && tokens.every(token => !folded.includes(token));
+        });
+        const knownRoots = new Set(roots);
+        for (const root of roots) {
+            const frame = frameOwners.get(root);
+            if (frame && (!frame.isConnected || frame.contentDocument !== root)) return false;
+            if (maskedDocuments.has(root)) continue;
+            if (root.nodeType === 9 && !clean(root.body?.innerText)) return false;
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+            let text = "";
+            for (let node; (node = walker.nextNode());) {
+                if (node.isConnected === false) continue;
+                if (node.nodeType === Node.TEXT_NODE) {
+                    if (node.parentElement?.closest("script,style,noscript,template")) continue;
+                    if (!clean(node.data)) return false;
+                    text += node.data;
+                    continue;
+                }
+                if (node.shadowRoot && !knownRoots.has(node.shadowRoot)) return false;
+                const tag = localName.call(node);
+                const type = tag === "input" ? inputType.call(node) : null;
+                const covered = maskedElements.has(node) && hiddenFromPaint(node);
+                if (isFrame(tag) && !knownRoots.has(node.contentDocument) && !covered) return false;
+                if (tag === "textarea"
+                    && (!clean(textareaValue.call(node)) || !clean(textareaPlaceholder.call(node)))) return false;
+                if (tag === "input" && type !== "password"
+                    && (!clean(inputValue.call(node)) || !clean(inputPlaceholder.call(node)))) return false;
+                if (!covered && (["canvas", "img", "image", "video", "object", "embed"].includes(tag)
+                    || type === "image")) return false;
+                if (imageSources(computed(node)).length) return false;
+                if (["::before", "::after"].some(pseudo => generated(computed(node, pseudo).content))) return false;
+            }
+            if (!clean(text)) return false;
+        }
+        return true;
+    };
     const traversalClasses = ["TypeError", "SecurityError", "InvalidStateError", "NotSupportedError", "RangeError"];
     let reason;
     let phase;
@@ -540,15 +617,11 @@
             if (maskResetText) {
                 for (const label of replacements) expected.add(label);
             }
-            undo.push(() => {
-                if (node[property] !== next) return node[property] === previous;
-                node[property] = previous;
-                return node[property] === previous;
-            });
+            const ownership = registerTextUndo(node, property, previous, next);
             node[property] = next;
             checks.push(["text_check_failed", () => node[property] === next,
                 () => node[property] === previous && node.parentElement === parent
-                    && !leafGuard(parent) && leafPadding(parent) !== null]);
+                    && !leafGuard(parent) && leafPadding(parent) !== null, ownership]);
         }
         const unmaskedText = maskedTextParents.size
             ? visibleText.filter(node => !maskedTextParents.has(node.parentElement)) : visibleText;
@@ -581,8 +654,6 @@
         // Per-node edits miss values split across adjacent elements or lines.
         // Re-check the rendered, concatenated text, also with line breaks next
         // to '@' or '.' removed, and fail closed if any rule still matches.
-        const joinSplitLines = value =>
-            value.replace(/\s*\n\s*([@.])/g, "$1").replace(/([@.])\s*\n\s*/g, "$1");
         if (rendered.flatMap(value => [value, joinSplitLines(value)]).some(hasMatch)) {
             restore();
             return { ok: false, reason: "rendered_text_match" };
@@ -777,11 +848,7 @@
                     if (next === null || masked.has(index)) continue;
                     const node = detectorNodes[index];
                     const previous = effective[index];
-                    undo.push(() => {
-                        if (node.data !== next) return node.data === previous;
-                        node.data = previous;
-                        return node.data === previous;
-                    });
+                    registerTextUndo(node, "data", previous, next);
                     node.data = next;
                 }
                 effective = effective.map((value, index) => edits[index] ?? value);

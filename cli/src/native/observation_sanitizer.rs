@@ -978,7 +978,7 @@ where
             }
             Err(_) => Err(CaptureFailure::dom("evaluate_error")),
         };
-        let observation = match observation {
+        let mut observation = match observation {
             Ok(observation) => observation,
             Err(error) => {
                 let _ = evaluate(Sanitizer::restore_dom(&key)).await;
@@ -991,7 +991,7 @@ where
             let _ = evaluate(Sanitizer::restore_dom(&key)).await;
             return Err(error.into());
         }
-        let detector_result = if let Some(detector) = detector {
+        let detector_originals = if let Some(detector) = detector {
             let site = site_for_url(Some(
                 origin.or(observation.origin.as_deref()).unwrap_or_default(),
             ));
@@ -1010,31 +1010,34 @@ where
             )
             .await
         } else {
-            Ok(())
+            Ok(Vec::new())
         };
-        if let Err(error) = detector_result {
-            let focused_editor = error.retry_capture == CaptureRetry::FocusedEditor;
-            if error.retry_capture == CaptureRetry::None
-                || retried_focused_editor
-                || retries == DETECTOR_CAPTURE_RETRIES
-                || started.elapsed() >= DETECTOR_NODE_BUDGET
-            {
-                let _ = evaluate(Sanitizer::restore_dom(&key)).await;
-                return Err(error);
-            }
-            let cleanup = format!(
+        let detector_originals = match detector_originals {
+            Ok(originals) => originals,
+            Err(error) => {
+                let focused_editor = error.retry_capture == CaptureRetry::FocusedEditor;
+                if error.retry_capture == CaptureRetry::None
+                    || retried_focused_editor
+                    || retries == DETECTOR_CAPTURE_RETRIES
+                    || started.elapsed() >= DETECTOR_NODE_BUDGET
+                {
+                    let _ = evaluate(Sanitizer::restore_dom(&key)).await;
+                    return Err(error);
+                }
+                let cleanup = format!(
                 "(() => {{ const restore = globalThis[{}]; return restore?.beforeDetectorRetry?.() === true; }})()",
                 json!(key),
             );
-            if evaluate(cleanup).await.ok() != Some(Value::Bool(true))
-                || started.elapsed() >= DETECTOR_NODE_BUDGET
-            {
-                return Err(error);
+                if evaluate(cleanup).await.ok() != Some(Value::Bool(true))
+                    || started.elapsed() >= DETECTOR_NODE_BUDGET
+                {
+                    return Err(error);
+                }
+                retries += 1;
+                retried_focused_editor = focused_editor;
+                continue;
             }
-            retries += 1;
-            retried_focused_editor = focused_editor;
-            continue;
-        }
+        };
         if detector.is_some() {
             let checked = evaluate(format!(
                 "globalThis[{}]?.checkDetector?.(\"pre_capture\")",
@@ -1063,11 +1066,12 @@ where
         } else {
             Ok(Value::Bool(true))
         };
-        let restored = evaluate(Sanitizer::restore_dom(&key)).await;
+        let restored = evaluate(Sanitizer::restore_capture_dom(&key, &detector_originals)).await;
         if restored.as_ref().err().map(String::as_str) == Some(ISOLATED_WORLD_UNAVAILABLE) {
             return Err(CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE));
         }
-        if let Some(outcome) = restored.as_ref().ok().and_then(restore_failure) {
+        let outcome = restored.as_ref().ok().and_then(restore_failure);
+        if let Some(outcome) = &outcome {
             write_detector_diagnostic(&format!(
                 "sanitizer_dom_restore restore_failed:{}",
                 outcome.reason
@@ -1094,8 +1098,11 @@ where
         if let Some(failure) = detector_capture_check(&key, "post_capture", &checked) {
             return Err(failure);
         }
-        if restored.ok() != Some(Value::Bool(true)) {
-            return Err(CaptureFailure::dom("restore_failed"));
+        if restored.as_ref().ok() != Some(&Value::Bool(true)) {
+            if !outcome.is_some_and(|outcome| outcome.scope_verified) {
+                return Err(CaptureFailure::dom("restore_failed"));
+            }
+            observation.originals.extend(detector_originals);
         }
         drop(capture_lock);
         let encoded = captured
@@ -1110,6 +1117,7 @@ struct RestoreFailure<'a> {
     reason: &'a str,
     retry: bool,
     mask_text: bool,
+    scope_verified: bool,
 }
 
 fn restore_failure(outcome: &Value) -> Option<RestoreFailure<'_>> {
@@ -1124,7 +1132,10 @@ fn restore_failure(outcome: &Value) -> Option<RestoreFailure<'_>> {
         }
         true
     } else {
-        if !matches!(reason, "missing" | "undo") {
+        if !matches!(
+            reason,
+            "missing" | "undo:disconnected" | "undo:page_rewrote" | "undo:failed"
+        ) {
             return None;
         }
         false
@@ -1133,6 +1144,8 @@ fn restore_failure(outcome: &Value) -> Option<RestoreFailure<'_>> {
         reason,
         retry: integrity && outcome.get("retry").and_then(Value::as_bool) == Some(true),
         mask_text: reason == "integrity:text_check_failed",
+        scope_verified: matches!(reason, "undo:disconnected" | "undo:page_rewrote")
+            && outcome["scopeVerified"] == Value::Bool(true),
     })
 }
 
@@ -1453,7 +1466,7 @@ async fn apply_dom_detector<F>(
     observation: &DomObservation,
     evaluate: &impl Fn(String) -> F,
     site: &str,
-) -> Result<(), CaptureFailure>
+) -> Result<Vec<String>, CaptureFailure>
 where
     F: Future<Output = Result<Value, String>>,
 {
@@ -1658,7 +1671,7 @@ where
             if capture.started.elapsed() >= DETECTOR_TOTAL_BUDGET {
                 return Err(detector_failure(UNAVAILABLE, UNAVAILABLE));
             }
-            return Ok(());
+            return Ok(findings.into_iter().map(|finding| finding.value).collect());
         }
         if round == DETECTOR_EXTRA_ROUNDS {
             return Err(final_error(UNMASKABLE));
@@ -3045,6 +3058,158 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacement_restore_returns_only_scope_verified_ocr_clean_pixels() {
+        use std::cell::Cell;
+
+        use base64::Engine;
+
+        let Some(home) = isolated_test_home(
+            concat!(
+                module_path!(),
+                "::replacement_restore_returns_only_scope_verified_ocr_clean_pixels"
+            ),
+            None,
+        ) else {
+            return;
+        };
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let blank = base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!("test_fixtures/sanitizer/blank.png"));
+        let residual = base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!("test_fixtures/sanitizer/residual-phone.png"));
+        let disconnect =
+            json!({"reason": "undo:disconnected", "undo": false, "scopeVerified": true});
+        for (outcome, pixels, expected) in [
+            (disconnect.clone(), &blank, Ok(())),
+            (disconnect, &residual, Err("ocr_original_visible:[phone]")),
+            (
+                json!({"reason": "undo:page_rewrote", "undo": false, "scopeVerified": true}),
+                &blank,
+                Ok(()),
+            ),
+            (
+                json!({"reason": "undo:disconnected", "undo": false, "scopeVerified": false}),
+                &blank,
+                Err("dom_redaction:restore_failed"),
+            ),
+            (
+                json!({"reason": "undo:disconnected", "undo": false}),
+                &blank,
+                Err("dom_redaction:restore_failed"),
+            ),
+            (
+                json!({"reason": "undo:failed", "undo": false, "scopeVerified": true, "retry": true}),
+                &blank,
+                Err("dom_redaction:restore_failed"),
+            ),
+            (
+                json!({"reason": "undo:fixture_payload", "undo": false, "scopeVerified": true}),
+                &blank,
+                Err("dom_redaction:restore_failed"),
+            ),
+        ] {
+            let captures = Cell::new(0);
+            let result = capture_with_detector(
+                &sanitizer,
+                None,
+                &|expression| {
+                    std::future::ready(Ok(if expression.starts_with("(() => { const restore =") {
+                        outcome.clone()
+                    } else {
+                        json!({"ok": true, "expected": [], "originals": ["+1 202-555-0142"], "text": ""})
+                    }))
+                },
+                || async {
+                    captures.set(captures.get() + 1);
+                    Ok(pixels.clone())
+                },
+                None,
+                false,
+                None,
+            )
+            .await;
+            assert_eq!(captures.get(), 1);
+            match expected {
+                Ok(()) => assert_eq!(result.unwrap(), (pixels.clone(), 1)),
+                Err(detail) => assert_eq!(result.unwrap_err().detail, detail),
+            }
+        }
+        #[cfg(unix)]
+        {
+            let diagnostics = std::fs::read_to_string(
+                home.join(".local/state/agent-browser/sanitizer-detector.log"),
+            )
+            .unwrap();
+            let reasons: Vec<_> = diagnostics
+                .lines()
+                .filter_map(|line| line.strip_prefix("sanitizer_dom_restore restore_failed:"))
+                .collect();
+            assert_eq!(
+                reasons,
+                [
+                    "undo:disconnected",
+                    "undo:disconnected",
+                    "undo:page_rewrote",
+                    "undo:disconnected",
+                    "undo:disconnected",
+                    "undo:failed",
+                ]
+            );
+            assert!(!diagnostics.contains("fixture_payload"));
+            assert!(!diagnostics.contains("555-0142"));
+        }
+        #[cfg(not(unix))]
+        let _ = home;
+    }
+
+    #[tokio::test]
+    async fn replacement_scope_does_not_override_failed_post_capture_detector_check() {
+        if isolated_test_home(
+            concat!(
+                module_path!(),
+                "::replacement_scope_does_not_override_failed_post_capture_detector_check"
+            ),
+            None,
+        )
+        .is_none()
+        {
+            return;
+        }
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let detector = |_: &str, _: &str| Ok(Vec::new());
+        let failure = capture_with_detector(
+            &sanitizer,
+            None,
+            &|expression| {
+                std::future::ready(Ok(
+                    if expression.ends_with(r#"?.checkDetector?.("pre_capture")"#) {
+                        json!(true)
+                    } else if expression.ends_with("?.checkDetector?.()") {
+                        json!("post_apply_rendered_text_changed")
+                    } else if expression.contains("?.applyDetector?.(") {
+                        json!({"rendered": ""})
+                    } else if expression.starts_with("(() => { const restore =") {
+                        json!({"reason": "undo:disconnected", "undo": false, "scopeVerified": true})
+                    } else {
+                        json!({
+                            "ok": true, "expected": [], "originals": [], "text": "",
+                            "nodes": [], "rendered": ""
+                        })
+                    },
+                ))
+            },
+            || async { Ok("must refuse before decoding".into()) },
+            None,
+            false,
+            Some(&detector),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.error, UNMASKABLE);
+        assert_eq!(failure.detail, DETECTOR_APPLY_REFUSED);
+    }
+
+    #[tokio::test]
     async fn restore_integrity_recaptures_once_and_discards_failed_pixels() {
         use std::cell::{Cell, RefCell};
 
@@ -3080,7 +3245,7 @@ mod tests {
                 false,
             ),
             (
-                json!({"reason": "undo", "undo": false, "retry": true}),
+                json!({"reason": "undo:failed", "undo": false, "retry": true}),
                 json!(true),
                 1,
                 false,
@@ -3171,7 +3336,7 @@ mod tests {
                     "integrity:text_check_failed",
                     "integrity:mask_check_failed:media",
                     "missing",
-                    "undo",
+                    "undo:failed",
                     "integrity:text_check_failed",
                 ]
             );
