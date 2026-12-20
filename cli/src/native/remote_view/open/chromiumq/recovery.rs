@@ -443,7 +443,8 @@ fn linked_tabs<'a>(
 }
 
 /// Build the exact state to publish, under a fixed CDP target inventory. A
-/// fallback override changes only the logical current tab, never physical focus.
+/// recovery fallback or explicit override changes the logical current tab
+/// without changing physical focus.
 pub(super) fn plan_recovery(
     state: &BrowserSessionState,
     browser: &ManagedBrowserInstance,
@@ -454,34 +455,36 @@ pub(super) fn plan_recovery(
     now_ms: u64,
 ) -> Result<(BrowserSessionState, Value), String> {
     let (_, current) = registered_current_tab(state, browser, session_id).ok_or(BINDING_CHANGED)?;
-    let mut live_targets = state
+    let mut live_tabs = state
         .tabs
         .iter()
         .filter(|(id, tab)| {
             *id == &tab.id
                 && tab.session_id == session_id
                 && tab.browser_id == browser.id
+                && !tab.target_id.is_empty()
                 && inventory.contains(&tab.target_id)
         })
-        .map(|(_, tab)| tab.target_id.as_str())
+        .map(|(_, tab)| tab)
         .collect::<Vec<_>>();
     // A physical target cannot be claimed by two logical rows, including peers.
-    for id in &live_targets {
+    for owned in &live_tabs {
         if state
             .tabs
             .values()
-            .filter(|tab| tab.browser_id == browser.id && tab.target_id == *id)
+            .filter(|tab| tab.browser_id == browser.id && tab.target_id == owned.target_id)
             .count()
             != 1
         {
             return Err(BINDING_CHANGED.into());
         }
     }
-    live_targets.sort_unstable();
+    live_tabs.sort_unstable_by(|a, b| a.target_id.cmp(&b.target_id));
 
     let candidates = linked_tabs(state, browser, session_id)
         .filter(|(_, tab)| inventory.contains(&tab.target_id))
         .collect::<Vec<_>>();
+    let current_target_fallback = override_id.is_none() && !inventory.contains(&current.target_id);
     let (selected, tab) = if let Some(id) = override_id {
         let (link, tab) = candidates
             .iter()
@@ -489,15 +492,21 @@ pub(super) fn plan_recovery(
             .ok_or("chromiumq_attachment_override_unverified")?;
         (Some(*link), *tab)
     } else {
-        if !inventory.contains(&current.target_id) {
-            return Err("chromiumq_attachment_current_target_missing".into());
-        }
-        let mut current_links = candidates.iter().filter(|(_, tab)| tab.id == current.id);
-        let selected = current_links.next().map(|(link, _)| *link);
-        if current_links.next().is_some() {
+        let tab = if current_target_fallback {
+            *live_tabs
+                .first()
+                .ok_or("chromiumq_attachment_current_target_missing")?
+        } else {
+            current
+        };
+        let mut links = candidates
+            .iter()
+            .filter(|(_, candidate)| candidate.id == tab.id);
+        let selected = links.next().map(|(link, _)| *link);
+        if links.next().is_some() {
             return Err("chromiumq_attachment_current_handoff_ambiguous".into());
         }
-        (selected, current)
+        (selected, tab)
     };
 
     let mut next = state.clone();
@@ -543,8 +552,9 @@ pub(super) fn plan_recovery(
         "sessionId": session_id,
         "handoffId": selected_id,
         "targetId": tab.target_id,
-        "liveTargetCount": live_targets.len(),
-        "liveTargetIds": live_targets,
+        "currentTargetFallback": current_target_fallback,
+        "liveTargetCount": live_tabs.len(),
+        "liveTargetIds": live_tabs.iter().map(|tab| tab.target_id.as_str()).collect::<Vec<_>>(),
         "liveHandoffCount": candidates.len(),
         "liveHandoffs": candidates.iter().map(|(link, tab)| json!({
             "handoffId":link.id, "targetId":tab.target_id

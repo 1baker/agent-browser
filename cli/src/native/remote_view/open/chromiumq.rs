@@ -1036,6 +1036,7 @@ mod tests {
         assert_eq!(report["liveHandoffCount"], 4);
         assert_eq!(report["retiredHandoffCount"], 4);
         assert_eq!(report["targetId"], "extra-target-4");
+        assert_eq!(report["currentTargetFallback"], false);
         assert_eq!(report["handoffId"], "new-binding");
         assert_eq!(
             recovered.remote_view_tab_handoffs["new-binding"].expires_at_ms,
@@ -1066,6 +1067,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(override_report["targetId"], "live-target");
+        assert_eq!(override_report["currentTargetFallback"], false);
         assert_eq!(override_report["retiredHandoffCount"], 3);
         assert_eq!(selected.tabs, state.tabs);
         assert_eq!(
@@ -1097,6 +1099,70 @@ mod tests {
             )
             .unwrap_err(),
             "chromiumq_attachment_override_unverified"
+        );
+    }
+
+    #[test]
+    fn chromiumq_recovers_externally_closed_current_target() {
+        let (mut state, mut browser) = chromiumq_attachment_fixture(false);
+        browser.desktop = Some(agent_browser_service_model::RemoteViewFixedDesktop {
+            desktop_id: "fixture-desktop".into(),
+            generation: 1,
+            friendly_route_label: "fixture".into(),
+        });
+        state.browsers.insert(browser.id.clone(), browser.clone());
+        let original = state.tabs["tab"].clone();
+        for (tab_id, target_id) in [("first-tab", "target-b"), ("second-tab", "target-a")] {
+            let mut tab = original.clone();
+            tab.id = tab_id.into();
+            tab.target_id = target_id.into();
+            state.tabs.insert(tab.id.clone(), tab);
+            agent_browser_service_model::retain_remote_view_tab_handoff(
+                &mut state, tab_id, "session", tab_id,
+            )
+            .unwrap();
+            state
+                .remote_view_tab_handoffs
+                .get_mut(tab_id)
+                .unwrap()
+                .attachment_retired = true;
+        }
+        let mut foreign = original.clone();
+        foreign.id = "foreign-tab".into();
+        foreign.session_id = "foreign-session".into();
+        foreign.target_id = "aaa-foreign".into();
+        state.tabs.insert(foreign.id.clone(), foreign.clone());
+
+        let inventory = HashSet::from(["target-b".into(), "target-a".into(), "aaa-foreign".into()]);
+        let (recovered, report) =
+            recovery::plan_recovery(&state, &browser, "session", None, &inventory, "new", 5)
+                .unwrap();
+        assert_eq!(report["currentTargetFallback"], true);
+        assert_eq!(report["targetId"], "target-a");
+        assert_eq!(
+            recovered.sessions["session"].current_tab_id.as_deref(),
+            Some("second-tab")
+        );
+        assert_eq!(recovered.tabs, state.tabs);
+        assert_eq!(recovered.browsers, state.browsers);
+        let attachment =
+            select_attachment(&recovered, &browser, |id| inventory.contains(id)).unwrap();
+        assert_eq!(attachment.handoff.tab_id, "second-tab");
+        assert!(recovered.remote_view_tab_handoffs["first-tab"].attachment_retired);
+
+        let only_foreign = HashSet::from(["aaa-foreign".into()]);
+        assert_eq!(
+            recovery::plan_recovery(&state, &browser, "session", None, &only_foreign, "new", 5)
+                .unwrap_err(),
+            "chromiumq_attachment_current_target_missing"
+        );
+
+        foreign.target_id = "target-a".into();
+        state.tabs.insert(foreign.id.clone(), foreign);
+        assert_eq!(
+            recovery::plan_recovery(&state, &browser, "session", None, &inventory, "new", 5)
+                .unwrap_err(),
+            "chromiumq_attachment_binding_changed"
         );
     }
 

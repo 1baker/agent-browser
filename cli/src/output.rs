@@ -6515,8 +6515,12 @@ Usage: agent-browser --session <s> recover-attachment [--handoff <id>] --json
 
 Recover an existing chromiumQ attachment.
 By default, use the session's current live target and bind a handoff if needed.
+If that target is gone, use the lexicographically smallest eligible live target
+owned by the same session. Recovery refuses missing or conflicting ownership.
 --handoff selects a verified live handoff in the same session instead.
-The JSON includes live target and handoff IDs, counts and retired fallback IDs.
+The JSON reports currentTargetFallback: true for the automatic fallback and
+identifies the selected target in targetId. It also includes live target and
+handoff IDs, counts and retired fallback IDs.
 On Linux, the command without --handoff can also settle the chromiumq-baker-personal
 registration from a prior boot when the recorded PID and any profile process are
 proven absent. A settled result lets you run agent-browser chromiumq to reopen.
