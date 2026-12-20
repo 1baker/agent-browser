@@ -31,6 +31,12 @@ Repeating `stream enable` with no port, port zero, or the current port returns t
 
 Enable streaming for the session, then run `agent-browser --session <name> stream view` in a Sixel terminal. The terminal lookup authorizes a read-only loopback connection to the active page. Closing the last terminal viewer stops the screencast. Frames stay in memory.
 
+If the lookup fails, the terminal prints `stream view: <reason>`. Reasons
+distinguish a missing lane or stream, a shutting-down stream, worker lookup
+or retained target failure, a build guard failure, daemon transport or
+authentication failure, an invalid ticket, and an invalid reply. Run
+`stream view --help` for the reason codes.
+
 ## Service-owned CDP streams
 
 Service browser records can expose the same stream server through a `cdp_screencast` `viewStreams` entry for local headless, local headed, and attached CDP browsers. When ready, the stream includes `controlInput="cdp_input"` plus loopback `url`, `frameUrl`, and `externalUrl` values that the dashboard can embed from browser rows or tab details.

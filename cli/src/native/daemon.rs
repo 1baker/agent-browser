@@ -1,3 +1,4 @@
+use crate::stream_view::LookupFailure;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::env;
@@ -1859,18 +1860,18 @@ impl RuntimeHostRouter {
             }),
         }
     }
-    async fn terminal_stream_endpoint(&self, lane: &str) -> Result<Value, &'static str> {
-        let registered = self
-            .lanes
-            .get(lane)
-            .ok_or("stream view: no active stream for session")?;
+    async fn terminal_stream_endpoint(&self, lane: &str) -> Result<Value, LookupFailure> {
+        let registered = self.lanes.get(lane).ok_or(LookupFailure::LaneAbsent)?;
         // Stream enable and disable update the worker's state after lane creation.
         let server = registered
             .control_plane
             .current_stream()
-            .await?
-            .filter(|server| !server.is_shutting_down())
-            .ok_or("stream view: no active stream for session")?;
+            .await
+            .map_err(|_| LookupFailure::LookupUnavailable)?
+            .ok_or(LookupFailure::StreamAbsent)?;
+        if server.is_shutting_down() {
+            return Err(LookupFailure::StreamShuttingDown);
+        }
         let mut endpoint = serde_json::json!({"enabled": true, "port": server.port()});
         if self.ordinary_dispatch_fence.is_none() {
             let host = self.browser_sessions.clone();
@@ -1884,10 +1885,17 @@ impl RuntimeHostRouter {
                 )
             })
             .await
-            .map_err(|_| "stream view: retained lookup unavailable")?
-            .map_err(|_| "stream view: retained target unavailable")?;
+            .map_err(|_| LookupFailure::LookupUnavailable)?
+            .map_err(|_| LookupFailure::RetainedTargetUnavailable)?;
             if let Some(target) = target {
-                endpoint["terminalTicket"] = Value::String(server.issue_terminal_ticket(target)?);
+                let ticket = server.issue_terminal_ticket(target).map_err(|_| {
+                    if server.is_shutting_down() {
+                        LookupFailure::StreamShuttingDown
+                    } else {
+                        LookupFailure::TicketInvalid
+                    }
+                })?;
+                endpoint["terminalTicket"] = Value::String(ticket);
             }
         }
         Ok(endpoint)
@@ -2433,6 +2441,12 @@ fn terminal_stream_status(command: &Value) -> bool {
     command["action"] == "stream_status" && command["existing_only"] == true
 }
 
+fn terminal_stream_refusal(id: &Value, reason: LookupFailure) -> Value {
+    let reason = reason.code();
+    eprintln!("stream view: {reason}");
+    serde_json::json!({"id": id, "success": false, "error": reason})
+}
+
 fn chromiumq_worker_refusal(
     id: &Value,
     gate: super::remote_view::open::chromiumq::recovery::WorkerGate,
@@ -2515,6 +2529,8 @@ async fn handle_connection<S>(
                 if !authenticated {
                     let err = if worker_refresh {
                         chromiumq_worker_refusal(&cmd["id"], WorkerGate::Auth)
+                    } else if terminal_stream_status(&cmd) {
+                        terminal_stream_refusal(&cmd["id"], LookupFailure::Auth)
                     } else {
                         serde_json::json!({"success":false, "error":"Unauthorized daemon command"})
                     };
@@ -2533,6 +2549,8 @@ async fn handle_connection<S>(
                     {
                         let response = if worker_refresh {
                             chromiumq_worker_refusal(&cmd["id"], WorkerGate::Fence)
+                        } else if terminal_stream_status(&cmd) {
+                            terminal_stream_refusal(&cmd["id"], LookupFailure::GuardUnavailable)
                         } else {
                             serde_json::json!({"id":cmd["id"], "success":false, "error":error})
                         };
@@ -2556,6 +2574,8 @@ async fn handle_connection<S>(
                     Err(error) => {
                         let response = if worker_refresh {
                             chromiumq_worker_refusal(&cmd["id"], WorkerGate::Route)
+                        } else if terminal_stream_status(&cmd) {
+                            terminal_stream_refusal(&cmd["id"], LookupFailure::ResponseInvalid)
                         } else {
                             serde_json::json!({"success":false, "error":error})
                         };
@@ -2605,7 +2625,7 @@ async fn handle_connection<S>(
                         .get(crate::runtime_host::RUNTIME_HOST_LANE_CONFIG_FIELD)
                         .is_some()
                     {
-                        Err("stream view: lane config is not accepted")
+                        Err(LookupFailure::ResponseInvalid)
                     } else {
                         router.terminal_stream_endpoint(&lane_session).await
                     };
@@ -2613,9 +2633,7 @@ async fn handle_connection<S>(
                         Ok(endpoint) => serde_json::json!({
                             "id": cmd["id"], "success": true, "data": endpoint,
                         }),
-                        Err(error) => serde_json::json!({
-                            "id": cmd["id"], "success": false, "error": error,
-                        }),
+                        Err(reason) => terminal_stream_refusal(&cmd["id"], reason),
                     };
                     let mut response = serialize_daemon_response(response).await;
                     response.push('\n');
@@ -5551,16 +5569,18 @@ mod tests {
         let port = reserved.local_addr().unwrap().port();
         drop(reserved);
         let mut responses = Vec::new();
-        for (session, existing, config) in [
-            ("absent", true, None),
-            ("configured", true, Some(port)),
-            ("present", false, None),
-            ("present", true, None),
+        for (session, existing, config, token) in [
+            ("absent", true, None, "fixture-auth"),
+            ("configured", true, Some(port), "fixture-auth"),
+            ("fixture", true, None, "fixture-auth"),
+            ("present", true, None, "wrong-test-token"),
+            ("present", false, None, "fixture-auth"),
+            ("present", true, None, "fixture-auth"),
         ] {
             let mut command = crate::runtime_host::attach_lane(
                 serde_json::json!({
                     "id": "s0", "action": "stream_status",
-                    "existing_only": existing, "noLaunch": existing, "_agentBrowserAuthToken": "fixture-auth",
+                    "existing_only": existing, "noLaunch": existing, "_agentBrowserAuthToken": token,
                 }),
                 session,
             );
@@ -5585,6 +5605,25 @@ mod tests {
                 .unwrap();
             responses.push(serde_json::from_str::<Value>(&line).unwrap());
         }
+        let lane = router.lanes.get("present").unwrap();
+        lane.stream_server.as_ref().unwrap().shutdown().await;
+        assert_eq!(
+            router
+                .terminal_stream_endpoint("present")
+                .await
+                .unwrap_err()
+                .code(),
+            "stream_shutting_down"
+        );
+        lane.control_plane.shutdown().await;
+        assert_eq!(
+            router
+                .terminal_stream_endpoint("present")
+                .await
+                .unwrap_err()
+                .code(),
+            "lookup_unavailable"
+        );
         let missing_lanes = ["absent", "configured"].map(|name| {
             (
                 router.lanes.get(name).is_none(),
@@ -5596,20 +5635,16 @@ mod tests {
         task.await.unwrap();
         router.shutdown().await;
         fs::remove_dir_all(home).unwrap();
-        assert_eq!(
-            responses[0]["error"],
-            "stream view: no active stream for session"
-        );
-        assert_eq!(
-            responses[1]["error"],
-            "stream view: lane config is not accepted"
-        );
+        assert_eq!(responses[0]["error"], "lane_absent");
+        assert_eq!(responses[1]["error"], "response_invalid");
         assert_eq!(missing_lanes, [(true, true); 2]);
         assert!(listener_free);
-        assert_eq!(responses[2]["success"], true);
-        assert_eq!(responses[3]["success"], true);
-        assert!(responses[2]["data"]["port"].as_u64().is_some());
-        assert_eq!(responses[2]["data"]["port"], responses[3]["data"]["port"]);
+        assert_eq!(responses[2]["error"], "stream_absent");
+        assert_eq!(responses[3]["error"], "auth");
+        assert_eq!(responses[4]["success"], true);
+        assert_eq!(responses[5]["success"], true);
+        assert!(responses[4]["data"]["port"].as_u64().is_some());
+        assert_eq!(responses[4]["data"]["port"], responses[5]["data"]["port"]);
     }
 
     #[tokio::test]
