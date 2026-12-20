@@ -1095,6 +1095,9 @@ where
                         && checked.as_ref().ok().and_then(Value::as_str)
                             == Some("post_apply_edit_mismatch"))
             {
+                write_detector_diagnostic(&format!(
+                    "sanitizer_dom_restore recapture_started:{key}"
+                ));
                 recaptured = true;
                 mask_reset_text = outcome.mask_text;
                 retries += 1;
@@ -1149,12 +1152,16 @@ fn restore_failure(outcome: &Value) -> Option<RestoreFailure<'_>> {
         }
         false
     };
+    let ownership_undo = matches!(reason, "undo:disconnected" | "undo:page_rewrote");
     Some(RestoreFailure {
         reason,
-        retry: integrity && outcome.get("retry").and_then(Value::as_bool) == Some(true),
-        mask_text: reason == "integrity:text_check_failed",
-        scope_verified: matches!(reason, "undo:disconnected" | "undo:page_rewrote")
-            && outcome["scopeVerified"] == Value::Bool(true),
+        retry: (integrity || ownership_undo) && outcome["retry"] == Value::Bool(true),
+        mask_text: reason == "integrity:text_check_failed"
+            || ownership_undo
+                && outcome["scopeDetail"]["textResetToOriginal"]
+                    .as_u64()
+                    .is_some_and(|count| (1..=16).contains(&count)),
+        scope_verified: ownership_undo && outcome["scopeVerified"] == Value::Bool(true),
     })
 }
 
@@ -1164,15 +1171,19 @@ fn scope_detail_record(key: &str, detail: &Value) -> Option<Value> {
     let scope_failure = detail["scopeFailure"].as_str()?;
     // Validate the entire record before logging. No arbitrary page fields or
     // arbitrary strings may survive, even alongside otherwise valid fields.
-    if fields.len() != 6
+    if fields.len() != 9
         || [
             "rescannable",
             "textOwnershipLoss",
             "styleOwnershipLoss",
             "replacementScopeClean",
+            "retry",
         ]
         .iter()
         .any(|field| !detail[*field].is_boolean())
+        || ["textResetToOriginal", "parentStyleRewritten"]
+            .iter()
+            .any(|field| !detail[*field].as_u64().is_some_and(|count| count <= 16))
         || failed_checks.len() > 16
         || failed_checks
             .iter()
@@ -1180,6 +1191,7 @@ fn scope_detail_record(key: &str, detail: &Value) -> Option<Value> {
         || !matches!(
             scope_failure,
             "none"
+                | "not_run"
                 | "scan_error"
                 | "frame"
                 | "body_text"
@@ -3188,6 +3200,7 @@ mod tests {
             "rescannable": true, "textOwnershipLoss": false, "styleOwnershipLoss": true,
             "replacementScopeClean": false, "failedChecks": [],
             "scopeFailure": "body_text",
+            "retry": false, "textResetToOriginal": 0, "parentStyleRewritten": 0,
         });
         let mut expected = valid.clone();
         expected["captureId"] = json!("fixture-capture");
@@ -3208,6 +3221,11 @@ mod tests {
             ("failedChecks", json!(vec!["text_check_failed"; 17])),
             ("failedChecks", json!([true])),
             ("replacementScopeClean", json!("false")),
+            ("retry", json!("true")),
+            ("textResetToOriginal", json!(17)),
+            ("textResetToOriginal", json!(1.5)),
+            ("parentStyleRewritten", json!(-1)),
+            ("parentStyleRewritten", json!("fixture private text")),
         ] {
             let mut detail = valid.clone();
             detail[field] = malformed;
@@ -3261,6 +3279,7 @@ mod tests {
             "rescannable": true, "textOwnershipLoss": false, "styleOwnershipLoss": true,
             "replacementScopeClean": false, "failedChecks": [],
             "scopeFailure": "body_text",
+            "retry": false, "textResetToOriginal": 0, "parentStyleRewritten": 0,
         });
         let style_rewrite = |scope_verified| {
             let detail = if scope_verified {
@@ -3517,19 +3536,32 @@ mod tests {
         let pixels = base64::engine::general_purpose::STANDARD
             .encode(include_bytes!("test_fixtures/sanitizer/blank.png"));
         let drift = json!({"reason": "integrity:text_check_failed", "undo": true, "retry": true});
-        for (first_restore, second_restore, expected_captures, success) in [
-            (drift.clone(), json!(true), 2, true),
-            (drift.clone(), drift.clone(), 2, false),
+        let style_rewrite = json!({
+            "reason": "undo:page_rewrote", "undo": false, "retry": true, "scopeVerified": false,
+            "scopeDetail": {
+                "rescannable": false, "textOwnershipLoss": false, "styleOwnershipLoss": true,
+                "replacementScopeClean": false, "failedChecks": vec!["text_check_failed"; 4],
+                "scopeFailure": "not_run", "retry": true,
+                "textResetToOriginal": 4, "parentStyleRewritten": 4,
+            },
+        });
+        for (first_restore, second_restore, expected_captures, success, mask_text) in [
+            (drift.clone(), json!(true), 2, true, true),
+            (drift.clone(), drift.clone(), 2, false, true),
+            (style_rewrite.clone(), json!(true), 2, true, true),
+            (style_rewrite.clone(), style_rewrite, 2, false, true),
             (
                 json!({"reason": "integrity:mask_check_failed:media", "undo": true, "retry": true}),
                 json!(true),
                 2,
                 true,
+                false,
             ),
             (
                 json!({"reason": "missing", "undo": false}),
                 json!(true),
                 1,
+                false,
                 false,
             ),
             (
@@ -3537,17 +3569,20 @@ mod tests {
                 json!(true),
                 1,
                 false,
+                false,
             ),
             (
                 json!({"reason": "integrity:text_check_failed", "undo": true, "retry": false}),
                 json!(true),
                 1,
                 false,
+                false,
             ),
             (
                 json!({"reason": "integrity:fixture_payload", "undo": true, "retry": true}),
                 json!(true),
                 1,
+                false,
                 false,
             ),
         ] {
@@ -3593,7 +3628,6 @@ mod tests {
             assert_eq!(collections.len(), expected_captures);
             assert!(collections[0].ends_with(", false, false, false)"));
             if expected_captures == 2 {
-                let mask_text = first_restore["reason"] == "integrity:text_check_failed";
                 assert!(collections[1].ends_with(&format!(", false, false, {mask_text})")));
                 assert_ne!(collections[0], collections[1]);
             }
@@ -3622,11 +3656,24 @@ mod tests {
                     "integrity:text_check_failed",
                     "integrity:text_check_failed",
                     "integrity:text_check_failed",
+                    "undo:page_rewrote",
+                    "undo:page_rewrote",
+                    "undo:page_rewrote",
                     "integrity:mask_check_failed:media",
                     "missing",
                     "undo:failed",
                     "integrity:text_check_failed",
                 ]
+            );
+            assert_eq!(
+                diagnostics
+                    .matches("sanitizer_dom_restore recapture_started:")
+                    .count(),
+                5
+            );
+            assert_eq!(
+                diagnostics.matches("\"scopeFailure\":\"not_run\"").count(),
+                3
             );
             assert!(!diagnostics.contains("fixture_payload"));
             assert!(!diagnostics.contains("discard this failed capture"));

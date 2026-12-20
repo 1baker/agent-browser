@@ -99,7 +99,8 @@ test("reports one payload-free detail when a text undo throws", () => {
         undo: false,
         scopeDetail: {
             rescannable: true, textOwnershipLoss: false, styleOwnershipLoss: false,
-            replacementScopeClean: false, failedChecks: [], scopeFailure: "none",
+            replacementScopeClean: false, failedChecks: [], scopeFailure: "not_run",
+            retry: false, textResetToOriginal: 0, parentStyleRewritten: 0,
         },
         undoDetails: [{ kind: "text", error: "TypeError", connected: true, tag: "other", ordinal: 0 }],
         truncated: 0,
@@ -168,6 +169,7 @@ test("only a clean replacement parent qualifies disconnected undo for capture", 
             reason: "undo:disconnected",
             undo: false,
             scopeVerified: replacement === "Fresh synthetic text",
+            retry: false,
         });
         assert.equal(page.rendered(), replacement);
     }
@@ -192,7 +194,7 @@ test("preserves a clean page rewrite but refuses when another restore write fail
         assert.equal(scopeDetail.textOwnershipLoss, true);
         assert.deepEqual(outcome, hardFailure
             ? { reason: "undo:failed", undo: false }
-            : { reason: "undo:page_rewrote", undo: false, scopeVerified: true });
+            : { reason: "undo:page_rewrote", undo: false, scopeVerified: true, retry: false });
         assert.equal(page.text.data, "Page-owned text");
         assert.equal(page.rendered(), hardFailure ? "Page-owned text [email]" : "Page-owned text other@example.test");
     }
@@ -213,7 +215,7 @@ test("a replacement cannot qualify when the connected scope contains an original
     assert.equal(truncated, 0);
     assert.equal(scopeDetail.scopeFailure, "body_text");
     assert.deepEqual(outcome, {
-        reason: "undo:page_rewrote", undo: false, scopeVerified: false,
+        reason: "undo:page_rewrote", undo: false, scopeVerified: false, retry: false,
     });
 });
 
@@ -227,10 +229,63 @@ test("reports a redacted text reset after the report as integrity drift with suc
         retry: false,
         scopeDetail: {
             rescannable: false, textOwnershipLoss: false, styleOwnershipLoss: false,
-            replacementScopeClean: false, failedChecks: ["text_check_failed"], scopeFailure: "none",
+            replacementScopeClean: false, failedChecks: ["text_check_failed"], scopeFailure: "not_run",
+            retry: false, textResetToOriginal: 1, parentStyleRewritten: 0,
         },
     });
     assert.equal(text.data, original);
+});
+
+test("offers a fresh capture when four styled divs are rewritten and their text resets", () => {
+    const parts = Array.from({ length: 4 }, (_, index) => `fixture${index}@example.test`);
+    const expression = `${script.trim()}(${JSON.stringify(legacyEmailPatterns)}, "restoreFixture", "(?!)", "(?!)", false, false)`;
+    const page = evaluate({ tag: "div", parts, separator: " " }, expression, ({ document }) => {
+        const nodes = document.nodes.filter(node => node.nodeType === 3);
+        nodes.forEach((node, index) => {
+            assert.equal(node.data, "[email]");
+            const parent = node.parentElement;
+            assert.equal(parent.style.getPropertyValue("background-image"), "none");
+            parent.style.setProperty("color", "red", "");
+            node.data = parts[index];
+        });
+    }, ({ document }) => {
+        for (const node of document.nodes.filter(node => node.nodeType === 1)) {
+            node.localName = "div";
+            node.backgroundImage = 'url("fixture.png")';
+        }
+    });
+    assert.equal(page.report.ok, true);
+    const outcome = page.context.restoreFixture.outcome();
+    assert.equal(outcome.reason, "undo:page_rewrote");
+    assert.equal(outcome.undo, false);
+    assert.equal(outcome.scopeVerified, false);
+    assert.deepEqual(Array.from(outcome.undoDetails, ({ kind, error, connected, tag }) =>
+        [kind, error, connected, tag]), Array(4).fill(["style", "undo:page_rewrote", true, "div"]));
+    assert.deepEqual(Array.from(outcome.scopeDetail.failedChecks), Array(4).fill("text_check_failed"));
+    assert.equal(outcome.retry, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(outcome.scopeDetail)), {
+        rescannable: false, textOwnershipLoss: false, styleOwnershipLoss: true,
+        replacementScopeClean: false, failedChecks: Array(4).fill("text_check_failed"),
+        scopeFailure: "not_run", retry: true, textResetToOriginal: 4, parentStyleRewritten: 4,
+    });
+});
+
+test("distinguishes rule-check ownership from the latest detector undo on the same node", () => {
+    const original = "fixture@example.test and Sample Person";
+    const page = fixture([original], () => {}, true);
+    assert.equal(page.report.ok, true);
+    const restore = page.context.restoreFixture;
+    assert.equal(restore.applyDetector(["[email] and [person]"]).rendered, "[email] and [person]");
+    assert.equal(restore.checkDetector(), true);
+    const outcome = restore.outcome(["Sample Person"]);
+    const { scopeDetail } = outcome;
+    // The rule check sees a third value. The latest undo still owns that value.
+    assert.equal(scopeDetail.rescannable, true);
+    assert.equal(scopeDetail.textOwnershipLoss, false);
+    assert.equal(scopeDetail.scopeFailure, "not_run");
+    assert.equal(scopeDetail.textResetToOriginal, 0);
+    assert.equal(outcome.retry, false);
+    assert.equal(page.rendered(), original);
 });
 
 test("qualifies a reset text leaf and reuses an opaque overlay on the fresh capture", () => {
@@ -247,7 +302,8 @@ test("qualifies a reset text leaf and reuses an opaque overlay on the fresh capt
         retry: true,
         scopeDetail: {
             rescannable: false, textOwnershipLoss: false, styleOwnershipLoss: false,
-            replacementScopeClean: false, failedChecks: ["text_check_failed"], scopeFailure: "none",
+            replacementScopeClean: false, failedChecks: ["text_check_failed"], scopeFailure: "not_run",
+            retry: true, textResetToOriginal: 1, parentStyleRewritten: 0,
         },
     });
     assert.equal(first.context.restoreFixture, undefined);
@@ -855,7 +911,7 @@ for (const [scenario, change, expectedFailure] of [
         assert.equal(scopeDetail.styleOwnershipLoss, true);
         if (expectedFailure.startsWith("mask_check_failed:")) {
             assert.ok(scopeDetail.failedChecks.includes(expectedFailure));
-            assert.equal(scopeDetail.scopeFailure, "none");
+            assert.equal(scopeDetail.scopeFailure, "not_run");
         } else {
             assert.equal(scopeDetail.scopeFailure, expectedFailure);
         }
@@ -880,7 +936,8 @@ test("a CSSOM restore mismatch is a hard failure", () => {
         reason: "undo:failed", undo: false,
         scopeDetail: {
             rescannable: true, textOwnershipLoss: false, styleOwnershipLoss: false,
-            replacementScopeClean: false, failedChecks: [], scopeFailure: "none",
+            replacementScopeClean: false, failedChecks: [], scopeFailure: "not_run",
+            retry: false, textResetToOriginal: 0, parentStyleRewritten: 0,
         },
         undoDetails: [{ kind: "style", error: "undo:style_mismatch", connected: true, tag: "div", ordinal: 0 }],
         truncated: 0,
@@ -894,10 +951,11 @@ test("reports changed masks as a restore failure and preserves unrelated page ed
     });
     assert.equal(page.report.ok, true);
     assert.deepEqual(JSON.parse(JSON.stringify(page.context.restoreFixture.outcome())), {
-        reason: "undo:page_rewrote", undo: false, scopeVerified: false,
+        reason: "undo:page_rewrote", undo: false, scopeVerified: false, retry: true,
         scopeDetail: {
             rescannable: false, textOwnershipLoss: false, styleOwnershipLoss: true,
-            replacementScopeClean: false, failedChecks: ["mask_check_failed:media"], scopeFailure: "none",
+            replacementScopeClean: false, failedChecks: ["mask_check_failed:media"], scopeFailure: "not_run",
+            retry: true, textResetToOriginal: 0, parentStyleRewritten: 0,
         },
         undoDetails: [{ kind: "style", error: "undo:page_rewrote", connected: false, tag: "img", ordinal: 0 }],
         truncated: 0,
