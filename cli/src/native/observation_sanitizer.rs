@@ -1072,6 +1072,9 @@ where
         }
         let outcome = restored.as_ref().ok().and_then(restore_failure);
         if let Some(outcome) = &outcome {
+            if let Ok(restored) = &restored {
+                log_restore_details(&key, restored);
+            }
             write_detector_diagnostic(&format!(
                 "sanitizer_dom_restore restore_failed:{}",
                 outcome.reason
@@ -1147,6 +1150,77 @@ fn restore_failure(outcome: &Value) -> Option<RestoreFailure<'_>> {
         scope_verified: matches!(reason, "undo:disconnected" | "undo:page_rewrote")
             && outcome["scopeVerified"] == Value::Bool(true),
     })
+}
+
+fn log_restore_details(key: &str, outcome: &Value) {
+    let Some(details) = outcome["undoDetails"].as_array() else {
+        return;
+    };
+    for detail in details.iter().take(16) {
+        let (Some(kind), Some(error), Some(connected), Some(tag), Some(ordinal)) = (
+            detail["kind"].as_str(),
+            detail["error"].as_str(),
+            detail["connected"].as_bool(),
+            detail["tag"].as_str(),
+            detail["ordinal"].as_u64(),
+        ) else {
+            continue;
+        };
+        // The page outcome is untrusted. Only log closed names and typed fields
+        // also accepted by the producer in dom.js.
+        if !matches!(
+            kind,
+            "text" | "attribute" | "style" | "mask_remove" | "value" | "other"
+        ) || !matches!(
+            error,
+            "returned_false"
+                | "other_exception"
+                | "Error"
+                | "TypeError"
+                | "RangeError"
+                | "ReferenceError"
+                | "SyntaxError"
+                | "DOMException"
+                | "DOMException:NotSupportedError"
+                | "DOMException:InvalidStateError"
+                | "DOMException:NoModificationAllowedError"
+                | "DOMException:NotFoundError"
+                | "DOMException:SecurityError"
+                | "DOMException:HierarchyRequestError"
+        ) || !matches!(
+            tag,
+            "a" | "article"
+                | "body"
+                | "button"
+                | "canvas"
+                | "div"
+                | "em"
+                | "form"
+                | "html"
+                | "iframe"
+                | "img"
+                | "input"
+                | "label"
+                | "li"
+                | "main"
+                | "p"
+                | "section"
+                | "span"
+                | "strong"
+                | "style"
+                | "svg"
+                | "textarea"
+                | "video"
+                | "other"
+        ) {
+            continue;
+        }
+        let record = json!({
+            "captureId": key, "kind": kind, "error": error, "connected": connected,
+            "tag": tag, "ordinal": ordinal,
+        });
+        write_detector_diagnostic(&format!("sanitizer_dom_restore_detail {record}"));
+    }
 }
 
 const DETECTOR_CAPTURE_RETRIES: usize = 2;
@@ -3098,7 +3172,17 @@ mod tests {
                 Err("dom_redaction:restore_failed"),
             ),
             (
-                json!({"reason": "undo:failed", "undo": false, "scopeVerified": true, "retry": true}),
+                json!({
+                    "reason": "undo:failed", "undo": false, "scopeVerified": true, "retry": true,
+                    "undoDetails": [
+                        {"kind": "text", "error": "TypeError", "connected": true, "tag": "span",
+                         "ordinal": 2, "text": "fixture private text", "attribute": "fixture private attribute",
+                         "url": "https://fixture-private.example/"},
+                        {"kind": "text", "error": "fixture private text", "connected": true, "tag": "span", "ordinal": 1},
+                        {"kind": "attribute", "error": "returned_false", "connected": true, "tag": "fixture-private-attribute", "ordinal": 0}
+                    ],
+                    "truncated": 0,
+                }),
                 &blank,
                 Err("dom_redaction:restore_failed"),
             ),
@@ -3155,6 +3239,29 @@ mod tests {
                     "undo:failed",
                 ]
             );
+            let details: Vec<Value> = diagnostics
+                .lines()
+                .filter_map(|line| line.strip_prefix("sanitizer_dom_restore_detail "))
+                .map(|record| serde_json::from_str(record).unwrap())
+                .collect();
+            assert_eq!(details.len(), 1);
+            let mut detail = details.into_iter().next().unwrap();
+            let capture_id = detail.as_object_mut().unwrap().remove("captureId").unwrap();
+            assert!(capture_id.as_str().is_some_and(|id| !id.is_empty()));
+            assert_eq!(
+                detail,
+                json!({
+                    "kind": "text", "error": "TypeError", "connected": true, "tag": "span", "ordinal": 2,
+                })
+            );
+            for payload in [
+                "fixture private text",
+                "fixture private attribute",
+                "fixture-private-attribute",
+                "https://fixture-private.example/",
+            ] {
+                assert!(!diagnostics.contains(payload));
+            }
             assert!(!diagnostics.contains("fixture_payload"));
             assert!(!diagnostics.contains("555-0142"));
         }

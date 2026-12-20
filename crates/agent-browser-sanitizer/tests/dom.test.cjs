@@ -77,6 +77,59 @@ test("redacts the same node observed by capture and restores it afterwards", () 
     assert.equal(text.data, "[email] and ACS");
 });
 
+test("reports one payload-free detail when a text undo throws", () => {
+    const original = "private-text@example.test";
+    const attribute = "fixture-private-attribute";
+    const url = "https://fixture-private-url.example/path";
+    const page = fixture([`${original} at [publication site]`], ({ context, nodes }) => {
+        context.location.href = url;
+        const target = nodes[0].parentElement;
+        target.localName = "fixture-private-custom-tag";
+        target.getAttribute = name => name === "title" ? attribute : null;
+    });
+    assert.equal(page.report.ok, true);
+    const masked = page.text.data;
+    Object.defineProperty(page.text, "data", {
+        get: () => masked,
+        set: () => { throw new TypeError([original, attribute, url].join(" ")); },
+    });
+    const outcome = JSON.stringify(page.context.restoreFixture.outcome());
+    assert.deepEqual(JSON.parse(outcome), {
+        reason: "undo:failed",
+        undo: false,
+        undoDetails: [{ kind: "text", error: "TypeError", connected: true, tag: "other", ordinal: 0 }],
+        truncated: 0,
+    });
+    for (const payload of [original, attribute, url, "fixture-private-custom-tag"]) {
+        assert.equal(outcome.includes(payload), false);
+    }
+});
+
+test("bounds undo details while attempting every undo in reverse order", () => {
+    let nodes;
+    const page = fixture(Array.from({ length: 19 }, (_, index) => ` p${index}@example.test`),
+        fixture => { nodes = fixture.nodes; });
+    assert.equal(page.report.ok, true);
+    const attempted = [];
+    nodes.forEach((node, ordinal) => {
+        const masked = node.data;
+        Object.defineProperty(node, "data", {
+            get: () => masked,
+            set: () => {
+                attempted.push(ordinal);
+                throw new TypeError("private fixture");
+            },
+        });
+    });
+    const outcome = page.context.restoreFixture.outcome();
+    const reverseOrdinals = Array.from({ length: 19 }, (_, index) => 18 - index);
+    assert.equal(outcome.reason, "undo:failed");
+    assert.equal(outcome.undo, false);
+    assert.deepEqual(attempted, reverseOrdinals);
+    assert.deepEqual(Array.from(outcome.undoDetails, detail => detail.ordinal), reverseOrdinals.slice(0, 16));
+    assert.equal(outcome.truncated, 3);
+});
+
 test("only a clean replacement parent qualifies disconnected undo for capture", () => {
     for (const replacement of ["Fresh synthetic text", "fixture@example.test"]) {
         let replaceParent;
@@ -93,8 +146,10 @@ test("only a clean replacement parent qualifies disconnected undo for capture", 
         });
         assert.equal(page.report.ok, true);
         replaceParent();
-        const outcome = page.context.restoreFixture.outcome();
-        assert.deepEqual({ ...outcome }, {
+        const { undoDetails, truncated, ...outcome } = page.context.restoreFixture.outcome();
+        assert.equal(undoDetails[0].connected, false);
+        assert.equal(truncated, 0);
+        assert.deepEqual(outcome, {
             reason: "undo:disconnected",
             undo: false,
             scopeVerified: replacement === "Fresh synthetic text",
@@ -116,7 +171,10 @@ test("preserves a clean page rewrite but refuses when another restore write fail
         });
         assert.equal(page.report.ok, true);
         rewrite();
-        assert.deepEqual({ ...page.context.restoreFixture.outcome() }, hardFailure
+        const { undoDetails, truncated, ...outcome } = page.context.restoreFixture.outcome();
+        assert.equal(undoDetails.length, hardFailure ? 2 : 1);
+        assert.equal(truncated, 0);
+        assert.deepEqual(outcome, hardFailure
             ? { reason: "undo:failed", undo: false }
             : { reason: "undo:page_rewrote", undo: false, scopeVerified: true });
         assert.equal(page.text.data, "Page-owned text");
@@ -134,7 +192,10 @@ test("a replacement cannot qualify when the connected scope contains an original
     });
     assert.equal(page.report.ok, true);
     rewrite();
-    assert.deepEqual({ ...page.context.restoreFixture.outcome() }, {
+    const { undoDetails, truncated, ...outcome } = page.context.restoreFixture.outcome();
+    assert.equal(undoDetails[0].error, "returned_false");
+    assert.equal(truncated, 0);
+    assert.deepEqual(outcome, {
         reason: "undo:page_rewrote", undo: false, scopeVerified: false,
     });
 });
@@ -692,7 +753,11 @@ test("reports changed masks as a restore failure and preserves unrelated page ed
         elements[1].style.setProperty("opacity", "1", "");
     });
     assert.equal(page.report.ok, true);
-    assert.deepEqual({ ...page.context.restoreFixture.outcome() }, { reason: "undo:failed", undo: false });
+    assert.deepEqual(JSON.parse(JSON.stringify(page.context.restoreFixture.outcome())), {
+        reason: "undo:failed", undo: false,
+        undoDetails: [{ kind: "style", error: "returned_false", connected: false, tag: "img", ordinal: 0 }],
+        truncated: 0,
+    });
     assert.equal(page.overlays.size, 0);
     assert.equal(page.document.adoptedStyleSheets.length, 0);
     assert.equal(page.rendered(), mixedPage.text);
