@@ -3957,8 +3957,11 @@ For a retained managed session, enable streaming for that session and run
 `stream view`. The daemon authorizes the terminal connection, and the viewer
 shows the session’s active page until it closes or that page changes. Closing
 the last terminal viewer stops the screencast. Frames stay in memory.
+For registered chromiumQ, run `tab list` on that session and then
+`chromiumq --check` before opening the viewer. A successful managed listing
+prepares the loopback stream when the session lane is missing.
 If lookup fails, the CLI prints a reason code such as `lane_absent`,
-`retained_target_unavailable`, or `guard_unavailable`. See
+`retained_owner_unavailable`, or `retained_lane_mismatch`. See
 `stream view --help` for the complete list.
 
 To bind to a specific port, set `AGENT_BROWSER_STREAM_PORT`:

@@ -31,11 +31,19 @@ Repeating `stream enable` with no port, port zero, or the current port returns t
 
 Enable streaming for the session, then run `agent-browser --session <name> stream view` in a Sixel terminal. The terminal lookup authorizes a read-only loopback connection to the active page. Closing the last terminal viewer stops the screencast. Frames stay in memory.
 
-If the lookup fails, the terminal prints `stream view: <reason>`. Reasons
-distinguish a missing lane or stream, a shutting-down stream, worker lookup
-or retained target failure, a build guard failure, daemon transport or
-authentication failure, an invalid ticket, and an invalid reply. Run
-`stream view --help` for the reason codes.
+For registered chromiumQ, run `tab list` on the session, then run
+`chromiumq --check` before opening the viewer. The managed tab listing
+prepares a loopback stream when the runtime lane is missing.
+
+If the lookup fails, the terminal prints `stream view: <reason>`.
+
+- `retained_owner_unavailable` means the retained owner or its browser record is unavailable.
+- `retained_lane_mismatch` means the session name is ambiguous or the lane profile differs.
+- `retained_target_unavailable` means the session has no current tab record.
+- `retained_target_changed` means the selected owner or tab no longer agrees with current state.
+- `retained_store_unavailable` means the retained inventory could not be read.
+
+Run `stream view --help` for the other lookup reasons.
 
 ## Service-owned CDP streams
 

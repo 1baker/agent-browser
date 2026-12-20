@@ -1885,8 +1885,7 @@ impl RuntimeHostRouter {
                 )
             })
             .await
-            .map_err(|_| LookupFailure::LookupUnavailable)?
-            .map_err(|_| LookupFailure::RetainedTargetUnavailable)?;
+            .map_err(|_| LookupFailure::LookupUnavailable)??;
             if let Some(target) = target {
                 let ticket = server.issue_terminal_ticket(target).map_err(|_| {
                     if server.is_shutting_down() {
@@ -1958,6 +1957,50 @@ impl RuntimeHostRouter {
             Ok(response) => response,
             Err(error) => Some(serde_json::json!({ "success":false, "error":error })),
         }
+    }
+
+    /// Managed chromiumQ tab listing loads the retained owner before ordinary
+    /// dispatch can create a lane. Publish a passive lane here so terminal
+    /// lookup can stay existing-only.
+    #[cfg(unix)]
+    async fn warm_chromiumq_stream_lane(
+        &self,
+        session: &str,
+        response: &Value,
+        config: Option<&crate::runtime_host::RuntimeLaneConfig>,
+    ) -> Result<(), String> {
+        use super::remote_view::open::chromiumq::{PROFILE, SESSION};
+
+        if session != SESSION
+            || response["success"] != true
+            || response["browserSession"]["sessionName"] != SESSION
+            || response["browserSession"]["profileId"] != PROFILE
+            || !crate::runtime_host::admission_enabled()
+        {
+            return Ok(());
+        }
+        let _creation_guard = self.creation_lock.lock().await;
+        if self.lanes.get(session).is_some() {
+            return Ok(());
+        }
+        self.lanes.require_capacity()?;
+        // Keep the ordinary bootstrap upgrade when the listing supplied no
+        // lane configuration of its own.
+        let configuration_committed = config.is_some();
+        let config = crate::runtime_host::RuntimeLaneConfig {
+            runtime_profile: Some(PROFILE.into()),
+            profile: None,
+            session_name: Some(session.into()),
+            stream_port: None,
+            service_reconcile_interval_ms: Some(0),
+            service_monitor_interval_ms: Some(0),
+            ..config.cloned().unwrap_or_default()
+        };
+        let lane = self
+            .build_runtime_lane(session, config, configuration_committed, None)
+            .await?;
+        self.lanes.insert(session.into(), lane)?;
+        Ok(())
     }
 
     async fn try_handle_browser_session_focus(&self, command: Value) -> Option<Value> {
@@ -2954,6 +2997,19 @@ async fn handle_connection<S>(
                             .try_handle_managed_browser_command(&lane_session, cmd.clone())
                             .await
                         {
+                            #[cfg(unix)]
+                            if action.as_deref() == Some("tab_list")
+                                && router
+                                    .warm_chromiumq_stream_lane(
+                                        &lane_session,
+                                        &response,
+                                        lane_config.as_ref(),
+                                    )
+                                    .await
+                                    .is_err()
+                            {
+                                eprintln!("stream warm-up: lookup_unavailable");
+                            }
                             if let Some(ref tx) = idle_reset_tx {
                                 let _ = tx.try_send(());
                             }
