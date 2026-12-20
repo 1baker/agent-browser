@@ -508,12 +508,17 @@ their separate private files.
 Use `recover-host --apply --term-only` with the reviewed plan digest to stop
 the takeover if TERM fails to retire the source host.
 
-For a registered chromiumQ session with an ambiguous attachment, run
+For a registered chromiumQ session with an ambiguous attachment or a current
+target closed externally, run
 `agent-browser --session <session> recover-attachment --json`. Recovery verifies
 the registered process, profile, CDP endpoint and live target, then uses the
-current target's handoff or binds a new one to that target. Use
-`--handoff <id>` before `--json` to select a verified live handoff from the same
-session. The command reports IDs and counts and retires competing fallback
+current target's handoff or binds a new one to that target. If the current
+target is gone, recovery selects the lexicographically smallest eligible live
+target owned by the same session. It refuses recovery if no eligible target
+remains or ownership conflicts. Use `--handoff <id>` before `--json` to select a
+verified live handoff from the same session. When recovery uses the automatic
+fallback, the JSON reports `currentTargetFallback: true` and gives the chosen
+ID in `targetId`. The command reports IDs and counts and retires competing fallback
 attachments from automatic selection. Their viewer links and all browser tabs
 remain intact. The command leaves the browser process, focus and profile
 unchanged.
