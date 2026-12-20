@@ -925,6 +925,68 @@ test("covers a ticking strong countdown before capture and restores the leaf", (
     }
 });
 
+test("masks ticking strong units with identical text and restores them", () => {
+    for (const viewportOnly of [true, false]) {
+        const expression = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, ${viewportOnly})`;
+        const page = evaluate({ tag: "strong", parts: ["05", ":", "05", " remaining"] }, expression,
+            undefined, ({ document, realm }) => {
+                realm.back(Object.assign(document.nodes[4], { localName: "strong" }));
+            });
+        const [minutesParent, minutes, , , secondsParent, seconds] = page.document.nodes;
+        const restore = page.context.restoreFixture;
+        assert.equal(restore.applyDetector([null, null, null, null]).rendered, "05:05 remaining");
+        minutes.data = "04";
+        seconds.data = "59";
+        assert.equal(restore.checkDetector("pre_capture"), true, `viewportOnly=${viewportOnly}`);
+        assert.equal(minutesParent.style.getPropertyValue("opacity"), "0");
+        assert.equal(secondsParent.style.getPropertyValue("opacity"), "0");
+        assert.equal(page.overlays.size, 2);
+        assert.equal(restore(), true);
+        assert.equal(page.rendered(), "04:59 remaining");
+        assert.equal(page.overlays.size, 0);
+    }
+});
+
+test("refuses unrelated text changes, reordered units, and replaced countdown parents", () => {
+    for (const viewportOnly of [true, false]) {
+        const expression = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, ${viewportOnly})`;
+        for (const [change, guard] of [
+            ["unrelated", "multi_child"],
+            ["reordered", "viewport_projection"],
+            ["replaced", "disconnected"],
+        ]) {
+            const page = evaluate({ tag: "strong", parts: ["05", ":", "05", " remaining"] }, expression,
+                undefined, ({ document, realm }) => {
+                    realm.back(Object.assign(document.nodes[4], { localName: "strong" }));
+                    document.nodes[6].childNodes.push({ nodeType: 8 });
+                });
+            const [minutesParent, minutes, separatorParent, separator, secondsParent, seconds, , outside] =
+                page.document.nodes;
+            const restore = page.context.restoreFixture;
+            assert.equal(restore.applyDetector([null, null, null, null]).rendered, "05:05 remaining");
+            minutes.data = "04";
+            seconds.data = "59";
+            if (change === "unrelated") outside.data = " elapsed";
+            if (change === "reordered") {
+                page.document.nodes.splice(0, 6, secondsParent, seconds, separatorParent, separator,
+                    minutesParent, minutes);
+            }
+            if (change === "replaced") {
+                minutesParent.isConnected = false;
+                minutes.isConnected = false;
+                const parent = page.document.createElement("strong");
+                const replacement = { nodeType: 3, data: "04", isConnected: true, parentElement: parent };
+                parent.childNodes = [replacement];
+                parent.isConnected = true;
+                page.document.nodes.splice(0, 2, parent, replacement);
+            }
+            assert.equal(restore.checkDetector("pre_capture"), guard, `${change}, viewportOnly=${viewportOnly}`);
+            assert.equal(page.overlays.size, 0);
+            assert.equal(restore(), true);
+        }
+    }
+});
+
 test("covers a replacement text node under the original connected leaf", () => {
     for (const viewportOnly of [false, true]) {
         const expression = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, ${viewportOnly})`;
