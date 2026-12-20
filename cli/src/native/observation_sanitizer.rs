@@ -1013,6 +1013,17 @@ where
             }
         }
     };
+    if detector.is_some() {
+        let checked = evaluate(format!(
+            "globalThis[{}]?.checkDetector?.(\"pre_capture\")",
+            json!(key),
+        ))
+        .await;
+        if let Some(failure) = detector_capture_check(&key, "pre_capture", &checked) {
+            let _ = evaluate(Sanitizer::restore_dom(&key)).await;
+            return Err(failure);
+        }
+    }
     let captured = timeout(Duration::from_secs(20), capture).await;
     let checked = if detector.is_some() {
         evaluate(format!("globalThis[{}]?.checkDetector?.()", json!(key),)).await
@@ -1021,15 +1032,11 @@ where
     };
     let restored = evaluate(Sanitizer::restore_dom(&key)).await;
     drop(capture_lock);
-    if [&checked, &restored]
-        .iter()
-        .any(|result| result.as_ref().err().map(String::as_str) == Some(ISOLATED_WORLD_UNAVAILABLE))
-    {
+    if restored.as_ref().err().map(String::as_str) == Some(ISOLATED_WORLD_UNAVAILABLE) {
         return Err(CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE));
     }
-    if checked.as_ref().ok() != Some(&Value::Bool(true)) {
-        let detail = detector_dom_detail(checked.ok().as_ref().and_then(Value::as_str));
-        return Err(CaptureFailure::new(UNMASKABLE, detail));
+    if let Some(failure) = detector_capture_check(&key, "post_capture", &checked) {
+        return Err(failure);
     }
     if restored.ok() != Some(Value::Bool(true)) {
         return Err(CaptureFailure::dom("restore_failed"));
@@ -1066,7 +1073,18 @@ fn detector_apply_guard(result: &Value) -> Option<&'static str> {
     if result.get("reason")?.as_str()? != DETECTOR_APPLY_REFUSED {
         return None;
     }
-    let guard = result.get("guard")?.as_str()?;
+    detector_guard(result.get("guard")?.as_str()?)
+}
+
+const MASK_DRIFT_GUARDS: [&str; 5] = [
+    "multi_child",
+    "tag",
+    "disconnected",
+    "zero_rect",
+    "viewport_projection",
+];
+
+fn detector_guard(guard: &str) -> Option<&'static str> {
     // These are the literal check names emitted by dom.js. Page-provided
     // strings cannot enter the diagnostic log or grant a new capture.
     [
@@ -1083,9 +1101,34 @@ fn detector_apply_guard(result: &Value) -> Option<&'static str> {
         "check:mask_check_failed:css_image",
         "check:mask_check_failed:pseudo",
         "check:mask_check_failed:control",
+        DETECTOR_SCOPE_CHANGED,
     ]
     .into_iter()
+    .chain(MASK_DRIFT_GUARDS)
     .find(|name| *name == guard)
+}
+
+fn log_detector_guard(key: &str, phase: &str, guard: &'static str) {
+    let record = json!({ "captureId": key, "phase": phase, "guard": guard });
+    write_detector_diagnostic(&format!("sanitizer_detector_guard {record}"));
+}
+
+fn detector_capture_check(
+    key: &str,
+    phase: &str,
+    checked: &Result<Value, String>,
+) -> Option<CaptureFailure> {
+    if checked.as_ref().err().map(String::as_str) == Some(ISOLATED_WORLD_UNAVAILABLE) {
+        return Some(CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE));
+    }
+    if checked.as_ref().ok() == Some(&Value::Bool(true)) {
+        return None;
+    }
+    let reason = checked.as_ref().ok().and_then(Value::as_str);
+    if let Some(guard) = reason.and_then(detector_guard) {
+        log_detector_guard(key, phase, guard);
+    }
+    Some(detector_failure(UNMASKABLE, detector_dom_detail(reason)))
 }
 
 fn detector_failure(code: &'static str, stage: &'static str) -> CaptureFailure {
@@ -1469,24 +1512,22 @@ where
         })?;
         let detail = detector_dom_detail(checked.get("reason").and_then(Value::as_str));
         if let Some(guard) = detector_apply_guard(&checked) {
-            let record = json!({
-                "captureId": capture.key,
-                "phase": "apply",
-                "guard": guard,
-            });
-            write_detector_diagnostic(&format!("sanitizer_detector_guard {record}"));
+            log_detector_guard(capture.key, "apply", guard);
             let mut failure = detector_failure(UNMASKABLE, detail);
-            failure.retry_capture =
-                if round == 0 && (guard.starts_with("check:") || guard == "edits_not_intact") {
-                    CaptureRetry::PreEdit
-                } else if round == 0
-                    && guard == "post_apply_edit_mismatch"
-                    && checked.get("focusedEditorMismatch") == Some(&Value::Bool(true))
-                {
-                    CaptureRetry::FocusedEditor
-                } else {
-                    CaptureRetry::None
-                };
+            failure.retry_capture = if round == 0
+                && (guard.starts_with("check:")
+                    || guard == "edits_not_intact"
+                    || MASK_DRIFT_GUARDS.contains(&guard))
+            {
+                CaptureRetry::PreEdit
+            } else if round == 0
+                && guard == "post_apply_edit_mismatch"
+                && checked.get("focusedEditorMismatch") == Some(&Value::Bool(true))
+            {
+                CaptureRetry::FocusedEditor
+            } else {
+                CaptureRetry::None
+            };
             return Err(failure);
         }
         let projection: DetectorProjection =
@@ -1525,29 +1566,6 @@ where
             if !findings.is_empty() {
                 let directory = directory.ok_or_else(|| final_error(QUEUE_ERROR))?;
                 suggestion_queue::record(directory, site, &findings).map_err(final_error)?;
-            }
-            if !projection.masked.is_empty() {
-                // Detector and suggestion-queue work can yield to page mutations.
-                // Recheck opaque coverage and the rest of the scope before asking
-                // for pixels. The regular post-capture check still runs.
-                let checked = evaluate(format!(
-                    "globalThis[{}]?.checkDetector?.()",
-                    json!(capture.key),
-                ))
-                .await
-                .map_err(|error| {
-                    if error == ISOLATED_WORLD_UNAVAILABLE {
-                        CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE)
-                    } else {
-                        detector_failure(UNMASKABLE, DETECTOR_APPLY_REFUSED)
-                    }
-                })?;
-                if checked != Value::Bool(true) {
-                    return Err(detector_failure(
-                        UNMASKABLE,
-                        detector_dom_detail(checked.as_str()),
-                    ));
-                }
             }
             if capture.started.elapsed() >= DETECTOR_TOTAL_BUDGET {
                 return Err(detector_failure(UNAVAILABLE, UNAVAILABLE));
@@ -2248,7 +2266,9 @@ mod tests {
             let value = if expression.starts_with("(() => { const restore =") {
                 restored.set(true);
                 json!(true)
-            } else if expression.ends_with("?.checkDetector?.()") {
+            } else if expression.ends_with("?.checkDetector?.()")
+                || expression.ends_with(r#"?.checkDetector?.("pre_capture")"#)
+            {
                 json!(applied.get())
             } else if expression.contains("?.applyDetector?.(") {
                 assert!(expression.ends_with(r#"?.applyDetector?.(["[pending]",null])"#));
@@ -2347,7 +2367,9 @@ mod tests {
                 );
                 restored.set(restored.get() + 1);
                 json!(true)
-            } else if expression.ends_with("?.checkDetector?.()") {
+            } else if expression.ends_with("?.checkDetector?.()")
+                || expression.ends_with(r#"?.checkDetector?.("pre_capture")"#)
+            {
                 json!(true)
             } else if expression.contains("?.applyDetector?.(") {
                 if attempt == 1 {
@@ -2518,7 +2540,9 @@ mod tests {
                 let value = if expression.starts_with("(() => { const restore =") {
                     restores.set(restores.get() + 1);
                     json!(true)
-                } else if expression.ends_with("?.checkDetector?.()") {
+                } else if expression.ends_with("?.checkDetector?.()")
+                    || expression.ends_with(r#"?.checkDetector?.("pre_capture")"#)
+                {
                     checks.set(checks.get() + 1);
                     if outside_drift {
                         json!(DETECTOR_SCOPE_CHANGED)
@@ -2562,6 +2586,92 @@ mod tests {
                 assert_eq!(captures.get(), 1);
                 assert_eq!(checks.get(), 2);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn sanitizer_detector_capture_guard_logs_phase_without_page_text() {
+        use std::cell::Cell;
+
+        let Some(home) = isolated_test_home(
+            concat!(
+                module_path!(),
+                "::sanitizer_detector_capture_guard_logs_phase_without_page_text"
+            ),
+            None,
+        ) else {
+            return;
+        };
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let diagnostic = home.join(".local/state/agent-browser/sanitizer-detector.log");
+        let fixture = "Unlogged fixture content";
+        for (phase, guard, logged) in [
+            ("pre_capture", "multi_child", true),
+            ("post_capture", "post_apply_edit_mismatch", true),
+            ("pre_capture", fixture, false),
+        ] {
+            let captured = Cell::new(false);
+            let restored = Cell::new(false);
+            let evaluate = |expression: String| {
+                let result = if expression.ends_with(r#"?.checkDetector?.("pre_capture")"#) {
+                    assert!(!captured.get());
+                    if phase == "pre_capture" {
+                        json!(guard)
+                    } else {
+                        json!(true)
+                    }
+                } else if expression.ends_with("?.checkDetector?.()") {
+                    assert!(captured.get());
+                    json!(guard)
+                } else if expression.starts_with("(() => { const restore =") {
+                    restored.set(true);
+                    json!(true)
+                } else if expression.contains("?.applyDetector?.(") {
+                    json!({"rendered": fixture, "positions": [[0, 0]]})
+                } else {
+                    json!({
+                        "ok": true, "expected": [], "originals": [], "text": fixture,
+                        "rendered": fixture, "nodes": [fixture], "positions": [[0, 0]],
+                    })
+                };
+                std::future::ready(Ok(result))
+            };
+            let error = capture_with_detector(
+                &sanitizer,
+                None,
+                &evaluate,
+                async {
+                    captured.set(true);
+                    Ok(String::new())
+                },
+                None,
+                true,
+                Some(&|_: &str, _: &str| Ok(Vec::new())),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.error, UNMASKABLE);
+            assert_eq!(error.detail, DETECTOR_APPLY_REFUSED);
+            assert_eq!(captured.get(), phase == "post_capture");
+            assert!(restored.get());
+            #[cfg(unix)]
+            {
+                let log = std::fs::read_to_string(&diagnostic).unwrap();
+                let rows = log
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("sanitizer_detector_guard "))
+                    .map(|record| serde_json::from_str::<Value>(record).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(rows.len(), usize::from(logged));
+                if logged {
+                    assert_eq!(rows[0]["phase"], phase);
+                    assert_eq!(rows[0]["guard"], guard);
+                }
+                assert!(!log.contains(fixture));
+                std::fs::remove_file(&diagnostic).unwrap();
+            }
+            #[cfg(not(unix))]
+            let _ = (&diagnostic, logged);
         }
     }
 

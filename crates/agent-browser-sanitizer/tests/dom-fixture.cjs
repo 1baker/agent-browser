@@ -74,6 +74,7 @@ function makePage(fixture) {
                 return {
                     visibility: value("visibility") || "visible",
                     opacity: value("opacity") || "1",
+                    fontSize: value("font-size") || "16px",
                     backgroundColor: value("background-color") || "rgba(0, 0, 0, 0)",
                     backgroundImage: pseudo ? "none" : value("background-image") || node.backgroundImage || "none",
                     getPropertyValue: name => name === "background-image" && !pseudo
