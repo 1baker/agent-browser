@@ -1864,8 +1864,11 @@ impl RuntimeHostRouter {
             .lanes
             .get(lane)
             .ok_or("stream view: no active stream for session")?;
+        // Stream enable and disable update the worker's state after lane creation.
         let server = registered
-            .stream_server
+            .control_plane
+            .current_stream()
+            .await?
             .filter(|server| !server.is_shutting_down())
             .ok_or("stream view: no active stream for session")?;
         let mut endpoint = serde_json::json!({"enabled": true, "port": server.port()});
