@@ -135,7 +135,7 @@ pub async fn take_screenshot(
     let base64 = super::observation_sanitizer::capture_screenshot_cdp(
         client,
         Some(session_id),
-        capture_screenshot_base64(client, session_id, ref_map, options, iframe_sessions),
+        || capture_screenshot_base64(client, session_id, ref_map, options, iframe_sessions),
         options,
     )
     .await;
@@ -891,7 +891,7 @@ mod tests {
             let error = super::super::observation_sanitizer::capture_cdp(
                 &client,
                 Some("page"),
-                async { panic!("capture ran without an isolated sanitizer") },
+                || async { panic!("capture ran without an isolated sanitizer") },
                 true,
             )
             .await
@@ -959,7 +959,7 @@ mod tests {
     async fn sanitizer_export_blocks_when_webdriver_script_is_unavailable() {
         let result = super::super::observation_sanitizer::capture_with_dom(
             |_| async { Err("script unavailable".into()) },
-            async { panic!("capture must stay uncalled without DOM access") },
+            || async { panic!("capture must stay uncalled without DOM access") },
             false,
             None,
         )

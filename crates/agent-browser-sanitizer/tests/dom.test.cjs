@@ -77,6 +77,47 @@ test("redacts the same node observed by capture and restores it afterwards", () 
     assert.equal(text.data, "[email] and ACS");
 });
 
+test("reports a redacted text reset after the report as integrity drift with successful undo", () => {
+    const { report, context, text, original } = fixture();
+    assert.equal(report.ok, true);
+    text.data = original;
+    assert.deepEqual({ ...context.restoreFixture.outcome() }, {
+        reason: "integrity:text_check_failed",
+        undo: true,
+        retry: false,
+    });
+    assert.equal(text.data, original);
+});
+
+test("qualifies a reset text leaf and reuses an opaque overlay on the fresh capture", () => {
+    const original = "fixture@example.test";
+    const patterns = JSON.stringify(legacyEmailPatterns);
+    const expression = maskResetText =>
+        `${script.trim()}(${patterns}, "restoreFixture", "(?!)", "(?!)", false, false, ${maskResetText})`;
+    const parts = { tag: "strong", parts: [original, "Keep this visible"] };
+    const first = evaluate(parts, expression(false));
+    first.document.nodes[1].data = original;
+    assert.deepEqual({ ...first.context.restoreFixture.outcome() }, {
+        reason: "integrity:text_check_failed",
+        undo: true,
+        retry: true,
+    });
+    assert.equal(first.context.restoreFixture, undefined);
+
+    const fresh = evaluate(parts, expression(true));
+    assert.equal(fresh.report.ok, true);
+    assert.equal(fresh.report.text.includes(original), false);
+    assert.deepEqual(Array.from(fresh.report.originals), [original]);
+    assert.deepEqual(Array.from(fresh.report.expected), []);
+    assert.equal(fresh.rendered(), "Keep this visible");
+    assert.equal(fresh.overlays.size, 1);
+    const [overlay] = fresh.overlays;
+    assert.equal(overlay.style.getPropertyValue("background-color"), "rgb(128, 128, 128)");
+    assert.deepEqual({ ...fresh.context.restoreFixture.outcome() }, { reason: "ok", undo: true });
+    assert.equal(fresh.overlays.size, 0);
+    assert.equal(fresh.rendered(), original + "Keep this visible");
+});
+
 function viewportFixture(rect, opacity = "1") {
     return fixture(["fixture@example.test"], ({ context, document, nodes }) => {
         document.defaultView.innerWidth = 800;
@@ -589,7 +630,7 @@ test("reports changed masks as a restore failure and preserves unrelated page ed
         elements[1].style.setProperty("opacity", "1", "");
     });
     assert.equal(page.report.ok, true);
-    assert.equal(page.restore(), false);
+    assert.deepEqual({ ...page.context.restoreFixture.outcome() }, { reason: "undo", undo: false });
     assert.equal(page.overlays.size, 0);
     assert.equal(page.document.adoptedStyleSheets.length, 0);
     assert.equal(page.rendered(), mixedPage.text);

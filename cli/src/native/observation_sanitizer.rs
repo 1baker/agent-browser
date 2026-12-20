@@ -636,7 +636,10 @@ fn is_script_dom_reason(reason: &str) -> bool {
                 | "viewport_check_failed"
         ),
         Some(("mask_apply_error" | "mask_check_failed", kind)) => {
-            matches!(kind, "media" | "frame" | "css_image" | "pseudo" | "control")
+            matches!(
+                kind,
+                "media" | "frame" | "css_image" | "pseudo" | "control" | "detector_text"
+            )
         }
         Some(("traversal_error", location)) => {
             let Some((phase, class)) = location.split_once(':') else {
@@ -750,12 +753,15 @@ async fn verify_image(
 }
 
 /// Apply the same gate to CDP exports that return bytes without saving a file.
-pub(crate) async fn capture_cdp(
+pub(crate) async fn capture_cdp<C>(
     client: &CdpClient,
     session: Option<&str>,
-    capture: impl Future<Output = Result<String, String>>,
+    capture: impl Fn() -> C,
     include_detail: bool,
-) -> Result<String, String> {
+) -> Result<String, String>
+where
+    C: Future<Output = Result<String, String>>,
+{
     capture_cdp_with_viewport(client, session, capture, include_detail, false).await
 }
 
@@ -763,12 +769,15 @@ fn uses_viewport_expectations(options: &super::screenshot::ScreenshotOptions) ->
     !options.full_page && options.selector.is_none()
 }
 
-pub(super) async fn capture_screenshot_cdp(
+pub(super) async fn capture_screenshot_cdp<C>(
     client: &CdpClient,
     session: Option<&str>,
-    capture: impl Future<Output = Result<String, String>>,
+    capture: impl Fn() -> C,
     options: &super::screenshot::ScreenshotOptions,
-) -> Result<String, String> {
+) -> Result<String, String>
+where
+    C: Future<Output = Result<String, String>>,
+{
     capture_cdp_with_viewport(
         client,
         session,
@@ -779,13 +788,16 @@ pub(super) async fn capture_screenshot_cdp(
     .await
 }
 
-async fn capture_cdp_with_viewport(
+async fn capture_cdp_with_viewport<C>(
     client: &CdpClient,
     session: Option<&str>,
-    capture: impl Future<Output = Result<String, String>>,
+    capture: impl Fn() -> C,
     include_detail: bool,
     viewport_only: bool,
-) -> Result<String, String> {
+) -> Result<String, String>
+where
+    C: Future<Output = Result<String, String>>,
+{
     // Keep edits, checks and restoration in the same per-capture realm.
     // Cache creation failure too, so cleanup cannot create a different world.
     let world = tokio::sync::OnceCell::new();
@@ -807,27 +819,29 @@ async fn capture_cdp_with_viewport(
     .await
 }
 
-pub(super) async fn capture_with_dom<F>(
+pub(super) async fn capture_with_dom<F, C>(
     evaluate: impl Fn(String) -> F,
-    capture: impl Future<Output = Result<String, String>>,
+    capture: impl Fn() -> C,
     include_detail: bool,
     origin: Option<&str>,
 ) -> Result<String, String>
 where
     F: Future<Output = Result<Value, String>>,
+    C: Future<Output = Result<String, String>>,
 {
     capture_with_dom_scope(evaluate, capture, include_detail, origin, false).await
 }
 
-async fn capture_with_dom_scope<F>(
+async fn capture_with_dom_scope<F, C>(
     evaluate: impl Fn(String) -> F,
-    capture: impl Future<Output = Result<String, String>>,
+    capture: impl Fn() -> C,
     include_detail: bool,
     origin: Option<&str>,
     viewport_only: bool,
 ) -> Result<String, String>
 where
     F: Future<Output = Result<Value, String>>,
+    C: Future<Output = Result<String, String>>,
 {
     STATS
         .capture_at(
@@ -843,29 +857,31 @@ where
 
 impl StatsStore {
     #[cfg(test)]
-    async fn capture<F>(
+    async fn capture<F, C>(
         &self,
         directory: Option<&Path>,
         evaluate: impl Fn(String) -> F,
-        capture: impl Future<Output = Result<String, String>>,
+        capture: impl Fn() -> C,
     ) -> Result<String, CaptureFailure>
     where
         F: Future<Output = Result<Value, String>>,
+        C: Future<Output = Result<String, String>>,
     {
         self.capture_at(directory, evaluate, capture, None, false)
             .await
     }
 
-    async fn capture_at<F>(
+    async fn capture_at<F, C>(
         &self,
         directory: Option<&Path>,
         evaluate: impl Fn(String) -> F,
-        capture: impl Future<Output = Result<String, String>>,
+        capture: impl Fn() -> C,
         origin: Option<&str>,
         viewport_only: bool,
     ) -> Result<String, CaptureFailure>
     where
         F: Future<Output = Result<Value, String>>,
+        C: Future<Output = Result<String, String>>,
     {
         let generation = self
             .load_with_detail(directory, Some("verify_error"))
@@ -895,16 +911,17 @@ impl StatsStore {
     }
 }
 
-async fn capture_verified<F>(
+async fn capture_verified<F, C>(
     sanitizer: &Sanitizer,
     directory: Option<&Path>,
     evaluate: &impl Fn(String) -> F,
-    capture: impl Future<Output = Result<String, String>>,
+    capture: impl Fn() -> C,
     origin: Option<&str>,
     viewport_only: bool,
 ) -> Result<(String, usize), CaptureFailure>
 where
     F: Future<Output = Result<Value, String>>,
+    C: Future<Output = Result<String, String>>,
 {
     let detector = configured_detector()
         .map_err(|error| CaptureFailure::new(error, UNAVAILABLE))?
@@ -921,25 +938,33 @@ where
     .await
 }
 
-async fn capture_with_detector<F>(
+async fn capture_with_detector<F, C>(
     sanitizer: &Sanitizer,
     directory: Option<&Path>,
     evaluate: &impl Fn(String) -> F,
-    capture: impl Future<Output = Result<String, String>>,
+    capture: impl Fn() -> C,
     origin: Option<&str>,
     viewport_only: bool,
     detector: Option<&dyn SiteDetector>,
 ) -> Result<(String, usize), CaptureFailure>
 where
     F: Future<Output = Result<Value, String>>,
+    C: Future<Output = Result<String, String>>,
 {
     let capture_lock = DOM_CAPTURE.lock().await;
     let started = std::time::Instant::now();
     let mut retries = 0;
     let mut retried_focused_editor = false;
-    let (key, observation) = loop {
+    let mut recaptured = false;
+    let mut mask_reset_text = false;
+    loop {
         let key = format!("__agent_browser_redact_{}", uuid::Uuid::new_v4().simple());
-        let expression = sanitizer.sanitize_screenshot_dom(&key, detector.is_some(), viewport_only);
+        let expression = sanitizer.sanitize_screenshot_dom_with_text_mask(
+            &key,
+            detector.is_some(),
+            viewport_only,
+            mask_reset_text,
+        );
         let observation = match evaluate(expression).await {
             Ok(observed) => DomObservation::parse(observed),
             Err(error) if super::action_runtime::runtime::is_stale_page_session_error(&error) => {
@@ -987,65 +1012,128 @@ where
         } else {
             Ok(())
         };
-        match detector_result {
-            Ok(()) => break (key, observation),
-            Err(error) => {
-                let focused_editor = error.retry_capture == CaptureRetry::FocusedEditor;
-                if error.retry_capture == CaptureRetry::None
-                    || retried_focused_editor
-                    || retries == DETECTOR_CAPTURE_RETRIES
-                    || started.elapsed() >= DETECTOR_NODE_BUDGET
-                {
-                    let _ = evaluate(Sanitizer::restore_dom(&key)).await;
-                    return Err(error);
-                }
-                let cleanup = format!(
-                    "(() => {{ const restore = globalThis[{}]; return restore?.beforeDetectorRetry?.() === true; }})()",
-                    json!(key),
-                );
-                if evaluate(cleanup).await.ok() != Some(Value::Bool(true))
-                    || started.elapsed() >= DETECTOR_NODE_BUDGET
-                {
-                    return Err(error);
-                }
-                retries += 1;
-                retried_focused_editor = focused_editor;
+        if let Err(error) = detector_result {
+            let focused_editor = error.retry_capture == CaptureRetry::FocusedEditor;
+            if error.retry_capture == CaptureRetry::None
+                || retried_focused_editor
+                || retries == DETECTOR_CAPTURE_RETRIES
+                || started.elapsed() >= DETECTOR_NODE_BUDGET
+            {
+                let _ = evaluate(Sanitizer::restore_dom(&key)).await;
+                return Err(error);
+            }
+            let cleanup = format!(
+                "(() => {{ const restore = globalThis[{}]; return restore?.beforeDetectorRetry?.() === true; }})()",
+                json!(key),
+            );
+            if evaluate(cleanup).await.ok() != Some(Value::Bool(true))
+                || started.elapsed() >= DETECTOR_NODE_BUDGET
+            {
+                return Err(error);
+            }
+            retries += 1;
+            retried_focused_editor = focused_editor;
+            continue;
+        }
+        if detector.is_some() {
+            let checked = evaluate(format!(
+                "globalThis[{}]?.checkDetector?.(\"pre_capture\")",
+                json!(key),
+            ))
+            .await;
+            if let Some(failure) = detector_capture_check(&key, "pre_capture", &checked) {
+                let _ = evaluate(Sanitizer::restore_dom(&key)).await;
+                return Err(failure);
             }
         }
-    };
-    if detector.is_some() {
-        let checked = evaluate(format!(
-            "globalThis[{}]?.checkDetector?.(\"pre_capture\")",
-            json!(key),
-        ))
-        .await;
-        if let Some(failure) = detector_capture_check(&key, "pre_capture", &checked) {
+        let capture_budget = if recaptured {
+            DETECTOR_TOTAL_BUDGET
+                .saturating_sub(started.elapsed())
+                .min(Duration::from_secs(20))
+        } else {
+            Duration::from_secs(20)
+        };
+        if capture_budget.is_zero() {
             let _ = evaluate(Sanitizer::restore_dom(&key)).await;
+            return Err(CaptureFailure::dom("restore_failed"));
+        }
+        let captured = timeout(capture_budget, capture()).await;
+        let checked = if detector.is_some() {
+            evaluate(format!("globalThis[{}]?.checkDetector?.()", json!(key),)).await
+        } else {
+            Ok(Value::Bool(true))
+        };
+        let restored = evaluate(Sanitizer::restore_dom(&key)).await;
+        if restored.as_ref().err().map(String::as_str) == Some(ISOLATED_WORLD_UNAVAILABLE) {
+            return Err(CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE));
+        }
+        if let Some(outcome) = restored.as_ref().ok().and_then(restore_failure) {
+            write_detector_diagnostic(&format!(
+                "sanitizer_dom_restore restore_failed:{}",
+                outcome.reason
+            ));
+            // A rule-text reset can also appear as a detector edit mismatch.
+            // Either way, the fresh attempt must pass both checks on new pixels.
+            if outcome.retry
+                && !recaptured
+                && !retried_focused_editor
+                && retries < DETECTOR_CAPTURE_RETRIES
+                && started.elapsed() < DETECTOR_NODE_BUDGET
+                && matches!(&captured, Ok(Ok(_)))
+                && (checked.as_ref().ok() == Some(&Value::Bool(true))
+                    || outcome.mask_text
+                        && checked.as_ref().ok().and_then(Value::as_str)
+                            == Some("post_apply_edit_mismatch"))
+            {
+                recaptured = true;
+                mask_reset_text = outcome.mask_text;
+                retries += 1;
+                continue;
+            }
+        }
+        if let Some(failure) = detector_capture_check(&key, "post_capture", &checked) {
             return Err(failure);
         }
+        if restored.ok() != Some(Value::Bool(true)) {
+            return Err(CaptureFailure::dom("restore_failed"));
+        }
+        drop(capture_lock);
+        let encoded = captured
+            .map_err(|_| CaptureFailure::new(INCONCLUSIVE, "verify_error"))?
+            .map_err(|error| CaptureFailure::new(error, "verify_error"))?;
+        verify_image(sanitizer, &encoded, &observation, viewport_only).await?;
+        return Ok((encoded, observation.originals.len()));
     }
-    let captured = timeout(Duration::from_secs(20), capture).await;
-    let checked = if detector.is_some() {
-        evaluate(format!("globalThis[{}]?.checkDetector?.()", json!(key),)).await
+}
+
+struct RestoreFailure<'a> {
+    reason: &'a str,
+    retry: bool,
+    mask_text: bool,
+}
+
+fn restore_failure(outcome: &Value) -> Option<RestoreFailure<'_>> {
+    let reason = outcome.get("reason")?.as_str()?;
+    let undo = outcome.get("undo")?.as_bool()?;
+    let integrity = if undo {
+        let check = reason.strip_prefix("integrity:")?;
+        if !(matches!(check, "text_check_failed" | "viewport_check_failed")
+            || check.starts_with("mask_check_failed:") && is_script_dom_reason(check))
+        {
+            return None;
+        }
+        true
     } else {
-        Ok(Value::Bool(true))
+        if !matches!(reason, "missing" | "undo") {
+            return None;
+        }
+        false
     };
-    let restored = evaluate(Sanitizer::restore_dom(&key)).await;
-    drop(capture_lock);
-    if restored.as_ref().err().map(String::as_str) == Some(ISOLATED_WORLD_UNAVAILABLE) {
-        return Err(CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE));
-    }
-    if let Some(failure) = detector_capture_check(&key, "post_capture", &checked) {
-        return Err(failure);
-    }
-    if restored.ok() != Some(Value::Bool(true)) {
-        return Err(CaptureFailure::dom("restore_failed"));
-    }
-    let encoded = captured
-        .map_err(|_| CaptureFailure::new(INCONCLUSIVE, "verify_error"))?
-        .map_err(|error| CaptureFailure::new(error, "verify_error"))?;
-    verify_image(sanitizer, &encoded, &observation, viewport_only).await?;
-    Ok((encoded, observation.originals.len()))
+    Some(RestoreFailure {
+        reason,
+        retry: integrity && outcome.get("retry").and_then(Value::as_bool) == Some(true),
+        mask_text: reason == "integrity:text_check_failed",
+    })
 }
 
 const DETECTOR_CAPTURE_RETRIES: usize = 2;
@@ -2289,7 +2377,7 @@ mod tests {
             &sanitizer,
             config.directory(),
             &evaluate,
-            async {
+            || async {
                 assert!(applied.get());
                 Ok(pixels.clone())
             },
@@ -2402,7 +2490,7 @@ mod tests {
             &sanitizer,
             None,
             &evaluate,
-            async { Ok(pixels.clone()) },
+            || async { Ok(pixels.clone()) },
             None,
             true,
             Some(&detector),
@@ -2480,7 +2568,7 @@ mod tests {
                 &sanitizer,
                 None,
                 &evaluate,
-                async { panic!("refused DOM must never be captured") },
+                || async { panic!("refused DOM must never be captured") },
                 None,
                 true,
                 Some(&|_: &str, _: &str| Ok(Vec::new())),
@@ -2564,7 +2652,7 @@ mod tests {
                 &sanitizer,
                 config.directory(),
                 &evaluate,
-                async {
+                || async {
                     captures.set(captures.get() + 1);
                     assert_eq!(checks.get(), 1);
                     Err("synthetic_capture_error".into())
@@ -2640,7 +2728,7 @@ mod tests {
                 &sanitizer,
                 None,
                 &evaluate,
-                async {
+                || async {
                     captured.set(true);
                     Ok(String::new())
                 },
@@ -2724,7 +2812,7 @@ mod tests {
             &sanitizer,
             config.directory(),
             &evaluate,
-            async { panic!("residual detector spans must prevent capture") },
+            || async { panic!("residual detector spans must prevent capture") },
             None,
             true,
             Some(&detector),
@@ -2934,7 +3022,9 @@ mod tests {
             }
         };
         let error = stats
-            .capture(config.directory(), evaluate, async { Ok(pixels) })
+            .capture(config.directory(), evaluate, || async {
+                Ok(pixels.clone())
+            })
             .await
             .unwrap_err();
         let response =
@@ -2952,6 +3042,144 @@ mod tests {
         );
         assert!(!response.to_string().contains("555-0142"));
         assert!(!refusals.to_string().contains("555-0142"));
+    }
+
+    #[tokio::test]
+    async fn restore_integrity_recaptures_once_and_discards_failed_pixels() {
+        use std::cell::{Cell, RefCell};
+
+        use base64::Engine;
+
+        let Some(home) = isolated_test_home(
+            concat!(
+                module_path!(),
+                "::restore_integrity_recaptures_once_and_discards_failed_pixels"
+            ),
+            None,
+        ) else {
+            return;
+        };
+        let config = TestConfig::new();
+        let sanitizer = Sanitizer::from_config(DEFAULT_CONFIG).unwrap();
+        let pixels = base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!("test_fixtures/sanitizer/blank.png"));
+        let drift = json!({"reason": "integrity:text_check_failed", "undo": true, "retry": true});
+        for (first_restore, second_restore, expected_captures, success) in [
+            (drift.clone(), json!(true), 2, true),
+            (drift.clone(), drift.clone(), 2, false),
+            (
+                json!({"reason": "integrity:mask_check_failed:media", "undo": true, "retry": true}),
+                json!(true),
+                2,
+                true,
+            ),
+            (
+                json!({"reason": "missing", "undo": false}),
+                json!(true),
+                1,
+                false,
+            ),
+            (
+                json!({"reason": "undo", "undo": false, "retry": true}),
+                json!(true),
+                1,
+                false,
+            ),
+            (
+                json!({"reason": "integrity:text_check_failed", "undo": true, "retry": false}),
+                json!(true),
+                1,
+                false,
+            ),
+            (
+                json!({"reason": "integrity:fixture_payload", "undo": true, "retry": true}),
+                json!(true),
+                1,
+                false,
+            ),
+        ] {
+            let captures = Cell::new(0);
+            let restores = Cell::new(0);
+            let collections = RefCell::new(Vec::new());
+            let evaluate = |expression: String| {
+                let result = if expression.starts_with("(() => { const restore =") {
+                    restores.set(restores.get() + 1);
+                    if restores.get() == 1 {
+                        first_restore.clone()
+                    } else {
+                        second_restore.clone()
+                    }
+                } else {
+                    collections.borrow_mut().push(expression);
+                    json!({"ok": true, "expected": [], "originals": [], "text": ""})
+                };
+                std::future::ready(Ok(result))
+            };
+
+            let result = capture_with_detector(
+                &sanitizer,
+                config.directory(),
+                &evaluate,
+                || async {
+                    captures.set(captures.get() + 1);
+                    Ok(if captures.get() == 1 {
+                        // Invalid image data would fail verification if it ever reached that gate.
+                        "discard this failed capture".to_string()
+                    } else {
+                        pixels.clone()
+                    })
+                },
+                None,
+                false,
+                None,
+            )
+            .await;
+            assert_eq!(captures.get(), expected_captures);
+            assert_eq!(restores.get(), expected_captures);
+            let collections = collections.into_inner();
+            assert_eq!(collections.len(), expected_captures);
+            assert!(collections[0].ends_with(", false, false, false)"));
+            if expected_captures == 2 {
+                let mask_text = first_restore["reason"] == "integrity:text_check_failed";
+                assert!(collections[1].ends_with(&format!(", false, false, {mask_text})")));
+                assert_ne!(collections[0], collections[1]);
+            }
+            if success {
+                assert_eq!(result.unwrap().0, pixels);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().response_error(true),
+                    "sanitize_failed:dom_redaction:restore_failed"
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            let diagnostics = std::fs::read_to_string(
+                home.join(".local/state/agent-browser/sanitizer-detector.log"),
+            )
+            .unwrap();
+            let reasons: Vec<_> = diagnostics
+                .lines()
+                .filter_map(|line| line.strip_prefix("sanitizer_dom_restore restore_failed:"))
+                .collect();
+            assert_eq!(
+                reasons,
+                [
+                    "integrity:text_check_failed",
+                    "integrity:text_check_failed",
+                    "integrity:text_check_failed",
+                    "integrity:mask_check_failed:media",
+                    "missing",
+                    "undo",
+                    "integrity:text_check_failed",
+                ]
+            );
+            assert!(!diagnostics.contains("fixture_payload"));
+            assert!(!diagnostics.contains("discard this failed capture"));
+        }
+        #[cfg(not(unix))]
+        let _ = home;
     }
 
     #[tokio::test]
@@ -2992,11 +3220,13 @@ mod tests {
             "text_apply_error",
             "text_check_failed",
             "viewport_check_failed",
+            "mask_apply_error:detector_text",
             "mask_apply_error:media",
             "mask_apply_error:frame",
             "mask_apply_error:css_image",
             "mask_apply_error:pseudo",
             "mask_apply_error:control",
+            "mask_check_failed:detector_text",
             "mask_check_failed:media",
             "mask_check_failed:frame",
             "mask_check_failed:css_image",
@@ -3063,7 +3293,7 @@ mod tests {
                 })
             };
             let error = stats
-                .capture(config.directory(), evaluate, async {
+                .capture(config.directory(), evaluate, || async {
                     capture_started.set(true);
                     // Restore failure wins even when capture also failed.
                     Err("synthetic capture payload".into())
@@ -3217,13 +3447,15 @@ mod tests {
             }
         };
         stats
-            .capture(config.directory(), evaluate, async { Ok(pixels.clone()) })
+            .capture(config.directory(), evaluate, || async {
+                Ok(pixels.clone())
+            })
             .await
             .unwrap();
         assert_eq!(stats.response(config.directory())["unattributed"], 1);
 
         let result = stats
-            .capture(config.directory(), evaluate, async {
+            .capture(config.directory(), evaluate, || async {
                 config.write(&format!("{DEFAULT_CONFIG}\n"));
                 stats
                     .observe(config.directory(), |sanitizer| {

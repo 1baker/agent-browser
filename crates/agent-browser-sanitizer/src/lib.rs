@@ -456,6 +456,17 @@ impl Sanitizer {
         detect: bool,
         viewport_only: bool,
     ) -> String {
+        self.sanitize_screenshot_dom_with_text_mask(restore_key, detect, viewport_only, false)
+    }
+
+    /// Build a fresh DOM pass, optionally overlaying eligible text leaves after a text reset.
+    pub fn sanitize_screenshot_dom_with_text_mask(
+        &self,
+        restore_key: &str,
+        detect: bool,
+        viewport_only: bool,
+        mask_reset_text: bool,
+    ) -> String {
         let patterns: Vec<_> = self
             .redaction_order()
             .flat_map(|(index, rule)| {
@@ -471,7 +482,7 @@ impl Sanitizer {
             })
             .collect();
         format!(
-            "{}({}, {}, {}, {}, {}, {})",
+            "{}({}, {}, {}, {}, {}, {}, {})",
             include_str!("dom.js").trim(),
             serde_json::json!(patterns),
             serde_json::json!(restore_key),
@@ -479,6 +490,7 @@ impl Sanitizer {
             serde_json::json!(numeric::PHONE_FORMAT),
             detect,
             viewport_only,
+            mask_reset_text,
         )
     }
 
@@ -490,7 +502,7 @@ impl Sanitizer {
     }
 
     pub fn restore_dom(restore_key: &str) -> String {
-        format!("(() => {{ const restore = globalThis[{}]; if (typeof restore !== 'function') return false; return restore() === true; }})()", serde_json::json!(restore_key))
+        format!("(() => {{ const restore = globalThis[{}]; if (typeof restore !== 'function') return {{ reason: 'missing', undo: false }}; const result = restore.outcome?.(); return result?.reason === 'ok' && result.undo === true ? true : result; }})()", serde_json::json!(restore_key))
     }
 
     /// Redact a single browser string, with token URLs handled before emails and hosts.

@@ -1,4 +1,4 @@
-((patterns, key, placeholders = "(?!)", phoneFormat = "(?!)", detect = false, viewportOnly = false) => {
+((patterns, key, placeholders = "(?!)", phoneFormat = "(?!)", detect = false, viewportOnly = false, maskResetText = false) => {
     const getter = (prototype, property) => Object.getOwnPropertyDescriptor(prototype, property).get;
     const ownerDocument = getter(Node.prototype, "ownerDocument");
     const defaultView = getter(Document.prototype, "defaultView");
@@ -26,6 +26,7 @@
     const expected = new Set();
     const originals = new Set();
     const visibleText = [];
+    const maskedTextParents = new Set();
     const roots = [document];
     const expressions = patterns.map(([replacement, source, domain, validator, operator]) => {
         // Approved literals carry Rust's leading case-insensitive flag. The DOM
@@ -102,19 +103,27 @@
             return false;
         }
     };
-    const finishRestore = beforeRetry => {
-        if (!pending) return false;
+    const finishRestore = () => {
+        if (!pending) return { reason: "missing", undo: false };
         pending = false;
         clearTimeout(timer);
         delete globalThis[key];
-        // A mask that changed during capture makes the capture unsafe.
-        const intact = checks.map(([, check]) => attempt(check)).every(Boolean);
+        // Check before undo, but attempt every undo even on integrity failure.
+        const failed = checks.filter(([, check]) => !attempt(check));
+        const resetText = failed.filter(([reason]) => reason === "text_check_failed");
+        const retry = failed.length > 0 && (!resetText.length
+            || resetText.every(([, , eligibleReset]) => attempt(() => eligibleReset?.()) === true));
         const restored = undo.reverse().map(action => attempt(action)).every(Boolean);
-        // An abandoned capture already failed its integrity check. A fresh
-        // collection is safe only if every undo action succeeded.
-        return restored && (intact || beforeRetry);
+        if (!restored) return { reason: "undo", undo: false };
+        if (!failed.length) return { reason: "ok", undo: true };
+        return {
+            reason: `integrity:${resetText.length ? "text_check_failed" : failed[0][0]}`,
+            undo: true,
+            retry,
+        };
     };
-    const restore = () => finishRestore(false);
+    const restore = () => finishRestore().reason === "ok";
+    restore.outcome = finishRestore;
     let timer;
     const computed = (node, pseudo) => getComputedStyle.call(globalThis, node, pseudo);
     const viewOf = node => defaultView.call(ownerDocument.call(node));
@@ -261,6 +270,28 @@
         const style = computed(element);
         return getClientRects.call(element).length !== 0 && style.visibility === "visible";
     };
+    const leafTags = new Set(["span", "p", "div", "strong", "b", "em", "small", "time", "label"]);
+    const leafGuard = parent => {
+        if (!parent?.isConnected) return "disconnected";
+        if (!leafTags.has(localName.call(parent))) return "tag";
+        if (!parent.childNodes?.length
+            || Array.from(parent.childNodes).some(child => child.nodeType !== Node.TEXT_NODE)
+            || parent.shadowRoot) return "multi_child";
+        return null;
+    };
+    const leafPadding = parent => {
+        const rect = parent.getBoundingClientRect();
+        const padding = parseFloat(computed(parent).fontSize) / 2;
+        return visible(parent) && [rect.left, rect.top, rect.width, rect.height, padding]
+            .every(Number.isFinite) && rect.width > 0 && rect.height > 0 && padding > 0
+            ? padding : null;
+    };
+    const maskTextLeaf = (parent, padding) => {
+        const kind = "detector_text";
+        suppressStyle(parent, { transition: "none", visibility: "hidden", opacity: "0" });
+        paintMediaMask(parent, kind, padding);
+        checks.push([`mask_check_failed:${kind}`, () => !leafGuard(parent)]);
+    };
     const intersectsViewport = (rect, view, withMargin = false) => {
         const width = view?.innerWidth;
         const height = view?.innerHeight;
@@ -382,6 +413,7 @@
     const viewportLabels = () => {
         const labels = new Set();
         for (const { node, replacements } of changes) {
+            if (maskedTextParents.has(node.parentElement)) continue;
             for (const label of replacements) {
                 if (!labels.has(label) && labelMayPaintInViewport(node, label)) labels.add(label);
             }
@@ -485,15 +517,40 @@
             apply();
         }
         reason = "text_apply_error";
-        for (const { node, property, previous, next } of changes) {
+        if (maskResetText) {
+            for (const { node } of changes) {
+                const parent = node.parentElement;
+                if (maskedTextParents.has(parent) || leafGuard(parent)) continue;
+                const padding = leafPadding(parent);
+                if (padding === null) continue;
+                reason = "mask_apply_error:detector_text";
+                maskTextLeaf(parent, padding);
+                maskedTextParents.add(parent);
+            }
+            expected.clear();
+        }
+        reason = "text_apply_error";
+        for (const { node, property, previous, next, replacements } of changes) {
+            const parent = node.parentElement;
+            if (maskedTextParents.has(parent)) {
+                checks.push(["mask_check_failed:detector_text", () => !node.isConnected || node.parentElement === parent]);
+                continue;
+            }
+            if (maskResetText) {
+                for (const label of replacements) expected.add(label);
+            }
             undo.push(() => {
                 if (node[property] !== next) return node[property] === previous;
                 node[property] = previous;
                 return node[property] === previous;
             });
             node[property] = next;
-            checks.push(["text_check_failed", () => node[property] === next]);
+            checks.push(["text_check_failed", () => node[property] === next,
+                () => node[property] === previous && node.parentElement === parent
+                    && !leafGuard(parent) && leafPadding(parent) !== null]);
         }
+        const unmaskedText = maskedTextParents.size
+            ? visibleText.filter(node => !maskedTextParents.has(node.parentElement)) : visibleText;
         // Measure the masks after redaction and pseudo suppression settle layout.
         for (const [kind, paint] of paintMasks) {
             reason = `mask_apply_error:${kind}`;
@@ -538,7 +595,7 @@
         }
         if (detect) {
             const scoped = viewportOnly ? detectorViewport() : null;
-            const detectorNodes = scoped?.nodes ?? visibleText;
+            const detectorNodes = scoped?.nodes ?? unmaskedText;
             const initialProjection = viewportOnly ? [scoped.rendered] : rendered;
             const joinedBefore = initialProjection.join("\n");
             const before = detectorNodes.map(node => node.data);
@@ -555,15 +612,6 @@
             const renderedNow = () => viewportOnly ? [detectorViewport().rendered]
                 : detectorDocuments.map(root => root.body.innerText);
             const parents = detectorNodes.map(node => node.parentElement);
-            const leafTags = new Set(["span", "p", "div", "strong", "b", "em", "small", "time", "label"]);
-            const leafGuard = parent => {
-                if (!parent?.isConnected) return "disconnected";
-                if (!leafTags.has(localName.call(parent))) return "tag";
-                if (!parent.childNodes?.length
-                    || Array.from(parent.childNodes).some(child => child.nodeType !== Node.TEXT_NODE)
-                    || parent.shadowRoot) return "multi_child";
-                return null;
-            };
             const focusedEditor = activeElement.call(document);
             const editorContains = node => contains.call(focusedEditor, node);
             const editorMismatch = () =>
@@ -590,12 +638,8 @@
                         return "disconnected";
                     }
                     if (!drift.has(parent)) {
-                        const rect = parent.getBoundingClientRect();
-                        const padding = parseFloat(computed(parent).fontSize) / 2;
-                        if (!visible(parent) || ![rect.left, rect.top, rect.width, rect.height, padding]
-                            .every(Number.isFinite) || rect.width <= 0 || rect.height <= 0 || padding <= 0) {
-                            return "zero_rect";
-                        }
+                        const padding = leafPadding(parent);
+                        if (padding === null) return "zero_rect";
                         drift.set(parent, { padding, indexes: [], text: "" });
                     }
                 }
@@ -631,10 +675,7 @@
                     expected.push(remaining + baseline[slot].slice(offset));
                 }
                 for (const [parent, { padding, indexes: covered }] of drift) {
-                    const kind = "detector_text";
-                    suppressStyle(parent, { transition: "none", visibility: "hidden", opacity: "0" });
-                    paintMediaMask(parent, kind, padding);
-                    checks.push([`mask_check_failed:${kind}`, () => !leafGuard(parent)]);
+                    maskTextLeaf(parent, padding);
                     for (const index of covered) {
                         masked.add(index);
                         indexes.delete(detectorNodes[index]);
@@ -646,7 +687,7 @@
             };
             let beforeRetry = false;
             restore.beforeDetectorRetry = () => beforeRetry && globalThis[key] === restore
-                && finishRestore(true);
+                && finishRestore().undo;
             const preEditDrift = guard => {
                 beforeRetry = true;
                 return applyRefused(guard);
@@ -733,12 +774,12 @@
             };
             return {
                 ok: true, expected: [...expected], viewportExpected, originals: [...originals],
-                text: rendered.concat(visibleText.map(node => node.data)).join("\n"),
+                text: rendered.concat(unmaskedText.map(node => node.data)).join("\n"),
                 nodes: before, rendered: joinedBefore,
                 positions: scoped?.offsets.map((offset, index) => [index, offset]), origin: globalThis.location.href,
             };
         }
-        const text = rendered.concat(visibleText.map(node => node.data)).join("\n");
+        const text = rendered.concat(unmaskedText.map(node => node.data)).join("\n");
         return { ok: true, expected: [...expected], viewportExpected, originals: [...originals], text };
     } catch (error) {
         restore();
