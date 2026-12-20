@@ -21,9 +21,11 @@ mod guacamole_primary_provider;
 mod guacamole_primary_registry;
 mod guacamole_primary_transport;
 mod http;
+mod terminal;
 #[cfg(target_os = "linux")]
 mod unix_producer;
 mod websocket;
+pub(crate) use terminal::{TERMINAL_PATH, TERMINAL_TICKET_HEADER};
 
 pub use cdp_loop::{ack_screencast_frame, start_screencast, stop_screencast};
 pub(crate) use dashboard::ensure_dashboard_service_backend;
@@ -108,6 +110,7 @@ pub struct StreamServer {
     last_frame: ProjectionCache<String>,
     recording: Arc<Mutex<bool>>,
     shutdown_tx: watch::Sender<bool>,
+    terminal: Arc<terminal::TerminalStream>,
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     cdp_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     #[cfg(target_os = "linux")]
@@ -556,6 +559,20 @@ impl StreamServer {
         *guard = session_id;
     }
 
+    pub(crate) fn issue_terminal_ticket(
+        &self,
+        target: super::browser_session_host::RetainedStreamTarget,
+    ) -> Result<String, &'static str> {
+        if self.is_shutting_down() || self.is_pinned_ordinary() {
+            return Err("retained_stream_listener_unavailable");
+        }
+        self.terminal.issue(target)
+    }
+
+    pub(super) async fn retained_screencasting(&self) -> bool {
+        self.terminal.running().await
+    }
+
     /// Check whether the server currently has active screencast running.
     pub async fn is_screencasting(&self) -> bool {
         *self.screencasting.lock().await
@@ -758,6 +775,7 @@ impl StreamServer {
 
     pub(super) async fn shutdown_with_result(&self) -> Result<(), &'static str> {
         self.shutdown_tx.send_replace(true);
+        self.terminal.shutdown().await;
         #[cfg(target_os = "linux")]
         let retirement = self.retire_relay_producer(None).await;
         #[cfg(not(target_os = "linux"))]
@@ -913,6 +931,8 @@ impl StreamServer {
         let recording_clone = recording.clone();
         let accept_shutdown_rx = shutdown_rx.clone();
         let session_name_clone = session_id.clone();
+        let terminal = Arc::new(terminal::TerminalStream::default());
+        let terminal_receiver = Arc::clone(&terminal);
         let accept_task = tokio::spawn(async move {
             let listener = match listener {
                 StreamListener::Listening(socket) => OwnedStreamListener {
@@ -941,6 +961,7 @@ impl StreamServer {
                 accept_shutdown_rx,
                 session_name_clone,
                 ordinary_admission,
+                terminal_receiver,
             )
             .await;
         });
@@ -998,6 +1019,7 @@ impl StreamServer {
                 last_frame,
                 recording,
                 shutdown_tx,
+                terminal,
                 accept_task: Mutex::new(Some(accept_task)),
                 cdp_task: Mutex::new(Some(cdp_task)),
                 #[cfg(target_os = "linux")]

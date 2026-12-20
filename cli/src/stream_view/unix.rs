@@ -243,8 +243,32 @@ async fn write_bytes(terminal: &AsyncFd<File>, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn viewer_request(
+    status: &serde_json::Value,
+) -> Option<tokio_tungstenite::tungstenite::handshake::client::Request> {
+    use crate::native::stream::{TERMINAL_PATH, TERMINAL_TICKET_HEADER};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let mut endpoint = crate::output::stream_status_endpoint(status)?;
+    match status.get("terminalTicket") {
+        None => endpoint.into_client_request().ok(),
+        Some(ticket) => {
+            let ticket = ticket.as_str()?;
+            if ticket.len() != 32 || !ticket.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            endpoint.push_str(TERMINAL_PATH);
+            let mut request = endpoint.into_client_request().ok()?;
+            request
+                .headers_mut()
+                .insert(TERMINAL_TICKET_HEADER, ticket.parse().ok()?);
+            Some(request)
+        }
+    }
+}
+
 async fn connect_and_read(
-    endpoint: String,
+    endpoint: tokio_tungstenite::tungstenite::handshake::client::Request,
     frames: watch::Sender<Option<Arc<Frame>>>,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<(), &'static str> {
@@ -314,7 +338,7 @@ pub(super) async fn view(session: String, options: Options) -> Result<(), String
             let response = result.ok().and_then(Result::ok).and_then(Result::ok);
             response.filter(|response| response.success).and_then(|response| response.data)
                 .filter(|data| data["enabled"] == true)
-                .and_then(|data| crate::output::stream_status_endpoint(&data))
+                .and_then(|data| viewer_request(&data))
                 .ok_or("stream view: no active stream for session")?
         }
     };

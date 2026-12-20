@@ -7084,6 +7084,8 @@ A resize refits the next frame to the pane.
 After the last frame, the viewer clears the image and shows a pause message
 by --stale-ms plus 250 ms when terminal output is writable.
 Frames go only to the interactive terminal. The viewer sends no input.
+For an enabled retained managed session, the viewer shows its active page.
+The last terminal viewer to exit stops the retained screencast.
 "##
         }
 

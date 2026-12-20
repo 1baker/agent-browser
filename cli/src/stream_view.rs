@@ -107,6 +107,8 @@ fn platform_view(args: &[String], options: Options) -> Result<(), String> {
 
 #[cfg(unix)]
 mod unix;
+#[cfg(all(unix, test))]
+pub(crate) use unix::viewer_request;
 
 #[cfg(test)]
 mod tests {
