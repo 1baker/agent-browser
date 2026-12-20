@@ -77,6 +77,68 @@ test("redacts the same node observed by capture and restores it afterwards", () 
     assert.equal(text.data, "[email] and ACS");
 });
 
+test("only a clean replacement parent qualifies disconnected undo for capture", () => {
+    for (const replacement of ["Fresh synthetic text", "fixture@example.test"]) {
+        let replaceParent;
+        const page = fixture(["fixture@example.test"], ({ document, nodes, back }) => {
+            replaceParent = () => {
+                const detached = nodes[0];
+                detached.isConnected = false;
+                detached.parentElement.isConnected = false;
+                const parent = back({ ...detached.parentElement, isConnected: true });
+                nodes[0] = { ...detached, data: replacement, isConnected: true, parentElement: parent };
+                Object.defineProperty(detached, "data", { value: "[email]", writable: false });
+                assert.equal(detached.data, "[email]");
+            };
+        });
+        assert.equal(page.report.ok, true);
+        replaceParent();
+        const outcome = page.context.restoreFixture.outcome();
+        assert.deepEqual({ ...outcome }, {
+            reason: "undo:disconnected",
+            undo: false,
+            scopeVerified: replacement === "Fresh synthetic text",
+        });
+        assert.equal(page.rendered(), replacement);
+    }
+});
+
+test("preserves a clean page rewrite but refuses when another restore write fails", () => {
+    for (const hardFailure of [false, true]) {
+        let rewrite;
+        const page = fixture(["fixture@example.test", " other@example.test"], ({ nodes }) => {
+            rewrite = () => {
+                nodes[0].data = "Page-owned text";
+                if (hardFailure) {
+                    Object.defineProperty(nodes[1], "data", { value: " [email]", writable: false });
+                }
+            };
+        });
+        assert.equal(page.report.ok, true);
+        rewrite();
+        assert.deepEqual({ ...page.context.restoreFixture.outcome() }, hardFailure
+            ? { reason: "undo:failed", undo: false }
+            : { reason: "undo:page_rewrote", undo: false, scopeVerified: true });
+        assert.equal(page.text.data, "Page-owned text");
+        assert.equal(page.rendered(), hardFailure ? "Page-owned text [email]" : "Page-owned text other@example.test");
+    }
+});
+
+test("a replacement cannot qualify when the connected scope contains an original", () => {
+    let rewrite;
+    const page = fixture(["fixture@example.test", "Initially clean"], ({ nodes }) => {
+        rewrite = () => {
+            nodes[0].data = "Page-owned text";
+            nodes[1].data = "fixture@example.test";
+        };
+    });
+    assert.equal(page.report.ok, true);
+    rewrite();
+    assert.deepEqual({ ...page.context.restoreFixture.outcome() }, {
+        reason: "undo:page_rewrote", undo: false, scopeVerified: false,
+    });
+});
+
 test("reports a redacted text reset after the report as integrity drift with successful undo", () => {
     const { report, context, text, original } = fixture();
     assert.equal(report.ok, true);
@@ -630,7 +692,7 @@ test("reports changed masks as a restore failure and preserves unrelated page ed
         elements[1].style.setProperty("opacity", "1", "");
     });
     assert.equal(page.report.ok, true);
-    assert.deepEqual({ ...page.context.restoreFixture.outcome() }, { reason: "undo", undo: false });
+    assert.deepEqual({ ...page.context.restoreFixture.outcome() }, { reason: "undo:failed", undo: false });
     assert.equal(page.overlays.size, 0);
     assert.equal(page.document.adoptedStyleSheets.length, 0);
     assert.equal(page.rendered(), mixedPage.text);

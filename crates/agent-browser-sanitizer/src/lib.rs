@@ -502,7 +502,11 @@ impl Sanitizer {
     }
 
     pub fn restore_dom(restore_key: &str) -> String {
-        format!("(() => {{ const restore = globalThis[{}]; if (typeof restore !== 'function') return {{ reason: 'missing', undo: false }}; const result = restore.outcome?.(); return result?.reason === 'ok' && result.undo === true ? true : result; }})()", serde_json::json!(restore_key))
+        Self::restore_capture_dom(restore_key, &[])
+    }
+
+    pub fn restore_capture_dom(restore_key: &str, detector_originals: &[String]) -> String {
+        format!("(() => {{ const restore = globalThis[{}]; if (typeof restore !== 'function') return {{ reason: 'missing', undo: false }}; const result = restore.outcome?.({}); return result?.reason === 'ok' && result.undo === true ? true : result; }})()", serde_json::json!(restore_key), serde_json::json!(detector_originals))
     }
 
     /// Redact a single browser string, with token URLs handled before emails and hosts.
