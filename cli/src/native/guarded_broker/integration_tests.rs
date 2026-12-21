@@ -1383,15 +1383,25 @@ async fn attached_managed_fixture(
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let mut targets = vec![
+            json!({"targetId":TARGET,"type":"page","url":URL,"title":"Fixture target","attached":true}),
+            json!({"targetId":"other","type":"page","url":"https://example.test/other","title":"Other target","attached":true}),
+        ];
         while let Some(Ok(Message::Text(text))) = ws.next().await {
             let command: Value = serde_json::from_str(&text).unwrap();
             observed.lock().unwrap().push(command.clone());
             let result = match command["method"].as_str().unwrap() {
-                "Target.createTarget" => json!({"targetId":"new-window-target"}),
-                "Target.getTargets" => json!({"targetInfos":[
-                    {"targetId":TARGET,"type":"page","url":URL,"title":"Fixture target","attached":true},
-                    {"targetId":"other","type":"page","url":"https://example.test/other","title":"Other target","attached":true}
-                ]}),
+                "Target.createTarget" => {
+                    targets.push(json!({"targetId":"new-window-target","type":"page",
+                        "url":command["params"]["url"],"title":"New window","attached":true}));
+                    json!({"targetId":"new-window-target"})
+                }
+                "Target.closeTarget" => {
+                    let before = targets.len();
+                    targets.retain(|target| target["targetId"] != command["params"]["targetId"]);
+                    json!({"success":targets.len() < before})
+                }
+                "Target.getTargets" => json!({"targetInfos":targets}),
                 "Target.attachToTarget" if command["params"]["targetId"] == TARGET => {
                     json!({"sessionId": PAGE_SESSION})
                 }
@@ -1471,6 +1481,321 @@ async fn send_managed_fixture_command(
     .unwrap()
     .unwrap();
     serde_json::from_str(&line).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_tab_close_binds_list_index_and_closes_unrecorded_target() {
+    managed_exact_close_fixture(
+        "managed_tab_close_binds_list_index_and_closes_unrecorded_target",
+        "index",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_tab_close_uses_created_window_record() {
+    managed_exact_close_fixture("managed_tab_close_uses_created_window_record", "window").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_tab_close_refuses_unknown_index_and_target() {
+    managed_exact_close_fixture(
+        "managed_tab_close_refuses_unknown_index_and_target",
+        "invalid",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_tab_list_includes_target_ids_for_ordinary_window_rows() {
+    managed_exact_close_fixture(
+        "managed_tab_list_includes_target_ids_for_ordinary_window_rows",
+        "list",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_window_new_names_the_expired_guard() {
+    managed_exact_close_fixture("managed_window_new_names_the_expired_guard", "expired").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_tab_close_refuses_target_owned_by_another_session() {
+    managed_exact_close_fixture(
+        "managed_tab_close_refuses_target_owned_by_another_session",
+        "foreign",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_tab_close_refuses_index_that_now_identifies_another_target() {
+    managed_exact_close_fixture(
+        "managed_tab_close_refuses_index_that_now_identifies_another_target",
+        "shifted",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_tab_close_refuses_unrecorded_service_child() {
+    managed_exact_close_fixture(
+        "managed_tab_close_refuses_unrecorded_service_child",
+        "service",
+    )
+    .await;
+}
+
+async fn managed_exact_close_fixture(test_name: &str, scenario: &str) {
+    use crate::native::daemon::RetainedBrokerSocketFixture;
+    use crate::native::remote_view::open::chromiumq::PROFILE;
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempRoot::new();
+    let launch_trap = root.0.join("unexpected-browser-launch");
+    std::fs::write(&launch_trap, "#!/bin/sh\ntouch \"$0.started\"\nexit 1\n").unwrap();
+    std::fs::set_permissions(&launch_trap, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if crate::test_utils::run_in_isolated_process(
+        module_path!(),
+        test_name,
+        &[
+            ("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1"),
+            ("AGENT_BROWSER_RUNTIME_HOST", "1"),
+            (
+                "AGENT_BROWSER_EXECUTABLE_PATH",
+                launch_trap.to_str().unwrap(),
+            ),
+            (
+                "AGENT_BROWSER_HOME",
+                root.0.join("agent-home").to_str().unwrap(),
+            ),
+            ("AGENT_BROWSER_SOCKET_DIR", root.0.to_str().unwrap()),
+        ],
+    ) {
+        return;
+    }
+    let socket_dir = PathBuf::from(std::env::var_os("AGENT_BROWSER_SOCKET_DIR").unwrap());
+    let (host, _, _, packets, cdp_server) = attached_managed_fixture(&socket_dir, PROFILE).await;
+    let store = BrowserSessionSqliteStore::default_sqlite().unwrap();
+    if scenario == "foreign" {
+        let mut state = store.load_session_state().unwrap();
+        let mut peer = state.sessions[SESSION].clone();
+        peer.id = "peer-session".into();
+        peer.name = "peer-lane".into();
+        peer.current_tab_id = None;
+        state.sessions.insert(peer.id.clone(), peer);
+        state
+            .browsers
+            .get_mut(BROWSER)
+            .unwrap()
+            .active_session_ids
+            .push("peer-session".into());
+        store.save_session_state(&state).unwrap();
+    }
+    if scenario == "service" {
+        let managed = store.load_session_state().unwrap();
+        populate_authoritative_stores(
+            socket_dir.join("profile").to_str().unwrap(),
+            &managed.browsers[BROWSER].cdp_endpoint,
+        );
+        store.save_session_state(&managed).unwrap();
+        LockedServiceStateRepository::default_json()
+            .unwrap()
+            .mutate(|state| {
+                let mut child = state.tabs[TAB].clone();
+                child.id = "target:other".into();
+                child.target_id = Some("other".into());
+                child.lifecycle = agent_browser_service_model::TabLifecycle::Ready;
+                state.tabs.insert(child.id.clone(), child);
+                Ok(())
+            })
+            .unwrap();
+    }
+    let fixture = RetainedBrokerSocketFixture::new(socket_dir, "host-default", host);
+    let (client, socket) = tokio::net::UnixStream::pair().unwrap();
+    let server = tokio::spawn(async move { fixture.serve(socket).await });
+    let mut client = tokio::io::BufReader::new(client);
+    let list =
+        send_managed_fixture_command(&mut client, LANE, json!({"id":"list","action":"tab_list"}))
+            .await;
+    assert_eq!(list["success"], true, "{list}");
+    let rows = list["data"]["tabs"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{list}");
+    let index = rows
+        .iter()
+        .find(|row| row["url"] == "https://example.test/other")
+        .unwrap()["index"]
+        .clone();
+
+    let expected_close = match scenario {
+        "list" => {
+            assert!(rows.iter().all(|row| row["targetId"].is_string()), "{list}");
+            None
+        }
+        "invalid" => {
+            for (request, error) in [
+                (
+                    json!({"id":"unknown","action":"tab_close","sessionName":LANE,"targetId":"nonexistent"}),
+                    "tab_close_target_unknown",
+                ),
+                (
+                    json!({"id":"bad-index","action":"tab_close","sessionName":LANE,"index":99}),
+                    "tab_close_argument_invalid",
+                ),
+            ] {
+                let refused = send_managed_fixture_command(&mut client, LANE, request).await;
+                assert!(
+                    refused["error"].as_str().unwrap().starts_with(error),
+                    "{refused}"
+                );
+            }
+            None
+        }
+        "expired" => {
+            let mut current = store.load_session_state().unwrap();
+            let session = current.sessions.get_mut(SESSION).unwrap();
+            session.expires_at_ms = session.created_at_ms;
+            store.save_session_state(&current).unwrap();
+            let refused = send_managed_fixture_command(
+                &mut client,
+                LANE,
+                json!({"id":"window","action":"window_new","sessionName":LANE}),
+            )
+            .await;
+            assert_eq!(
+                refused["error"], "no_launch_browser_stale: expired",
+                "{refused}"
+            );
+            None
+        }
+        "index" => {
+            let close = send_managed_fixture_command(
+                &mut client,
+                LANE,
+                json!({"id":"close-index","action":"tab_close","sessionName":LANE,"index":index}),
+            )
+            .await;
+            assert_eq!(close["data"]["targetId"], "other", "{close}");
+            assert_eq!(close["data"]["attribution"], "unrecorded", "{close}");
+            assert_eq!(close["data"]["unrelatedTargetsPreserved"], true, "{close}");
+            let stale = send_managed_fixture_command(
+                &mut client,
+                LANE,
+                json!({"id":"stale-index","action":"tab_close","sessionName":LANE,"index":index}),
+            )
+            .await;
+            assert_eq!(stale["success"], false, "{stale}");
+            Some("other")
+        }
+        "shifted" => {
+            let opened = send_managed_fixture_command(
+                &mut client,
+                LANE,
+                json!({"id":"window","action":"window_new","sessionName":LANE}),
+            )
+            .await;
+            assert_eq!(opened["success"], true, "{opened}");
+            let flags = crate::flags::parse_flags(&["--session".into(), LANE.into()]);
+            let mut close = crate::parse_cli_command(
+                &[
+                    "tab".into(),
+                    "close".into(),
+                    "--target".into(),
+                    TARGET.into(),
+                ],
+                &flags,
+                false,
+            )
+            .unwrap();
+            assert!(crate::apply_browser_session_manager_route(
+                &mut close, &flags
+            ));
+            assert_eq!(close["action"], "tab_close", "{close}");
+            let closed = send_managed_fixture_command(&mut client, LANE, close).await;
+            assert_eq!(closed["data"]["targetId"], TARGET, "{closed}");
+            let refused = send_managed_fixture_command(
+                &mut client,
+                LANE,
+                json!({"id":"shifted","action":"tab_close","sessionName":LANE,"index":index}),
+            )
+            .await;
+            assert_eq!(refused["success"], false, "{refused}");
+            assert!(
+                refused["error"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("tab_close_target_changed"),
+                "{refused}"
+            );
+            Some(TARGET)
+        }
+        "window" => {
+            // A durable change from another writer is refreshable and should not
+            // trip the attached-command divergence guard before window creation.
+            let mut current = store.load_session_state().unwrap();
+            current
+                .sessions
+                .get_mut(SESSION)
+                .unwrap()
+                .last_activity_at_ms += 1;
+            store.save_session_state(&current).unwrap();
+            let opened = send_managed_fixture_command(
+                &mut client,
+                LANE,
+                json!({"id":"window","action":"window_new","sessionName":LANE}),
+            )
+            .await;
+            assert_eq!(opened["success"], true, "{opened}");
+            let target = opened["data"]["targetId"].as_str().unwrap();
+            let snapshot = store.load_session_state().unwrap();
+            assert!(snapshot
+                .tabs
+                .values()
+                .any(|tab| tab.target_id == target && tab.session_id == SESSION));
+            let closed = send_managed_fixture_command(
+                &mut client, LANE, json!({"id":"close-target","action":"tab_close","sessionName":LANE,"targetId":target}),
+            ).await;
+            assert_eq!(closed["data"]["targetId"], target, "{closed}");
+            assert!(closed["data"].get("attribution").is_none(), "{closed}");
+            assert!(!store
+                .load_session_state()
+                .unwrap()
+                .tabs
+                .values()
+                .any(|tab| tab.target_id == target));
+            Some("new-window-target")
+        }
+        "foreign" | "service" => {
+            let refused = send_managed_fixture_command(
+                &mut client,
+                LANE,
+                json!({"id":"foreign","action":"tab_close","sessionName":LANE,"index":index}),
+            )
+            .await;
+            assert!(
+                refused["error"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("tab_close_unowned"),
+                "{refused}"
+            );
+            None
+        }
+        _ => unreachable!(),
+    };
+    let closes = packets
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|command| command["method"] == "Target.closeTarget")
+        .map(|command| command["params"]["targetId"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(closes, expected_close.into_iter().collect::<Vec<_>>());
+    drop(client);
+    server.await.unwrap();
+    cdp_server.abort();
+    let launch_trap = PathBuf::from(std::env::var_os("AGENT_BROWSER_EXECUTABLE_PATH").unwrap());
+    assert!(!launch_trap.with_extension("started").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

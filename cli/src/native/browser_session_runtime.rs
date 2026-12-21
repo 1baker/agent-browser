@@ -2487,8 +2487,40 @@ fn run_browser_worker(
                 || matches!(
                     command["action"].as_str(),
                     Some("viewport_release" | "window_new")
-                ) =>
+                )
+                || super::browser_session_host::is_native_exact_tab_close(&command) =>
             {
+                if super::browser_session_host::has_explicit_tab_close_selector(&command)
+                    && !super::actions::no_launch_requested(&command)
+                    && tab.id.is_empty()
+                {
+                    let target_attached = |state: &DaemonState| {
+                        state
+                            .browser
+                            .as_ref()
+                            .and_then(|manager| manager.page_session_for_target(&tab.target_id))
+                            .is_some_and(|session| !session.is_empty())
+                    };
+                    let here = browsers.get(&browser.id).is_some_and(target_attached);
+                    let elsewhere = browsers
+                        .iter()
+                        .any(|(id, state)| id != &browser.id && target_attached(state));
+                    let refusal = if !here
+                        && !elsewhere
+                        && command["managedCloseUnrecordedAllowed"] != true
+                    {
+                        Some("tab_close_target_unknown: target is absent from the attached inventory")
+                    } else if !here || elsewhere || command["managedCloseUnrecordedAllowed"] != true
+                    {
+                        Some("tab_close_unowned: target lacks this named session's attachment or listing")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = refusal {
+                        let _ = reply.send(Err(reason.into()));
+                        continue;
+                    }
+                }
                 let result = runtime.block_on(execute_attached_managed_command(
                     browsers.get_mut(&browser.id),
                     &browser,
@@ -3008,8 +3040,20 @@ async fn execute_attached_managed_command(
     {
         return Err("no_launch_browser_stale");
     }
-    if manager.page_session_for_target(&tab.target_id).is_none() {
-        return Err("no_launch_target_absent");
+    let exact_close = super::browser_session_host::has_explicit_tab_close_selector(command)
+        && !super::actions::no_launch_requested(command);
+    if manager
+        .page_session_for_target(&tab.target_id)
+        .is_none_or(str::is_empty)
+    {
+        return Err(if exact_close {
+            "tab_close_unowned: target is not attached to this session"
+        } else {
+            "no_launch_target_absent"
+        });
+    }
+    if exact_close && (command["targetId"] != tab.target_id || tab.session_id != session_id) {
+        return Err("tab_close_unowned: target binding changed");
     }
 
     if command["action"] == "viewport_release" && command["targetId"] != tab.target_id {

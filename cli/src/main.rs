@@ -771,6 +771,29 @@ fn apply_browser_session_manager_route(command: &mut serde_json::Value, flags: &
         }
         return selected;
     }
+    if native::browser_session_host::has_explicit_tab_close_selector(command) {
+        let selected = flags.session_is_explicit
+            && crate::runtime_host::admission_enabled()
+            && flags.cdp.is_none()
+            && flags.provider.is_none()
+            && !flags.auto_connect
+            && native::browser_session_host::retained_managed_session_selected(
+                &flags.session,
+                command,
+            );
+        if selected {
+            command["sessionName"] = json!(&flags.session);
+            if flags.cli_runtime_profile || flags.cli_profile {
+                if let Some(profile) = &flags.runtime_profile {
+                    command["runtimeProfile"] = json!(profile);
+                }
+                if let Some(path) = &flags.profile {
+                    command["profile"] = json!(path);
+                }
+            }
+        }
+        return selected;
+    }
     if flags.cli_session
         && crate::runtime_host::admission_enabled()
         && native::browser_session_remote_view::remote_view_settings_present()
@@ -821,9 +844,6 @@ fn apply_browser_session_manager_route(command: &mut serde_json::Value, flags: &
         || !flags.cli_session
         || !crate::runtime_host::admission_enabled()
     {
-        return false;
-    }
-    if action == "tab_close" && command.get("index").is_some() {
         return false;
     }
     if matches!(action, "navigate" | "tab_new")
@@ -2932,12 +2952,15 @@ fn main() {
         flags.session = session;
     }
     let routed = apply_browser_session_manager_route(&mut cmd, &flags);
-    if (routed && cmd["action"] == "window_new") || cmd["action"] == "browser_session_tab_reconcile"
+    if (routed
+        && (cmd["action"] == "window_new"
+            || native::browser_session_host::has_explicit_tab_close_selector(&cmd)))
+        || cmd["action"] == "browser_session_tab_reconcile"
     {
-        let output_action = if cmd["action"] == "window_new" {
-            "window_new"
-        } else {
-            "browser_session_tab_reconcile"
+        let output_action = match cmd["action"].as_str() {
+            Some("window_new") => "window_new",
+            Some("tab_close") => "tab_close",
+            _ => "browser_session_tab_reconcile",
         };
         let response =
             send_cli_command(cmd, &flags, false).unwrap_or_else(|error| connection::Response {
@@ -4363,10 +4386,11 @@ fn send_cli_command(
     let action = command["action"].as_str().map(str::to_owned);
     let response = if no_launch {
         connection::send_existing_no_launch(command, &flags.session)
-    } else if matches!(
+    } else if (matches!(
         action.as_deref(),
         Some("window_new" | "browser_session_tab_reconcile")
-    ) && command.get("sessionName").is_some()
+    ) || native::browser_session_host::has_explicit_tab_close_selector(&command))
+        && command.get("sessionName").is_some()
     {
         // An uncertain effect response must not be replayed on another daemon.
         connection::send_to_current_existing_daemon(command, &flags.session)

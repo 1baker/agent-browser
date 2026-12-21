@@ -2149,9 +2149,18 @@ impl BrowserManager {
         &mut self,
         target_id: &str,
     ) -> Result<Value, String> {
-        let target_index = page_index_for_target_id(&self.pages, target_id).ok_or_else(|| {
-            format!("Target ID {target_id} was not found in the attached tab list")
-        })?;
+        self.close_attached_target(target_id, None).await
+    }
+
+    /// Validate a listed index against the current attached inventory at the
+    /// same preflight that verifies the exact target and its physical peers.
+    pub(crate) async fn close_attached_target(
+        &mut self,
+        target_id: &str,
+        listed_index: Option<usize>,
+    ) -> Result<Value, String> {
+        let target_index = page_index_for_target_id(&self.pages, target_id)
+            .ok_or("tab_close_target_unknown: target is not in the attached inventory")?;
         let before = self
             .physical_page_urls_by_target()
             .await
@@ -2159,6 +2168,19 @@ impl BrowserManager {
         let closed_url = before
             .get(target_id)
             .ok_or("tab_close_target_missing: requested target is absent; no close sent")?;
+        if let Some(index) = listed_index {
+            let live_target = self
+                .pages
+                .iter()
+                .filter(|page| before.contains_key(&page.target_id))
+                .nth(index);
+            if live_target.is_none_or(|page| page.target_id != target_id) {
+                return Err(
+                    "tab_close_target_changed: listed index no longer identifies that target"
+                        .into(),
+                );
+            }
+        }
         if before.len() <= 1 {
             return Err("Cannot close the last tab".to_string());
         }

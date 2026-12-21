@@ -5347,7 +5347,7 @@ Operations:
   <index>              Switch to tab by index
 
 Options:
-  --verbose            Include targetId and sessionId
+  --verbose            Also include sessionId in tab list
   --abandon-legacy <digest>  Retire one legacy pending request explicitly
   --abandon-unbound <id>    Retire one expired unbound request explicitly
 
@@ -5365,10 +5365,12 @@ Examples:
   agent-browser tab 2
   agent-browser tab close
   agent-browser tab close 1
+  agent-browser tab close --target <targetId>
 
 Managed tab list reports a stale selection when the selected target is gone.
 The list leaves that selection unresolved.
-Run tab list in the same session before closing by index.
+Run tab list --json in the same session to see indexes and target IDs.
+Indexed close refuses if the listed target no longer holds the index.
 Tab close reports the available URL host.
 If tab new reports chromiumq_attachment_unresolved after the last task tab
 closes, run chromiumQ --json and use its sessionName with --session.
