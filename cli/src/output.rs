@@ -7077,7 +7077,7 @@ Examples:
 
         "stream view" => {
             r##"
-agent-browser stream view - Watch an existing session in an interactive Sixel terminal
+agent-browser stream view - Human-only viewing in an interactive Sixel terminal
 
 Usage:
   agent-browser --session test-s0 stream view [--fps 1-15] [--stale-ms 250-5000] [--cell-px WxH]
@@ -7087,7 +7087,9 @@ Use the same build as the session daemon. Press Ctrl-C to exit.
 A resize refits the next frame to the pane.
 After the last frame, the viewer clears the image and shows a pause message
 by --stale-ms plus 250 ms when terminal output is writable.
-Frames go only to the interactive terminal. The viewer sends no input.
+Frames are human-only. The viewer requires TTY stdout and refuses environments
+with variables named CODEX_* (including CODEX_OPS_CALLER) or CLAUDE_CODE*.
+The viewer sends no input.
 For an enabled retained managed session, the viewer shows its active page.
 The last terminal viewer to exit stops the retained screencast.
 For registered chromiumQ, run managed tab list and chromiumq --check first.

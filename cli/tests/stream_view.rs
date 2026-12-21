@@ -80,6 +80,10 @@ fn window(width: u16, height: u16) -> libc::winsize {
 
 impl Pty {
     fn spawn(fixture: &Fixture, flags: &[&str]) -> Self {
+        Self::spawn_command(cli(&fixture.root).arg("view").args(flags))
+    }
+
+    fn spawn_command(command: &mut Command) -> Self {
         let (mut master, mut slave) = (-1, -1);
         let size = window(160, 120);
         let result = unsafe {
@@ -104,9 +108,7 @@ impl Pty {
             unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
             0
         );
-        let child = cli(&fixture.root)
-            .arg("view")
-            .args(flags)
+        let child = command
             .stdin(Stdio::null())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave.try_clone().unwrap())
@@ -190,6 +192,29 @@ impl Pty {
             assert!(Instant::now() < deadline, "viewer did not exit");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn stream_view_agent_markers_refuse_before_lookup_on_a_tty() {
+    let mut fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
+    for marker in [
+        "CODEX_TEST",
+        "CLAUDE_CODE",
+        "CLAUDE_CODE_TEST",
+        "CODEX_OPS_CALLER",
+    ] {
+        let mut pty = Pty::spawn_command(cli(&fixture.root).arg("view").env(marker, ""));
+        let status = tokio::select! {
+            _ = fixture.requests.recv() => panic!("{marker}: unexpected daemon lookup"),
+            status = pty.finish() => status,
+        };
+        assert_eq!(status.code(), Some(2), "{marker}");
+        assert!(
+            contains(&pty.output, b"stream view is human-only"),
+            "{marker}: {:?}",
+            String::from_utf8_lossy(&pty.output)
+        );
     }
 }
 

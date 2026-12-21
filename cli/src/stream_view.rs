@@ -1,4 +1,4 @@
-//! Human-operated terminal viewer for an already-running session stream.
+//! Human-only terminal viewer for an already-running session stream.
 
 use std::io::{self, IsTerminal};
 use std::process::exit;
@@ -119,6 +119,13 @@ pub(crate) fn run(args: &[String], options: &[String]) {
     });
     if !io::stdout().is_terminal() {
         eprintln!("stream view needs an interactive terminal");
+        exit(2);
+    }
+    if std::env::vars_os().any(|(name, _)| {
+        let name = name.as_encoded_bytes();
+        name.starts_with(b"CODEX_") || name.starts_with(b"CLAUDE_CODE")
+    }) {
+        eprintln!("stream view is human-only and refuses agent-marked environments");
         exit(2);
     }
     if let Err(error) = platform_view(args, options) {

@@ -3943,6 +3943,8 @@ agent-browser stream status
 
 To watch the current tab of an existing session, run this in an interactive
 Unix terminal with Sixel support. The viewer and daemon must use the same build.
+Terminal frames are human-only. The viewer refuses non-TTY stdout and
+environments with agent markers.
 
 ```bash
 agent-browser --session test-s0 stream view
