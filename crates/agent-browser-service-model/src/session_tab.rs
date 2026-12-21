@@ -287,9 +287,11 @@ mod tests {
 
     #[test]
     fn serde_preserves_wire_names_and_omits_zero_optional_fields() {
-        let mut session = BrowserSession::default();
-        session.profile_selection_reason = Some(ProfileSelectionReason::AuthenticatedTarget);
-        session.profile_lease_disposition = Some(ProfileLeaseDisposition::NewBrowser);
+        let session = BrowserSession {
+            profile_selection_reason: Some(ProfileSelectionReason::AuthenticatedTarget),
+            profile_lease_disposition: Some(ProfileLeaseDisposition::NewBrowser),
+            ..Default::default()
+        };
         let value = serde_json::to_value(&session).unwrap();
         assert_eq!(value["profileSelectionReason"], "authenticated_target");
         assert_eq!(value["profileLeaseDisposition"], "new_browser");

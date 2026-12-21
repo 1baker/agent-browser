@@ -1781,7 +1781,7 @@ mod tests {
             std::slice::from_ref(&fact),
         )
         .unwrap();
-        assert_eq!(recovered.slots(), &[fresh.clone()]);
+        assert_eq!(recovered.slots(), std::slice::from_ref(&fresh));
         assert_eq!(recovered.queue_clock(), 41);
         assert_eq!(recovered.queued_requests(), previous.queued_requests());
         assert_eq!(recovered.admission_error(), None);

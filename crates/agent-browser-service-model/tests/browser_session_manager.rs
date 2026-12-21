@@ -23,12 +23,14 @@ fn exact_navigation_history_compacts_oldest_rows_into_restart_safe_daily_summari
         }
     }
 
-    let mut state = BrowserSessionState::default();
-    state.navigation_history = vec![
-        navigation("https://example.test/first", 1_758_758_400_000),
-        navigation("https://example.test/second", 1_758_758_401_000),
-        navigation("https://example.test/third", 1_758_844_800_000),
-    ];
+    let mut state = BrowserSessionState {
+        navigation_history: vec![
+            navigation("https://example.test/first", 1_758_758_400_000),
+            navigation("https://example.test/second", 1_758_758_401_000),
+            navigation("https://example.test/third", 1_758_844_800_000),
+        ],
+        ..Default::default()
+    };
     state.navigation_history[0].incident_ids = vec!["incident-a".to_string()];
     let maximum = serde_json::to_vec(&state.navigation_history[1..])
         .unwrap()
@@ -1036,7 +1038,7 @@ fn closing_final_session_closes_browser_and_clears_active_state() {
     drop(manager);
 
     assert_eq!(closed.disposition, SessionCloseDisposition::BrowserClosed);
-    assert_eq!(effects.closes, [alice.browser_id.clone()]);
+    assert_eq!(effects.closes, std::slice::from_ref(&alice.browser_id));
     assert!(effects.tab_closes.is_empty());
     assert!(state.sessions.is_empty());
     assert!(state.browsers.is_empty());
@@ -1196,8 +1198,14 @@ fn reaper_expires_idle_session_and_closes_sessionless_browser() {
     let reaped = manager.reap(301_000).unwrap();
     drop(manager);
 
-    assert_eq!(reaped.expired_session_ids, [alice.session_id.clone()]);
-    assert_eq!(reaped.closed_browser_ids, [alice.browser_id.clone()]);
+    assert_eq!(
+        reaped.expired_session_ids,
+        std::slice::from_ref(&alice.session_id)
+    );
+    assert_eq!(
+        reaped.closed_browser_ids,
+        std::slice::from_ref(&alice.browser_id)
+    );
     assert!(state.sessions.is_empty());
     assert!(state.browsers.is_empty());
     assert_eq!(state.session_history.len(), 1);
@@ -1274,7 +1282,7 @@ fn retained_handoff_survives_browser_idle_close_and_reconnect_until_explicit_clo
     assert_eq!(resumed.session_id, opened.session_id);
     assert_eq!(resumed.browser_id, opened.browser_id);
     assert_eq!(effects.launches.len(), 2);
-    assert_eq!(effects.closes, [opened.browser_id.clone()]);
+    assert_eq!(effects.closes, std::slice::from_ref(&opened.browser_id));
     BrowserSessionManager::new(&mut state, &catalog, &mut effects, config.clone())
         .close_session(&opened.session_id, SessionEndReason::ExplicitClose, 31_000)
         .unwrap();
@@ -1553,7 +1561,10 @@ fn disposable_profiles_are_session_scoped_reused_and_reaped() {
     drop(manager);
 
     assert_eq!(effects.disposable_allocations.len(), 2);
-    assert_eq!(effects.disposable_deletions, [alice.profile_id.clone()]);
+    assert_eq!(
+        effects.disposable_deletions,
+        std::slice::from_ref(&alice.profile_id)
+    );
     assert_eq!(reaped.deleted_disposable_profile_ids, [alice.profile_id]);
     assert!(state.sessions.contains_key(&bob.session_id));
     assert!(state.disposable_profiles.contains_key(&bob.profile_id));
@@ -1592,7 +1603,10 @@ fn disposable_count_quota_evicts_oldest_unprotected_session_before_admission() {
     assert!(!state.sessions.contains_key(&alice.session_id));
     assert!(state.sessions.contains_key(&bob.session_id));
     assert!(state.sessions.contains_key(&carol.session_id));
-    assert_eq!(effects.disposable_deletions, [alice.profile_id.clone()]);
+    assert_eq!(
+        effects.disposable_deletions,
+        std::slice::from_ref(&alice.profile_id)
+    );
     assert_eq!(
         state.session_history.last().unwrap().reason,
         SessionEndReason::QuotaEvicted
@@ -1994,10 +2008,13 @@ fn retained_handoff_does_not_disable_browser_idle_reaper() {
     );
     assert_eq!(
         effects.closes,
-        [opened.browser_id.clone()],
+        std::slice::from_ref(&opened.browser_id),
         "a retained handoff must not pin its idle browser process"
     );
-    assert_eq!(reaped.closed_browser_ids, [opened.browser_id.clone()]);
+    assert_eq!(
+        reaped.closed_browser_ids,
+        std::slice::from_ref(&opened.browser_id)
+    );
     effects.browser_live = false;
     let reaped_again =
         BrowserSessionManager::new(&mut state, &catalog, &mut effects, config.clone())
@@ -2087,7 +2104,10 @@ fn idle_browser_close_preserves_active_peers_and_external_operation_custody() {
     let result = BrowserSessionManager::new(&mut state, &catalog, &mut effects, config)
         .reap(31_000)
         .unwrap();
-    assert_eq!(result.closed_browser_ids, [opened.browser_id.clone()]);
+    assert_eq!(
+        result.closed_browser_ids,
+        std::slice::from_ref(&opened.browser_id)
+    );
     assert_eq!(effects.closes, [opened.browser_id]);
     assert!(resolve_remote_view_tab_handoff(&state, "operator-handoff").is_ok());
 }
@@ -2225,11 +2245,13 @@ fn profile_executables_survive_restart_and_recovery_after_another_profile_select
     second.id = "profile-b".into();
     second.user_data_dir = "/managed/profiles/profile-b".into();
     catalog.profiles.insert(second.id.clone(), second);
-    let mut state = BrowserSessionState::default();
-    state.profile_executables = BTreeMap::from([
-        ("profile-a".into(), "/reviewed/stock/chrome".into()),
-        ("profile-b".into(), "/reviewed/stealth/chrome".into()),
-    ]);
+    let mut state = BrowserSessionState {
+        profile_executables: BTreeMap::from([
+            ("profile-a".into(), "/reviewed/stock/chrome".into()),
+            ("profile-b".into(), "/reviewed/stealth/chrome".into()),
+        ]),
+        ..Default::default()
+    };
     let config = BrowserSessionManagerConfig {
         session_idle_timeout_ms: 300_000,
         remote_view_desktops: vec![],
