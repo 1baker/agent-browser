@@ -412,6 +412,13 @@ impl BrowserSessionEffects for Process {
                 return Err("synthetic_original_activity_readback_unavailable".into());
             }
         }
+        if self
+            .root
+            .join("tab-process-observation-unavailable")
+            .exists()
+        {
+            return Err("synthetic_tab_process_observation_unavailable".into());
+        }
         Ok(self.root.join("idle-process-absent").exists())
     }
     fn close_browser(&mut self, _browser: &ManagedBrowserInstance) -> Result<(), String> {

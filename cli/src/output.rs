@@ -5349,6 +5349,7 @@ Operations:
 Options:
   --verbose            Include targetId and sessionId
   --abandon-legacy <digest>  Retire one legacy pending request explicitly
+  --abandon-unbound <id>    Retire one expired unbound request explicitly
 
 Global Options:
   --json               Output as JSON

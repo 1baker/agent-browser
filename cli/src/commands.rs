@@ -5452,7 +5452,7 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
                 if !flags.cli_session {
                     return Err(ParseError::InvalidValue {
                         message: "tab reconcile requires --session".into(),
-                        usage: "--session <name> tab reconcile [--abandon-legacy <command-digest>]",
+                        usage: "--session <name> tab reconcile [--abandon-legacy <command-digest> | --abandon-unbound <request-id>]",
                     });
                 }
                 let mut command = json!({"id": id, "action": "browser_session_tab_reconcile", "sessionName": flags.session});
@@ -5463,9 +5463,12 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
                     {
                         command["abandonLegacy"] = json!(digest);
                     }
+                    ["--abandon-unbound", id] if !id.is_empty() && id.len() <= 256 => {
+                        command["abandonUnbound"] = json!(id);
+                    }
                     _ => return Err(ParseError::InvalidValue {
                         message: "Invalid tab reconcile arguments".into(),
-                        usage: "--session <name> tab reconcile [--abandon-legacy <command-digest>]",
+                        usage: "--session <name> tab reconcile [--abandon-legacy <command-digest> | --abandon-unbound <request-id>]",
                     }),
                 }
                 Ok(command)
@@ -7731,6 +7734,11 @@ mod tests {
         assert_eq!(command["sessionName"], "fixture");
         assert_eq!(command["abandonLegacy"], digest);
         assert!(parse_command(&["tab".into(), "reconcile".into()], &default_flags()).is_err());
+        let unbound = ["tab", "reconcile", "--abandon-unbound", "unbound"].map(str::to_owned);
+        assert_eq!(
+            parse_command(&unbound, &flags).unwrap()["abandonUnbound"],
+            "unbound"
+        );
         let bad = ["tab", "reconcile", "--abandon-legacy", "bad"].map(str::to_owned);
         assert!(parse_command(&bad, &flags).is_err());
     }

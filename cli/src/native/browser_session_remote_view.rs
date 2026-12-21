@@ -748,6 +748,17 @@ impl BrowserSessionEffects for RuntimeSessionEffects {
         }
     }
 
+    fn observe_idle_retirement_effect(
+        &mut self,
+        scope: &agent_browser_service_model::BrowserIdleRetirementScope,
+        tab: Option<&ManagedBrowserTab>,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Local(effects) => effects.observe_idle_retirement_effect(scope, tab),
+            Self::Remote(effects) => effects.observe_idle_retirement_effect(scope, tab),
+        }
+    }
+
     fn observe_tab_creation_targets(
         &mut self,
         browser: &ManagedBrowserInstance,

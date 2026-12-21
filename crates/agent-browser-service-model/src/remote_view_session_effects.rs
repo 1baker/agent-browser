@@ -1352,6 +1352,14 @@ impl<
         })
     }
 
+    fn observe_idle_retirement_effect(
+        &mut self,
+        scope: &BrowserIdleRetirementScope,
+        tab: Option<&ManagedBrowserTab>,
+    ) -> Result<bool, String> {
+        self.effects.observe_idle_retirement_effect(scope, tab)
+    }
+
     fn observe_tab_creation_targets(
         &mut self,
         browser: &ManagedBrowserInstance,

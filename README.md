@@ -7278,10 +7278,12 @@ retained key. An unknown result stays pending across restart and fences overlapp
 Use `agent-browser --session <name> --json tab reconcile` to inspect and
 reconcile it. An attributable tab is adopted without navigating again. Its
 readback reports `recovered: true` and `navigation: "unverified"`. A request can
-be abandoned automatically only after its acquisition timeout and a fresh
-target inventory proves no attributable target. Legacy requests require the
-explicit `tab reconcile --abandon-legacy <command-digest>` action, which
-only records abandonment. Legacy service tab handles still require their
+be abandoned automatically after its acquisition timeout when a fresh
+inventory proves no attributable target or the recorded browser is proven gone.
+For an expired request without a session and browser binding, use
+`tab reconcile --abandon-unbound <request-id>`. Legacy requests require
+`tab reconcile --abandon-legacy <command-digest>`. Both explicit actions record
+abandonment without operating a tab. Legacy service tab handles still require their
 explicit managed join.
 
 Successful navigations retain their URL in durable session history.

@@ -2462,6 +2462,152 @@ fn tab_reconcile_abandons_only_the_exact_legacy_request() {
 }
 
 #[test]
+fn tab_reconcile_abandons_expired_rows_after_recorded_browser_loss() {
+    for (age_expired, expected) in [(false, "pending"), (true, "abandoned")] {
+        let fixture = Fixture::new();
+        let provider = Rc::new(RefCell::new(Provider::default()));
+        let calls = Rc::new(Cell::new(0));
+        let mut consumer = host(&fixture, provider.clone(), calls.clone());
+        consumer
+            .execute_managed_command(
+                "Alice",
+                &serde_json::json!({
+                    "id":"initial", "action":"tab_new", "runtimeProfile":"profile-a",
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        drop(consumer);
+        let mut consumer = host_mode(&fixture, provider.clone(), calls.clone(), Mode::UnknownTab);
+        let lost =
+            serde_json::json!({"id":"lost", "action":"tab_new", "runtimeProfile":"profile-a"});
+        assert_eq!(
+            consumer
+                .execute_managed_command("Alice", &lost)
+                .unwrap_err(),
+            "synthetic_tab_reply_lost"
+        );
+        drop(consumer);
+
+        let mut store = fixture.store(false);
+        let mut state = store.load_session_state().unwrap();
+        let creation = state
+            .managed_tab_reconciliation
+            .get_mut("lost")
+            .unwrap()
+            .creation
+            .as_mut()
+            .unwrap();
+        if age_expired {
+            creation.created_at_ms = 0;
+        }
+        // Model a replacement owner whose original browser record is gone.
+        let old_browser_id = creation.browser.as_ref().unwrap().id.clone();
+        // Real replacement follows positive settlement of original activity.
+        for activity in store.browser_activity_records().unwrap() {
+            if activity.browser.id == old_browser_id {
+                store.settle_browser_activity_resource(&activity).unwrap();
+            }
+        }
+        let mut replacement = state.browsers.remove(&old_browser_id).unwrap();
+        replacement.id = "synthetic-replacement".into();
+        for session in state.sessions.values_mut() {
+            session.browser_id = replacement.id.clone();
+        }
+        for tab in state.tabs.values_mut() {
+            tab.browser_id = replacement.id.clone();
+        }
+        state.browsers.insert(replacement.id.clone(), replacement);
+        store.save_session_state(&state).unwrap();
+
+        let mut consumer = host(&fixture, provider, calls.clone());
+        let command =
+            serde_json::json!({"action":"browser_session_tab_reconcile", "sessionName":"Alice"});
+        let report = consumer.handle_command(&command);
+        assert_eq!(
+            report["data"]["requests"][0]["status"], expected,
+            "{report}"
+        );
+        let settled = store.load_session_state().unwrap();
+        assert_eq!(settled.tabs, state.tabs);
+        assert_eq!(settled.browsers, state.browsers);
+        assert_eq!(settled.sessions, state.sessions);
+        assert_eq!(calls.get(), 1);
+        let record = &settled.managed_tab_reconciliation["lost"];
+        if age_expired {
+            assert_eq!(
+                record.abandonment.as_ref().unwrap().reason,
+                "browser_replaced_after_timeout"
+            );
+            assert_eq!(
+                consumer.handle_command(&command)["data"]["requests"],
+                serde_json::json!([])
+            );
+        } else {
+            assert!(record.abandonment.is_none());
+        }
+    }
+}
+
+#[test]
+fn tab_reconcile_explicitly_abandons_only_an_expired_unbound_row() {
+    for age_expired in [false, true] {
+        let fixture = Fixture::new();
+        let store = fixture.store(false);
+        let mut state = store.load_session_state().unwrap();
+        let pending = serde_json::from_value(serde_json::json!({
+            "sessionName":"Alice", "commandDigest":"synthetic", "profileId":null, "response":null
+        }))
+        .unwrap();
+        state.managed_tab_requests.insert("unbound".into(), pending);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let sidecar = serde_json::from_value(serde_json::json!({
+            "creation": {
+                "createdAtMs": if age_expired { 0 } else { now_ms },
+                "marker": "about:blank#agent-browser-task-00000000-0000-4000-8000-000000000000",
+                "url": null, "sessionId": null, "browser": null, "targetId": null
+            },
+            "abandonment": null
+        }))
+        .unwrap();
+        state
+            .managed_tab_reconciliation
+            .insert("unbound".into(), sidecar);
+        store.save_session_state(&state).unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let mut consumer = host(
+            &fixture,
+            Rc::new(RefCell::new(Provider::default())),
+            calls.clone(),
+        );
+        let command = serde_json::json!({
+            "action":"browser_session_tab_reconcile", "sessionName":"Alice", "abandonUnbound":"unbound"
+        });
+        let report = consumer.handle_command(&command);
+        assert_eq!(report["success"], age_expired, "{report}");
+        let settled = store.load_session_state().unwrap();
+        assert_eq!(settled.tabs, state.tabs);
+        assert_eq!(settled.browsers, state.browsers);
+        assert_eq!(settled.sessions, state.sessions);
+        assert_eq!(calls.get(), 0);
+        let record = &settled.managed_tab_reconciliation["unbound"];
+        if age_expired {
+            assert_eq!(report["data"]["requests"][0]["status"], "abandoned");
+            assert_eq!(
+                record.abandonment.as_ref().unwrap().reason,
+                "unbound_after_timeout"
+            );
+            assert_eq!(consumer.handle_command(&command)["success"], false);
+        } else {
+            assert!(record.abandonment.is_none());
+        }
+    }
+}
+
+#[test]
 fn tab_reconcile_checks_durable_target_proof_and_expiry_after_restart() {
     for scenario in [
         "marker",
@@ -2470,6 +2616,8 @@ fn tab_reconcile_checks_durable_target_proof_and_expiry_after_restart() {
         "expired",
         "ambiguous",
         "inventory_error",
+        "known_dead_process",
+        "unknown_process",
     ] {
         let fixture = Fixture::new();
         let provider = Rc::new(RefCell::new(Provider::default()));
@@ -2536,10 +2684,26 @@ fn tab_reconcile_checks_durable_target_proof_and_expiry_after_restart() {
                 .unwrap();
             }
             "inventory_error" => std::fs::write(&targets_path, b"incomplete inventory").unwrap(),
+            "known_dead_process" => {
+                std::fs::write(&targets_path, b"incomplete inventory").unwrap();
+                std::fs::write(fixture.root.join("idle-process-absent"), b"").unwrap();
+            }
+            "unknown_process" => {
+                std::fs::write(&targets_path, b"incomplete inventory").unwrap();
+                std::fs::write(
+                    fixture.root.join("tab-process-observation-unavailable"),
+                    b"",
+                )
+                .unwrap();
+            }
             _ => {}
         }
         store.save_session_state(&state).unwrap();
         let mut consumer = host(&fixture, provider.clone(), calls.clone());
+        let abandon_bound = consumer.handle_command(&serde_json::json!({
+            "action":"browser_session_tab_reconcile", "sessionName":"Alice", "abandonUnbound":"lost"
+        }));
+        assert_eq!(abandon_bound["success"], false, "{abandon_bound}");
         let mut fresh = command.clone();
         fresh["id"] = "fresh".into();
         let response = if scenario == "marker" {
@@ -2587,11 +2751,16 @@ fn tab_reconcile_checks_durable_target_proof_and_expiry_after_restart() {
                     assert!(after.navigation_history.is_empty());
                 }
             }
-            "expired" => {
+            "expired" | "known_dead_process" => {
                 assert_eq!(response["data"]["requests"][0]["status"], "abandoned");
+                let expected_reason = if scenario == "known_dead_process" {
+                    "browser_replaced_after_timeout"
+                } else {
+                    "target_absent_after_timeout"
+                };
                 assert_eq!(
                     request.abandonment.as_ref().unwrap().reason,
-                    "target_absent_after_timeout"
+                    expected_reason
                 );
                 assert_eq!(
                     consumer
@@ -2599,13 +2768,19 @@ fn tab_reconcile_checks_durable_target_proof_and_expiry_after_restart() {
                         .unwrap_err(),
                     "browser_session_tab_request_abandoned:lost"
                 );
-                assert_eq!(
-                    consumer
-                        .execute_managed_command("Alice", &fresh)
-                        .unwrap()
-                        .unwrap()["success"],
-                    true
-                );
+                if scenario == "expired" {
+                    assert_eq!(
+                        consumer
+                            .execute_managed_command("Alice", &fresh)
+                            .unwrap()
+                            .unwrap()["success"],
+                        true
+                    );
+                } else {
+                    assert_eq!(after.tabs, state.tabs);
+                    assert_eq!(after.browsers, state.browsers);
+                    assert_eq!(after.sessions, state.sessions);
+                }
             }
             _ => {
                 assert_eq!(response["data"]["requests"][0]["status"], "pending");

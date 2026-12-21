@@ -539,8 +539,9 @@ A successful tab close prints `Tab closed` with the URL host when available.
 Run `agent-browser --session <name> --json tab reconcile` to resolve a pending
 creation in a managed session. A recovered target reports
 `navigation: "unverified"`. Use `tab reconcile --abandon-legacy <command-digest>`
-only to explicitly abandon one legacy request. This action records abandonment
-without operating a tab.
+to abandon one legacy request. Use
+`tab reconcile --abandon-unbound <request-id>` for an expired request without
+an owner binding. These actions record abandonment without operating a tab.
 
 If `tab new` reports `chromiumq_attachment_unresolved` after the last task tab
 closes, run `chromiumQ --json` and pass its `sessionName` to
