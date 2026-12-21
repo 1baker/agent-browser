@@ -2856,6 +2856,11 @@ managed Chrome, select the user-data directory with `--profile`.
 
 ## Snapshot Options
 
+The JSON `data` object for `screenshot`, `get text`, and `snapshot` includes
+`human_needed` (boolean) and `human_needed_reason` (`"challenge"` or `null`).
+When `human_needed` is `true`, stop automation and hand off to the operator.
+An empty snapshot reports `false` and `null`.
+
 The `snapshot` command supports filtering to reduce output size:
 
 ```bash

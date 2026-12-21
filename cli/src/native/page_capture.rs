@@ -10,6 +10,7 @@ pub(crate) mod action_commands {
         AUTH_LOGIN_PREFERRED_SELECTOR_WINDOW_MS, AUTH_LOGIN_SELECTOR_POLL_INTERVAL_MS,
         AUTH_LOGIN_WAIT_UNTIL,
     };
+    use crate::native::observation_sanitizer::with_human_needed;
     use crate::native::screenshot::{self, ScreenshotOptions};
     use crate::native::service_diagnostics::truncate_utf8;
     use crate::native::snapshot::{self, SnapshotOptions};
@@ -40,7 +41,7 @@ pub(crate) mod action_commands {
                 } else {
                     None
                 };
-                let base64_data = crate::native::observation_sanitizer::capture_with_dom(
+                let (base64_data, human_needed) = crate::native::observation_sanitizer::capture_with_dom(
                     |expression| async move { wb.evaluate(&format!("return {expression};")).await },
                     || cancellable(wb.screenshot(), cancellation.clone()),
                     true,
@@ -56,7 +57,7 @@ pub(crate) mod action_commands {
                     .map_err(|e| format!("Base64 decode error: {}", e))?;
                     std::fs::write(p, bytes)
                         .map_err(|e| format!("Failed to write screenshot: {}", e))?;
-                    return Ok(json!({ "path" : p }));
+                    return Ok(with_human_needed(json!({ "path" : p }), human_needed));
                 }
                 let tmp = format!(
                     "/tmp/screenshot-{}.png",
@@ -72,7 +73,7 @@ pub(crate) mod action_commands {
                 .map_err(|e| format!("Base64 decode error: {}", e))?;
                 std::fs::write(&tmp, bytes)
                     .map_err(|e| format!("Failed to write screenshot: {}", e))?;
-                return Ok(json!({ "path" : tmp }));
+                return Ok(with_human_needed(json!({ "path" : tmp }), human_needed));
             }
         }
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
@@ -169,7 +170,7 @@ pub(crate) mod action_commands {
             response["annotations"] = serde_json::to_value(&result.annotations)
                 .map_err(|e| format!("Failed to serialize annotations: {}", e))?;
         }
-        Ok(response)
+        Ok(with_human_needed(response, result.human_needed))
     }
 
     /// Refuse page PDF exports until the Sanitizer can verify them.
@@ -263,6 +264,123 @@ mod tests {
         assert_eq!(after["counts"], before["counts"]);
         assert_eq!(after["refusals"].as_array().unwrap().len(), 1);
         assert_eq!(after["refusals"][0]["reason"], "load_failed");
+    }
+
+    #[tokio::test]
+    async fn observation_commands_report_human_handoff() {
+        use crate::native::{
+            action_runtime::runtime::handle_snapshot, interaction::handle_gettext,
+        };
+        use base64::Engine;
+
+        let Some(home) = isolated_test_home(
+            concat!(
+                module_path!(),
+                "::observation_commands_report_human_handoff"
+            ),
+            None,
+        ) else {
+            return;
+        };
+        let pixels = include_bytes!("test_fixtures/sanitizer/blank.png");
+        let image = base64::engine::general_purpose::STANDARD.encode(pixels);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let fixture_mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let peer_mode = fixture_mode.clone();
+        use std::sync::atomic::Ordering::Relaxed;
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let method = command["method"].as_str().unwrap();
+                let expression = command["params"]["expression"].as_str().unwrap_or("");
+                let mode = peer_mode.load(Relaxed);
+                let human_needed = mode != 1;
+                let result = match method {
+                    "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "fixture"}}}),
+                    "Page.createIsolatedWorld" => json!({"executionContextId": 37}),
+                    "Page.captureScreenshot" => json!({"data": image}),
+                    "Accessibility.getFullAXTree" if mode == 2 => json!({"nodes": []}),
+                    "Accessibility.getFullAXTree" => json!({"nodes": [{
+                        "nodeId": "fixture",
+                        "ignored": false,
+                        "role": {"type": "role", "value": "button"},
+                        "name": {"type": "computedString", "value": "[publication site]"}
+                    }]}),
+                    "Runtime.callFunctionOn" => json!({"result": {
+                        "type": "string", "value": "[publication site]"
+                    }}),
+                    "Runtime.evaluate" if expression.ends_with(")(null)") => {
+                        assert_eq!(mode, 0, "empty snapshot must skip the check");
+                        assert_eq!(command["params"]["contextId"], 37);
+                        json!({"result": {"type": "object", "value": {
+                            "human_needed": human_needed
+                        }}})
+                    }
+                    "Runtime.evaluate" if expression.contains("const changes") => {
+                        json!({"result": {"type": "object", "value": {
+                            "ok": true, "expected": [], "originals": [], "text": "[publication site]",
+                            "human_needed": human_needed
+                        }}})
+                    }
+                    "Runtime.evaluate" if expression.contains("const restore =") => {
+                        json!({"result": {"type": "boolean", "value": true}})
+                    }
+                    "Runtime.evaluate" if expression == "location.href" => {
+                        json!({"result": {"type": "string", "value": "https://publication.example/"}})
+                    }
+                    "Runtime.evaluate" => {
+                        json!({"result": {"type": "object", "objectId": "fixture"}})
+                    }
+                    _ => json!({}),
+                };
+                socket
+                    .send(Message::Text(
+                        json!({"id": command["id"], "result": result}).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::connect_cdp_direct(&endpoint).await.unwrap());
+        let path = home.join("fixture.png");
+        let screenshot = super::handle_screenshot(&json!({"path": path}), &mut state)
+            .await
+            .unwrap();
+        let text = handle_gettext(&json!({"selector": "p"}), &mut state)
+            .await
+            .unwrap();
+        let snapshot = handle_snapshot(&json!({}), &mut state).await.unwrap();
+        for data in [&screenshot, &text, &snapshot] {
+            assert_eq!(data["human_needed"], true);
+            assert_eq!(data["human_needed_reason"], "challenge");
+        }
+        assert_eq!(screenshot["path"], json!(path));
+        assert_eq!(fs::read(&path).unwrap().as_slice(), pixels);
+        assert_eq!(text["text"], "[publication site]");
+        assert!(snapshot["snapshot"]
+            .as_str()
+            .unwrap()
+            .contains("[publication site]"));
+
+        fixture_mode.store(1, Relaxed);
+        let clean = super::handle_screenshot(&json!({"path": path}), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(clean["human_needed"], false);
+        assert_eq!(clean["human_needed_reason"], Value::Null);
+        assert_eq!(fs::read(&path).unwrap().as_slice(), pixels);
+
+        fixture_mode.store(2, Relaxed);
+        let empty = handle_snapshot(&json!({}), &mut state).await.unwrap();
+        assert_eq!(empty["snapshot"], "(empty page)");
+        assert_eq!(empty["human_needed"], false);
+        assert_eq!(empty["human_needed_reason"], Value::Null);
+        peer.abort();
     }
 
     async fn assert_pdf_refused(home: &std::path::Path, expected_error: &str) {

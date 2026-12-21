@@ -48,6 +48,7 @@ pub struct ScreenshotAnnotation {
 pub struct ScreenshotResult {
     pub path: String,
     pub base64: String,
+    pub human_needed: bool,
     pub annotations: Vec<ScreenshotAnnotation>,
 }
 
@@ -144,7 +145,7 @@ pub async fn take_screenshot(
         let _ = remove_annotation_overlay(client, session_id).await;
     }
 
-    let base64 = base64?;
+    let (base64, human_needed) = base64?;
     let mut annotations = if options.annotate {
         let scroll = if options.full_page {
             Some(get_scroll_offsets(client, session_id).await?)
@@ -183,6 +184,7 @@ pub async fn take_screenshot(
     Ok(ScreenshotResult {
         path,
         base64,
+        human_needed,
         annotations,
     })
 }

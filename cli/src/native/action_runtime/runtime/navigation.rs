@@ -2576,8 +2576,8 @@ pub(crate) async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Res
         urls: cmd.get("urls").and_then(|v| v.as_bool()).unwrap_or(false),
     };
     state.ref_map.clear();
-    let tree = cancellable(
-        snapshot::take_snapshot(
+    let (tree, human_needed) = cancellable(
+        snapshot::take_snapshot_with_human_needed(
             &mgr.client,
             &session_id,
             &options,
@@ -2606,6 +2606,7 @@ pub(crate) async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Res
         Some(&url),
         json!({ "snapshot" : tree, "origin" : url, "refs" : refs }),
     )
+    .map(|data| crate::native::observation_sanitizer::with_human_needed(data, human_needed))
 }
 pub(crate) fn runtime_handoff_path(session_name: &str) -> PathBuf {
     get_socket_dir().join(format!("{}.handoff.json", session_name))

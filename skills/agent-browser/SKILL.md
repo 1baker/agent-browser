@@ -36,6 +36,11 @@ the new target ID. The command requires an existing attached worker.
 
 ## Observation exports
 
+The JSON `data` object for `screenshot`, `get text`, and `snapshot` includes
+`human_needed` (boolean) and `human_needed_reason` (`"challenge"` or `null`).
+When `human_needed` is `true`, stop automation and hand off to the operator.
+An empty snapshot reports `false` and `null`.
+
 Browser observation exports automatically redact email addresses, tokens, phone
 numbers, and Luhn-valid card numbers on every site. To add rules or change the
 OCR confidence threshold, copy the shipped `sanitizer.json` to `~/.agent-browser/sanitizer.json`

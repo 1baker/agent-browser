@@ -1598,3 +1598,55 @@ test("does not rebaseline unrelated full-page rendered text while masking drift"
     assert.equal(restore.checkDetector("pre_capture"), "viewport_projection");
     assert.equal(restore(), true);
 });
+
+test("flags a structural challenge for human handoff and preserves the sanitized text", () => {
+    const input = ["fixture@example.test at [publication site]"];
+    const run = hasWidget => fixture(input, ({ document }) => {
+        document.querySelector = selector => {
+            if (hasWidget && selector.includes(".cf-turnstile")) return {};
+            return null;
+        };
+        document.querySelectorAll = () => [];
+    });
+    const widget = run(true);
+    const clean = run(false);
+
+    assert.equal(widget.report.human_needed, true);
+    assert.equal(widget.report.human_needed_reason, "challenge");
+    assert.equal(clean.report.human_needed, false);
+    assert.equal(clean.report.human_needed_reason, null);
+    assert.equal(widget.report.text, clean.report.text);
+    assert.equal(widget.rendered(), clean.rendered());
+    widget.restore();
+    clean.restore();
+    assert.equal(widget.rendered(), widget.original);
+    assert.equal(clean.rendered(), clean.original);
+});
+
+test("checks the exact provider iframe origin without reading page text", () => {
+    const observe = src => vm.runInNewContext(`${script.trim()}(null)`, {
+        URL,
+        document: {
+            baseURI: "https://publication.example/",
+            get body() { throw new Error("a structural check must not read the body"); },
+            querySelector: () => null,
+            querySelectorAll: () => [{
+                getAttribute(name) {
+                    assert.equal(name, "src");
+                    return src;
+                },
+            }],
+        },
+    });
+    for (const [src, expected] of [
+        ["https://challenges.cloudflare.com/fixture", true],
+        ["https://challenges.cloudflare.com.example/fixture", false],
+        ["https://www.google.com/maps/fixture", false],
+        ["https://www.google.com/recaptcha/fixture", true],
+    ]) {
+        const result = observe(src);
+        assert.deepEqual(Object.keys(result).sort(), ["human_needed", "human_needed_reason"]);
+        assert.equal(result.human_needed, expected);
+        assert.equal(result.human_needed_reason, expected ? "challenge" : null);
+    }
+});

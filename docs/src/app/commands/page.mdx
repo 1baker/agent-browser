@@ -26,6 +26,13 @@ and `length` fields. Skips and per-rule counts go to stderr.
 Exit status is 0 for clean inputs, 1 for findings, or 2 for an error such as
 an unreadable path or invalid rule configuration.
 
+## Observation handoff
+
+The JSON `data` object for `screenshot`, `get text`, and `snapshot` includes
+`human_needed` (boolean) and `human_needed_reason` (`"challenge"` or `null`).
+When `human_needed` is `true`, stop automation and hand off to the operator.
+An empty snapshot reports `false` and `null`.
+
 ## Screenshot detector diagnostics
 
 On Unix, screenshot detector request diagnostics are recorded in
