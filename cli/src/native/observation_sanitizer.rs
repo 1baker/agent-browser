@@ -1226,7 +1226,7 @@ fn scope_detail_record(key: &str, detail: &Value) -> Option<Value> {
             "duplicateStyleRegistrations",
         ]
         .iter()
-        .any(|field| !detail[*field].as_u64().is_some_and(|count| count <= 16))
+        .any(|field| detail[*field].as_u64().is_none_or(|count| count > 16))
         || detail["supersededChecks"].as_u64()? > failed_checks.len() as u64
         || failed_checks.len() > 16
         || failed_checks

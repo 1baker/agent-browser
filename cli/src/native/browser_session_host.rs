@@ -5956,10 +5956,12 @@ mod tests {
             recover("recover-unknown-override")["error"],
             "chromiumq_attachment_override_unverified"
         );
+        // The second inventory still contains owned fallback targets.
+        // Recovery must refuse to publish when the verified plan changes.
         drop_current_after_inventory.store(true, Ordering::Relaxed);
         assert_eq!(
             recover("recover")["error"],
-            "chromiumq_attachment_current_target_missing"
+            "chromiumq_attachment_binding_changed"
         );
         new_targets.store(5, Ordering::Relaxed);
         assert_eq!(recovery_store.load_session_state().unwrap(), broken);
