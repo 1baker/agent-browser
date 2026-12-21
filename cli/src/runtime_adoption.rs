@@ -5751,7 +5751,7 @@ mod tests {
                 "let path = write_runtime_handoff(&descriptor)?;",
                 "\"oldOwnerEffectCapable\": true",
                 "handle_runtime_handoff_finalize(",
-                "manager.relinquish_browser_for_handoff();",
+                "manager.relinquish_browser_for_handoff().await;",
                 "state.browser = None;",
             ],
         );

@@ -60,6 +60,7 @@ export type ServiceRequestAction =
   | "url"
   | "title"
   | "viewport"
+  | "viewport_release"
   | "user_agent"
   | "emulatemedia"
   | "timezone"
@@ -127,6 +128,7 @@ export interface ServiceRequest {
   action: ServiceRequestAction;
   params?: Record<string, unknown>;
   profileLeasePolicy?: string;
+  taskStepId?: string;
   tabId?: string;
   targetId?: string;
   script?: string;
@@ -191,6 +193,7 @@ export interface ServiceRequest {
   jobTimeoutMs?: number;
   serviceStateLockTimeoutMs?: number;
   profileLeaseWaitTimeoutMs?: number;
+  taskEvidenceBytes?: number;
   timeoutMs?: number;
   maxReturnBytes?: number;
   maxTextBytes?: number;
@@ -218,6 +221,7 @@ export interface ServiceRequest {
   allowDuplicateProfileLane?: boolean;
   manualLoginLaunch?: boolean;
   monitorRunDueSummary?: Record<string, unknown>;
+  taskAuthority?: Record<string, unknown>;
   serviceTabHandle?: ServiceTabHandle;
   probe?: Record<string, unknown>;
   uiAction?: Record<string, unknown>;
@@ -1441,6 +1445,11 @@ export interface ServiceViewportData {
   mobile: boolean;
 }
 
+export interface ServiceViewportReleaseData {
+  targetId: string;
+  deviceMetricsCleared: true;
+}
+
 export interface ServiceUserAgentData {
   userAgent: string;
 }
@@ -1768,6 +1777,7 @@ export interface ServiceRequestActionDataMap {
   headers: ServiceSetData;
   offline: ServiceOfflineData;
   viewport: ServiceViewportData;
+  viewport_release: ServiceViewportReleaseData;
   user_agent: ServiceUserAgentData;
   timezone: ServiceTimezoneData;
   locale: ServiceLocaleData;

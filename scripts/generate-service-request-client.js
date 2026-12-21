@@ -1318,6 +1318,11 @@ export interface ServiceViewportData {
   mobile: boolean;
 }
 
+export interface ServiceViewportReleaseData {
+  targetId: string;
+  deviceMetricsCleared: true;
+}
+
 export interface ServiceUserAgentData {
   userAgent: string;
 }
@@ -1645,6 +1650,7 @@ export interface ServiceRequestActionDataMap {
   headers: ServiceSetData;
   offline: ServiceOfflineData;
   viewport: ServiceViewportData;
+  viewport_release: ServiceViewportReleaseData;
   user_agent: ServiceUserAgentData;
   timezone: ServiceTimezoneData;
   locale: ServiceLocaleData;
