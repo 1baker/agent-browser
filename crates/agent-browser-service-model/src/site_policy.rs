@@ -600,7 +600,7 @@ mod tests {
             kind: ChallengeKind::TwoFactor,
             ..Challenge::default()
         };
-        let missing = provider_decision(None, None, &[challenge.clone()], &[]);
+        let missing = provider_decision(None, None, std::slice::from_ref(&challenge), &[]);
         assert_eq!(missing.challenge_strategy, "missing_provider");
         assert_eq!(
             missing.missing_challenge_capabilities,
