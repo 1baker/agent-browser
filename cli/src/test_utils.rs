@@ -50,6 +50,26 @@ impl Drop for EnvGuard<'_> {
     }
 }
 
+/// Remove a test-owned tree, including read-only SQLite migration archives.
+pub(crate) fn remove_disposable_tree(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    fn writable_directories(path: &std::path::Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if !std::fs::symlink_metadata(path)?.is_dir() {
+            return Ok(());
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        for entry in std::fs::read_dir(path)? {
+            writable_directories(&entry?.path())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    writable_directories(path)?;
+    std::fs::remove_dir_all(path)
+}
+
 /// Run a fixture with its own environment and process-local state. The parent
 /// reports the child result and returns; the child runs the original assertions.
 pub(crate) fn run_in_isolated_process(
@@ -79,7 +99,7 @@ pub(crate) fn run_in_isolated_process(
         .env("XDG_RUNTIME_DIR", home.join("run"))
         .env("RUST_MIN_STACK", "16777216")
         .output();
-    let cleanup = std::fs::remove_dir_all(&home);
+    let cleanup = remove_disposable_tree(&home);
     let output = output.expect("run isolated fixture");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

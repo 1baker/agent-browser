@@ -50,20 +50,7 @@ impl TempRoot {
 }
 impl Drop for TempRoot {
     fn drop(&mut self) {
-        // The real SQLite migration archives owned inputs read-only. Make
-        // only this disposable tree's directories writable for removal.
-        fn writable_directories(path: &std::path::Path) -> std::io::Result<()> {
-            use std::os::unix::fs::PermissionsExt;
-            if !std::fs::symlink_metadata(path)?.is_dir() {
-                return Ok(());
-            }
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-            for entry in std::fs::read_dir(path)? {
-                writable_directories(&entry?.path())?;
-            }
-            Ok(())
-        }
-        let removed = writable_directories(&self.0).and_then(|()| std::fs::remove_dir_all(&self.0));
+        let removed = crate::test_utils::remove_disposable_tree(&self.0);
         if !std::thread::panicking() {
             removed.expect("remove disposable integration stores");
         }
@@ -1378,7 +1365,7 @@ async fn native_broker_cache_only_socket_delivery_fences_cache_publication() {
 }
 
 async fn attached_managed_fixture(
-    root: &TempRoot,
+    root: &std::path::Path,
     profile_id: &str,
 ) -> (
     crate::native::browser_session_host::DefaultBrowserSessionHost,
@@ -1433,7 +1420,7 @@ async fn attached_managed_fixture(
         .unwrap();
     assert_eq!(manager.page_session_for_target(TARGET), Some(PAGE_SESSION));
     let now = populate_managed_store(
-        root.0.join("profile").to_str().unwrap(),
+        root.join("profile").to_str().unwrap(),
         &endpoint,
         TARGET,
         profile_id,
@@ -1492,18 +1479,48 @@ async fn managed_window_new_uses_attached_chromiumq_worker() {
     use std::os::unix::fs::PermissionsExt;
 
     const WINDOW_URL: &str = "https://example.test/new-window";
-    let root = TempRoot::new();
-    let env = fixture_environment(&root);
-    let executable = root.0.join("unexpected-browser-launch");
+    let subprocess_root = TempRoot::new();
+    let socket_dir = &subprocess_root.0;
+    let executable = socket_dir.join("unexpected-browser-launch");
+    // Route and socket workers need the same disposable service state.
+    if crate::test_utils::run_in_isolated_process(
+        module_path!(),
+        "managed_window_new_uses_attached_chromiumq_worker",
+        &[
+            ("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1"),
+            ("AGENT_BROWSER_RUNTIME_HOST", "1"),
+            (
+                "AGENT_BROWSER_HOME",
+                socket_dir.join("agent-home").to_str().unwrap(),
+            ),
+            ("AGENT_BROWSER_SOCKET_DIR", socket_dir.to_str().unwrap()),
+            (
+                "AGENT_BROWSER_TASK_AUTHORITY_DIR",
+                socket_dir.join("authority").to_str().unwrap(),
+            ),
+            (
+                "AGENT_BROWSER_SESSION_SUPERVISOR_ROOT",
+                socket_dir.join("supervisor").to_str().unwrap(),
+            ),
+            (
+                "AGENT_BROWSER_EXECUTABLE_PATH",
+                executable.to_str().unwrap(),
+            ),
+        ],
+    ) {
+        return;
+    }
+
+    let socket_dir = PathBuf::from(std::env::var_os("AGENT_BROWSER_SOCKET_DIR").unwrap());
+    let executable = socket_dir.join("unexpected-browser-launch");
     std::fs::write(&executable, "#!/bin/sh\ntouch \"$0.started\"\nexit 1\n").unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-    env.set(
-        "AGENT_BROWSER_EXECUTABLE_PATH",
-        executable.to_str().unwrap(),
-    );
-    let (host, _, _, packets, cdp_server) =
-        attached_managed_fixture(&root, crate::native::remote_view::open::chromiumq::PROFILE).await;
-    let fixture = RetainedBrokerSocketFixture::new(root.0.clone(), "host-default", host);
+    let (host, _, _, packets, cdp_server) = attached_managed_fixture(
+        &socket_dir,
+        crate::native::remote_view::open::chromiumq::PROFILE,
+    )
+    .await;
+    let fixture = RetainedBrokerSocketFixture::new(socket_dir, "host-default", host);
     let (client, socket) = tokio::net::UnixStream::pair().unwrap();
     let server = tokio::spawn(async move { fixture.serve(socket).await });
     let mut client = tokio::io::BufReader::new(client);
@@ -1576,8 +1593,11 @@ async fn no_launch_batch_lists_tabs_from_registered_managed_attachment() {
 
     let root = TempRoot::new();
     let _env = fixture_environment(&root);
-    let (host, _, _, packets, cdp_server) =
-        attached_managed_fixture(&root, crate::native::remote_view::open::chromiumq::PROFILE).await;
+    let (host, _, _, packets, cdp_server) = attached_managed_fixture(
+        &root.0,
+        crate::native::remote_view::open::chromiumq::PROFILE,
+    )
+    .await;
     assert!(browser_session_host::admit_generic_browser_prestart(LANE).is_err());
     // A shared runtime host starts with a different lane from the managed session.
     let fixture = RetainedBrokerSocketFixture::new(root.0.clone(), "host-default", host);
@@ -1661,7 +1681,7 @@ async fn fresh_managed_open_keeps_exact_no_launch_lane() {
 
     let root = TempRoot::new();
     let _env = fixture_environment(&root);
-    let (host, opened, now, packets, server) = attached_managed_fixture(&root, PROFILE).await;
+    let (host, opened, now, packets, server) = attached_managed_fixture(&root.0, PROFILE).await;
     let fixture =
         crate::native::daemon::RetainedBrokerSocketFixture::new(root.0.clone(), LANE, host);
     let shared = fixture.shared_host();

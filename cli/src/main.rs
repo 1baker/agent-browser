@@ -5387,6 +5387,13 @@ mod tests {
 
     #[test]
     fn registered_chromiumq_refuses_generic_prestart() {
+        if crate::test_utils::run_in_isolated_process(
+            module_path!(),
+            "registered_chromiumq_refuses_generic_prestart",
+            &[],
+        ) {
+            return;
+        }
         use crate::native::browser_session_store::BrowserSessionSqliteStore;
         use agent_browser_service_model::{BrowserSessionState, ManagedBrowserSession};
 
@@ -5428,12 +5435,16 @@ mod tests {
 
     #[test]
     fn registered_chromiumq_managed_route_bypasses_generic_prestart() {
-        let guard = EnvGuard::new(&[
-            crate::runtime_host::RUNTIME_HOST_ENV,
-            "AGENT_BROWSER_REMOTE_VIEW_ORIGIN",
-        ]);
-        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "1");
-        guard.set("AGENT_BROWSER_REMOTE_VIEW_ORIGIN", "http://127.0.0.1:19103");
+        if crate::test_utils::run_in_isolated_process(
+            module_path!(),
+            "registered_chromiumq_managed_route_bypasses_generic_prestart",
+            &[
+                (crate::runtime_host::RUNTIME_HOST_ENV, "1"),
+                ("AGENT_BROWSER_REMOTE_VIEW_ORIGIN", "http://127.0.0.1:19103"),
+            ],
+        ) {
+            return;
+        }
         let mut flags = parse_flags(&[
             "agent-browser".into(),
             "--session".into(),

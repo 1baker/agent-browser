@@ -926,6 +926,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn chromiumq_recover_attachment_settles_proven_absence() {
+        if crate::test_utils::run_in_isolated_process(
+            module_path!(),
+            "chromiumq_recover_attachment_settles_proven_absence",
+            &[],
+        ) {
+            return;
+        }
         use agent_browser_service_model::{BrowserLaunchCustodyStore, LaunchCustodyAdmission};
         let (mut store, state, mut intent, profile) =
             persisted_chromiumq_attachment(ABSENT_PID, PRIOR_BOOT);
@@ -965,6 +972,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn chromiumq_recover_attachment_refuses_missing_pid_on_same_boot() {
+        if crate::test_utils::run_in_isolated_process(
+            module_path!(),
+            "chromiumq_recover_attachment_refuses_missing_pid_on_same_boot",
+            &[],
+        ) {
+            return;
+        }
         let boot = crate::process_identity::current_boot_epoch().unwrap();
         let (store, state, _, _) = persisted_chromiumq_attachment(ABSENT_PID, &boot);
         assert_eq!(
@@ -977,6 +991,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn chromiumq_recover_attachment_refuses_present_pid_from_prior_boot() {
+        if crate::test_utils::run_in_isolated_process(
+            module_path!(),
+            "chromiumq_recover_attachment_refuses_present_pid_from_prior_boot",
+            &[],
+        ) {
+            return;
+        }
         let (store, state, _, _) = persisted_chromiumq_attachment(std::process::id(), PRIOR_BOOT);
         assert_eq!(
             recovery::recover(SESSION, None).unwrap_err(),
