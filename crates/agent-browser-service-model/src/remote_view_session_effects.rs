@@ -1340,6 +1340,27 @@ impl<
         self.require_clear_profile_custody(&browser.profile_id)?;
         self.with_browser_activity(browser, |effects| effects.create_tab(browser))
     }
+    fn create_marked_tab(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+        marker: &str,
+    ) -> Result<BrowserTabAcquisition, String> {
+        self.require_operation()?;
+        self.require_clear_profile_custody(&browser.profile_id)?;
+        self.with_browser_activity(browser, |effects| {
+            effects.create_marked_tab(browser, marker)
+        })
+    }
+
+    fn observe_tab_creation_targets(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        self.require_operation()?;
+        self.require_clear_profile_custody(&browser.profile_id)?;
+        self.effects.observe_tab_creation_targets(browser)
+    }
+
     fn close_tab(
         &mut self,
         browser: &ManagedBrowserInstance,

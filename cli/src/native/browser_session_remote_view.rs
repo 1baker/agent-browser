@@ -737,6 +737,27 @@ impl BrowserSessionEffects for RuntimeSessionEffects {
             Self::Remote(effects) => effects.create_tab(browser),
         }
     }
+    fn create_marked_tab(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+        marker: &str,
+    ) -> Result<BrowserTabAcquisition, String> {
+        match self {
+            Self::Local(effects) => effects.create_marked_tab(browser, marker),
+            Self::Remote(effects) => effects.create_marked_tab(browser, marker),
+        }
+    }
+
+    fn observe_tab_creation_targets(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        match self {
+            Self::Local(effects) => effects.observe_tab_creation_targets(browser),
+            Self::Remote(effects) => effects.observe_tab_creation_targets(browser),
+        }
+    }
+
     fn close_tab(
         &mut self,
         browser: &ManagedBrowserInstance,

@@ -7274,11 +7274,15 @@ uses the new session's initial tab; later requests create a distinct tab and
 handoff. Service callers can supply `params.tabRequestId` as a stable retry key.
 An exact completed retry returns the retained result with the current transport
 request ID, without another tab or navigation. Changed input conflicts with the
-retained key. An unknown result returns
-`browser_session_tab_creation_readback_required`; it remains pending across
-restart and prevents another creation on that profile. Automatic reconciliation
-of these pending requests remains unfinished. Legacy service tab handles still
-require their explicit managed join; this path does not fabricate one.
+retained key. An unknown result stays pending across restart and fences overlapping creation.
+Use `agent-browser --session <name> --json tab reconcile` to inspect and
+reconcile it. An attributable tab is adopted without navigating again. Its
+readback reports `recovered: true` and `navigation: "unverified"`. A request can
+be abandoned automatically only after its acquisition timeout and a fresh
+target inventory proves no attributable target. Legacy requests require the
+explicit `tab reconcile --abandon-legacy <command-digest>` action, which
+only records abandonment. Legacy service tab handles still require their
+explicit managed join.
 
 Successful navigations retain their URL in durable session history.
 

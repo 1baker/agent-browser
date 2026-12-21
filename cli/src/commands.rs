@@ -5448,6 +5448,28 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
                 }
                 Ok(cmd)
             }
+            Some("reconcile") => {
+                if !flags.cli_session {
+                    return Err(ParseError::InvalidValue {
+                        message: "tab reconcile requires --session".into(),
+                        usage: "--session <name> tab reconcile [--abandon-legacy <command-digest>]",
+                    });
+                }
+                let mut command = json!({"id": id, "action": "browser_session_tab_reconcile", "sessionName": flags.session});
+                match &rest[1..] {
+                    [] => {}
+                    ["--abandon-legacy", digest] if digest.len() == 64
+                        && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+                    {
+                        command["abandonLegacy"] = json!(digest);
+                    }
+                    _ => return Err(ParseError::InvalidValue {
+                        message: "Invalid tab reconcile arguments".into(),
+                        usage: "--session <name> tab reconcile [--abandon-legacy <command-digest>]",
+                    }),
+                }
+                Ok(command)
+            }
             Some("list") => Ok(json!({
                 "id": id,
                 "action": "tab_list",
@@ -7688,6 +7710,29 @@ mod tests {
             cmd.get("url").is_none(),
             "url should not be present when not provided"
         );
+    }
+
+    #[test]
+    fn test_tab_reconcile_requires_named_session_and_exact_legacy_digest() {
+        let digest = "a".repeat(64);
+        let argv = [
+            "agent-browser",
+            "--session",
+            "fixture",
+            "tab",
+            "reconcile",
+            "--abandon-legacy",
+            &digest,
+        ]
+        .map(str::to_owned);
+        let flags = crate::flags::parse_flags(&argv);
+        let command = parse_command(&crate::flags::clean_args(&argv[1..]), &flags).unwrap();
+        assert_eq!(command["action"], "browser_session_tab_reconcile");
+        assert_eq!(command["sessionName"], "fixture");
+        assert_eq!(command["abandonLegacy"], digest);
+        assert!(parse_command(&["tab".into(), "reconcile".into()], &default_flags()).is_err());
+        let bad = ["tab", "reconcile", "--abandon-legacy", "bad"].map(str::to_owned);
+        assert!(parse_command(&bad, &flags).is_err());
     }
 
     #[test]

@@ -311,6 +311,11 @@ tab with the same target ID.
 
 Run `tab list` in the same session to see the indexes for `tab close <n>`.
 A successful tab close prints `Tab closed` with the URL host when available.
+If a managed creation remains pending, use
+`agent-browser --session <name> --json tab reconcile`. An adopted target reports
+`navigation: "unverified"`; navigate explicitly if needed. Legacy abandonment
+requires the exact command digest and records abandonment without touching tabs.
+
 If `tab new` reports `chromiumq_attachment_unresolved` after the last task tab
 closes, run `chromiumQ --json` and pass its `sessionName` to
 `agent-browser --session`.

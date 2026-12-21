@@ -2110,6 +2110,19 @@ impl BrowserManager {
     }
 
     async fn physical_page_urls_by_target(&self) -> Result<HashMap<String, String>, String> {
+        self.physical_target_urls(true).await
+    }
+
+    pub(crate) async fn physical_tab_urls_by_target(
+        &self,
+    ) -> Result<HashMap<String, String>, String> {
+        self.physical_target_urls(false).await
+    }
+
+    async fn physical_target_urls(
+        &self,
+        include_webviews: bool,
+    ) -> Result<HashMap<String, String>, String> {
         let result: GetTargetsResult = tokio::time::timeout(
             Duration::from_secs(2),
             self.client
@@ -2120,7 +2133,10 @@ impl BrowserManager {
         Ok(result
             .target_infos
             .into_iter()
-            .filter(|target| matches!(target.target_type.as_str(), "page" | "webview"))
+            .filter(|target| {
+                target.target_type == "page"
+                    || (include_webviews && target.target_type == "webview")
+            })
             .map(|target| (target.target_id, target.url))
             .collect())
     }

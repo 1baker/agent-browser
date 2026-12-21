@@ -3166,6 +3166,25 @@ pub fn print_response_with_opts(resp: &Response, action: Option<&str>, opts: &Ou
             println!("{data}");
             return;
         }
+        if action == Some("browser_session_tab_reconcile") {
+            if let Some(requests) = data["requests"].as_array() {
+                if requests.is_empty() {
+                    println!("No pending tab creation requests");
+                }
+                for request in requests {
+                    let id = request["requestId"].as_str().unwrap_or_default();
+                    let status = request["status"].as_str().unwrap_or_default();
+                    println!("{}: {status}", id.escape_debug());
+                    if let Some(digest) = request["commandDigest"].as_str() {
+                        println!("  Legacy request digest: {digest}");
+                    }
+                    if let Some(target) = request["readback"]["targetId"].as_str() {
+                        println!("  Target {target}, navigation unverified");
+                    }
+                }
+            }
+            return;
+        }
         // Dialog status response
         if action == Some("dialog") {
             if let Some(has_dialog) = data.get("hasDialog").and_then(|v| v.as_bool()) {
@@ -5323,11 +5342,13 @@ select the registered chromiumQ session to open another tab.
 Operations:
   list                 List all tabs (default)
   new [url]            Open new tab
+  reconcile            Resolve pending creation for a managed session
   close [index]        Close tab (current if no index)
   <index>              Switch to tab by index
 
 Options:
   --verbose            Include targetId and sessionId
+  --abandon-legacy <digest>  Retire one legacy pending request explicitly
 
 Global Options:
   --json               Output as JSON
@@ -5339,6 +5360,7 @@ Examples:
   agent-browser tab list --verbose
   agent-browser tab new
   agent-browser tab new https://example.com
+  agent-browser --session task --json tab reconcile
   agent-browser tab 2
   agent-browser tab close
   agent-browser tab close 1

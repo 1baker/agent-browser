@@ -482,6 +482,36 @@ impl BrowserSessionEffects for Process {
             source: BrowserTabSource::ExplicitNew,
         })
     }
+    fn create_marked_tab(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+        marker: &str,
+    ) -> Result<BrowserTabAcquisition, String> {
+        let result = self.create_tab(browser);
+        if result.is_err() && self.root.join("retain-lost-tab-marker").exists() {
+            let target = format!("target:{}:recovered", browser.id);
+            let inventory = std::collections::HashMap::from([(target, marker)]);
+            std::fs::write(
+                self.root.join("creation-targets.json"),
+                serde_json::to_vec(&inventory).unwrap(),
+            )
+            .unwrap();
+        }
+        result
+    }
+
+    fn observe_tab_creation_targets(
+        &mut self,
+        _browser: &ManagedBrowserInstance,
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        let path = self.root.join("creation-targets.json");
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     fn close_tab(
         &mut self,
         _browser: &ManagedBrowserInstance,
