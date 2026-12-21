@@ -31,6 +31,8 @@ Repeating `stream enable` with no port, port zero, or the current port returns t
 
 Enable streaming for the session, then run `agent-browser --session <name> stream view` in a Sixel terminal. The terminal lookup authorizes a read-only loopback connection to the active page. Closing the last terminal viewer stops the screencast. Frames stay in memory.
 
+Terminal frames are human-only. The viewer refuses non-TTY stdout and environments with agent markers.
+
 For registered chromiumQ, run `tab list` on the session, then run
 `chromiumq --check` before opening the viewer. The managed tab listing
 prepares a loopback stream when the runtime lane is missing.
