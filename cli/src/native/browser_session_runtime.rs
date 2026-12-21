@@ -164,6 +164,21 @@ pub(crate) trait BrowserRuntimeDriver {
         &mut self,
         browser: &ManagedBrowserInstance,
     ) -> Result<BrowserTabAcquisition, String>;
+
+    fn create_marked_tab(
+        &mut self,
+        _browser: &ManagedBrowserInstance,
+        _marker: &str,
+    ) -> Result<BrowserTabAcquisition, String> {
+        Err("browser_session_tab_creation_marker_unsupported".into())
+    }
+
+    fn observe_tab_creation_targets(
+        &mut self,
+        _browser: &ManagedBrowserInstance,
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        Err("browser_session_target_inventory_unavailable".into())
+    }
     fn close_tab(
         &mut self,
         browser: &ManagedBrowserInstance,
@@ -392,6 +407,21 @@ impl<D: BrowserRuntimeDriver> BrowserSessionEffects for BrowserSessionEffectAdap
         browser: &ManagedBrowserInstance,
     ) -> Result<BrowserTabAcquisition, String> {
         self.runtime.create_tab(browser)
+    }
+
+    fn create_marked_tab(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+        marker: &str,
+    ) -> Result<BrowserTabAcquisition, String> {
+        self.runtime.create_marked_tab(browser, marker)
+    }
+
+    fn observe_tab_creation_targets(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        self.runtime.observe_tab_creation_targets(browser)
     }
 
     fn close_tab(
@@ -763,7 +793,12 @@ enum BrowserRuntimeCommand {
     },
     CreateTab {
         browser: ManagedBrowserInstance,
+        marker: Option<String>,
         reply: mpsc::Sender<Result<BrowserTabAcquisition, String>>,
+    },
+    ObserveTabCreationTargets {
+        browser: ManagedBrowserInstance,
+        reply: mpsc::Sender<Result<std::collections::HashMap<String, String>, String>>,
     },
     CloseTab {
         browser: ManagedBrowserInstance,
@@ -1578,6 +1613,37 @@ impl BrowserRuntimeDriver for BrowserManagerRuntime {
             receiver,
             BrowserRuntimeCommand::CreateTab {
                 browser: browser.clone(),
+                marker: None,
+                reply,
+            },
+        )
+    }
+
+    fn create_marked_tab(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+        marker: &str,
+    ) -> Result<BrowserTabAcquisition, String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            receiver,
+            BrowserRuntimeCommand::CreateTab {
+                browser: browser.clone(),
+                marker: Some(marker.to_owned()),
+                reply,
+            },
+        )
+    }
+
+    fn observe_tab_creation_targets(
+        &mut self,
+        browser: &ManagedBrowserInstance,
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            receiver,
+            BrowserRuntimeCommand::ObserveTabCreationTargets {
+                browser: browser.clone(),
                 reply,
             },
         )
@@ -2295,7 +2361,11 @@ fn run_browser_worker(
                 };
                 let _ = reply.send(result);
             }
-            BrowserRuntimeCommand::CreateTab { browser, reply } => {
+            BrowserRuntimeCommand::CreateTab {
+                browser,
+                marker,
+                reply,
+            } => {
                 let result = runtime.block_on(async {
                     // A retained owner record survives runtime restart; the
                     // process-local CDP manager must be verified and reattached
@@ -2308,15 +2378,29 @@ fn run_browser_worker(
                         .and_then(|state| state.browser.as_mut())
                         .ok_or("browser_session_runtime_browser_missing")?;
                     let tab = if shared_browser_tabs.contains_key(&browser.id) {
-                        manager.tab_new_background(None).await?
+                        manager.tab_new_background(marker.as_deref()).await?
                     } else {
-                        manager.tab_new(None).await?
+                        manager.tab_new(marker.as_deref()).await?
                     };
                     let acquisition = tab_acquisition(tab, BrowserTabSource::ExplicitNew)?;
                     if let Some(targets) = shared_browser_tabs.get_mut(&browser.id) {
                         targets.insert(acquisition.target_id.clone());
                     }
                     Ok(acquisition)
+                });
+                let _ = reply.send(result);
+            }
+            BrowserRuntimeCommand::ObserveTabCreationTargets { browser, reply } => {
+                let result = runtime.block_on(async {
+                    if !recorded_browser_is_live(&mut browsers, &browser).await? {
+                        return Err("browser_session_runtime_browser_missing".into());
+                    }
+                    browsers
+                        .get(&browser.id)
+                        .and_then(|state| state.browser.as_ref())
+                        .ok_or("browser_session_runtime_browser_missing")?
+                        .physical_tab_urls_by_target()
+                        .await
                 });
                 let _ = reply.send(result);
             }

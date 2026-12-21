@@ -303,6 +303,21 @@ pub trait BrowserSessionEffects {
         browser: &ManagedBrowserInstance,
     ) -> Result<BrowserTabAcquisition, String>;
 
+    fn create_marked_tab(
+        &mut self,
+        _browser: &ManagedBrowserInstance,
+        _marker: &str,
+    ) -> Result<BrowserTabAcquisition, String> {
+        Err("browser_session_tab_creation_marker_unsupported".into())
+    }
+
+    fn observe_tab_creation_targets(
+        &mut self,
+        _browser: &ManagedBrowserInstance,
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        Err("browser_session_target_inventory_unavailable".into())
+    }
+
     fn close_tab(
         &mut self,
         browser: &ManagedBrowserInstance,
@@ -671,6 +686,34 @@ pub struct ManagedBrowserTabRequest {
     pub response: Option<serde_json::Value>,
 }
 
+/// Kept outside the original strict row so older readers can still load the
+/// owner state. They continue to treat unresolved rows as pending.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedTabReconciliation {
+    pub creation: Option<ManagedTabCreation>,
+    pub abandonment: Option<ManagedTabAbandonment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedTabCreation {
+    pub created_at_ms: u64,
+    pub marker: String,
+    pub url: Option<String>,
+    pub session_id: Option<String>,
+    pub browser: Option<ManagedBrowserInstance>,
+    pub target_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedTabAbandonment {
+    pub abandoned_at_ms: u64,
+    pub actor: String,
+    pub reason: String,
+}
+
 /// A human handoff protects its actual tab until use or its configured deadline.
 /// This hold is independent of the issuing link's lifetime and deletion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -704,6 +747,8 @@ pub struct BrowserSessionState {
     /// Logical tab bindings survive provider route and desktop changes.
     pub remote_view_tab_handoffs: BTreeMap<String, crate::RemoteViewTabHandoff>,
     pub managed_tab_requests: BTreeMap<String, ManagedBrowserTabRequest>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub managed_tab_reconciliation: BTreeMap<String, ManagedTabReconciliation>,
     pub sessions: BTreeMap<String, ManagedBrowserSession>,
     /// Explicit leave-open keeps the task and its physical browser occupied
     /// until an explicit close clears the preference, including across restart.
@@ -740,6 +785,7 @@ impl Default for BrowserSessionState {
             remote_view_presentations: BTreeMap::new(),
             remote_view_tab_handoffs: BTreeMap::new(),
             managed_tab_requests: BTreeMap::new(),
+            managed_tab_reconciliation: BTreeMap::new(),
             sessions: BTreeMap::new(),
             leave_open_session_ids: BTreeSet::new(),
             disposable_profiles: BTreeMap::new(),
@@ -2000,6 +2046,17 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
         session_id: &str,
         activity_at_ms: u64,
     ) -> Result<BrowserTabAcquisition, String> {
+        self.new_tab_with(session_id, activity_at_ms, |effects, browser| {
+            effects.create_tab(browser)
+        })
+    }
+
+    pub fn new_tab_with(
+        &mut self,
+        session_id: &str,
+        activity_at_ms: u64,
+        acquire: impl FnOnce(&mut E, &ManagedBrowserInstance) -> Result<BrowserTabAcquisition, String>,
+    ) -> Result<BrowserTabAcquisition, String> {
         let session = self
             .state
             .sessions
@@ -2015,7 +2072,7 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
         let expires_at_ms = activity_at_ms
             .checked_add(self.config.session_idle_timeout_ms)
             .ok_or_else(|| "browser_session_expiry_exhausted".to_string())?;
-        let acquisition = self.effects.create_tab(&browser)?;
+        let acquisition = acquire(self.effects, &browser)?;
         if acquisition.source != BrowserTabSource::ExplicitNew {
             return Err("browser_tab_new_source_invalid".to_string());
         }

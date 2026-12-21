@@ -7,8 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agent_browser_service_model::{
     BrowserDisposableProfilePolicy, BrowserLaunchCustodyStore, BrowserLaunchIntent,
     BrowserProfileCatalog, BrowserSessionEffects, BrowserSessionManager,
-    BrowserSessionManagerConfig, BrowserSessionState, CloseBrowserSessionResult,
-    CloseBrowserTabResult, ManagedBrowserInstance, ManagedBrowserTab, OpenBrowserSession,
+    BrowserSessionManagerConfig, BrowserSessionState, BrowserTabAcquisition, BrowserTabSource,
+    CloseBrowserSessionResult, CloseBrowserTabResult, ManagedBrowserInstance, ManagedBrowserTab,
+    ManagedTabAbandonment, ManagedTabCreation, ManagedTabReconciliation, OpenBrowserSession,
     OpenBrowserSessionResult, ReapBrowserSessionsResult, RemoteViewDesktopCandidate,
     SessionEndReason,
 };
@@ -24,6 +25,8 @@ use super::browser_session_store::{BrowserProfileCatalogLoad, BrowserSessionSqli
 const DEFAULT_SESSION_IDLE_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_DISPOSABLE_CLEANUP_DELAY_MS: u64 = 300_000;
 const DEFAULT_DISPOSABLE_POLICY_ID: &str = "default";
+const TAB_CREATION_RECONCILE_AFTER_MS: u64 = 120_000;
+const TAB_CREATION_MARKER_PREFIX: &str = "about:blank#agent-browser-task-";
 
 pub(crate) type DefaultBrowserSessionHost = BrowserSessionHost<
     BrowserSessionSqliteStore,
@@ -2934,8 +2937,12 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
                     "visitedAtMs": navigation.visited_at_ms,
                 }))
             }
+            "browser_session_tab_reconcile" => self.reconcile_tab_command(command),
             "browser_session_tab_new" => {
                 let session_id = self.session_id_from_command(command)?;
+                let session = &self.state.sessions[&session_id];
+                let (name, profile) = (session.name.clone(), session.profile_id.clone());
+                self.reconcile_tab_overlaps(&name, Some(&profile))?;
                 self.require_chromiumq_attachment(&session_id)?;
                 let tab = self.new_tab(&session_id, now_ms)?;
                 let navigation = optional_string(command, "url")
@@ -3735,13 +3742,8 @@ where
         let session_id = match matching_ids.as_slice() {
             [] if automatic => {
                 require_managed_runtime_admission("launch", command)?;
-                if self.state.managed_tab_requests.values().any(|request| {
-                    request.response.is_none()
-                        && (request.session_name == session_name
-                            || profile_id
-                                .is_some_and(|id| request.profile_id.as_deref() == Some(id)))
-                }) {
-                    return Err("browser_session_tab_creation_readback_required".into());
+                if let Some(pending) = self.pending_tab_requests(session_name, profile_id).first() {
+                    return Err(tab_creation_pending(pending));
                 }
                 let request = match profile_id {
                     Some(profile_id) if self.state.disposable_profiles.contains_key(profile_id) => {
@@ -3955,6 +3957,323 @@ where
         Ok(Some(response))
     }
 
+    fn pending_tab_requests(&self, session_name: &str, profile_id: Option<&str>) -> Vec<String> {
+        self.state
+            .managed_tab_requests
+            .iter()
+            .filter(|(id, request)| {
+                request.response.is_none()
+                    && !self.tab_request_abandoned(id)
+                    && (request.session_name == session_name
+                        || profile_id.is_some_and(|id| request.profile_id.as_deref() == Some(id)))
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn tab_request_abandoned(&self, id: &str) -> bool {
+        self.state
+            .managed_tab_reconciliation
+            .get(id)
+            .is_some_and(|record| record.abandonment.is_some())
+    }
+
+    fn tab_request_creation(&self, id: &str) -> Option<&ManagedTabCreation> {
+        self.state
+            .managed_tab_reconciliation
+            .get(id)?
+            .creation
+            .as_ref()
+    }
+
+    fn reconcile_tab_overlaps(
+        &mut self,
+        session_name: &str,
+        profile_id: Option<&str>,
+    ) -> Result<(), String> {
+        for pending in self.pending_tab_requests(session_name, profile_id) {
+            if self.reconcile_pending_tab(&pending, current_unix_ms())? == "pending" {
+                return Err(tab_creation_pending(&pending));
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_tab_request(&mut self) -> Result<(), String> {
+        if let Err(error) = self.commit_state() {
+            // An uncommitted outcome must never admit a subsequent attempt.
+            self.state = self.persisted_state.clone();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn reconcile_tab_command(
+        &mut self,
+        command: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let session_name = required_string(command, "sessionName")?;
+        let ids = self.pending_tab_requests(session_name, None);
+        let now_ms = current_unix_ms();
+        let mut reports = Vec::new();
+        let abandon_legacy = command.get("abandonLegacy").is_some();
+        let abandon_unbound = command.get("abandonUnbound").is_some();
+        if abandon_legacy || abandon_unbound {
+            if abandon_legacy && abandon_unbound {
+                return Err("browser_session_reconcile_actions_conflict".into());
+            }
+            if self.effects.pending_launch_intent().is_some()
+                || !self.effects.pending_idle_retirement_ids().is_empty()
+                || !self.effects.pending_browser_activity_ids().is_empty()
+            {
+                return Err("browser_session_reconcile_operation_pending".into());
+            }
+            let (id, reason) = if abandon_legacy {
+                let digest = required_string(command, "abandonLegacy")?;
+                let matches: Vec<_> = ids
+                    .iter()
+                    .filter(|id| {
+                        let request = &self.state.managed_tab_requests[*id];
+                        self.tab_request_creation(id).is_none() && request.command_digest == digest
+                    })
+                    .collect();
+                let [id] = matches.as_slice() else {
+                    return Err("browser_session_legacy_tab_request_not_unique".into());
+                };
+                (id.as_str(), "legacy_unverifiable")
+            } else {
+                let id = required_string(command, "abandonUnbound")?;
+                let Some(creation) = self.tab_request_creation(id).filter(|creation| {
+                    ids.iter().any(|pending| pending == id)
+                        && creation.session_id.is_none()
+                        && creation.browser.is_none()
+                        && creation.target_id.is_none()
+                        && !self.tab_request_is_handoff_recreation(id)
+                }) else {
+                    return Err("browser_session_tab_request_not_unbound".into());
+                };
+                if !tab_creation_expired(creation, now_ms) {
+                    return Err(tab_creation_pending(id));
+                }
+                (id, "unbound_after_timeout")
+            };
+            #[cfg(unix)]
+            let actor = format!("local-runtime-uid:{}", unsafe { libc::geteuid() });
+            #[cfg(not(unix))]
+            let actor = std::env::var("USERNAME")
+                .map_err(|_| "browser_session_reconcile_actor_unavailable")?;
+            self.abandon_tab_request(id, now_ms, actor, reason)?;
+            reports.push(serde_json::json!({"requestId": id, "status": "abandoned"}));
+        } else {
+            for id in ids {
+                let status = self.reconcile_pending_tab(&id, now_ms)?;
+                let mut report = serde_json::json!({"requestId": id, "status": status});
+                let request = &self.state.managed_tab_requests[&id];
+                if self.tab_request_creation(&id).is_none() {
+                    report["commandDigest"] = serde_json::json!(request.command_digest);
+                } else if status == "adopted" {
+                    report["readback"] = request.response.as_ref().unwrap()["data"].clone();
+                }
+                reports.push(report);
+            }
+        }
+        Ok(serde_json::json!({"requests": reports}))
+    }
+
+    fn abandon_tab_request(
+        &mut self,
+        id: &str,
+        now_ms: u64,
+        actor: String,
+        reason: &str,
+    ) -> Result<(), String> {
+        self.state
+            .managed_tab_reconciliation
+            .entry(id.to_owned())
+            .or_default()
+            .abandonment = Some(ManagedTabAbandonment {
+            abandoned_at_ms: now_ms,
+            actor,
+            reason: reason.to_owned(),
+        });
+        self.commit_tab_request()
+    }
+
+    fn tab_request_is_handoff_recreation(&self, id: &str) -> bool {
+        self.state.remote_view_tab_handoffs.values().any(|link| {
+            link.recreation
+                .as_ref()
+                .is_some_and(|request| request.request_id == id)
+        })
+    }
+
+    fn reconcile_missing_tab_browser(
+        &mut self,
+        id: &str,
+        creation: &ManagedTabCreation,
+        now_ms: u64,
+    ) -> Result<&'static str, String> {
+        let Some(browser) = &creation.browser else {
+            return Ok("pending");
+        };
+        if !tab_creation_expired(creation, now_ms) {
+            return Ok("pending");
+        }
+        let binding_gone = !self.state.browsers.contains_key(&browser.id)
+            || creation
+                .session_id
+                .as_ref()
+                .is_some_and(|session| !self.state.sessions.contains_key(session));
+        if !binding_gone {
+            // Browser-level retirement readback with no birth token requires
+            // positive process absence. An unavailable browser connection or
+            // PID observation cannot by itself authorize abandonment.
+            let scope = agent_browser_service_model::BrowserIdleRetirementScope {
+                browser: browser.clone(),
+                process_identity: None,
+                tabs: Vec::new(),
+            };
+            if self.effects.observe_idle_retirement_effect(&scope, None) != Ok(true) {
+                return Ok("pending");
+            }
+        }
+        self.abandon_tab_request(
+            id,
+            now_ms,
+            "runtime".into(),
+            "browser_replaced_after_timeout",
+        )?;
+        Ok("abandoned")
+    }
+
+    fn reconcile_pending_tab(&mut self, id: &str, now_ms: u64) -> Result<&'static str, String> {
+        // Reconciliation of a tab alone cannot complete a handoff link.
+        if self.tab_request_is_handoff_recreation(id) {
+            return Ok("pending");
+        }
+        let request = &self.state.managed_tab_requests[id];
+        let Some(creation) = self.tab_request_creation(id).cloned() else {
+            return Ok("pending");
+        };
+        if creation
+            .marker
+            .strip_prefix(TAB_CREATION_MARKER_PREFIX)
+            .is_none_or(|nonce| uuid::Uuid::parse_str(nonce).is_err())
+        {
+            return Ok("pending");
+        }
+        let Some(session) = creation
+            .session_id
+            .as_ref()
+            .and_then(|id| self.state.sessions.get(id))
+            .filter(|session| session.name == request.session_name)
+            .cloned()
+        else {
+            return self.reconcile_missing_tab_browser(id, &creation, now_ms);
+        };
+        let Some(browser) = self
+            .state
+            .browsers
+            .get(&session.browser_id)
+            .filter(|current| {
+                creation.browser.as_ref().is_some_and(|recorded| {
+                    current.id == recorded.id
+                        && current.pid == recorded.pid
+                        && current.cdp_endpoint == recorded.cdp_endpoint
+                        && current.profile_id == recorded.profile_id
+                        && current.desktop == recorded.desktop
+                })
+            })
+            .cloned()
+        else {
+            return self.reconcile_missing_tab_browser(id, &creation, now_ms);
+        };
+        if self.reconcile_missing_tab_browser(id, &creation, now_ms)? == "abandoned" {
+            return Ok("abandoned");
+        }
+        let _ = self.manager()?;
+        let Ok(targets) = self.effects.observe_tab_creation_targets(&browser) else {
+            return Ok("pending");
+        };
+        let matches: Vec<_> = targets
+            .iter()
+            .filter(|(target, url)| {
+                Some(target.as_str()) == creation.target_id.as_deref() || *url == &creation.marker
+            })
+            .map(|(target, _)| target)
+            .collect();
+        let target = match matches.as_slice() {
+            [] if tab_creation_expired(&creation, now_ms) => {
+                self.abandon_tab_request(
+                    id,
+                    now_ms,
+                    "runtime".into(),
+                    "target_absent_after_timeout",
+                )?;
+                return Ok("abandoned");
+            }
+            [target]
+                if !target.is_empty()
+                    && creation
+                        .target_id
+                        .as_ref()
+                        .is_none_or(|known| known == *target) =>
+            {
+                *target
+            }
+            _ => return Ok("pending"),
+        };
+
+        let mut attributed = self
+            .state
+            .tabs
+            .values()
+            .filter(|tab| tab.browser_id == browser.id && tab.target_id == *target);
+        let tab_id = match (attributed.next(), attributed.next()) {
+            (None, None) => {
+                let acquired = self.manager()?.new_tab_with(&session.id, now_ms, |_, _| {
+                    Ok(BrowserTabAcquisition {
+                        tab_id: target.clone(),
+                        target_id: target.clone(),
+                        source: BrowserTabSource::ExplicitNew,
+                    })
+                })?;
+                acquired.tab_id
+            }
+            (Some(tab), None)
+                if tab.session_id == session.id && creation.target_id.as_ref() == Some(target) =>
+            {
+                tab.id.clone()
+            }
+            _ => return Ok("pending"),
+        };
+        self.state
+            .managed_tab_reconciliation
+            .get_mut(id)
+            .unwrap()
+            .creation
+            .as_mut()
+            .unwrap()
+            .target_id = Some(target.clone());
+        self.state
+            .managed_tab_requests
+            .get_mut(id)
+            .unwrap()
+            .response = Some(serde_json::json!({
+            "id": id,
+            "success": true,
+            "data": {
+                "tabId": tab_id, "targetId": target, "recovered": true, "navigation": "unverified"
+            },
+            "browserSession": {
+                "sessionId": session.id, "sessionName": session.name, "profileId": session.profile_id,
+                "browserId": browser.id, "tabId": tab_id, "targetId": target
+            }
+        }));
+        self.commit_tab_request()?;
+        Ok("adopted")
+    }
+
     /// Retain one request before session admission or CDP tab creation. Completed
     /// responses replay without navigation; unknown outcomes require readback.
     fn execute_managed_tab_new(
@@ -3999,10 +4318,19 @@ where
             if retained.session_name != session_name || retained.command_digest != digest {
                 return Err("browser_session_tab_request_conflict".into());
             }
-            let response = retained
+            if retained.response.is_none() && !self.tab_request_abandoned(id) {
+                self.reconcile_pending_tab(id, current_unix_ms())?;
+            }
+            if self.tab_request_abandoned(id) {
+                return Err(format!(
+                    "browser_session_tab_request_abandoned:{}",
+                    id.escape_debug()
+                ));
+            }
+            let response = self.state.managed_tab_requests[id]
                 .response
                 .clone()
-                .ok_or("browser_session_tab_creation_readback_required")?;
+                .ok_or_else(|| tab_creation_pending(id))?;
             if let Some(handoff) = response
                 .pointer("/browserSession/handoffId")
                 .and_then(serde_json::Value::as_str)
@@ -4022,7 +4350,8 @@ where
             } else {
                 // A headless task has no viewer handoff. Its retained native
                 // session/tab identity still fences replay after scoped close.
-                if self.effects.admits_ordinary_sessions() {
+                if self.effects.admits_ordinary_sessions() && response["data"]["recovered"] != true
+                {
                     return Err("browser_session_tab_request_invalid".into());
                 }
                 let session_id = response
@@ -4085,15 +4414,14 @@ where
                 return Err("browser_session_browser_selector_conflict".into());
             }
         }
-        if self.state.managed_tab_requests.values().any(|request| {
-            request.response.is_none()
-                && (request.session_name == session_name
-                    || profile
-                        .as_ref()
-                        .is_some_and(|id| request.profile_id.as_ref() == Some(id)))
-        }) {
-            return Err("browser_session_tab_creation_readback_required".into());
-        }
+        let overlap_profile = profile.as_deref().or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|id| self.state.sessions.get(id))
+                .map(|session| session.profile_id.as_str())
+        });
+        let overlap_profile = overlap_profile.map(str::to_owned);
+        self.reconcile_tab_overlaps(session_name, overlap_profile.as_deref())?;
         if chromiumq_name_registered(&self.state, session_name) {
             let session_id = existing
                 .as_deref()
@@ -4104,6 +4432,12 @@ where
                 .ok_or(CHROMIUMQ_ATTACHMENT_UNRESOLVED)?;
             self.require_chromiumq_attachment(session_id)?;
         }
+        let marker = format!("{TAB_CREATION_MARKER_PREFIX}{}", uuid::Uuid::new_v4());
+        let browser = existing
+            .as_ref()
+            .and_then(|id| self.state.sessions.get(id))
+            .and_then(|session| self.state.browsers.get(&session.browser_id))
+            .cloned();
         self.state.managed_tab_requests.insert(
             id.to_string(),
             agent_browser_service_model::ManagedBrowserTabRequest {
@@ -4118,14 +4452,31 @@ where
                 response: None,
             },
         );
-        self.commit_state()?;
+        self.state.managed_tab_reconciliation.insert(
+            id.to_owned(),
+            ManagedTabReconciliation {
+                creation: Some(ManagedTabCreation {
+                    created_at_ms: current_unix_ms(),
+                    marker: marker.clone(),
+                    url: optional_string(command, "url").map(str::to_owned),
+                    session_id: existing.clone(),
+                    browser,
+                    target_id: None,
+                }),
+                abandonment: None,
+            },
+        );
+        self.commit_tab_request()?;
         let now_ms = command
             .get("activityAtMs")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or_else(current_unix_ms);
         let session_id = match existing {
             Some(session_id) => {
-                self.new_tab(&session_id, now_ms)?;
+                self.manager()?
+                    .new_tab_with(&session_id, now_ms, |effects, browser| {
+                        effects.create_marked_tab(browser, &marker)
+                    })?;
                 session_id
             }
             None => {
@@ -4146,6 +4497,26 @@ where
                 self.open(request)?.session_id
             }
         };
+        if self.state.sessions[&session_id].current_tab_id.is_none() {
+            // First-open acquisition retains its own claim. Until it returns,
+            // this journal cannot prove absence using the explicit-new marker.
+            self.tab_for_navigation(&session_id, now_ms)?;
+        }
+        let session = &self.state.sessions[&session_id];
+        let tab = session
+            .current_tab_id
+            .as_ref()
+            .and_then(|id| self.state.tabs.get(id));
+        let creation = self
+            .state
+            .managed_tab_reconciliation
+            .get_mut(id)
+            .and_then(|request| request.creation.as_mut())
+            .ok_or("browser_session_tab_request_missing")?;
+        creation.session_id = Some(session_id.clone());
+        creation.browser = self.state.browsers.get(&session.browser_id).cloned();
+        creation.target_id = tab.map(|tab| tab.target_id.clone());
+        self.commit_tab_request()?;
         // Execute against the selected tab, never another native tab_new.
         let mut addressed = command.clone();
         addressed["action"] = serde_json::json!(if command.get("url").is_some() {
@@ -4160,10 +4531,12 @@ where
             .get_mut("data")
             .and_then(serde_json::Value::as_object_mut)
         {
-            data.insert(
-                "tabId".into(),
-                response_identity_tab(&self.state, &session_id)?,
-            );
+            let tab_id = response_identity_tab(&self.state, &session_id)?;
+            let tab = &self.state.tabs[tab_id
+                .as_str()
+                .ok_or("browser_session_current_tab_missing")?];
+            data.insert("tabId".into(), tab_id);
+            data.insert("targetId".into(), serde_json::json!(tab.target_id));
         }
         if let Some(handoff_id) = optional_string(command, "resumeHandoffId") {
             if response["success"] == true {
@@ -4240,7 +4613,7 @@ where
             .get_mut(id)
             .ok_or("browser_session_tab_request_missing")?
             .response = Some(response.clone());
-        self.commit_state()?;
+        self.commit_tab_request()?;
         Ok(response)
     }
 
@@ -4309,6 +4682,17 @@ fn session_close_disposition_name(
         }
         agent_browser_service_model::SessionCloseDisposition::BrowserClosed => "browser_closed",
     }
+}
+
+fn tab_creation_expired(creation: &ManagedTabCreation, now_ms: u64) -> bool {
+    now_ms.saturating_sub(creation.created_at_ms) >= TAB_CREATION_RECONCILE_AFTER_MS
+}
+
+fn tab_creation_pending(id: &str) -> String {
+    format!(
+        "browser_session_tab_creation_readback_required:{}: run agent-browser tab reconcile",
+        id.escape_debug()
+    )
 }
 
 fn required_string<'a>(command: &'a serde_json::Value, field: &str) -> Result<&'a str, String> {
@@ -6776,6 +7160,14 @@ mod tests {
                 target_id: format!("target-{}", self.next_tab),
                 source: agent_browser_service_model::BrowserTabSource::ExplicitNew,
             })
+        }
+
+        fn create_marked_tab(
+            &mut self,
+            browser: &ManagedBrowserInstance,
+            _marker: &str,
+        ) -> Result<BrowserTabAcquisition, String> {
+            self.create_tab(browser)
         }
 
         fn close_tab(

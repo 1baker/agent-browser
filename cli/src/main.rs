@@ -2932,7 +2932,13 @@ fn main() {
         flags.session = session;
     }
     let routed = apply_browser_session_manager_route(&mut cmd, &flags);
-    if routed && cmd["action"] == "window_new" {
+    if (routed && cmd["action"] == "window_new") || cmd["action"] == "browser_session_tab_reconcile"
+    {
+        let output_action = if cmd["action"] == "window_new" {
+            "window_new"
+        } else {
+            "browser_session_tab_reconcile"
+        };
         let response =
             send_cli_command(cmd, &flags, false).unwrap_or_else(|error| connection::Response {
                 success: false,
@@ -2941,7 +2947,7 @@ fn main() {
             });
         print_response_with_opts(
             &response,
-            Some("window_new"),
+            Some(output_action),
             &OutputOptions::from_flags(&flags),
         );
         if !response.success {
@@ -4357,8 +4363,12 @@ fn send_cli_command(
     let action = command["action"].as_str().map(str::to_owned);
     let response = if no_launch {
         connection::send_existing_no_launch(command, &flags.session)
-    } else if action.as_deref() == Some("window_new") && command.get("sessionName").is_some() {
-        // An uncertain response must not replay creation or start another daemon.
+    } else if matches!(
+        action.as_deref(),
+        Some("window_new" | "browser_session_tab_reconcile")
+    ) && command.get("sessionName").is_some()
+    {
+        // An uncertain effect response must not be replayed on another daemon.
         connection::send_to_current_existing_daemon(command, &flags.session)
     } else {
         send_command(command, &flags.session)
