@@ -5300,16 +5300,42 @@ mod tests {
         let profile = root.0.join("fixture-profile");
         fs::create_dir(&profile).unwrap();
         let chrome = root.0.join("chrome");
-        fs::copy("/bin/bash", &chrome).unwrap();
-        let mut browser_process = FixtureBrowser(
-            Command::new(&chrome)
-                .args(["-c", "printf 'ready\n'; read -r", "chrome"])
-                .arg(format!("--user-data-dir={}", profile.display()))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
+        {
+            let mut bash = fs::File::open("/bin/bash").unwrap();
+            let mut executable = fs::File::create(&chrome).unwrap();
+            std::io::copy(&mut bash, &mut executable).unwrap();
+            executable
+                .set_permissions(bash.metadata().unwrap().permissions())
+                .unwrap();
+            executable.sync_all().unwrap();
+        }
+
+        fn spawn_fixture_browser(command: &mut Command) -> std::io::Result<Child> {
+            use std::io::ErrorKind::ExecutableFileBusy;
+
+            // A concurrent fork can retain the copy's write fd until its child
+            // execs, even though this fixture has already closed its own fd.
+            let original = match command.spawn() {
+                Err(error) if error.kind() == ExecutableFileBusy => error,
+                result => return result,
+            };
+            for _ in 1..10 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                match command.spawn() {
+                    Err(error) if error.kind() == ExecutableFileBusy => {}
+                    result => return result,
+                }
+            }
+            Err(original)
+        }
+
+        let mut command = Command::new(&chrome);
+        command
+            .args(["-c", "printf 'ready\n'; read -r", "chrome"])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut browser_process = FixtureBrowser(spawn_fixture_browser(&mut command).unwrap());
         let mut ready = String::new();
         BufReader::new(browser_process.0.stdout.take().unwrap())
             .read_line(&mut ready)
