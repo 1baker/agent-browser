@@ -60,6 +60,7 @@ export const SERVICE_REQUEST_ACTIONS = [
   "url",
   "title",
   "viewport",
+  "viewport_release",
   "user_agent",
   "emulatemedia",
   "timezone",
@@ -131,6 +132,7 @@ export const SERVICE_REQUEST_REQUIRED_FIELDS = [
 export const SERVICE_REQUEST_STRING_FIELDS = [
   "action",
   "profileLeasePolicy",
+  "taskStepId",
   "tabId",
   "targetId",
   "script",
@@ -201,6 +203,7 @@ export const SERVICE_REQUEST_INTEGER_FIELDS = [
   "jobTimeoutMs",
   "serviceStateLockTimeoutMs",
   "profileLeaseWaitTimeoutMs",
+  "taskEvidenceBytes",
   "timeoutMs",
   "maxReturnBytes",
   "maxTextBytes",
@@ -234,6 +237,7 @@ export const SERVICE_REQUEST_BOOLEAN_FIELDS = [
 
 export const SERVICE_REQUEST_OBJECT_FIELDS = [
   "monitorRunDueSummary",
+  "taskAuthority",
   "serviceTabHandle",
   "probe",
   "uiAction",

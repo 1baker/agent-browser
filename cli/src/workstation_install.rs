@@ -28528,7 +28528,7 @@ esac
                         )
                         .unwrap();
                 }
-                fs::write(&unit_pid_path, replacement.pid.to_string()).unwrap();
+                fs::write(unit_pid_path, replacement.pid.to_string()).unwrap();
                 Some(child)
             });
             let result = if cold {

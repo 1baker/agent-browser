@@ -69,6 +69,7 @@
         "url",
         "title",
         "viewport",
+        "viewport_release",
         "user_agent",
         "emulatemedia",
         "timezone",
