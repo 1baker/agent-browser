@@ -4811,6 +4811,9 @@ Usage: agent-browser screenshot [selector] [path]
 Captures a screenshot of the current page. If no path is provided,
 saves to a temporary directory with a generated filename.
 
+JSON data includes human_needed and human_needed_reason ("challenge" or null).
+When human_needed is true, stop automation and hand off to the operator.
+
 Options:
   --full, -f           Capture full page (not just viewport)
   --annotate           Overlay numbered labels on interactive elements.
@@ -4868,6 +4871,10 @@ Usage: agent-browser snapshot [options]
 Returns an accessibility tree representation of the page with element
 references (like @e1, @e2) that can be used in subsequent commands.
 Designed for AI agents to understand page structure.
+
+JSON data includes human_needed and human_needed_reason ("challenge" or null).
+When human_needed is true, stop automation and hand off to the operator.
+Empty snapshots report false and null.
 
 Options:
   -i, --interactive    Only include interactive elements
@@ -5039,6 +5046,10 @@ Subcommands:
   box <selector>             Get bounding box (x, y, width, height)
   styles <selector>          Get computed styles of elements
   cdp-url                    Get Chrome DevTools Protocol WebSocket URL
+
+For get text, JSON data includes human_needed and human_needed_reason
+("challenge" or null). When human_needed is true, stop automation and hand
+off to the operator.
 
 Global Options:
   --json               Output as JSON

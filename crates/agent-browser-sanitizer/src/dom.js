@@ -1,4 +1,42 @@
 ((patterns, key, placeholders = "(?!)", phoneFormat = "(?!)", detect = false, viewportOnly = false, maskResetText = false) => {
+    const challengePresent = () => {
+        try {
+            const visibleWidget = element => {
+                if (element.closest('[hidden], [data-size="invisible"], .grecaptcha-badge')
+                    || !(element.offsetWidth > 0 && element.offsetHeight > 0)) return false;
+                const style = globalThis.getComputedStyle(element);
+                return style.display !== "none" && style.visibility === "visible" && style.opacity !== "0"
+                    && (element.checkVisibility?.({ checkOpacity: true }) ?? true);
+            };
+            const markers = ".g-recaptcha, .h-captcha, .cf-turnstile, [role='dialog'][data-captcha]";
+            for (const element of document.querySelectorAll(markers)) {
+                if ((element.localName === "button" || element.localName === "input")
+                    && element.classList.contains("g-recaptcha")) continue;
+                if (visibleWidget(element)) return true;
+            }
+            for (const frame of document.querySelectorAll("iframe[src]")) {
+                if (!visibleWidget(frame)) continue;
+                let url;
+                try {
+                    url = new URL(frame.getAttribute("src"), document.baseURI);
+                } catch {
+                    continue;
+                }
+                if (url.origin === "https://challenges.cloudflare.com"
+                    || url.origin === "https://newassets.hcaptcha.com"
+                    || ((url.origin === "https://www.google.com" || url.origin === "https://www.recaptcha.net")
+                        && url.pathname.startsWith("/recaptcha/")
+                        && url.searchParams.get("size") !== "invisible")) return true;
+            }
+        } catch {
+            // Missing DOM APIs must not change the sanitization result.
+        }
+        return false;
+    };
+    const humanNeeded = challengePresent();
+    const handoff = { human_needed: humanNeeded, human_needed_reason: humanNeeded ? "challenge" : null };
+    if (patterns === null) return handoff;
+
     const getter = (prototype, property) => Object.getOwnPropertyDescriptor(prototype, property).get;
     const ownerDocument = getter(Node.prototype, "ownerDocument");
     const defaultView = getter(Document.prototype, "defaultView");
@@ -1034,14 +1072,14 @@
                 return { rendered, positions, ...(masked.size ? { masked: [...masked] } : {}) };
             };
             return {
-                ok: true, expected: [...expected], viewportExpected, originals: [...originals],
+                ok: true, ...handoff, expected: [...expected], viewportExpected, originals: [...originals],
                 text: rendered.concat(unmaskedText.map(node => node.data)).join("\n"),
                 nodes: before, rendered: joinedBefore,
                 positions: scoped?.offsets.map((offset, index) => [index, offset]), origin: globalThis.location.href,
             };
         }
         const text = rendered.concat(unmaskedText.map(node => node.data)).join("\n");
-        return { ok: true, expected: [...expected], viewportExpected, originals: [...originals], text };
+        return { ok: true, ...handoff, expected: [...expected], viewportExpected, originals: [...originals], text };
     } catch (error) {
         restore();
         if (phase) {

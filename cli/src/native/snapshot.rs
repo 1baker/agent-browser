@@ -221,6 +221,48 @@ pub async fn take_snapshot(
     frame_id: Option<&str>,
     iframe_sessions: &HashMap<String, String>,
 ) -> Result<String, String> {
+    take_snapshot_inner(
+        client,
+        session_id,
+        options,
+        ref_map,
+        frame_id,
+        iframe_sessions,
+    )
+    .await
+    .map(|(text, _)| text)
+}
+
+pub(super) async fn take_snapshot_with_human_needed(
+    client: &CdpClient,
+    session_id: &str,
+    options: &SnapshotOptions,
+    ref_map: &mut RefMap,
+    frame_id: Option<&str>,
+    iframe_sessions: &HashMap<String, String>,
+) -> Result<(String, bool), String> {
+    let (text, has_observation) = take_snapshot_inner(
+        client,
+        session_id,
+        options,
+        ref_map,
+        frame_id,
+        iframe_sessions,
+    )
+    .await?;
+    let human_needed =
+        has_observation && super::observation_sanitizer::human_needed_cdp(client, session_id).await;
+    Ok((text, human_needed))
+}
+
+async fn take_snapshot_inner(
+    client: &CdpClient,
+    session_id: &str,
+    options: &SnapshotOptions,
+    ref_map: &mut RefMap,
+    frame_id: Option<&str>,
+    iframe_sessions: &HashMap<String, String>,
+) -> Result<(String, bool), String> {
     client
         .send_command_no_params("DOM.enable", Some(session_id))
         .await?;
@@ -564,9 +606,9 @@ pub async fn take_snapshot(
 
     if trimmed.is_empty() {
         if options.interactive {
-            return Ok("(no interactive elements)".to_string());
+            return Ok(("(no interactive elements)".to_string(), false));
         }
-        return Ok("(empty page)".to_string());
+        return Ok(("(empty page)".to_string(), false));
     }
 
     let origin = super::observation_sanitizer::document_origin(client, session_id).await;
@@ -579,7 +621,7 @@ pub async fn take_snapshot(
             .filter(|name| !name.is_empty())
             .collect();
         observation.verify_joined(&names.join("\n"))?;
-        Ok(sanitized)
+        Ok((sanitized, true))
     })
 }
 

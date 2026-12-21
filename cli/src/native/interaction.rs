@@ -1858,10 +1858,13 @@ pub(crate) mod action_commands {
         )
         .await?;
         let url = mgr.get_url().await.unwrap_or_default();
-        crate::native::observation_sanitizer::sanitize_json_at(
+        use crate::native::observation_sanitizer;
+        let data = observation_sanitizer::sanitize_json_at(
             Some(&url),
             json!({ "text" : text, "origin" : url }),
-        )
+        )?;
+        let human_needed = observation_sanitizer::human_needed_cdp(&mgr.client, &session_id).await;
+        Ok(observation_sanitizer::with_human_needed(data, human_needed))
     }
     pub(crate) async fn handle_getattribute(
         cmd: &Value,

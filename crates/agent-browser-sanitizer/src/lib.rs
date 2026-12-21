@@ -494,6 +494,11 @@ impl Sanitizer {
         )
     }
 
+    /// Build a read-only structural check for observations without a screenshot DOM pass.
+    pub fn human_handoff_dom() -> String {
+        format!("{}(null)", include_str!("dom.js").trim())
+    }
+
     fn redaction_order(&self) -> impl Iterator<Item = (usize, &Rule)> {
         BASELINE_ORDER
             .into_iter()

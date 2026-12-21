@@ -481,8 +481,34 @@ fn redact_html(
     Ok((value, counts))
 }
 
+/// Add only the fixed human-handoff metadata after sanitizing the payload.
+pub(super) fn with_human_needed(mut data: Value, human_needed: bool) -> Value {
+    data["human_needed"] = json!(human_needed);
+    data["human_needed_reason"] = json!(human_needed.then_some("challenge"));
+    data
+}
+
+pub(super) async fn human_needed_cdp(client: &CdpClient, session: &str) -> bool {
+    // Reuse the read-only world across repeated text and snapshot observations.
+    let Ok(context) =
+        create_isolated_world(client, Some(session), "agent-browser-human-handoff").await
+    else {
+        return false;
+    };
+    evaluate(
+        client,
+        Some(session),
+        context,
+        Sanitizer::human_handoff_dom(),
+    )
+    .await
+    .is_ok_and(|data| data["human_needed"] == Value::Bool(true))
+}
+
 #[derive(Deserialize)]
 struct DomObservation {
+    #[serde(default)]
+    human_needed: bool,
     expected: Vec<String>,
     #[serde(rename = "viewportExpected")]
     viewport_expected: Option<Vec<String>>,
@@ -516,6 +542,7 @@ impl DomObservation {
 async fn create_isolated_world(
     client: &CdpClient,
     session: Option<&str>,
+    world_name: &str,
 ) -> Result<i64, &'static str> {
     let tree = client
         .send_command_no_params("Page.getFrameTree", session)
@@ -531,7 +558,7 @@ async fn create_isolated_world(
             "Page.createIsolatedWorld",
             Some(json!({
                 "frameId": frame_id,
-                "worldName": format!("agent-browser-sanitizer-{}", uuid::Uuid::new_v4()),
+                "worldName": world_name,
                 "grantUniveralAccess": false,
             })),
             session,
@@ -763,7 +790,9 @@ pub(crate) async fn capture_cdp<C>(
 where
     C: Future<Output = Result<String, String>>,
 {
-    capture_cdp_with_viewport(client, session, capture, include_detail, false).await
+    capture_cdp_with_viewport(client, session, capture, include_detail, false)
+        .await
+        .map(|(encoded, _)| encoded)
 }
 
 fn uses_viewport_expectations(options: &super::screenshot::ScreenshotOptions) -> bool {
@@ -775,7 +804,7 @@ pub(super) async fn capture_screenshot_cdp<C>(
     session: Option<&str>,
     capture: impl Fn() -> C,
     options: &super::screenshot::ScreenshotOptions,
-) -> Result<String, String>
+) -> Result<(String, bool), String>
 where
     C: Future<Output = Result<String, String>>,
 {
@@ -795,7 +824,7 @@ async fn capture_cdp_with_viewport<C>(
     capture: impl Fn() -> C,
     include_detail: bool,
     viewport_only: bool,
-) -> Result<String, String>
+) -> Result<(String, bool), String>
 where
     C: Future<Output = Result<String, String>>,
 {
@@ -805,7 +834,10 @@ where
     capture_with_dom_scope(
         |expression| async {
             let context = world
-                .get_or_init(|| create_isolated_world(client, session))
+                .get_or_init(|| async {
+                    let name = format!("agent-browser-sanitizer-{}", uuid::Uuid::new_v4());
+                    create_isolated_world(client, session, &name).await
+                })
                 .await;
             match context {
                 Ok(id) => evaluate(client, session, *id, expression).await,
@@ -825,7 +857,7 @@ pub(super) async fn capture_with_dom<F, C>(
     capture: impl Fn() -> C,
     include_detail: bool,
     origin: Option<&str>,
-) -> Result<String, String>
+) -> Result<(String, bool), String>
 where
     F: Future<Output = Result<Value, String>>,
     C: Future<Output = Result<String, String>>,
@@ -839,7 +871,7 @@ async fn capture_with_dom_scope<F, C>(
     include_detail: bool,
     origin: Option<&str>,
     viewport_only: bool,
-) -> Result<String, String>
+) -> Result<(String, bool), String>
 where
     F: Future<Output = Result<Value, String>>,
     C: Future<Output = Result<String, String>>,
@@ -870,6 +902,7 @@ impl StatsStore {
     {
         self.capture_at(directory, evaluate, capture, None, false)
             .await
+            .map(|(encoded, _)| encoded)
     }
 
     async fn capture_at<F, C>(
@@ -879,7 +912,7 @@ impl StatsStore {
         capture: impl Fn() -> C,
         origin: Option<&str>,
         viewport_only: bool,
-    ) -> Result<String, CaptureFailure>
+    ) -> Result<(String, bool), CaptureFailure>
     where
         F: Future<Output = Result<Value, String>>,
         C: Future<Output = Result<String, String>>,
@@ -897,8 +930,12 @@ impl StatsStore {
         )
         .await
         {
-            Ok((encoded, originals)) => self
-                .finish(&generation, Ok((encoded, Vec::new(), originals)), None)
+            Ok((encoded, originals, human_needed)) => self
+                .finish(
+                    &generation,
+                    Ok(((encoded, human_needed), Vec::new(), originals)),
+                    None,
+                )
                 .map_err(|error| CaptureFailure::new(error, "verify_error")),
             Err(failure) => {
                 let _ = self.finish::<()>(
@@ -919,7 +956,7 @@ async fn capture_verified<F, C>(
     capture: impl Fn() -> C,
     origin: Option<&str>,
     viewport_only: bool,
-) -> Result<(String, usize), CaptureFailure>
+) -> Result<(String, usize, bool), CaptureFailure>
 where
     F: Future<Output = Result<Value, String>>,
     C: Future<Output = Result<String, String>>,
@@ -947,7 +984,7 @@ async fn capture_with_detector<F, C>(
     origin: Option<&str>,
     viewport_only: bool,
     detector: Option<&dyn SiteDetector>,
-) -> Result<(String, usize), CaptureFailure>
+) -> Result<(String, usize, bool), CaptureFailure>
 where
     F: Future<Output = Result<Value, String>>,
     C: Future<Output = Result<String, String>>,
@@ -1144,7 +1181,11 @@ where
             .map_err(|_| CaptureFailure::new(INCONCLUSIVE, "verify_error"))?
             .map_err(|error| CaptureFailure::new(error, "verify_error"))?;
         verify_image(sanitizer, &encoded, &observation, viewport_only).await?;
-        return Ok((encoded, observation.originals.len()));
+        return Ok((
+            encoded,
+            observation.originals.len(),
+            observation.human_needed,
+        ));
     }
 }
 
@@ -2081,6 +2122,7 @@ mod tests {
 
     fn detector_dom_fixture(nodes: Vec<String>) -> DomObservation {
         DomObservation {
+            human_needed: false,
             rendered: Some(nodes.join("\n")),
             nodes: Some(nodes),
             positions: None,
@@ -3198,6 +3240,7 @@ mod tests {
     async fn sanitizer_detector_refuses_a_screenshot_span_split_across_nodes() {
         let config = TestConfig::new();
         let observation = DomObservation {
+            human_needed: false,
             expected: Vec::new(),
             viewport_expected: None,
             originals: Vec::new(),
@@ -3606,7 +3649,7 @@ mod tests {
             .await;
             assert_eq!(captures.get(), 1);
             match expected {
-                Ok(()) => assert_eq!(result.unwrap(), (pixels.clone(), 1)),
+                Ok(()) => assert_eq!(result.unwrap(), (pixels.clone(), 1, false)),
                 Err(detail) => assert_eq!(result.unwrap_err().detail, detail),
             }
         }
