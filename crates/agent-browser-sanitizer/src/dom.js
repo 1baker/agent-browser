@@ -500,6 +500,7 @@
         const nodes = [];
         const rendered = [];
         const offsets = [];
+        const lineBreaks = [];
         let renderedLength = 0;
         const blockContainers = new Map();
         const isBlock = display => display && !display.startsWith("inline")
@@ -519,6 +520,7 @@
             let previousBlock;
             const breakLine = () => {
                 if (line) {
+                    if (renderedLength) lineBreaks.push(renderedLength - 1);
                     rendered.push(line);
                     renderedLength += line.length + 1;
                 }
@@ -545,7 +547,7 @@
             }
             breakLine();
         }
-        return { nodes, offsets, rendered: rendered.join("\n") };
+        return { nodes, offsets, lineBreaks, rendered: rendered.join("\n") };
     };
     const detectorViewport = (withMargin = true) => detectorProjection(roots, true, withMargin);
     const viewportLabels = () => {
@@ -830,7 +832,8 @@
                 }
                 return positions;
             };
-            let detectorPositions = attributedPositions(scoped ? [scoped] : projections(), initialProjection);
+            let acceptedViews = scoped ? [scoped] : projections();
+            let detectorPositions = attributedPositions(acceptedViews, initialProjection);
             const collapseAdjacent = values => values.filter((value, index) =>
                 index === 0 || value !== values[index - 1]);
             const parents = detectorNodes.map(node => node.parentElement);
@@ -905,14 +908,30 @@
                 }
                 const expected = [];
                 for (const [slot, ranges] of removals.entries()) {
-                    let offset = 0;
-                    let remaining = "";
-                    for (const [start, end] of ranges.sort(([a], [b]) => a - b)) {
-                        if (start < offset) return "viewport_projection";
-                        remaining += baseline[slot].slice(offset, start);
-                        offset = end;
+                    const text = baseline[slot];
+                    if (!ranges.length) {
+                        expected.push(text);
+                        continue;
                     }
-                    expected.push(remaining + baseline[slot].slice(offset));
+                    // Use only generated breaks from the attributed view. A fully
+                    // covered line disappears. Newlines within node text do not.
+                    const lines = [];
+                    let offset = 0;
+                    let nextRange = 0;
+                    ranges.sort(([a], [b]) => a - b);
+                    for (const lineEnd of [...acceptedViews[slot].lineBreaks, text.length]) {
+                        let line = "";
+                        while (nextRange < ranges.length && ranges[nextRange][0] < lineEnd) {
+                            const [start, end] = ranges[nextRange++];
+                            if (start < offset || end > lineEnd) return "viewport_projection";
+                            line += text.slice(offset, start);
+                            offset = end;
+                        }
+                        line += text.slice(offset, lineEnd);
+                        if (line) lines.push(line);
+                        offset = lineEnd + 1;
+                    }
+                    expected.push(lines.join("\n"));
                 }
                 for (const [parent, { padding, indexes: covered }] of drift) {
                     maskTextLeaf(parent, padding);
@@ -924,7 +943,8 @@
                 if (!inScannedScope()) return "detector_scope_changed";
                 const actual = renderedNow();
                 if (JSON.stringify(actual) !== JSON.stringify(expected)) return "viewport_projection";
-                detectorPositions = attributedPositions(projections(), expected);
+                acceptedViews = projections();
+                detectorPositions = attributedPositions(acceptedViews, expected);
                 return expected;
             };
             let beforeRetry = false;
@@ -987,7 +1007,8 @@
                 effective = effective.map((value, index) => edits[index] ?? value);
                 after = renderedNow();
                 const appliedViews = projections();
-                detectorPositions = attributedPositions(appliedViews, after);
+                acceptedViews = appliedViews;
+                detectorPositions = attributedPositions(acceptedViews, after);
                 restore.checkDetector = phase => {
                     if (phase === "pre_capture" && globalThis[key] === restore && !detectorNodes.every(intact)) {
                         const drift = attempt(() => maskDrift(after));

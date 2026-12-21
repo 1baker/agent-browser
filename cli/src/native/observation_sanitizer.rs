@@ -1059,11 +1059,14 @@ where
             .await;
             if let Some(failure) = detector_capture_check(&key, "pre_capture", &checked) {
                 let restored = evaluate(Sanitizer::restore_dom(&key)).await;
-                if checked.as_ref().ok().and_then(Value::as_str) == Some("viewport_projection")
-                    && can_recapture()
-                    && restore_allows_recapture(&restored)
-                {
-                    log_recapture(&key, "viewport_projection");
+                let reason = checked.as_ref().ok().and_then(Value::as_str);
+                let cleanup_verified = match reason {
+                    Some("viewport_projection") => restore_allows_recapture(&restored),
+                    Some("disconnected") => restored.as_ref().ok() == Some(&Value::Bool(true)),
+                    _ => false,
+                };
+                if let Some(reason) = reason.filter(|_| can_recapture() && cleanup_verified) {
+                    log_recapture(&key, reason);
                     recaptured = true;
                     retries += 1;
                     continue;
@@ -2876,7 +2879,7 @@ mod tests {
     #[tokio::test]
     async fn transient_detector_guards_share_one_recapture() {
         use base64::Engine;
-        use std::cell::Cell;
+        use std::cell::{Cell, RefCell};
 
         let Some(home) = isolated_test_home(
             concat!(
@@ -2893,6 +2896,10 @@ mod tests {
         let diagnostic = home.join(".local/state/agent-browser/sanitizer-detector.log");
         for (first, second, expected_captures) in [
             ("pre_capture", "", 1),
+            ("disconnected", "", 1),
+            ("disconnected", "disconnected", 0),
+            ("disconnected_unclean", "disconnected", 0),
+            ("apply", "disconnected", 0),
             ("apply", "", 1),
             ("post_capture", "", 2),
             ("pre_capture", "pre_capture", 0),
@@ -2907,15 +2914,16 @@ mod tests {
             ("post_capture", "legacy_apply", 1),
         ] {
             let attempts = Cell::new(0);
+            let capture_keys = RefCell::new(Vec::<String>::new());
             let cleanups = Cell::new(0);
             let captures = Cell::new(0);
             let stage = || if attempts.get() == 1 { first } else { second };
             let evaluate = |expression: String| {
                 let value = if expression.ends_with(r#"?.checkDetector?.("pre_capture")"#) {
-                    if stage() == "pre_capture" {
-                        json!("viewport_projection")
-                    } else {
-                        json!(true)
+                    match stage() {
+                        "pre_capture" => json!("viewport_projection"),
+                        "disconnected" | "disconnected_unclean" => json!("disconnected"),
+                        _ => json!(true),
                     }
                 } else if expression.ends_with("?.checkDetector?.()") {
                     if stage() == "post_capture" {
@@ -2925,7 +2933,11 @@ mod tests {
                     }
                 } else if expression.starts_with("(() => { const restore =") {
                     cleanups.set(cleanups.get() + 1);
-                    if stage() == "restore" {
+                    let keys = capture_keys.borrow();
+                    assert!(expression.contains(keys.last().unwrap()));
+                    if stage() == "disconnected_unclean" {
+                        json!({"reason": "undo:disconnected", "undo": false, "scopeVerified": false})
+                    } else if stage() == "restore" {
                         json!({"reason": "undo:page_rewrote", "undo": false, "retry": true,
                             "scopeVerified": false, "scopeDetail": {"scopeFailure": "text_node"}})
                     } else {
@@ -2943,6 +2955,12 @@ mod tests {
                     }
                 } else {
                     assert_eq!(cleanups.get(), attempts.get());
+                    let (_, key) = expression.rsplit_once("\"__agent_browser_redact_").unwrap();
+                    let (key, _) = key.split_once('"').unwrap();
+                    let mut keys = capture_keys.borrow_mut();
+                    let key = format!("__agent_browser_redact_{key}");
+                    assert!(!keys.contains(&key));
+                    keys.push(key);
                     attempts.set(attempts.get() + 1);
                     json!({
                         "ok": true, "expected": [], "originals": [], "text": "Stable fixture",
@@ -2978,8 +2996,17 @@ mod tests {
             } else {
                 assert!(result.is_err(), "{first} followed by {second}");
             }
-            assert_eq!(attempts.get(), 2, "{first} followed by {second}");
-            assert_eq!(cleanups.get(), 2);
+            let expected_attempts = if first == "disconnected_unclean" {
+                1
+            } else {
+                2
+            };
+            assert_eq!(
+                attempts.get(),
+                expected_attempts,
+                "{first} followed by {second}"
+            );
+            assert_eq!(cleanups.get(), expected_attempts);
             assert_eq!(captures.get(), expected_captures);
             #[cfg(unix)]
             {
@@ -2988,7 +3015,8 @@ mod tests {
                     "pre_capture" | "apply" => "viewport_projection",
                     "post_capture" => "post_apply_edit_mismatch",
                     "restore" => "undo:page_rewrote",
-                    "legacy_apply" => "",
+                    "disconnected" => "disconnected",
+                    "disconnected_unclean" | "legacy_apply" => "",
                     _ => unreachable!(),
                 };
                 assert_eq!(

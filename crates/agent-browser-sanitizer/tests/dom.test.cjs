@@ -1373,6 +1373,60 @@ test("continuous detector animation is masked and the capture window is restored
     }
 });
 
+test("attributes a countdown tick in its own projected line during apply", () => {
+    for (const viewportOnly of [false, true]) {
+        const expression = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, ${viewportOnly})`;
+        const scan = parts => evaluate({ parts, separator: "\n" }, expression, undefined,
+            ({ document, context }) => {
+                const getStyle = document.defaultView.getComputedStyle;
+                context.getComputedStyle = (node, pseudo) => ({
+                    ...getStyle(node, pseudo),
+                    display: "block",
+                });
+            });
+
+        const first = scan(["Stable heading\n\nDetails", "Countdown 59", "Stable footer"]);
+        assert.equal(first.report.rendered, "Stable heading\n\nDetails\nCountdown 59\nStable footer");
+        const [heading, headingText, , countdown] = first.document.nodes;
+        countdown.data = "Countdown 58";
+        // Moving an unrelated node changes the confirmed projection.
+        first.document.nodes.splice(0, 2);
+        first.document.nodes.push(heading, headingText);
+        const restore = first.context.restoreFixture;
+        assert.equal(restore.applyDetector([null, null, null]).guard, "viewport_projection");
+        assert.equal(restore.beforeDetectorRetry(), true);
+
+        const second = scan(["Stable heading\n\nDetails", "Countdown 58", "Stable footer"]);
+        assert.equal(second.report.rendered, "Stable heading\n\nDetails\nCountdown 58\nStable footer");
+        second.document.nodes[3].data = "Countdown 57";
+        const fresh = second.context.restoreFixture;
+        const applied = fresh.applyDetector([null, null, null]);
+        assert.equal(applied.rendered, "Stable heading\n\nDetails\nStable footer", applied.guard);
+        assert.deepEqual(Array.from(applied.masked), [1]);
+        assert.equal(fresh.checkDetector("pre_capture"), true);
+        assert.equal(fresh(), true);
+        assert.equal(second.rendered(), "Stable heading\n\nDetails\nCountdown 57\nStable footer");
+    }
+});
+
+test("apply refuses unrelated text entering the confirmed viewport", () => {
+    const expression = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, true)`;
+    const page = evaluate({ parts: ["Countdown 59", "Unrelated"] }, expression, undefined,
+        ({ document }) => {
+            document.nodes[2].getBoundingClientRect = () => ({
+                left: 20, top: 2000, width: 120, height: 40,
+            });
+        });
+    assert.equal(page.report.rendered, "Countdown 59");
+    page.document.nodes[2].getBoundingClientRect = () => ({
+        left: 20, top: 90, width: 120, height: 40,
+    });
+    const restore = page.context.restoreFixture;
+    assert.equal(restore.applyDetector([null]).reason, "detector_scope_changed");
+    assert.equal(restore.beforeDetectorRetry(), false);
+    assert.equal(restore(), true);
+});
+
 test("covers a ticking strong countdown before capture and restores the leaf", () => {
     for (const viewportOnly of [false, true]) {
         const expression = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, ${viewportOnly})`;
