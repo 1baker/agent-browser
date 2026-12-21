@@ -1601,12 +1601,11 @@ test("does not rebaseline unrelated full-page rendered text while masking drift"
 
 test("flags a structural challenge for human handoff and preserves the sanitized text", () => {
     const input = ["fixture@example.test at [publication site]"];
-    const run = hasWidget => fixture(input, ({ document }) => {
-        document.querySelector = selector => {
-            if (hasWidget && selector.includes(".cf-turnstile")) return {};
-            return null;
-        };
-        document.querySelectorAll = () => [];
+    const run = hasWidget => fixture(input, ({ document, context }) => {
+        const widget = handoffElement({ className: "cf-turnstile" });
+        document.querySelectorAll = handoffDocument(hasWidget ? [widget] : [], []).querySelectorAll;
+        const getComputedStyle = context.getComputedStyle;
+        context.getComputedStyle = element => element.style ?? getComputedStyle(element);
     });
     const widget = run(true);
     const clean = run(false);
@@ -1624,20 +1623,9 @@ test("flags a structural challenge for human handoff and preserves the sanitized
 });
 
 test("checks the exact provider iframe origin without reading page text", () => {
-    const observe = src => vm.runInNewContext(`${script.trim()}(null)`, {
-        URL,
-        document: {
-            baseURI: "https://publication.example/",
-            get body() { throw new Error("a structural check must not read the body"); },
-            querySelector: () => null,
-            querySelectorAll: () => [{
-                getAttribute(name) {
-                    assert.equal(name, "src");
-                    return src;
-                },
-            }],
-        },
-    });
+    const observe = src => observeHandoff([], [handoffElement({
+        localName: "iframe", attributes: { src },
+    })]);
     for (const [src, expected] of [
         ["https://challenges.cloudflare.com/fixture", true],
         ["https://challenges.cloudflare.com.example/fixture", false],
@@ -1649,4 +1637,98 @@ test("checks the exact provider iframe origin without reading page text", () => 
         assert.equal(result.human_needed, expected);
         assert.equal(result.human_needed_reason, expected ? "challenge" : null);
     }
+});
+
+function handoffElement({
+    localName = "div", className = "", attributes = {}, parent = null,
+    style = {}, width = 100, height = 50,
+} = {}) {
+    return {
+        localName,
+        style: { display: "block", visibility: "visible", opacity: "1", ...style },
+        offsetWidth: width,
+        offsetHeight: height,
+        getAttribute: name => attributes[name] ?? null,
+        classList: { contains: name => className.split(" ").includes(name) },
+        closest(selector) {
+            const matches = selector.split(", ").some(part => (
+                part === "[hidden]" && Object.hasOwn(attributes, "hidden")
+                || part === '[data-size="invisible"]' && attributes["data-size"] === "invisible"
+                || part === ".grecaptcha-badge" && this.classList.contains("grecaptcha-badge")
+            ));
+            return matches ? this : parent?.closest(selector) ?? null;
+        },
+    };
+}
+
+function handoffDocument(markers, frames) {
+    return {
+        baseURI: "https://publication.example/",
+        get body() { throw new Error("a structural check must not read the body"); },
+        querySelectorAll: selector => selector === "iframe[src]" ? frames : markers,
+    };
+}
+
+function observeHandoff(markers, frames) {
+    return vm.runInNewContext(`${script.trim()}(null)`, {
+        URL,
+        document: handoffDocument(markers, frames),
+        getComputedStyle: element => element.style,
+    });
+}
+
+for (const [description, markers, frames] of [
+    ["submit button", [
+        handoffElement({ localName: "button", className: "g-recaptcha", attributes: { type: "submit" } }),
+    ], []],
+    ["invisible widget and its badge", [
+        handoffElement({ className: "g-recaptcha", attributes: { "data-size": "invisible" } }),
+    ], [
+        handoffElement({
+            localName: "iframe",
+            attributes: { src: "https://www.google.com/recaptcha/api2/anchor?size=invisible" },
+            parent: handoffElement({ className: "grecaptcha-badge" }),
+        }),
+    ]],
+    ["hidden Turnstile widget", [
+        handoffElement({ className: "cf-turnstile", attributes: { hidden: "" } }),
+    ], []],
+]) {
+    test(`does not request handoff for a [publication site] ${description}`, () => {
+        const result = observeHandoff(markers, frames);
+        assert.equal(result.human_needed, false);
+        assert.equal(result.human_needed_reason, null);
+    });
+}
+
+test("a [publication site] iframe with a size of invisible is excluded outside a badge", () => {
+    const frame = handoffElement({
+        localName: "iframe",
+        attributes: { src: "https://www.google.com/recaptcha/api2/anchor?size=invisible" },
+    });
+    const result = observeHandoff([], [frame]);
+    assert.equal(result.human_needed, false);
+    assert.equal(result.human_needed_reason, null);
+});
+
+test("requires a rendered box for a [publication site] widget", () => {
+    for (const options of [
+        { width: 0 }, { height: 0 }, { style: { display: "none" } },
+        { style: { visibility: "hidden" } }, { style: { opacity: "0" } },
+    ]) {
+        const widget = handoffElement({ className: "cf-turnstile", ...options });
+        const result = observeHandoff([widget], []);
+        assert.equal(result.human_needed, false);
+        assert.equal(result.human_needed_reason, null);
+    }
+});
+
+test("a visible [publication site] widget still flags alongside an invisible marker", () => {
+    const invisible = handoffElement({
+        className: "g-recaptcha", attributes: { "data-size": "invisible" },
+    });
+    const visible = handoffElement({ className: "cf-turnstile" });
+    const result = observeHandoff([invisible, visible], []);
+    assert.equal(result.human_needed, true);
+    assert.equal(result.human_needed_reason, "challenge");
 });

@@ -1,10 +1,21 @@
 ((patterns, key, placeholders = "(?!)", phoneFormat = "(?!)", detect = false, viewportOnly = false, maskResetText = false) => {
     const challengePresent = () => {
         try {
-            if (document.querySelector(
-                ".g-recaptcha, .h-captcha, .cf-turnstile, [role='dialog'][data-captcha]"
-            )) return true;
+            const visibleWidget = element => {
+                if (element.closest('[hidden], [data-size="invisible"], .grecaptcha-badge')
+                    || !(element.offsetWidth > 0 && element.offsetHeight > 0)) return false;
+                const style = globalThis.getComputedStyle(element);
+                return style.display !== "none" && style.visibility === "visible" && style.opacity !== "0"
+                    && (element.checkVisibility?.({ checkOpacity: true }) ?? true);
+            };
+            const markers = ".g-recaptcha, .h-captcha, .cf-turnstile, [role='dialog'][data-captcha]";
+            for (const element of document.querySelectorAll(markers)) {
+                if ((element.localName === "button" || element.localName === "input")
+                    && element.classList.contains("g-recaptcha")) continue;
+                if (visibleWidget(element)) return true;
+            }
             for (const frame of document.querySelectorAll("iframe[src]")) {
+                if (!visibleWidget(frame)) continue;
                 let url;
                 try {
                     url = new URL(frame.getAttribute("src"), document.baseURI);
@@ -14,7 +25,8 @@
                 if (url.origin === "https://challenges.cloudflare.com"
                     || url.origin === "https://newassets.hcaptcha.com"
                     || ((url.origin === "https://www.google.com" || url.origin === "https://www.recaptcha.net")
-                        && url.pathname.startsWith("/recaptcha/"))) return true;
+                        && url.pathname.startsWith("/recaptcha/")
+                        && url.searchParams.get("size") !== "invisible")) return true;
             }
         } catch {
             // Missing DOM APIs must not change the sanitization result.
