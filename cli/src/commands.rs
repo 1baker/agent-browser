@@ -5480,8 +5480,19 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
             })),
             Some("close") => {
                 let mut cmd = json!({ "id": id, "action": "tab_close" });
-                if let Some(index) = rest.get(1).and_then(|s| s.parse::<i32>().ok()) {
-                    cmd["index"] = json!(index);
+                let invalid = || ParseError::InvalidValue {
+                    message: "tab_close_argument_invalid: expected a nonnegative index or an exact target ID".into(),
+                    usage: "tab close [<index> | --target <targetId>]",
+                };
+                match &rest[1..] {
+                    [] => {}
+                    ["--target", target] if !target.trim().is_empty() && !target.starts_with('-') => {
+                        cmd["targetId"] = json!(target);
+                    }
+                    [index] if index.bytes().all(|byte| byte.is_ascii_digit()) => {
+                        cmd["index"] = json!(index.parse::<usize>().map_err(|_| invalid())?);
+                    }
+                    _ => return Err(invalid()),
                 }
                 Ok(cmd)
             }
@@ -7775,6 +7786,30 @@ mod tests {
     fn test_tab_close() {
         let cmd = parse_command(&args("tab close"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "tab_close");
+    }
+
+    #[test]
+    fn tab_close_rejects_non_integer_selector() {
+        for command in [
+            "tab close abc",
+            "tab close -1",
+            "tab close 1.5",
+            "tab close 0 extra",
+        ] {
+            let error = parse_command(&args(command), &default_flags()).unwrap_err();
+            assert!(
+                error.format().contains("tab_close_argument_invalid"),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_close_accepts_exact_target_selector() {
+        let command =
+            parse_command(&args("tab close --target target-a"), &default_flags()).unwrap();
+        assert_eq!(command["targetId"], "target-a");
+        assert!(command.get("index").is_none());
     }
 
     #[test]

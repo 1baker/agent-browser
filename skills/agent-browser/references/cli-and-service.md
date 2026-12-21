@@ -2961,7 +2961,7 @@ agent-browser tab list
 agent-browser tab list --verbose
 ```
 
-`tab list --verbose` exposes CDP `targetId` and `sessionId` for each tab.
+`tab list --json` exposes each CDP `targetId`. Add `--verbose` to include each CDP `sessionId`.
 
 ### Local Files (PDFs, HTML)
 

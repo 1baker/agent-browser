@@ -2173,6 +2173,27 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
         Ok(closed)
     }
 
+    /// Record one exact close while preserving the browser and all peer targets.
+    pub fn close_exact_tab_preserving_browser_with(
+        &mut self,
+        session_id: &str,
+        tab_id: &str,
+        activity_at_ms: u64,
+        close_target: impl FnOnce(
+            &mut E,
+            &ManagedBrowserInstance,
+            &ManagedBrowserTab,
+        ) -> Result<(), String>,
+    ) -> Result<CloseBrowserTabResult, String> {
+        self.close_named_tab_with(
+            session_id,
+            tab_id,
+            BrowserTabEndReason::ExplicitClose,
+            activity_at_ms,
+            close_target,
+        )
+    }
+
     fn close_named_tab(
         &mut self,
         session_id: &str,

@@ -32,7 +32,14 @@ pub(crate) mod action_commands {
             .get("verbose")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let mut tabs = mgr.tab_list(verbose);
+        let mut tabs = mgr.tab_list(true);
+        if !verbose {
+            for row in &mut tabs {
+                row.as_object_mut()
+                    .expect("tab list rows are objects")
+                    .remove("sessionId");
+            }
+        }
         if let Some(tab) = &state.guarded_managed_tab {
             let index = mgr
                 .pages_list()
@@ -80,9 +87,9 @@ pub(crate) mod action_commands {
                 "url": target.url,
                 "type": target.target_type,
                 "active": false,
+                "targetId": page.target_id,
             });
             if verbose {
-                row["targetId"] = json!(page.target_id);
                 row["sessionId"] = json!(page.session_id);
             }
             tabs.push(row);

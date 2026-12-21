@@ -2990,9 +2990,11 @@ async fn handle_connection<S>(
                         }
                         continue;
                     }
-                    if action.as_deref().is_some_and(|action| {
-                        super::browser_session_host::ordinary_managed_action(action)
-                    }) {
+                    if super::browser_session_host::is_native_exact_tab_close(&cmd)
+                        || action.as_deref().is_some_and(|action| {
+                            super::browser_session_host::ordinary_managed_action(action)
+                        })
+                    {
                         if let Some(response) = router
                             .try_handle_managed_browser_command(&lane_session, cmd.clone())
                             .await

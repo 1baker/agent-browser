@@ -220,6 +220,7 @@ pub(crate) fn effect_policy_fixture_host(
         instance_generation: uuid::Uuid::new_v4().to_string(),
         exact_url_history_maximum_bytes: 1024,
         native_use_cursor: 0,
+        listed_tabs: Default::default(),
         retained_broker_runtime,
     }
 }
@@ -430,6 +431,19 @@ fn pending_human_retention(command: &serde_json::Value) -> Result<Option<u64>, S
     Ok(Some(ttl))
 }
 
+pub(crate) fn has_explicit_tab_close_selector(command: &serde_json::Value) -> bool {
+    command["action"] == "tab_close"
+        && (command.get("index").is_some() || command.get("targetId").is_some())
+}
+
+pub(crate) fn is_native_exact_tab_close(command: &serde_json::Value) -> bool {
+    has_explicit_tab_close_selector(command)
+        && optional_string(command, "sessionName").is_some()
+        && command["operatorClose"] != true
+        && command.get("connectionInstanceId").is_none()
+        && command.get("serviceTabHandle").is_none()
+}
+
 /// One route definition shared by sockets, scheduler admission and execution.
 pub(crate) fn ordinary_managed_action(action: &str) -> bool {
     !super::actions::action_skips_browser_launch(action) && action != "tab_switch"
@@ -472,6 +486,9 @@ pub(crate) async fn shared_managed_request_selected(
         .get("action")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
+    if is_native_exact_tab_close(&command) {
+        return Ok(true);
+    }
     if !ordinary_managed_action(action) {
         return Ok(false);
     }
@@ -1174,17 +1191,18 @@ pub(crate) async fn execute_shared_managed_command(
             .map_err(|_| "browser_session_host_lock_poisoned")?;
         if command["action"] == "window_new" {
             let registered = host
-                .as_mut()
-                .filter(|host| chromiumq_name_registered(&host.persisted_state, &name));
-            let Some(host) = registered else {
-                if command.get("sessionName").is_some()
-                    || retained_chromiumq_name_registered(&name)?
-                {
-                    return Err(CHROMIUMQ_ATTACHMENT_UNRESOLVED.into());
-                }
+                .as_ref()
+                .is_some_and(|host| chromiumq_name_registered(&host.persisted_state, &name))
+                || retained_chromiumq_name_registered(&name)?;
+            if !registered && command.get("sessionName").is_none() {
                 return Ok(None);
-            };
+            }
+            let host = host.as_mut().ok_or(CHROMIUMQ_ATTACHMENT_UNRESOLVED)?;
             require_managed_runtime_admission("window_new", &command)?;
+            host.refresh_before_window_new()?;
+            if !chromiumq_name_registered(&host.persisted_state, &name) {
+                return Err(CHROMIUMQ_ATTACHMENT_UNRESOLVED.into());
+            }
             if command.get("serviceTabHandle").is_some() {
                 return Err("browser_session_window_new_requires_session_scope".into());
             }
@@ -1214,6 +1232,10 @@ pub(crate) async fn execute_shared_managed_command(
                     &command,
                 )
             {
+                if has_explicit_tab_close_selector(&command) && command.get("sessionName").is_some()
+                {
+                    return Err("tab_close_unowned: managed session is unavailable".into());
+                }
                 return Ok(None);
             }
             *host = Some(load_default_browser_session_host()?);
@@ -1603,6 +1625,13 @@ pub(crate) struct BrowserSessionHostConfig {
     pub(crate) exact_url_history_maximum_bytes: u64,
 }
 
+struct ListedTabs {
+    browser_id: String,
+    pid: u32,
+    cdp_endpoint: String,
+    targets_by_index: std::collections::BTreeMap<u64, String>,
+}
+
 pub(crate) struct BrowserSessionHost<P, E> {
     persistence: P,
     effects: E,
@@ -1613,6 +1642,7 @@ pub(crate) struct BrowserSessionHost<P, E> {
     instance_generation: String,
     exact_url_history_maximum_bytes: u64,
     native_use_cursor: usize,
+    listed_tabs: std::collections::BTreeMap<String, ListedTabs>,
     retained_broker_runtime: Option<super::browser_session_runtime::RetainedBrokerRuntime>,
 }
 
@@ -1676,6 +1706,7 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
             instance_generation: uuid::Uuid::new_v4().to_string(),
             exact_url_history_maximum_bytes: config.exact_url_history_maximum_bytes,
             native_use_cursor: 0,
+            listed_tabs: Default::default(),
             retained_broker_runtime: None,
         })
     }
@@ -3039,6 +3070,35 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         Ok(())
     }
 
+    fn attached_stale_guard(&self) -> Result<Option<&'static str>, String> {
+        if self.state != self.persisted_state {
+            Ok(Some("divergence"))
+        } else if self.effects.pending_launch_intent().is_some() {
+            Ok(Some("pending_launch"))
+        } else if !self.effects.pending_idle_retirement_ids().is_empty() {
+            Ok(Some("idle_retirement"))
+        } else if self.persistence.load_session_state()? != self.persisted_state {
+            Ok(Some("divergence"))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn refresh_before_window_new(&mut self) -> Result<(), String> {
+        self.refresh_before_ordinary_command().map_err(|error| {
+            if error == "browser_session_publication_conflict" {
+                window_new_stale_error(
+                    self.attached_stale_guard()
+                        .ok()
+                        .flatten()
+                        .unwrap_or("divergence"),
+                )
+            } else {
+                error
+            }
+        })
+    }
+
     fn manager(&mut self) -> Result<BrowserSessionManager<'_, E>, String> {
         if self.persistence.load_session_state()? != self.persisted_state {
             return Err("browser_session_publication_conflict".into());
@@ -3508,6 +3568,225 @@ where
         Ok(response)
     }
 
+    fn remember_tab_list(
+        &mut self,
+        session_id: &str,
+        browser: &ManagedBrowserInstance,
+        response: &serde_json::Value,
+    ) {
+        if response["success"] != true {
+            return;
+        }
+        let Some(rows) = response["data"]["tabs"].as_array() else {
+            return;
+        };
+        let targets_by_index = rows
+            .iter()
+            .filter_map(|row| Some((row["index"].as_u64()?, row["targetId"].as_str()?.to_owned())))
+            .collect();
+        self.listed_tabs
+            .retain(|id, _| self.state.sessions.contains_key(id));
+        self.listed_tabs.insert(
+            session_id.to_owned(),
+            ListedTabs {
+                browser_id: browser.id.clone(),
+                pid: browser.pid,
+                cdp_endpoint: browser.cdp_endpoint.clone(),
+                targets_by_index,
+            },
+        );
+    }
+
+    fn register_window_target(
+        &mut self,
+        session_id: &str,
+        browser_id: &str,
+        target_id: &str,
+    ) -> Result<(), String> {
+        if self.state.tabs.contains_key(target_id)
+            || self
+                .state
+                .tabs
+                .values()
+                .any(|tab| tab.target_id == target_id)
+        {
+            return Err("browser_session_window_target_already_attributed".into());
+        }
+        let now = current_unix_ms();
+        self.state.tabs.insert(
+            target_id.to_owned(),
+            ManagedBrowserTab {
+                id: target_id.to_owned(),
+                target_id: target_id.to_owned(),
+                browser_id: browser_id.to_owned(),
+                session_id: session_id.to_owned(),
+                created_at_ms: now,
+                last_activity_at_ms: now,
+            },
+        );
+        self.commit_state()
+    }
+
+    fn execute_exact_tab_close(
+        &mut self,
+        session_name: &str,
+        command: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, String> {
+        use serde_json::json;
+
+        let profile = optional_string(command, "profileId")
+            .or_else(|| optional_string(command, "runtimeProfile"));
+        let mut sessions = self.state.sessions.values().filter(|session| {
+            session.name == session_name && profile.is_none_or(|id| id == session.profile_id)
+        });
+        let Some(session) = sessions.next().cloned() else {
+            return if command.get("sessionName").is_some() {
+                Err("tab_close_unowned: managed session is unavailable".into())
+            } else {
+                Ok(None)
+            };
+        };
+        if sessions.next().is_some() || session.expires_at_ms <= current_unix_ms() {
+            return Err("tab_close_unowned: managed session is ambiguous or expired".into());
+        }
+        if [
+            ("sessionName", session_name),
+            ("sessionId", session.id.as_str()),
+            ("browserId", session.browser_id.as_str()),
+            ("profileId", session.profile_id.as_str()),
+            ("runtimeProfile", session.profile_id.as_str()),
+        ]
+        .into_iter()
+        .any(|(field, expected)| {
+            command
+                .get(field)
+                .is_some_and(|value| value.as_str() != Some(expected))
+        }) {
+            return Err("tab_close_unowned: managed session or profile binding changed".into());
+        }
+        if let Some(path) = command.get("profile") {
+            let profile = self.catalog.profiles.get(&session.profile_id).or_else(|| {
+                self.state
+                    .disposable_profiles
+                    .get(&session.profile_id)
+                    .map(|value| &value.profile)
+            });
+            if profile.is_none_or(|profile| path.as_str() != Some(profile.user_data_dir.as_str())) {
+                return Err("tab_close_unowned: managed profile path differs".into());
+            }
+        }
+        let browser = self
+            .state
+            .browsers
+            .get(&session.browser_id)
+            .filter(|browser| {
+                browser.active_session_ids.contains(&session.id)
+                    && !self.state.idle_closed_browsers.contains_key(&browser.id)
+            })
+            .cloned()
+            .ok_or("tab_close_unowned: managed browser is unavailable")?;
+        if self.attached_stale_guard()?.is_some() {
+            return Err("tab_close_unowned: managed ownership may be stale".into());
+        }
+        let listed = self.listed_tabs.get(&session.id).filter(|list| {
+            list.browser_id == browser.id
+                && list.pid == browser.pid
+                && list.cdp_endpoint == browser.cdp_endpoint
+        });
+        let target = match (command.get("index"), command.get("targetId")) {
+            (Some(index), None) => {
+                let index = index
+                    .as_u64()
+                    .ok_or("tab_close_argument_invalid: invalid index")?;
+                listed.and_then(|list| list.targets_by_index.get(&index))
+                    .map(String::as_str)
+                    .ok_or("tab_close_argument_invalid: index is absent from the last tab list in this session")?
+            }
+            (None, Some(target)) => target
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or("tab_close_argument_invalid: invalid target ID")?,
+            _ => return Err("tab_close_argument_invalid: supply one selector".into()),
+        };
+        if command
+            .get("tabId")
+            .is_some_and(|value| value != &json!(format!("target:{target}")))
+        {
+            return Err(
+                "tab_close_selector_conflict: explicit selectors name different targets".into(),
+            );
+        }
+        let mut target_records = self
+            .state
+            .tabs
+            .values()
+            .filter(|tab| tab.target_id == target);
+        let recorded = target_records.next().cloned();
+        if target_records.next().is_some()
+            || recorded
+                .as_ref()
+                .is_some_and(|tab| tab.session_id != session.id || tab.browser_id != browser.id)
+        {
+            return Err("tab_close_unowned: target belongs to another session or browser".into());
+        }
+        let mut command = command.clone();
+        command["targetId"] = json!(target);
+        command["managedCloseUnrecordedAllowed"] = json!(false);
+        let now = current_unix_ms();
+        if let Some(tab) = recorded {
+            let mut response = None;
+            let closed = self.manager()?.close_exact_tab_preserving_browser_with(
+                &session.id,
+                &tab.id,
+                now,
+                |effects, browser, tab| {
+                    let result = effects.execute_command(
+                        browser,
+                        tab,
+                        &session.id,
+                        session_name,
+                        &command,
+                    )?;
+                    require_exact_close_receipt(&result, &tab.target_id)?;
+                    response = Some(result);
+                    Ok(())
+                },
+            )?;
+            self.commit_state()?;
+            let mut response =
+                response.ok_or("tab_close_effect_uncertain: missing close response")?;
+            response["data"]["closedTabId"] = json!(closed.closed_tab_id);
+            response["data"]["currentTabId"] = json!(closed.current_tab_id);
+            return Ok(Some(response));
+        }
+        let was_listed =
+            listed.is_some_and(|list| list.targets_by_index.values().any(|id| id == target));
+        // The worker distinguishes an unknown target from a visible target
+        // without ownership. This flag is set by the host, never the caller.
+        command["managedCloseUnrecordedAllowed"] = json!(
+            was_listed
+                && command["sessionName"] == session_name
+                && session.profile_id == super::remote_view::open::chromiumq::PROFILE
+                && browser.active_session_ids.as_slice() == [session.id.as_str()]
+        );
+        let target = ManagedBrowserTab {
+            id: String::new(),
+            target_id: target.to_owned(),
+            browser_id: browser.id.clone(),
+            session_id: session.id.clone(),
+            created_at_ms: now,
+            last_activity_at_ms: now,
+        };
+        self.effects.begin_operation(&self.persisted_state)?;
+        let mut response =
+            self.effects
+                .execute_command(&browser, &target, &session.id, session_name, &command)?;
+        require_exact_close_receipt(&response, &target.target_id)?;
+        response["data"]["attribution"] = json!("unrecorded");
+        eprintln!("tab_close attribution=unrecorded");
+        Ok(Some(response))
+    }
+
     fn execute_attached_command(
         &mut self,
         name: &str,
@@ -3516,12 +3795,16 @@ where
     ) -> Result<serde_json::Value, String> {
         use serde_json::{json, Value};
 
-        if self.state != self.persisted_state
-            || self.persistence.load_session_state()? != self.persisted_state
-            || self.effects.pending_launch_intent().is_some()
-            || !self.effects.pending_idle_retirement_ids().is_empty()
-        {
-            return Err("no_launch_browser_stale".into());
+        let window_new = command["action"] == "window_new";
+        let stale_error = |guard| {
+            if window_new {
+                window_new_stale_error(guard)
+            } else {
+                "no_launch_browser_stale".into()
+            }
+        };
+        if let Some(guard) = self.attached_stale_guard()? {
+            return Err(stale_error(guard));
         }
         let state = &self.persisted_state;
         let mut sessions = state
@@ -3529,8 +3812,11 @@ where
             .values()
             .filter(|session| session.name == name);
         let session = sessions.next().ok_or("no_launch_browser_unavailable")?;
-        if sessions.next().is_some() || session.expires_at_ms <= current_unix_ms() {
-            return Err("no_launch_browser_stale".into());
+        if sessions.next().is_some() {
+            return Err(stale_error("duplicate_name"));
+        }
+        if session.expires_at_ms <= current_unix_ms() {
+            return Err(stale_error("expired"));
         }
         let browser = state
             .browsers
@@ -3632,6 +3918,18 @@ where
         let response = self
             .effects
             .execute_command(browser, tab, &session.id, name, &command)?;
+        let session_id = session.id.clone();
+        let browser = browser.clone();
+        if window_new
+            && response["success"] == true
+            && response["data"]["confirmation_required"] != true
+        {
+            let target_id = required_string(&response["data"], "targetId")?;
+            self.register_window_target(&session_id, &browser.id, target_id)?;
+        }
+        if command["action"] == "tab_list" {
+            self.remember_tab_list(&session_id, &browser, &response);
+        }
         if !self.effects.pending_browser_activity_ids().is_empty() {
             self.commit_state()?;
         }
@@ -3684,6 +3982,9 @@ where
             &self.state.retention_policy,
         )?;
         require_managed_runtime_admission(command["action"].as_str().unwrap_or_default(), command)?;
+        if is_native_exact_tab_close(command) {
+            return self.execute_exact_tab_close(session_name, command);
+        }
         self.register_explicit_profile(command)?;
         let automatic = self.effects.admits_ordinary_sessions();
         // Existing managed tasks need the same owned, replayable tab operation
@@ -3870,6 +4171,9 @@ where
         let mut response =
             self.effects
                 .execute_command(&browser, &tab, &session.id, &session.name, command)?;
+        if command["action"] == "tab_list" {
+            self.remember_tab_list(&session.id, &browser, &response);
+        }
         if command["observeChildTabs"] == true {
             let observed = self.effects.execute_command(
                 &browser,
@@ -4665,6 +4969,26 @@ where
 
 /// Managed dispatch precedes the native action adapter, so it must enforce
 /// that adapter's admission authority before its own profile/browser effects.
+fn window_new_stale_error(guard: &str) -> String {
+    format!("no_launch_browser_stale: {guard}")
+}
+
+fn require_exact_close_receipt(response: &serde_json::Value, target: &str) -> Result<(), String> {
+    if response["success"] != true {
+        return Err(response["error"]
+            .as_str()
+            .unwrap_or("tab_close_effect_uncertain")
+            .into());
+    }
+    if response["data"]["targetId"] != target
+        || response["data"]["physicalTabClosed"] != true
+        || response["data"]["unrelatedTargetsPreserved"] != true
+    {
+        return Err("tab_close_effect_uncertain: exact physical receipt missing".into());
+    }
+    Ok(())
+}
+
 fn require_managed_runtime_admission(
     action: &str,
     command: &serde_json::Value,
@@ -5345,6 +5669,7 @@ mod tests {
                         instance_generation: uuid::Uuid::new_v4().to_string(),
                         exact_url_history_maximum_bytes: 1024,
                         native_use_cursor: 0,
+                        listed_tabs: Default::default(),
                         retained_broker_runtime: None,
                     };
                     for index in 1..=3 {
@@ -6822,6 +7147,7 @@ mod tests {
             instance_generation: uuid::Uuid::new_v4().to_string(),
             exact_url_history_maximum_bytes: 1024,
             native_use_cursor: 0,
+            listed_tabs: Default::default(),
             retained_broker_runtime: None,
         };
         let command = json!({"action":"navigate", "profileId":profile_id, "url":"about:blank"});
@@ -7271,6 +7597,7 @@ mod tests {
             instance_generation: uuid::Uuid::new_v4().to_string(),
             exact_url_history_maximum_bytes: 1024,
             native_use_cursor: 0,
+            listed_tabs: Default::default(),
             retained_broker_runtime: None,
         };
         (host, request)
@@ -7784,6 +8111,7 @@ mod tests {
                     instance_generation: uuid::Uuid::new_v4().to_string(),
                     exact_url_history_maximum_bytes: 1024,
                     native_use_cursor: 0,
+                    listed_tabs: Default::default(),
                     retained_broker_runtime: None,
                 };
                 let repository = LockedServiceStateRepository::new(JsonServiceStateStore::new(
@@ -7986,6 +8314,7 @@ mod tests {
             instance_generation: uuid::Uuid::new_v4().to_string(),
             exact_url_history_maximum_bytes: 1024,
             native_use_cursor: 0,
+            listed_tabs: Default::default(),
             retained_broker_runtime: None,
         };
         host.state.browsers.insert(
@@ -8228,6 +8557,53 @@ mod tests {
             "operator_focus_browser_unavailable"
         );
         assert_eq!(unavailable.state(), &before_focus);
+    }
+
+    #[test]
+    fn window_new_reports_the_pending_launch_and_divergence_guards() {
+        let directory = TempDirectory::new();
+        let mut host = BrowserSessionHost::load(
+            BrowserSessionJsonStore::new(&directory.0),
+            BrowserSessionEffectAdapter::new(FixtureRuntime::default()),
+            &directory.0.join("legacy.json"),
+            BrowserSessionHostConfig {
+                session_idle_timeout_ms: 300_000,
+                remote_view_desktops: Vec::new(),
+                default_disposable_policy: None,
+                exact_url_history_maximum_bytes: 0,
+            },
+        )
+        .unwrap();
+        let command = serde_json::json!({"action":"window_new"});
+        host.state
+            .shared_browser_ids
+            .insert("fixture-divergence".into());
+        let divergence = host.execute_attached_command("fixture", None, command.clone());
+        host.state = host.persisted_state.clone();
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/dev/contracts/remote-view-application-r3.v1.fixture.json"
+        ))
+        .unwrap();
+        let runtime = FixtureRuntime {
+            pending_intent: Some(BrowserLaunchIntent {
+                intent_id: "fixture-launch".into(),
+                profile_id: "fixture-profile".into(),
+                assignment: serde_json::from_value(fixture["assignment"].clone()).unwrap(),
+            }),
+            ..Default::default()
+        };
+        host.effects = BrowserSessionEffectAdapter::new(runtime);
+        let pending = host.execute_attached_command("fixture", None, command);
+
+        assert_eq!(
+            divergence.unwrap_err(),
+            "no_launch_browser_stale: divergence"
+        );
+        assert_eq!(
+            pending.unwrap_err(),
+            "no_launch_browser_stale: pending_launch"
+        );
     }
 
     #[test]

@@ -393,7 +393,7 @@ pub(crate) mod action_commands {
                 .as_u64()
                 .and_then(|index| usize::try_from(index).ok())
                 .ok_or_else(|| {
-                    "tab_close_invalid_selector: index must be a nonnegative integer".to_string()
+                    "tab_close_argument_invalid: index must be a nonnegative integer".to_string()
                 })?;
             let mgr = mgr.ok_or(
                 "tab_close_target_unproven: no attached index inventory; run tab list in the same session first",
@@ -401,7 +401,7 @@ pub(crate) mod action_commands {
             targets.push(
                 mgr.pages_list()
                     .get(index)
-                    .ok_or("tab_close_invalid_selector: index out of range")?
+                    .ok_or("tab_close_argument_invalid: index out of range")?
                     .target_id
                     .clone(),
             );
@@ -433,10 +433,42 @@ pub(crate) mod action_commands {
     }
 
     async fn handle_tab_close_inner(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-        let target_id = tab_close_target(cmd, state.browser.as_ref())?;
-        let mut effective = cmd.clone();
+        let managed_exact = state.guarded_managed_tab.as_ref().filter(|tab| {
+            super::super::browser_session_host::has_explicit_tab_close_selector(cmd)
+                && cmd["targetId"] == tab.target_id
+                && !super::super::actions::no_launch_requested(cmd)
+        });
         let service_owned =
             cmd.get("connectionInstanceId").is_some() || cmd.get("serviceTabHandle").is_some();
+        if state.browser_session_manager_owned
+            && super::super::browser_session_host::has_explicit_tab_close_selector(cmd)
+            && managed_exact.is_none()
+            && !service_owned
+            && !super::super::actions::no_launch_requested(cmd)
+        {
+            return Err(
+                "tab_close_target_unproven: managed explicit close requires an owner binding"
+                    .into(),
+            );
+        }
+        let (target_id, listed_index) = if let Some(tab) = managed_exact {
+            // The session host bound any supplied index to the last list. The
+            // physical preflight checks the current index without retargeting.
+            let index = cmd
+                .get("index")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|index| usize::try_from(index).ok())
+                        .ok_or("tab_close_argument_invalid: invalid listed index")
+                })
+                .transpose()?;
+            (tab.target_id.clone(), index)
+        } else {
+            (tab_close_target(cmd, state.browser.as_ref())?, None)
+        };
+        let managed_exact = managed_exact.is_some();
+        let mut effective = cmd.clone();
         if service_owned {
             if let Some(handle) = cmd.get("serviceTabHandle").and_then(Value::as_object) {
                 validate_service_tab_handle_for_daemon(handle, cmd, state)?;
@@ -468,12 +500,32 @@ pub(crate) mod action_commands {
             crate::native::service_probe::ensure_retained_service_tab_browser(&effective, state)
                 .await?;
         }
+        let service_ownership_guard = if managed_exact && !service_owned {
+            // Fence service ownership through the effect. A concurrent child
+            // acquisition must not turn the listed native target into a peer.
+            let guard = LockedServiceStateRepository::default_json()?.hold_snapshot_for_effect()?;
+            if guard.state.tabs.values().any(|tab| {
+                tab.target_id.as_deref() == Some(&target_id)
+                    && (tab.profile_access.is_some()
+                        || tab
+                            .owner_session_id
+                            .as_deref()
+                            .is_some_and(|id| id != state.session_id))
+                    && tab.lifecycle != super::super::service_model::TabLifecycle::Closed
+            }) {
+                return Err("tab_close_unowned: target belongs to a service child or peer".into());
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let result = state
             .browser
             .as_mut()
             .ok_or("Browser not launched")?
-            .tab_close_target_id_for_release(&target_id)
+            .close_attached_target(&target_id, listed_index)
             .await?;
+        drop(service_ownership_guard);
         state.ref_map.clear();
         state.iframe_sessions.clear();
         state.active_frame_id = None;

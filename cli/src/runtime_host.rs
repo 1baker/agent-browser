@@ -99,6 +99,11 @@ pub(crate) fn take_lane_config(command: &mut Value) -> Result<Option<RuntimeLane
 /// control-plane metadata instead of becoming caller-visible action fields.
 pub(crate) fn command_accepts_lane_profile_defaults(command: &Value) -> bool {
     let action = command.get("action").and_then(Value::as_str).unwrap_or("");
+    if command.get("sessionName").is_some()
+        && crate::native::browser_session_host::is_native_exact_tab_close(command)
+    {
+        return false;
+    }
     // Native managed admission owns disposable selection and name-based reuse.
     // Cached daemon defaults must not become an implicit catalog constraint.
     if crate::native::browser_session_remote_view::remote_view_settings_present()

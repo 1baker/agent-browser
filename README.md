@@ -1880,7 +1880,9 @@ agent-browser network har stop [output.har]    # Stop and save HAR (temp path if
 
 For an owner-managed session, creating a tab after an owner restart reconnects to its verified live browser and preserves existing tabs.
 
-Run `tab list` in the same session to see the indexes for `tab close <n>`.
+Run `tab list --json` in the same managed session to see the indexes and target IDs.
+`tab close <n>` checks that the index still identifies the target from the last list.
+Use `tab close --target <targetId>` to close an exact target.
 A successful tab close prints `Tab closed` with the URL host when available.
 If `tab new` reports `chromiumq_attachment_unresolved` after the last task tab
 closes, run `chromiumQ --json` and pass its `sessionName` to
@@ -1890,7 +1892,8 @@ closes, run `chromiumQ --json` and pass its `sessionName` to
 agent-browser tab                     # List tabs
 agent-browser tab new [url]           # New tab (optionally with URL)
 agent-browser tab <n>                 # Switch to tab n
-agent-browser tab close [n]           # Close tab
+agent-browser tab close [n]           # Close the current tab or a listed index
+agent-browser tab close --target <targetId>  # Close the exact target
 agent-browser window new              # New window
 agent-browser window new <url> --same-profile  # New window in the current profile
 ```
@@ -2768,7 +2771,7 @@ agent-browser tab list
 agent-browser tab list --verbose
 ```
 
-`tab list --verbose` includes each tab's `targetId` and `sessionId`, which are useful when debugging daemon, CDP, or tab-tracking issues.
+`tab list --json` includes each tab's `targetId`. Add `--verbose` to include its CDP `sessionId` for debugging.
 
 In a managed session, `tab list` reports a stale selection when the selected
 target is gone. The list shows tracked tabs that are still present and leaves
