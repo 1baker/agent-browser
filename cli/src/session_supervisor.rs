@@ -287,8 +287,60 @@ fn systemd_quote(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+#[derive(Debug)]
+enum SupervisorCommandError {
+    General(String),
+    LanePreflight(Vec<LanePreflight>),
+}
+
+impl From<String> for SupervisorCommandError {
+    fn from(error: String) -> Self {
+        Self::General(error)
+    }
+}
+
+impl SupervisorCommandError {
+    fn diagnostic(&self) -> Value {
+        match self {
+            Self::General(error) => json!({
+                "success": false,
+                "type": "session_supervisor_error",
+                "error": error,
+            }),
+            Self::LanePreflight(lanes) => {
+                let occupied = lanes
+                    .iter()
+                    .any(|lane| matches!(lane.state, LanePreflightState::Occupied { .. }));
+                let (kind, message) = if occupied {
+                    (
+                        "lane_port_occupied",
+                        "A configured lane port is already occupied.",
+                    )
+                } else {
+                    (
+                        "lane_preflight_failed",
+                        "A configured lane did not pass preflight.",
+                    )
+                };
+                json!({
+                    "success": false,
+                    "type": kind,
+                    "error": message,
+                    "lanes": lanes,
+                })
+            }
+        }
+    }
+}
+
 pub(crate) fn run_session_supervisor(args: &[String], json_mode: bool) -> i32 {
-    match run_session_supervisor_inner(args) {
+    let result = match supervisor_operation(args) {
+        Some((_, "run-host")) if cfg!(target_os = "linux") => default_paths()
+            .map_err(SupervisorCommandError::from)
+            .and_then(|paths| run_supervised_host(&paths)),
+        _ => run_session_supervisor_inner(args).map_err(SupervisorCommandError::from),
+    };
+    match result {
         Ok(report) => {
             if json_mode {
                 println!(
@@ -302,36 +354,31 @@ pub(crate) fn run_session_supervisor(args: &[String], json_mode: bool) -> i32 {
             0
         }
         Err(error) => {
+            let diagnostic = error.diagnostic();
             if json_mode {
-                println!(
-                    "{}",
-                    serde_json::to_string(&json!({
-                        "success": false,
-                        "type": "session_supervisor_error",
-                        "error": error,
-                    }))
-                    .unwrap_or_else(|_| "{\"success\":false}".to_string())
-                );
+                println!("{diagnostic}");
+            } else if let SupervisorCommandError::General(message) = error {
+                eprintln!("{message}");
             } else {
-                eprintln!("{error}");
+                eprintln!("{diagnostic}");
             }
             1
         }
     }
 }
 
+fn supervisor_operation(args: &[String]) -> Option<(usize, &str)> {
+    let base = args
+        .windows(2)
+        .position(|window| window[0] == "session" && window[1] == "supervisor")?;
+    Some((base, args.get(base + 2)?.as_str()))
+}
+
 fn run_session_supervisor_inner(args: &[String]) -> Result<Value, String> {
     if !cfg!(target_os = "linux") {
         return Err("unsupported: named session supervision currently requires Linux".to_string());
     }
-    let base = args
-        .windows(2)
-        .position(|window| window[0] == "session" && window[1] == "supervisor")
-        .ok_or_else(supervisor_usage)?;
-    let operation = args
-        .get(base + 2)
-        .map(String::as_str)
-        .ok_or_else(supervisor_usage)?;
+    let (base, operation) = supervisor_operation(args).ok_or_else(supervisor_usage)?;
     #[cfg(target_os = "linux")]
     if operation == "run-ordinary-host" {
         if base != 0 {
@@ -340,9 +387,6 @@ fn run_session_supervisor_inner(args: &[String]) -> Result<Value, String> {
         return ordinary_provision::run_ordinary_entry(&args[3..]);
     }
     let paths = default_paths()?;
-    if operation == "run-host" {
-        return run_supervised_host(&paths);
-    }
     if operation == "recover-host" {
         return match parse_recover_host_request(args, base)? {
             RecoverHostRequest::DryRun => {
@@ -1093,26 +1137,121 @@ fn remove_supervisor(paths: &SessionSupervisorPaths, session: &str) -> Result<Va
     }))
 }
 
-fn run_supervised_host(paths: &SessionSupervisorPaths) -> Result<Value, String> {
-    let manifests = supervised_manifests(paths)?;
-    let manifest = manifests
-        .first()
-        .ok_or("runtime_host_supervisor_empty: no lane manifests are installed")?;
-    let passive_start = env::var_os(crate::native::daemon::DEV_TRANSITION_ENV).is_some();
-    for candidate in &manifests {
-        verify_manifest_executable(candidate)?;
-        if !passive_start {
-            let listener =
-                TcpListener::bind(("127.0.0.1", candidate.stream_port)).map_err(|error| {
-                    format!(
-                        "port_conflict: loopback port {} for lane {} is unavailable: {error}",
-                        candidate.stream_port, candidate.session
-                    )
-                })?;
-            drop(listener);
-        }
+#[derive(Debug, Serialize)]
+struct LanePreflight {
+    session: String,
+    port: u16,
+    #[serde(flatten)]
+    state: LanePreflightState,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum LanePreflightState {
+    Available,
+    Occupied {
+        owner: &'static str,
+        pid: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pid_reason: Option<&'static str>,
+        exe_sha256: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exe_sha256_reason: Option<&'static str>,
+    },
+    Error {
+        error: String,
+    },
+}
+
+fn preflight_supervised_lanes(
+    manifests: &[SessionSupervisorManifest],
+    verify_executable: impl Fn(&SessionSupervisorManifest) -> Result<(), String>,
+) -> Result<(), SupervisorCommandError> {
+    let lanes: Vec<_> = manifests
+        .iter()
+        .map(|manifest| {
+            let executable = verify_executable(manifest);
+            let state = match TcpListener::bind(("127.0.0.1", manifest.stream_port)) {
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    occupied_lane_owner(manifest)
+                }
+                Err(error) => LanePreflightState::Error {
+                    error: error.to_string(),
+                },
+                Ok(_) => match executable {
+                    Ok(()) => LanePreflightState::Available,
+                    Err(error) => LanePreflightState::Error { error },
+                },
+            };
+            LanePreflight {
+                session: manifest.session.clone(),
+                port: manifest.stream_port,
+                state,
+            }
+        })
+        .collect();
+    if lanes
+        .iter()
+        .any(|lane| !matches!(lane.state, LanePreflightState::Available))
+    {
+        return Err(SupervisorCommandError::LanePreflight(lanes));
     }
-    if !passive_start {
+    Ok(())
+}
+
+/// Attribute a busy port only when existing process and listener evidence
+/// agree. A failed bind alone proves occupancy and supplies no PID or digest.
+fn occupied_lane_owner(manifest: &SessionSupervisorManifest) -> LanePreflightState {
+    let verified = crate::connection::load_daemon_process_identity(&manifest.session)
+        .ok()
+        .and_then(|identity| {
+            let pid = identity.pid;
+            let proves_owner = || {
+                crate::process_identity::recorded_process_is_running(&identity) == Ok(true)
+                    && crate::runtime_host_supervisor_takeover::verify_tcp_listener_owner(
+                        pid,
+                        manifest.stream_port,
+                    )
+                    .is_ok()
+            };
+            if !proves_owner() {
+                return None;
+            }
+            let digest = sha256_file(Path::new(&format!("/proc/{pid}/exe"))).ok();
+            proves_owner().then_some((pid, digest))
+        });
+    match verified {
+        Some((pid, exe_sha256)) => LanePreflightState::Occupied {
+            owner: "verified",
+            pid: Some(pid),
+            pid_reason: None,
+            exe_sha256_reason: exe_sha256
+                .is_none()
+                .then_some("listener_executable_unavailable"),
+            exe_sha256,
+        },
+        None => LanePreflightState::Occupied {
+            owner: "unverified",
+            pid: None,
+            pid_reason: Some("listener_owner_unproven"),
+            exe_sha256: None,
+            exe_sha256_reason: Some("listener_owner_unproven"),
+        },
+    }
+}
+
+fn run_supervised_host(paths: &SessionSupervisorPaths) -> Result<Value, SupervisorCommandError> {
+    let manifests = supervised_manifests(paths)?;
+    let manifest = manifests.first().ok_or_else(|| {
+        "runtime_host_supervisor_empty: no lane manifests are installed".to_string()
+    })?;
+    let passive_start = env::var_os(crate::native::daemon::DEV_TRANSITION_ENV).is_some();
+    if passive_start {
+        for candidate in &manifests {
+            verify_manifest_executable(candidate)?;
+        }
+    } else {
+        preflight_supervised_lanes(&manifests, verify_manifest_executable)?;
         let executable = env::current_exe()
             .map_err(|error| format!("could not resolve current executable: {error}"))?;
         crate::workstation_install::load_supervised_runtime_remote_view(&executable)?;
@@ -1864,6 +2003,155 @@ mod tests {
                 installed_by: "agent-browser session supervisor install".to_string(),
             },
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn occupied_lane_port_refuses_typed() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            crate::runtime_host::RUNTIME_HOST_ENV,
+        ]);
+        let root = env::temp_dir().join(format!("ab-port-{}", uuid::Uuid::new_v4()));
+        guard.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "0");
+        fs::create_dir(&root).unwrap();
+        let busy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let free = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let invalid = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut available_lane = manifest();
+        available_lane.session = "available".into();
+        available_lane.stream_port = free.local_addr().unwrap().port();
+        let mut error_lane = manifest();
+        error_lane.session = "drifted".into();
+        error_lane.stream_port = invalid.local_addr().unwrap().port();
+        let mut occupied_lane = manifest();
+        occupied_lane.session = "occupied".into();
+        occupied_lane.stream_port = busy.local_addr().unwrap().port();
+        drop((free, invalid));
+
+        let diagnostic =
+            preflight_supervised_lanes(&[available_lane, occupied_lane, error_lane], |lane| {
+                if lane.session == "drifted" {
+                    Err("executable_drift: fixture".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err()
+            .diagnostic();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(diagnostic["type"], "lane_port_occupied");
+        let lanes = diagnostic["lanes"].as_array().unwrap();
+        assert_eq!(lanes.len(), 3);
+        assert_eq!(lanes[0]["session"], "available");
+        assert_eq!(lanes[0]["status"], "available");
+        assert_eq!(lanes[1]["session"], "occupied");
+        assert_eq!(lanes[1]["status"], "occupied");
+        assert_eq!(lanes[1]["port"], busy.local_addr().unwrap().port());
+        assert_eq!(lanes[1]["owner"], "unverified");
+        assert_eq!(lanes[1].get("pid"), Some(&Value::Null));
+        assert_eq!(lanes[1].get("exe_sha256"), Some(&Value::Null));
+        assert_eq!(lanes[1]["pid_reason"], "listener_owner_unproven");
+        assert_eq!(lanes[1]["exe_sha256_reason"], "listener_owner_unproven");
+        assert_eq!(lanes[2]["session"], "drifted");
+        assert_eq!(lanes[2]["status"], "error");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn occupied_lane_port_rejects_owner_with_stale_process_identity() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            crate::runtime_host::RUNTIME_HOST_ENV,
+        ]);
+        let root = env::temp_dir().join(format!("ab-port-{}", uuid::Uuid::new_v4()));
+        guard.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "0");
+        fs::create_dir(&root).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut lane = manifest();
+        lane.stream_port = listener.local_addr().unwrap().port();
+        let mut identity =
+            crate::process_identity::capture_process_identity(std::process::id(), None, None)
+                .unwrap();
+        identity.start_token.push_str("-stale");
+        crate::connection::write_daemon_process_identity(&lane.session, &identity).unwrap();
+
+        let diagnostic = preflight_supervised_lanes(&[lane], |_| Ok(()))
+            .unwrap_err()
+            .diagnostic();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(diagnostic["type"], "lane_port_occupied");
+        let occupied = &diagnostic["lanes"][0];
+        assert_eq!(occupied["owner"], "unverified");
+        assert_eq!(occupied.get("pid"), Some(&Value::Null));
+        assert_eq!(occupied.get("exe_sha256"), Some(&Value::Null));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn occupied_lane_port_sends_zero_signals_to_protected_chrome_fixture() {
+        use std::io::{BufRead, BufReader};
+        use std::os::fd::OwnedFd;
+
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            crate::runtime_host::RUNTIME_HOST_ENV,
+        ]);
+        let root = env::temp_dir().join(format!("ab-port-{}", uuid::Uuid::new_v4()));
+        guard.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "0");
+        fs::create_dir(&root).unwrap();
+        // A signal-recording shell stands in for Chrome. Its inherited
+        // listener makes the process the actual owner of this fixture's port.
+        let chrome = root.join("chrome");
+        fs::copy("/bin/sh", &chrome).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut lane = manifest();
+        lane.stream_port = listener.local_addr().unwrap().port();
+        let socket: OwnedFd = listener.into();
+        let mut canary = Command::new(&chrome)
+            .args([
+                "-c",
+                "trap 'echo signal' HUP INT QUIT TERM USR1 USR2; echo ready; read ignored || :",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(socket))
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(canary.stdout.take().unwrap());
+        let mut ready = String::new();
+        output.read_line(&mut ready).unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let identity = crate::process_identity::capture_process_identity(
+            canary.id(),
+            Some(&chrome),
+            Some("chrome"),
+        )
+        .unwrap();
+        crate::connection::write_daemon_process_identity(&lane.session, &identity).unwrap();
+
+        let diagnostic = preflight_supervised_lanes(&[lane], |_| Ok(()))
+            .unwrap_err()
+            .diagnostic();
+        let remains_alive = canary.try_wait().unwrap().is_none();
+        drop(canary.stdin.take());
+        let outcome = canary.wait().unwrap();
+        let mut signals = String::new();
+        output.read_to_string(&mut signals).unwrap();
+        let expected_sha = sha256_file(&chrome).unwrap();
+        fs::remove_dir_all(root).unwrap();
+
+        assert!(remains_alive);
+        assert!(outcome.success());
+        assert!(signals.is_empty(), "{signals:?}");
+        assert_eq!(diagnostic["type"], "lane_port_occupied");
+        let occupied = &diagnostic["lanes"][0];
+        assert_eq!(occupied["owner"], "verified");
+        assert_eq!(occupied["pid"], identity.pid);
+        assert_eq!(occupied["exe_sha256"], expected_sha);
     }
 
     #[test]
