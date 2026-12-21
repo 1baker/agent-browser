@@ -112,6 +112,28 @@ fn print_json_error(message: impl AsRef<str>) {
     }));
 }
 
+fn daemon_startup_error_details(error: &str) -> Option<serde_json::Value> {
+    use runtime_host_supervisor_takeover::{AUTOSPAWN_TAKEOVER_ERROR, AUTOSPAWN_TAKEOVER_RETRY_MS};
+    (error == AUTOSPAWN_TAKEOVER_ERROR).then(|| {
+        json!({
+            "success": false,
+            "type": "runtime_takeover_in_progress",
+            "error": error,
+            "retryAfterMs": AUTOSPAWN_TAKEOVER_RETRY_MS,
+        })
+    })
+}
+
+fn print_daemon_startup_error(error: &str, json_mode: bool) {
+    if !json_mode {
+        eprintln!("{} {}", color::error_indicator(), error);
+    } else if let Some(diagnostic) = daemon_startup_error_details(error) {
+        print_json_value(diagnostic);
+    } else {
+        print_json_error(error);
+    }
+}
+
 fn format_service_watch_line(resp: &connection::Response) -> String {
     let Some(data) = resp.data.as_ref() else {
         return "service status unavailable".to_string();
@@ -1394,11 +1416,7 @@ fn run_runtime_command(clean: &[String], flags: &Flags) {
             let daemon_result = match ensure_daemon(&flags.session, &daemon_opts) {
                 Ok(result) => result,
                 Err(e) => {
-                    if flags.json {
-                        print_json_error(e);
-                    } else {
-                        eprintln!("{} {}", color::error_indicator(), e);
-                    }
+                    print_daemon_startup_error(&e, flags.json);
                     exit(1);
                 }
             };
@@ -3465,11 +3483,7 @@ fn main() {
     let daemon_result = match ensure_daemon(&flags.session, &daemon_opts) {
         Ok(result) => result,
         Err(e) => {
-            if flags.json {
-                print_json_error(e);
-            } else {
-                eprintln!("{} {}", color::error_indicator(), e);
-            }
+            print_daemon_startup_error(&e, flags.json);
             exit(1);
         }
     };

@@ -1572,7 +1572,7 @@ pub(crate) fn verify_ipv4_loopback_listener_owner(
     Ok(expected)
 }
 
-fn verify_tcp_listener_owner(pid: u32, port: u16) -> Result<(), String> {
+pub(crate) fn verify_tcp_listener_owner(pid: u32, port: u16) -> Result<(), String> {
     let expected = tcp_listener_inodes(port)?;
     if expected.is_empty() || !expected.is_subset(&socket_inodes_for_pid(pid)?) {
         return Err("runtime_host_takeover_tcp_listener_owner_unproven".into());
@@ -1960,8 +1960,37 @@ fn transaction_path() -> Result<PathBuf, String> {
         .ok_or_else(|| "supervisor_takeover_home_unavailable".to_string())
 }
 
+pub(crate) const AUTOSPAWN_TAKEOVER_ERROR: &str =
+    "runtime_takeover_in_progress: retry when the supervisor takeover clears";
+pub(crate) const AUTOSPAWN_TAKEOVER_RETRY_MS: u64 = 1000;
+
+/// Keep the same lock as takeover through client startup. Reading the journal
+/// without holding this guard leaves a gap between the check and the spawn.
+pub(crate) fn acquire_client_autospawn_lock() -> Result<File, String> {
+    let state_path = transaction_path()?;
+    let lock = try_acquire_takeover_lock(&state_path)?.ok_or(AUTOSPAWN_TAKEOVER_ERROR)?;
+    match fs::read(&state_path) {
+        Ok(bytes) if !decode_transaction(&bytes)?.state.is_terminal() => {
+            return Err(AUTOSPAWN_TAKEOVER_ERROR.into());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "supervisor_takeover_transaction_unreadable:{error}"
+            ))
+        }
+    }
+    Ok(lock)
+}
+
 fn acquire_takeover_lock() -> Result<File, String> {
-    let path = transaction_path()?.with_extension("json.lock");
+    try_acquire_takeover_lock(&transaction_path()?)?
+        .ok_or_else(|| "supervisor_takeover_lock_unavailable:lock busy".to_string())
+}
+
+fn try_acquire_takeover_lock(state_path: &Path) -> Result<Option<File>, String> {
+    let path = state_path.with_extension("json.lock");
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("supervisor_takeover_lock_directory_failed:{error}"))?;
@@ -1974,9 +2003,13 @@ fn acquire_takeover_lock() -> Result<File, String> {
         .write(true)
         .open(&path)
         .map_err(|error| format!("supervisor_takeover_lock_open_failed:{error}"))?;
-    file.try_lock()
-        .map_err(|error| format!("supervisor_takeover_lock_unavailable:{error}"))?;
-    Ok(file)
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(format!("supervisor_takeover_lock_unavailable:{error}"))
+        }
+    }
 }
 
 fn write_transaction(transaction: &SupervisorTakeoverTransaction) -> Result<(), String> {
@@ -1984,12 +2017,14 @@ fn write_transaction(transaction: &SupervisorTakeoverTransaction) -> Result<(), 
 }
 
 fn read_transaction() -> Result<SupervisorTakeoverTransaction, String> {
-    let path = transaction_path()?;
-    let transaction: SupervisorTakeoverTransaction = serde_json::from_slice(
-        &fs::read(&path)
-            .map_err(|error| format!("supervisor_takeover_transaction_unreadable:{error}"))?,
-    )
-    .map_err(|error| format!("supervisor_takeover_transaction_invalid:{error}"))?;
+    let bytes = fs::read(transaction_path()?)
+        .map_err(|error| format!("supervisor_takeover_transaction_unreadable:{error}"))?;
+    decode_transaction(&bytes)
+}
+
+fn decode_transaction(bytes: &[u8]) -> Result<SupervisorTakeoverTransaction, String> {
+    let transaction: SupervisorTakeoverTransaction = serde_json::from_slice(bytes)
+        .map_err(|error| format!("supervisor_takeover_transaction_invalid:{error}"))?;
     if transaction.schema_version != TRANSACTION_SCHEMA_VERSION {
         return Err("supervisor_takeover_transaction_schema_unsupported".to_string());
     }
@@ -2176,6 +2211,94 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn takeover_fences_client_autospawn_before_host_bind() {
+        use crate::connection::{ensure_daemon_with_start, DaemonOptions};
+        use std::cell::RefCell;
+        use std::net::TcpListener;
+
+        let root = std::env::temp_dir().join(format!("abt-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let state_file = root.join("supervisor-takeover.json");
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            crate::runtime_host::RUNTIME_HOST_ENV,
+            "AGENT_BROWSER_RUNTIME_HOST_SUPERVISOR_TAKEOVER_STATE",
+        ]);
+        guard.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "1");
+        guard.set(
+            "AGENT_BROWSER_RUNTIME_HOST_SUPERVISOR_TAKEOVER_STATE",
+            state_file.to_str().unwrap(),
+        );
+        let mut transaction = SupervisorTakeoverTransaction {
+            schema_version: TRANSACTION_SCHEMA_VERSION.into(),
+            transaction_id: "takeover-fixture".into(),
+            revision: 1,
+            state: SupervisorTakeoverState::OperatorRecoveryRequired,
+            plan_digest: "a".repeat(64),
+            source_backend: selected_backend(root.clone()),
+            source_process_identity: RecordedProcessIdentity {
+                pid: 41,
+                start_token: "fixture".into(),
+                executable_path: None,
+                browser_family: None,
+            },
+            supervisor_manifest_digest: "b".repeat(64),
+            created_at: "fixture".into(),
+            updated_at: "fixture".into(),
+            replacement_pid: None,
+            accepted_ingress_revision: None,
+            failure: None,
+            parent_admission_transaction_id: None,
+            supersession: None,
+        };
+        write_transaction(&transaction).unwrap();
+
+        let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+        let spawned = RefCell::new(None);
+        let flags = crate::flags::parse_flags(&[]);
+        let options = DaemonOptions::from_flags(&flags);
+        let client = ensure_daemon_with_start("fixture-takeover", &options, |_, _| {
+            spawned.replace(Some(TcpListener::bind(address).unwrap()));
+            Err("fixture daemon grabbed the port".into())
+        });
+        let replacement = TcpListener::bind(address);
+        let spawn_count = usize::from(spawned.borrow().is_some());
+        drop(spawned);
+        assert!(replacement.is_ok(), "port_conflict: {replacement:?}");
+        assert_eq!(spawn_count, 0);
+        let error = client.err().unwrap();
+        let diagnostic = crate::daemon_startup_error_details(&error).unwrap();
+        assert_eq!(diagnostic["type"], "runtime_takeover_in_progress");
+        assert_eq!(diagnostic["retryAfterMs"], 1000);
+        drop(replacement);
+
+        for state in [
+            SupervisorTakeoverState::Accepted,
+            SupervisorTakeoverState::ClosedZeroEffect,
+            SupervisorTakeoverState::SupersededSourceExited,
+        ] {
+            transaction.state = state;
+            write_transaction(&transaction).unwrap();
+            assert!(acquire_client_autospawn_lock().is_ok(), "{state:?}");
+        }
+
+        // Lock acquisition itself fences the interval before journal creation.
+        fs::remove_file(state_file).unwrap();
+        let takeover = acquire_takeover_lock().unwrap();
+        assert_eq!(
+            acquire_client_autospawn_lock().unwrap_err(),
+            AUTOSPAWN_TAKEOVER_ERROR
+        );
+        drop(takeover);
+        assert!(acquire_client_autospawn_lock().is_ok());
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn selected_backend(socket_dir: PathBuf) -> RuntimeHostBackend {

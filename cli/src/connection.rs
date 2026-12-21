@@ -1141,7 +1141,7 @@ pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult
     ensure_daemon_with_start(session, opts, start_daemon)
 }
 
-fn ensure_daemon_with_start(
+pub(crate) fn ensure_daemon_with_start(
     session: &str,
     opts: &DaemonOptions,
     start: impl FnOnce(&str, &DaemonOptions) -> Result<DaemonResult, String>,
@@ -1215,6 +1215,11 @@ fn ensure_daemon_with_start(
         }
     }
 
+    let _takeover_lock = if cfg!(target_os = "linux") && crate::runtime_host::admission_enabled() {
+        Some(crate::runtime_host_supervisor_takeover::acquire_client_autospawn_lock()?)
+    } else {
+        None
+    };
     start(session, opts)
 }
 
