@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 
 const FAILURE: &str = "post_commit_reconciliation_failed";
+const SHADOW_SELECTED: &str = "reconcile_forward_shadow_selected";
+const MANAGED_SELECTED: &str = "reconcile_forward_managed_selected";
 
 struct Request {
     guard: InstallTransactionMutationGuard,
@@ -223,6 +225,25 @@ fn execute(
 ) -> Result<Value, String> {
     let (ledger, transaction) = load_guarded_install_transaction(root, &request.guard)?;
     if !eligible(&transaction) {
+        if transaction.schema_version == crate::runtime_adoption::RUNTIME_ADOPTION_SCHEMA_VERSION
+            && transaction.state == UpgradeTransactionState::Accepted
+            && transaction.stop_reason.is_none()
+            && transaction.terminal_result.as_deref() == Some("accepted")
+            && matches!(
+                transaction.dashboard_validation_summary.as_deref(),
+                Some(SHADOW_SELECTED | MANAGED_SELECTED)
+            )
+        {
+            return resume_admission(
+                root,
+                request,
+                ingress,
+                dashboard,
+                supervisor,
+                probes,
+                &transaction,
+            );
+        }
         return Err("reconcile_forward_transaction_not_eligible".into());
     }
     let paths = install_paths(root);
@@ -380,8 +401,8 @@ fn execute(
     accepted.stop_reason = None;
     accepted.dashboard_validation_summary = Some(
         match dashboard_plan {
-            DashboardPlan::Shadow { .. } => "reconcile_forward_shadow_selected",
-            DashboardPlan::Managed(_) => "reconcile_forward_managed_selected",
+            DashboardPlan::Shadow { .. } => SHADOW_SELECTED,
+            DashboardPlan::Managed(_) => MANAGED_SELECTED,
         }
         .into(),
     );
@@ -446,6 +467,130 @@ fn execute(
     report["changed"] = true.into();
     report["revision"] = accepted.revision.into();
     report["state"] = "accepted".into();
+    report["admissionDraining"] = false.into();
+    Ok(report)
+}
+
+fn resume_admission(
+    root: &Path,
+    request: &Request,
+    ingress: &RuntimeHostIngressRepository,
+    dashboard: &DashboardIngressRepository,
+    supervisor: &SessionSupervisorPaths,
+    probes: &impl RecoveryHost,
+    transaction: &UpgradeTransaction,
+) -> Result<Value, String> {
+    const NOT_ELIGIBLE: &str = "reconcile_forward_transaction_not_eligible";
+    const NOT_APPLIED: &str = "reconcile_forward_resume_not_applied";
+
+    let drain_path = root.join(".agent-browser/runtime-adoption/admission-drain.json");
+    let drain_bytes = fs::read(&drain_path).map_err(|_| NOT_ELIGIBLE)?;
+    let drain: RuntimeAdmissionDrain =
+        serde_json::from_slice(&drain_bytes).map_err(|_| NOT_ELIGIBLE)?;
+    if drain.schema_version != transaction.schema_version {
+        return Err(NOT_ELIGIBLE.into());
+    }
+    if drain.transaction_id != transaction.transaction_id
+        || drain.candidate_generation_id != transaction.candidate_generation_id
+        || Some(drain.transaction_revision) != transaction.revision.checked_sub(1)
+    {
+        return Err("reconcile_forward_resume_drain_mismatch".into());
+    }
+
+    let paths = install_paths(root);
+    let candidate = candidate_identity(transaction, request)?;
+    let executable = selected_executable(root, &paths, transaction)?;
+    let host = ingress.observe()?;
+    require_runtime_peer(&host, transaction, candidate, probes)?;
+    let chrome_start_token = probes.chrome_token(request.chrome_pid)?;
+    let manifests =
+        session_supervisor::supervised_manifests(supervisor).map_err(|_| NOT_APPLIED)?;
+    let check_manifests = || {
+        require_manifests(supervisor, &paths, transaction, &executable, &manifests)
+            .map_err(|_| NOT_APPLIED)
+    };
+    check_manifests()?;
+    if manifests.iter().any(|manifest| {
+        Path::new(&manifest.executable_path) != executable
+            || manifest.executable_sha256 != transaction.candidate_binary_sha256
+    }) {
+        return Err(NOT_APPLIED.into());
+    }
+
+    let check_dashboard = |state: &DashboardIngressRegistry| -> Result<(), String> {
+        let backend = state.selected_backend();
+        if backend.generation_id != transaction.candidate_generation_id {
+            return Err(NOT_APPLIED.into());
+        }
+        // Both routes serve the same executable identity through the manifest endpoint.
+        verify_shadow(backend, &executable, &transaction.candidate_binary_sha256)
+            .map_err(|_| NOT_APPLIED.into())
+    };
+    let dashboard_state = dashboard.load()?;
+    check_dashboard(&dashboard_state)?;
+
+    let recovery_digest = workstation_bytes_sha256(
+        &serde_json::to_vec(&(
+            transaction,
+            &drain_bytes,
+            &host,
+            request.chrome_pid,
+            &chrome_start_token,
+            &manifests,
+            &dashboard_state,
+        ))
+        .map_err(|_| "reconcile_forward_digest_encoding_failed")?,
+    );
+    let mut report = serde_json::json!({
+        "success": true,
+        "action": "reconcile-forward",
+        "resume": true,
+        "changed": false,
+        "transactionId": transaction.transaction_id,
+        "state": transaction.state,
+        "revision": transaction.revision,
+        "selectedGenerationId": transaction.candidate_generation_id,
+        "admissionDraining": true,
+        "recoveryDigest": recovery_digest,
+    });
+    let Some(expected) = &request.recovery_digest else {
+        return Ok(report);
+    };
+    if expected != &recovery_digest {
+        return Err("reconcile_forward_recovery_digest_changed".into());
+    }
+
+    if selected_executable(root, &paths, transaction)? != executable {
+        return Err("reconcile_forward_selected_generation_changed".into());
+    }
+    let observed_host = ingress.observe()?;
+    if observed_host != host {
+        return Err("reconcile_forward_runtime_ingress_changed".into());
+    }
+    require_runtime_peer(&observed_host, transaction, candidate, probes)?;
+    check_manifests()?;
+    let current_dashboard = dashboard.load()?;
+    check_dashboard(&current_dashboard)?;
+    if current_dashboard != dashboard_state {
+        return Err("reconcile_forward_dashboard_cas_conflict".into());
+    }
+    if &load_guarded_install_transaction(root, &request.guard)?.1 != transaction {
+        return Err("reconcile_forward_ledger_changed".into());
+    }
+    if probes.chrome_token(request.chrome_pid).as_deref() != Ok(chrome_start_token.as_str()) {
+        return Err("reconcile_forward_chrome_identity_changed".into());
+    }
+    if fs::read(&drain_path).as_deref().ok() != Some(drain_bytes.as_slice()) {
+        return Err("reconcile_forward_admission_changed".into());
+    }
+    fs::remove_file(&drain_path)
+        .map_err(display_io("reopen exact runtime admission", &drain_path))?;
+
+    if probes.chrome_token(request.chrome_pid).as_deref() != Ok(chrome_start_token.as_str()) {
+        restore_admission_after_chrome_change(&drain_path, transaction, transaction.revision)?;
+        return Err("reconcile_forward_chrome_identity_changed".into());
+    }
+    report["changed"] = true.into();
     report["admissionDraining"] = false.into();
     Ok(report)
 }
