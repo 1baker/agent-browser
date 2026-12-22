@@ -227,7 +227,7 @@ fn execute(
     }
     let paths = install_paths(root);
     let drain_path = root.join(".agent-browser/runtime-adoption/admission-drain.json");
-    require_drain(&drain_path, &transaction)?;
+    let original_drain = require_drain(&drain_path, &transaction)?;
     let candidate = candidate_identity(&transaction, request)?;
     let generation = &transaction.candidate_generation_id;
     let executable = selected_executable(root, &paths, &transaction)?;
@@ -412,16 +412,35 @@ fn execute(
             .map_err(display_io("reopen exact runtime admission", &drain_path))?;
         Ok(())
     };
+    let persist_revert = |reverted: &mut UpgradeTransaction| {
+        persist_upgrade_transition(
+            &ledger,
+            reverted,
+            UpgradeTransactionState::OperatorRecoveryRequired,
+            "reconcile_forward_reverted",
+        )
+    };
     if let Err(error) = open_admission() {
         if require_accepted().is_ok() && require_drain(&drain_path, &transaction).is_ok() {
-            write_private_json_atomic(&ledger, &transaction)?;
+            revert_accepted(
+                &accepted,
+                &transaction,
+                &drain_path,
+                RevertDrain::Retained(&original_drain),
+                persist_revert,
+            )?;
         }
         return Err(error);
     }
     if probes.chrome_token(request.chrome_pid).as_deref() != Ok(chrome_start_token.as_str()) {
         require_accepted()?;
-        restore_admission_after_chrome_change(&drain_path, &transaction)?;
-        write_private_json_atomic(&ledger, &transaction)?;
+        revert_accepted(
+            &accepted,
+            &transaction,
+            &drain_path,
+            RevertDrain::Removed,
+            persist_revert,
+        )?;
         return Err("reconcile_forward_chrome_identity_changed".into());
     }
     report["changed"] = true.into();
@@ -431,17 +450,55 @@ fn execute(
     Ok(report)
 }
 
+enum RevertDrain<'a> {
+    Retained(&'a RuntimeAdmissionDrain),
+    Removed,
+}
+
+fn revert_accepted(
+    accepted: &UpgradeTransaction,
+    transaction: &UpgradeTransaction,
+    drain_path: &Path,
+    drain: RevertDrain<'_>,
+    persist: impl FnOnce(&mut UpgradeTransaction) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut reverted = accepted.clone();
+    reverted.stop_reason = Some(FAILURE.into());
+    reverted.terminal_result = Some("forward_completion_required".into());
+    reverted.dashboard_validation_summary = transaction.dashboard_validation_summary.clone();
+
+    match drain {
+        RevertDrain::Retained(original_drain) => {
+            persist(&mut reverted)?;
+            // Apply holds the workstation lock across the comparison and replacement.
+            if &require_drain(drain_path, transaction)? != original_drain {
+                return Err("reconcile_forward_admission_changed".into());
+            }
+            persist_admission_drain(drain_path, &reverted)
+        }
+        RevertDrain::Removed => {
+            let revision = accepted
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| "upgrade_transaction_revision_exhausted".to_string())?;
+            restore_admission_after_chrome_change(drain_path, &reverted, revision)?;
+            persist(&mut reverted)
+        }
+    }
+}
+
 // Re-fence admission without replacing another operation's drain. An incomplete
 // write leaves a malformed drain, which the admission reader also refuses.
 fn restore_admission_after_chrome_change(
     path: &Path,
     transaction: &UpgradeTransaction,
+    revision: u64,
 ) -> Result<(), String> {
     let drain = RuntimeAdmissionDrain {
         schema_version: crate::runtime_adoption::RUNTIME_ADOPTION_SCHEMA_VERSION.into(),
         transaction_id: transaction.transaction_id.clone(),
         candidate_generation_id: transaction.candidate_generation_id.clone(),
-        transaction_revision: transaction.revision,
+        transaction_revision: revision,
         recorded_at: runtime_adoption_timestamp(),
     };
     use std::os::unix::fs::OpenOptionsExt;
@@ -455,7 +512,10 @@ fn restore_admission_after_chrome_change(
         .map_err(|error| format!("reconcile_forward_admission_restore_failed:{error}"))
 }
 
-fn require_drain(path: &Path, transaction: &UpgradeTransaction) -> Result<(), String> {
+fn require_drain(
+    path: &Path,
+    transaction: &UpgradeTransaction,
+) -> Result<RuntimeAdmissionDrain, String> {
     let drain: RuntimeAdmissionDrain =
         serde_json::from_slice(&fs::read(path).map_err(|_| "reconcile_forward_admission_missing")?)
             .map_err(|_| "reconcile_forward_admission_invalid")?;
@@ -466,7 +526,7 @@ fn require_drain(path: &Path, transaction: &UpgradeTransaction) -> Result<(), St
     {
         return Err("reconcile_forward_admission_changed".into());
     }
-    Ok(())
+    Ok(drain)
 }
 
 fn candidate_identity<'a>(
