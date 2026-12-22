@@ -336,15 +336,14 @@ fn execute(
     let (selected_dashboard, expected_dashboard) = match &dashboard_plan {
         DashboardPlan::Shadow { backend, promote } => {
             let selected = if *promote {
-                dashboard.commit_candidate_deployment_guarded(
-                    dashboard_state.revision,
-                    |current| {
+                dashboard
+                    .commit_candidate_deployment_guarded(dashboard_state.revision, |current| {
                         if current != *backend {
                             return Err("reconcile_forward_dashboard_cas_conflict".into());
                         }
                         recheck_rebound()
-                    },
-                )?
+                    })
+                    .map_err(map_dashboard_commit_error)?
             } else {
                 dashboard_state.clone()
             };
@@ -747,18 +746,20 @@ fn promote_managed_dashboard(
             }
             recheck()
         })
-        .map_err(|error| {
-            let code = if error.starts_with("dashboard ingress revision changed:")
-                || error == "reconcile_forward_dashboard_cas_conflict"
-            {
-                "reconcile_forward_dashboard_cas_conflict"
-            } else if error.starts_with("reconcile_forward_") {
-                return error;
-            } else {
-                "reconcile_forward_dashboard_verify_failed"
-            };
-            format!("{code}:{error}")
-        })
+        .map_err(map_dashboard_commit_error)
+}
+
+fn map_dashboard_commit_error(error: String) -> String {
+    let code = if error.starts_with("dashboard ingress revision changed:")
+        || error == "reconcile_forward_dashboard_cas_conflict"
+    {
+        "reconcile_forward_dashboard_cas_conflict"
+    } else if error.starts_with("reconcile_forward_") {
+        return error;
+    } else {
+        "reconcile_forward_dashboard_verify_failed"
+    };
+    format!("{code}:{error}")
 }
 
 fn recovery_shadow<'a>(
