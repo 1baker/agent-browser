@@ -1993,6 +1993,7 @@ The refused startup does not launch a daemon or start any supervised lanes.
   startup fence. Check that the takeover has cleared. Wait at least 1000 ms
   before retrying.
   `runtime adopt` and chromiumQ repair also refuse host startup with this code while the takeover lock is held or its journal is open.
+  Supervisor takeover waits up to 65 s for a busy startup lock before reporting `lock busy`.
 - `runtime_takeover_journal_invalid` means the supervisor takeover journal
   could not be read or decoded, or uses an unsupported schema. Inspect the
   takeover journal and any associated install transaction before retrying.
