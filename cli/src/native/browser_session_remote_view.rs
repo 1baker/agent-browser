@@ -800,6 +800,12 @@ impl BrowserSessionEffects for RuntimeSessionEffects {
             Self::Remote(effects) => effects.focus_browser(browser, tab),
         }
     }
+    fn admit_disposable_profile_allocation(&mut self) -> Result<(), String> {
+        match self {
+            Self::Local(effects) => effects.admit_disposable_profile_allocation(),
+            Self::Remote(effects) => effects.admit_disposable_profile_allocation(),
+        }
+    }
     fn allocate_disposable_profile(
         &mut self,
         policy: &BrowserDisposableProfilePolicy,

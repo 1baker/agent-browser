@@ -1273,6 +1273,57 @@ fn alert_transition(
     }
 }
 
+/// The guard refreshes ongoing pressure alerts every 30 minutes. Allow five
+/// minutes for scheduling delays before treating an unrefreshed alert as stale.
+const RAM_ALERT_MAX_AGE: chrono::Duration = chrono::Duration::minutes(35);
+const RAM_GUARD_ALERT_UNREADABLE: &str = "ram_guard_alert_unreadable";
+
+/// A current RAM alert refuses new disposable profiles with `ram_pressure`.
+/// Retained and service browsers are unaffected.
+fn ram_alert_admission(
+    bytes: Option<&[u8]>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    let Some(bytes) = bytes else {
+        return Ok(());
+    };
+    let alert: Value = serde_json::from_slice(bytes).map_err(|_| RAM_GUARD_ALERT_UNREADABLE)?;
+    if alert["state"] != "pressure" {
+        return Ok(());
+    }
+    let timestamp = alert["timestamp"]
+        .as_str()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .ok_or(RAM_GUARD_ALERT_UNREADABLE)?;
+    if now.signed_duration_since(timestamp.to_utc()) >= RAM_ALERT_MAX_AGE {
+        return Ok(());
+    }
+    match (
+        alert["availablePercent"].as_f64(),
+        alert["browserRssBytes"].as_u64(),
+    ) {
+        (Some(available), Some(rss)) => Err(format!(
+            "ram_pressure: {available}% memory available, browser RSS {rss} bytes; retry after the alert clears"
+        )),
+        _ => Err("ram_pressure".into()),
+    }
+}
+
+pub(super) fn check_disposable_ram_alert() -> Result<(), String> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute());
+    let Some(runtime) = runtime else {
+        return Ok(());
+    };
+    let bytes = match fs::read(runtime.join("agent-browser/ram-alert.json")) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err(RAM_GUARD_ALERT_UNREADABLE.into()),
+    };
+    ram_alert_admission(bytes.as_deref(), chrono::Utc::now())
+}
+
 pub(super) fn check_ram_pressure(
     owner: super::browser_session_host::SharedBrowserSessionHost,
 ) -> Result<(), String> {
@@ -1921,6 +1972,60 @@ mod tests {
         stop_private_desktops_after_profile_removal(&profile).unwrap();
         assert!(desktop.0.try_wait().unwrap().is_some());
         stop_private_desktops_after_profile_removal(&profile).unwrap();
+    }
+
+    #[test]
+    fn ram_alert_admission_refuses_only_current_pressure() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let pressure = |seconds_ago| {
+            json!({
+                "state": "pressure",
+                "timestamp": (now - chrono::Duration::seconds(seconds_ago)).to_rfc3339(),
+                "availablePercent": 12.5,
+                "browserRssBytes": 9_000_000_000_u64,
+            })
+            .to_string()
+        };
+        for age in [0, 2099] {
+            assert_eq!(
+                ram_alert_admission(Some(pressure(age).as_bytes()), now).unwrap_err(),
+                "ram_pressure: 12.5% memory available, browser RSS 9000000000 bytes; retry after the alert clears"
+            );
+        }
+        assert_eq!(
+            ram_alert_admission(Some(pressure(2100).as_bytes()), now),
+            Ok(())
+        );
+        assert_eq!(
+            ram_alert_admission(Some(br#"{"state":"cleared"}"#), now),
+            Ok(())
+        );
+        assert_eq!(ram_alert_admission(None, now), Ok(()));
+
+        let without_metrics = json!({"state": "pressure", "timestamp": now.to_rfc3339()});
+        assert_eq!(
+            ram_alert_admission(Some(without_metrics.to_string().as_bytes()), now).unwrap_err(),
+            "ram_pressure"
+        );
+    }
+
+    #[test]
+    fn ram_alert_admission_refuses_unreadable_records() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        for bytes in [
+            b"{".as_slice(),
+            br#"{"state":"pressure","timestamp":"broken"}"#,
+            br#"{"state":"pressure"}"#,
+        ] {
+            assert_eq!(
+                ram_alert_admission(Some(bytes), now).unwrap_err(),
+                "ram_guard_alert_unreadable"
+            );
+        }
     }
 
     #[test]
