@@ -305,6 +305,19 @@ mod tests {
                         let name = command["params"]["worldName"].as_str().unwrap();
                         if name.starts_with("agent-browser-human-handoff") {
                             record_world.send(name.to_owned()).unwrap();
+                            if mode == 4 {
+                                socket
+                                    .send(Message::Text(
+                                        json!({
+                                            "id": command["id"],
+                                            "error": {"code": -32000, "message": "handoff world unavailable"}
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                continue;
+                            }
                         }
                         json!({"executionContextId": 37})
                     }
@@ -322,9 +335,16 @@ mod tests {
                     "Runtime.evaluate" if expression.ends_with(")(null)") => {
                         assert_ne!(mode, 2, "empty snapshot must skip the check");
                         assert_eq!(command["params"]["contextId"], 37);
-                        json!({"result": {"type": "object", "value": {
-                            "human_needed": human_needed
-                        }}})
+                        if mode == 3 {
+                            json!({
+                                "result": {"type": "undefined"},
+                                "exceptionDetails": {"text": "handoff check failed"}
+                            })
+                        } else {
+                            json!({"result": {"type": "object", "value": {
+                                "human_needed": human_needed
+                            }}})
+                        }
                     }
                     "Runtime.evaluate" if expression.contains("const changes") => {
                         json!({"result": {"type": "object", "value": {
@@ -401,6 +421,40 @@ mod tests {
         assert_eq!(empty["snapshot"], "(empty page)");
         assert_eq!(empty["human_needed"], false);
         assert_eq!(empty["human_needed_reason"], Value::Null);
+
+        fixture_mode.store(3, Relaxed);
+        let unavailable_text = handle_gettext(&json!({"selector": "p"}), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(unavailable_text["text"], "[publication site]");
+        assert_eq!(
+            unavailable_text.get("human_needed"),
+            Some(&Value::Null),
+            "check error must not read as false"
+        );
+        assert_eq!(unavailable_text["human_needed_reason"], "check_unavailable");
+
+        let unavailable_snapshot = handle_snapshot(&json!({}), &mut state).await.unwrap();
+        assert!(unavailable_snapshot["snapshot"]
+            .as_str()
+            .unwrap()
+            .contains("[publication site]"));
+        assert_eq!(unavailable_snapshot.get("human_needed"), Some(&Value::Null));
+        assert_eq!(
+            unavailable_snapshot["human_needed_reason"],
+            "check_unavailable"
+        );
+
+        fixture_mode.store(4, Relaxed);
+        let unavailable_world = handle_gettext(&json!({"selector": "p"}), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(unavailable_world["text"], "[publication site]");
+        assert_eq!(unavailable_world.get("human_needed"), Some(&Value::Null));
+        assert_eq!(
+            unavailable_world["human_needed_reason"],
+            "check_unavailable"
+        );
         peer.abort();
 
         let mut names = Vec::new();

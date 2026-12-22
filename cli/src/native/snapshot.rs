@@ -240,7 +240,7 @@ pub(super) async fn take_snapshot_with_human_needed(
     ref_map: &mut RefMap,
     frame_id: Option<&str>,
     iframe_sessions: &HashMap<String, String>,
-) -> Result<(String, bool), String> {
+) -> Result<(String, Option<bool>), String> {
     let (text, has_observation) = take_snapshot_inner(
         client,
         session_id,
@@ -250,9 +250,12 @@ pub(super) async fn take_snapshot_with_human_needed(
         iframe_sessions,
     )
     .await?;
-    let human_needed =
-        has_observation && super::observation_sanitizer::human_needed_cdp(client, session_id).await;
-    Ok((text, human_needed))
+    let handoff_check = if has_observation {
+        super::observation_sanitizer::human_needed_cdp(client, session_id).await
+    } else {
+        Some(false)
+    };
+    Ok((text, handoff_check))
 }
 
 async fn take_snapshot_inner(

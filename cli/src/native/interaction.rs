@@ -1863,8 +1863,11 @@ pub(crate) mod action_commands {
             Some(&url),
             json!({ "text" : text, "origin" : url }),
         )?;
-        let human_needed = observation_sanitizer::human_needed_cdp(&mgr.client, &session_id).await;
-        Ok(observation_sanitizer::with_human_needed(data, human_needed))
+        let handoff_check = observation_sanitizer::human_needed_cdp(&mgr.client, &session_id).await;
+        Ok(observation_sanitizer::with_human_needed(
+            data,
+            handoff_check,
+        ))
     }
     pub(crate) async fn handle_getattribute(
         cmd: &Value,
