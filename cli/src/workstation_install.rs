@@ -24290,6 +24290,10 @@ exit 83
             "agent-browser-upgrade-host-doctor-{}",
             uuid::Uuid::new_v4()
         ));
+        // Keep the fixture and doctor on the same socket root during parallel tests.
+        let env_guard =
+            EnvGuard::new(&["AGENT_BROWSER_WORKSTATION_ROOT", "XDG_RUNTIME_DIR", "HOME"]);
+        env_guard.set("AGENT_BROWSER_WORKSTATION_ROOT", root.to_str().unwrap());
         let paths = install_paths(&root);
         let mut transaction = new_upgrade_transaction(
             &paths,
