@@ -6263,6 +6263,10 @@ Options:
                        Exact runtimeCensusDigest from transaction inspect, or none when null
   --json               Output install or doctor results as JSON
 
+Transaction inspect reports transferredBrowsers for committed handoffs, separate
+transferredBrowserMissingCount and unknownCount totals, and
+transferredBrowserInspection when state is unavailable.
+
 Examples:
   agent-browser install
   agent-browser install stealthcdp-chromium
