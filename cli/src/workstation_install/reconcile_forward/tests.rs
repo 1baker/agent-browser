@@ -424,6 +424,78 @@ fn dry_run_then_apply_rebinds_and_reopens_without_replacing_processes() {
 }
 
 #[test]
+fn rebind_keeps_installed_unit_resources_and_refreshes_provenance() {
+    assert!(std::env::var_os("AGENT_BROWSER_RUNTIME_MEMORY_HIGH_BYTES").is_none());
+    assert!(std::env::var_os("AGENT_BROWSER_LAUNCH_PRESSURE_WAIT_MS").is_none());
+    let mut fixture = Fixture::new();
+    let unit_path = session_supervisor::unit_path(&fixture.supervisor);
+    fs::create_dir_all(&fixture.supervisor.unit_dir).unwrap();
+    let installed = session_supervisor::render_unit(&fixture.manifest.executable_path)
+        .unwrap()
+        .replace(
+            "MemoryHigh=25%\n",
+            "MemoryHigh=12345\nEnvironment=AGENT_BROWSER_LAUNCH_PRESSURE_WAIT_MS=5000\n",
+        );
+    fs::write(&unit_path, installed).unwrap();
+
+    fixture.pin_apply();
+    assert_eq!(fixture.execute().unwrap()["state"], "accepted");
+    let unit = fs::read_to_string(unit_path).unwrap();
+    assert!(unit.contains("MemoryHigh=12345\n"));
+    assert!(unit.contains("Environment=AGENT_BROWSER_LAUNCH_PRESSURE_WAIT_MS=5000\n"));
+    let manifest = fixture.lane_manifest();
+    let candidate = install_paths(&fixture.root)
+        .generations_dir
+        .join(GENERATION)
+        .join("bin/agent-browser")
+        .canonicalize()
+        .unwrap();
+    assert_eq!(Path::new(&manifest.executable_path), candidate);
+    assert!(unit.contains(&format!(
+        "ExecStart=\"{}\" session supervisor run-host\n",
+        candidate.display()
+    )));
+    assert_eq!(
+        manifest.provenance.installed_by,
+        "agent-browser reconcile-forward"
+    );
+    assert_ne!(manifest.provenance.installed_at, "fixture");
+    assert_eq!(
+        manifest.provenance.package_version,
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[test]
+fn refuses_unproven_unit_resources_before_writing() {
+    let cases: &[(&[u8], &str)] = &[
+        (b"[Service]\nMemoryHigh=12345\nMemoryHigh=25%\n", "duplicate MemoryHigh"),
+        (
+            b"[Service]\nMemoryHigh=12345\nEnvironment=AGENT_BROWSER_LAUNCH_PRESSURE_WAIT_MS=60001\n",
+            "runtime_resource_config_invalid:AGENT_BROWSER_LAUNCH_PRESSURE_WAIT_MS",
+        ),
+        (b"\xff", "could not read installed unit"),
+    ];
+    for (installed, detail) in cases {
+        let mut fixture = Fixture::new();
+        let unit = session_supervisor::unit_path(&fixture.supervisor);
+        let manifest = session_supervisor::manifest_path(&fixture.supervisor, "fixture");
+        let drain = Fixture::drain_path(&fixture.root);
+        let ledger = transaction_path(&fixture.root, TRANSACTION);
+        fs::create_dir_all(&fixture.supervisor.unit_dir).unwrap();
+        fs::write(&unit, installed).unwrap();
+
+        fixture.pin_apply();
+        let paths = [unit, manifest, drain, ledger];
+        let before = paths.each_ref().map(|path| fs::read(path).unwrap());
+        let error = fixture.execute().unwrap_err();
+        let expected = format!("reconcile_forward_unit_resources_unproven:{detail}");
+        assert!(error.starts_with(&expected), "{error}");
+        assert_eq!(paths.each_ref().map(|path| fs::read(path).unwrap()), before);
+    }
+}
+
+#[test]
 fn refuses_other_transaction_state() {
     let mut fixture = Fixture::new();
     fixture.transaction.state = UpgradeTransactionState::PostCommitValidating;
