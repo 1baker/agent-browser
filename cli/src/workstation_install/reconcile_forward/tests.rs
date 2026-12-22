@@ -574,11 +574,50 @@ fn refuses_ingress_cas_conflict_without_reopening_admission() {
 }
 
 #[test]
+fn red_2312_post_acceptance_revert_never_rewinds_revision() {
+    let mut fixture = Fixture::new();
+    fixture.pin_apply();
+    fixture.probes.chrome_changes_after = Some(8);
+    let error = fixture.execute().unwrap_err();
+    assert!(error.contains("chrome_identity_changed"), "{error}");
+    assert_reverted_with_drain(&fixture);
+}
+
+fn assert_reverted_with_drain(fixture: &Fixture) -> UpgradeTransaction {
+    let ledger = read_fixture_ledger(&transaction_path(&fixture.root, TRANSACTION));
+    assert_eq!(
+        ledger.revision,
+        fixture.transaction.revision + 2,
+        "revision rewound"
+    );
+    assert_eq!(
+        ledger.state,
+        UpgradeTransactionState::OperatorRecoveryRequired
+    );
+    assert!(eligible(&ledger));
+    assert_eq!(
+        ledger.dashboard_validation_summary,
+        fixture.transaction.dashboard_validation_summary
+    );
+    assert!(ledger
+        .checkpoints
+        .starts_with(&fixture.transaction.checkpoints));
+    let checkpoints = &ledger.checkpoints[fixture.transaction.checkpoints.len()..];
+    assert_eq!(checkpoints.len(), 2);
+    assert_eq!(checkpoints[0].name, "reconcile_forward_accepted");
+    assert_eq!(checkpoints[1].name, "reconcile_forward_reverted");
+    require_drain(&Fixture::drain_path(&fixture.root), &ledger).unwrap();
+    ledger
+}
+
+#[test]
 fn detects_chrome_replacement_at_admission_open_and_restores_drain() {
     let mut fixture = Fixture::new();
     fixture.pin_apply();
     fixture.probes.chrome_changes_after = Some(8);
-    fixture.assert_refused("chrome_identity_changed");
+    let error = fixture.execute().unwrap_err();
+    assert!(error.contains("chrome_identity_changed"), "{error}");
+    let reverted = assert_reverted_with_drain(&fixture);
     assert_eq!(fixture.probes.chrome_calls.get(), 9);
     assert_eq!(
         fixture
@@ -590,8 +629,99 @@ fn detects_chrome_replacement_at_admission_open_and_restores_drain() {
         GENERATION
     );
     fixture.probes.chrome_changes_after = None;
+    fixture.request.guard.expected_revision = reverted.revision;
     fixture.pin_apply();
     assert_eq!(fixture.execute().unwrap()["state"], "accepted");
+}
+
+#[test]
+fn reverts_when_admission_open_rechecks_chrome_after_acceptance() {
+    let mut fixture = Fixture::new();
+    fixture.pin_apply();
+    fixture.probes.chrome_changes_after = Some(7);
+
+    let error = fixture.execute().unwrap_err();
+    assert!(error.contains("chrome_identity_changed"), "{error}");
+    assert_eq!(fixture.probes.chrome_calls.get(), 8);
+    assert_reverted_with_drain(&fixture);
+}
+
+#[test]
+fn keeps_admission_drained_when_revert_cannot_replace_original_drain() {
+    let mut fixture = Fixture::new();
+    fixture.pin_apply();
+    fixture.probes.chrome_changes_after = Some(7);
+    let ledger_path = transaction_path(&fixture.root, TRANSACTION);
+    let observed_ledger = ledger_path.clone();
+    let drain_path = Fixture::drain_path(&fixture.root);
+    let mut newer_drain = require_drain(&drain_path, &fixture.transaction).unwrap();
+    newer_drain.recorded_at.push_str("-replacement");
+    let replacement = newer_drain.clone();
+    let replacement_path = drain_path.clone();
+    *fixture.probes.on_peer.borrow_mut() = Box::new(move |_| {
+        if read_fixture_ledger(&observed_ledger).state == UpgradeTransactionState::Accepted {
+            write_private_json_atomic(&replacement_path, &replacement).unwrap();
+        }
+    });
+
+    assert_eq!(
+        fixture.execute().unwrap_err(),
+        "reconcile_forward_admission_changed"
+    );
+    assert_eq!(fixture.probes.chrome_calls.get(), 8);
+    let ledger = read_fixture_ledger(&ledger_path);
+    assert_eq!(ledger.revision, fixture.transaction.revision + 2);
+    assert!(eligible(&ledger));
+    assert_eq!(
+        require_drain(&drain_path, &fixture.transaction).unwrap(),
+        newer_drain
+    );
+    fixture.request.guard.expected_revision = ledger.revision;
+    assert_eq!(
+        fixture.execute().unwrap_err(),
+        "reconcile_forward_admission_changed"
+    );
+}
+
+#[test]
+fn keeps_admission_drained_when_revert_cannot_write_ledger() {
+    let mut fixture = Fixture::new();
+    let ledger_path = transaction_path(&fixture.root, TRANSACTION);
+    let drain_path = Fixture::drain_path(&fixture.root);
+    let mut accepted = fixture.transaction.clone();
+    accepted.stop_reason = None;
+    accepted.terminal_result = Some("accepted".into());
+    persist_upgrade_transition(
+        &ledger_path,
+        &mut accepted,
+        UpgradeTransactionState::Accepted,
+        "reconcile_forward_accepted",
+    )
+    .unwrap();
+    fs::remove_file(&drain_path).unwrap();
+
+    let error = revert_accepted(
+        &accepted,
+        &fixture.transaction,
+        &drain_path,
+        RevertDrain::Removed,
+        |_| {
+            let drain: RuntimeAdmissionDrain =
+                serde_json::from_slice(&fs::read(&drain_path).unwrap()).unwrap();
+            assert_eq!(drain.transaction_revision, accepted.revision + 1);
+            Err("fixture ledger write failed".into())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error, "fixture ledger write failed");
+    assert!(drain_path.exists());
+    let ledger = read_fixture_ledger(&ledger_path);
+    assert_eq!(ledger, accepted);
+    fixture.request.guard.expected_revision = ledger.revision;
+    assert_eq!(
+        fixture.execute().unwrap_err(),
+        "reconcile_forward_transaction_not_eligible"
+    );
 }
 
 #[test]
