@@ -33,13 +33,7 @@ pub(crate) mod action_commands {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let mut tabs = mgr.tab_list(true);
-        if !verbose {
-            for row in &mut tabs {
-                row.as_object_mut()
-                    .expect("tab list rows are objects")
-                    .remove("sessionId");
-            }
-        }
+        prepare_tab_list_rows(&mut tabs, verbose)?;
         if let Some(tab) = &state.guarded_managed_tab {
             let index = mgr
                 .pages_list()
@@ -50,6 +44,28 @@ pub(crate) mod action_commands {
         }
         Ok(json!({ "tabs" : tabs }))
     }
+    fn prepare_tab_list_rows(tabs: &mut [Value], verbose: bool) -> Result<(), String> {
+        for row in tabs {
+            let row = row.as_object_mut().ok_or("tab_list_row_invalid")?;
+            if !verbose {
+                row.remove("sessionId");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn tab_list_rejects_non_object_rows() {
+        for verbose in [false, true] {
+            let mut tabs = [json!({"index": 0}), json!(null)];
+            assert_eq!(
+                prepare_tab_list_rows(&mut tabs, verbose).unwrap_err(),
+                "tab_list_row_invalid"
+            );
+        }
+    }
+
     /// Prove the logical selection is absent on the same browser connection.
     /// Only pages already visible in this manager's listing are eligible.
     pub(crate) async fn list_after_selected_target_loss(

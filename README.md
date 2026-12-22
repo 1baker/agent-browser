@@ -1882,7 +1882,8 @@ For an owner-managed session, creating a tab after an owner restart reconnects t
 
 Run `tab list --json` in the same managed session to see the indexes and target IDs.
 `tab close <n>` checks that the index still identifies the target from the last list.
-Use `tab close --target <targetId>` to close an exact target.
+Use `tab close --target <targetId>` to select a target by ID.
+An explicit index or target ID closes exactly the selected target or refuses.
 A successful tab close prints `Tab closed` with the URL host when available.
 If `tab new` reports `chromiumq_attachment_unresolved` after the last task tab
 closes, run `chromiumQ --json` and pass its `sessionName` to

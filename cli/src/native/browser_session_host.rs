@@ -8607,6 +8607,125 @@ mod tests {
     }
 
     #[test]
+    fn window_new_reports_the_idle_retirement_guard() {
+        use agent_browser_service_model::RemoteViewFixedDesktop;
+
+        struct PendingRetirement;
+
+        impl BrowserSessionEffects for PendingRetirement {
+            fn pending_idle_retirement_ids(&self) -> Vec<String> {
+                vec!["fixture-retirement".into()]
+            }
+
+            fn browser_is_live(&mut self, _: &ManagedBrowserInstance) -> Result<bool, String> {
+                unreachable!("the pending retirement must block before checking the browser")
+            }
+
+            fn launch_browser(
+                &mut self,
+                _: &BrowserProfileCatalogEntry,
+                _: Option<&RemoteViewFixedDesktop>,
+            ) -> Result<BrowserLaunch, String> {
+                unreachable!()
+            }
+
+            fn close_browser(&mut self, _: &ManagedBrowserInstance) -> Result<(), String> {
+                unreachable!()
+            }
+
+            fn acquire_initial_tab(
+                &mut self,
+                _: &ManagedBrowserInstance,
+                _: &[String],
+            ) -> Result<BrowserTabAcquisition, String> {
+                unreachable!()
+            }
+
+            fn create_tab(
+                &mut self,
+                _: &ManagedBrowserInstance,
+            ) -> Result<BrowserTabAcquisition, String> {
+                unreachable!()
+            }
+
+            fn close_tab(
+                &mut self,
+                _: &ManagedBrowserInstance,
+                _: &ManagedBrowserTab,
+            ) -> Result<(), String> {
+                unreachable!()
+            }
+
+            fn navigate(
+                &mut self,
+                _: &ManagedBrowserInstance,
+                _: &ManagedBrowserTab,
+                _: &str,
+            ) -> Result<(), String> {
+                unreachable!()
+            }
+
+            fn focus_browser(
+                &mut self,
+                _: &ManagedBrowserInstance,
+                _: Option<&ManagedBrowserTab>,
+            ) -> Result<(), String> {
+                unreachable!()
+            }
+
+            fn allocate_disposable_profile(
+                &mut self,
+                _: &BrowserDisposableProfilePolicy,
+                _: &str,
+                _: &str,
+            ) -> Result<BrowserProfileCatalogEntry, String> {
+                unreachable!()
+            }
+
+            fn delete_disposable_profile(
+                &mut self,
+                _: &agent_browser_service_model::ManagedDisposableProfile,
+            ) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+
+        impl ManagedBrowserCommandEffects for PendingRetirement {
+            fn execute_command(
+                &mut self,
+                _: &ManagedBrowserInstance,
+                _: &ManagedBrowserTab,
+                _: &str,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
+                unreachable!("a pending retirement must block the command")
+            }
+        }
+
+        let directory = TempDirectory::new();
+        let mut host = BrowserSessionHost::load(
+            BrowserSessionJsonStore::new(&directory.0),
+            PendingRetirement,
+            &directory.0.join("legacy.json"),
+            BrowserSessionHostConfig {
+                session_idle_timeout_ms: 300_000,
+                remote_view_desktops: Vec::new(),
+                default_disposable_policy: None,
+                exact_url_history_maximum_bytes: 0,
+            },
+        )
+        .unwrap();
+        host.refresh_before_window_new().unwrap();
+        let command = serde_json::json!({"action":"window_new"});
+        assert_eq!(
+            host.execute_attached_command("fixture", None, command)
+                .unwrap_err(),
+            "no_launch_browser_stale: idle_retirement"
+        );
+    }
+
+    #[test]
     fn task_tab_close_rejects_a_changed_current_tab_before_effects() {
         let directory = TempDirectory::new();
         let legacy_path = directory.0.join("state.json");

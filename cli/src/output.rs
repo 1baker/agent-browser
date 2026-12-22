@@ -5354,7 +5354,9 @@ Operations:
   list                 List all tabs (default)
   new [url]            Open new tab
   reconcile            Resolve pending creation for a managed session
-  close [index]        Close tab (current if no index)
+  close [index] | --target <targetId>
+                       Close the current tab when no selector is given.
+                       An explicit selector closes exactly that target or refuses.
   <index>              Switch to tab by index
 
 Options:
