@@ -481,19 +481,26 @@ fn redact_html(
     Ok((value, counts))
 }
 
-/// Add only the fixed human-handoff metadata after sanitizing the payload.
-pub(super) fn with_human_needed(mut data: Value, human_needed: bool) -> Value {
+/// Add fixed human-handoff metadata after sanitizing the payload.
+/// A missing check result is serialized as null with the reason "check_unavailable".
+pub(super) fn with_human_needed(mut data: Value, human_needed: impl Into<Option<bool>>) -> Value {
+    let human_needed = human_needed.into();
+    let reason = match human_needed {
+        Some(true) => Some("challenge"),
+        Some(false) => None,
+        None => Some("check_unavailable"),
+    };
     data["human_needed"] = json!(human_needed);
-    data["human_needed_reason"] = json!(human_needed.then_some("challenge"));
+    data["human_needed_reason"] = json!(reason);
     data
 }
 
-pub(super) async fn human_needed_cdp(client: &CdpClient, session: &str) -> bool {
+pub(super) async fn human_needed_cdp(client: &CdpClient, session: &str) -> Option<bool> {
     // Create a fresh read-only world for each handoff check.
     let name = format!("agent-browser-human-handoff-{}", uuid::Uuid::new_v4());
-    let Ok(context) = create_isolated_world(client, Some(session), &name).await else {
-        return false;
-    };
+    let context = create_isolated_world(client, Some(session), &name)
+        .await
+        .ok()?;
     evaluate(
         client,
         Some(session),
@@ -501,7 +508,8 @@ pub(super) async fn human_needed_cdp(client: &CdpClient, session: &str) -> bool 
         Sanitizer::human_handoff_dom(),
     )
     .await
-    .is_ok_and(|data| data["human_needed"] == Value::Bool(true))
+    .ok()
+    .map(|data| data["human_needed"] == Value::Bool(true))
 }
 
 #[derive(Deserialize)]

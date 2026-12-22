@@ -2866,12 +2866,17 @@ the authority store or switch profiles to bypass the hold. The owner may pin
 the shared protected directory with `AGENT_BROWSER_TASK_AUTHORITY_DIR`. For
 managed Chrome, select the user-data directory with `--profile`.
 
-## Snapshot Options
+## Page handoff fields
 
 The JSON `data` object for `screenshot`, `get text`, and `snapshot` includes
-`human_needed` (boolean) and `human_needed_reason` (`"challenge"` or `null`).
+`human_needed` and `human_needed_reason`. A needed handoff reports `true` and
+`"challenge"`. A clear result reports `false` and `null`. If the `get text` or
+`snapshot` check fails, the command still succeeds with `null` and
+`"check_unavailable"`.
 When `human_needed` is `true`, stop automation and hand off to the operator.
 An empty snapshot reports `false` and `null`.
+
+## Snapshot Options
 
 The `snapshot` command supports filtering to reduce output size:
 

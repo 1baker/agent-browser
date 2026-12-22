@@ -4811,8 +4811,9 @@ Usage: agent-browser screenshot [selector] [path]
 Captures a screenshot of the current page. If no path is provided,
 saves to a temporary directory with a generated filename.
 
-JSON data includes human_needed and human_needed_reason ("challenge" or null).
-When human_needed is true, stop automation and hand off to the operator.
+Screenshot JSON data includes boolean human_needed and human_needed_reason
+("challenge" or null). The "check_unavailable" reason applies to get text and
+snapshot. When human_needed is true, stop automation and hand off to the operator.
 
 Options:
   --full, -f           Capture full page (not just viewport)
@@ -4873,6 +4874,7 @@ references (like @e1, @e2) that can be used in subsequent commands.
 Designed for AI agents to understand page structure.
 
 JSON data includes human_needed and human_needed_reason ("challenge" or null).
+A failed handoff check reports null and "check_unavailable" in those fields.
 When human_needed is true, stop automation and hand off to the operator.
 Empty snapshots report false and null.
 
@@ -5048,8 +5050,9 @@ Subcommands:
   cdp-url                    Get Chrome DevTools Protocol WebSocket URL
 
 For get text, JSON data includes human_needed and human_needed_reason
-("challenge" or null). When human_needed is true, stop automation and hand
-off to the operator.
+("challenge" or null). A failed handoff check reports null and "check_unavailable"
+in those fields. When human_needed is true, stop automation and hand off to the
+operator.
 
 Global Options:
   --json               Output as JSON
