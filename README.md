@@ -7395,6 +7395,7 @@ browsers. The service checks memory every minute. Configure its thresholds with 
 (default 8000000000) and `AGENT_BROWSER_RAM_AVAILABLE_PERCENT` (default 15).
 Under pressure it attempts to retire eligible idle disposables and writes
 `$XDG_RUNTIME_DIR/agent-browser/ram-alert.json` with a journal warning.
+A current RAM alert refuses new disposable profiles with `ram_pressure` and leaves retained and service browsers unaffected.
 
 Policy changes apply to newly issued links. Existing finite links keep their
 expiry, including already-expired links. Legacy links with no creation marker

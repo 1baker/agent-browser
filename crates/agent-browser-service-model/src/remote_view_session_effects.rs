@@ -1453,6 +1453,9 @@ impl<
         }
         Ok(())
     }
+    fn admit_disposable_profile_allocation(&mut self) -> Result<(), String> {
+        self.effects.admit_disposable_profile_allocation()
+    }
     fn allocate_disposable_profile(
         &mut self,
         policy: &BrowserDisposableProfilePolicy,

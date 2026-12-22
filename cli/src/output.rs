@@ -8436,6 +8436,7 @@ Environment:
   AGENT_BROWSER_DISPOSABLE_INACTIVITY_MS Positive disposable inactivity retention (default: 1800000)
   AGENT_BROWSER_RAM_BROWSER_RSS_BYTES Browser RSS warning threshold (default: 8000000000)
   AGENT_BROWSER_RAM_AVAILABLE_PERCENT Available RAM warning threshold (default: 15)
+  A current RAM alert refuses new disposable profiles with ram_pressure and leaves retained and service browsers unaffected.
   Explicit retention settings persist in SQLite; omission preserves configured values.
                                  Configured Remote View admits ordinary open requests as managed sessions.
                                  Socket and queued commands share the managed owner; queued policy and confirmation still apply.

@@ -449,6 +449,11 @@ impl<D: BrowserRuntimeDriver> BrowserSessionEffects for BrowserSessionEffectAdap
         self.runtime.focus_browser(browser, tab)
     }
 
+    #[cfg(target_os = "linux")]
+    fn admit_disposable_profile_allocation(&mut self) -> Result<(), String> {
+        super::desktop_inventory::check_disposable_ram_alert()
+    }
+
     fn allocate_disposable_profile(
         &mut self,
         policy: &BrowserDisposableProfilePolicy,
@@ -5954,6 +5959,82 @@ mod tests {
             &expected
         )
         .is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disposable_admission_refuses_while_ram_alert_is_current() {
+        use agent_browser_service_model::{
+            BrowserProfileCatalog, BrowserSessionManager, BrowserSessionState, OpenBrowserSession,
+        };
+
+        if crate::test_utils::run_in_isolated_process(
+            module_path!(),
+            "disposable_admission_refuses_while_ram_alert_is_current",
+            &[],
+        ) {
+            return;
+        }
+
+        let root = TempDirectory::new();
+        let alert_dir = root.0.join("agent-browser");
+        fs::create_dir_all(&alert_dir).unwrap();
+        let env = crate::test_utils::EnvGuard::new(&["HOME", "XDG_RUNTIME_DIR"]);
+        env.set("HOME", root.0.to_str().unwrap());
+        env.set("XDG_RUNTIME_DIR", root.0.to_str().unwrap());
+        let alert_path = alert_dir.join("ram-alert.json");
+        fs::write(
+            &alert_path,
+            serde_json::json!({
+                "state": "pressure",
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let profile_root = root.0.join("profiles");
+        let catalog = BrowserProfileCatalog {
+            disposable_policies: std::collections::BTreeMap::from([(
+                "default".into(),
+                BrowserDisposableProfilePolicy {
+                    id: "default".into(),
+                    user_data_root: profile_root.to_str().unwrap().into(),
+                    cleanup_delay_ms: 0,
+                    maximum_retained_profiles: 2,
+                    maximum_total_bytes: 1024,
+                },
+            )]),
+            ..Default::default()
+        };
+        let mut state = BrowserSessionState::default();
+        let mut effects = BrowserSessionEffectAdapter::new(FakeRuntime);
+        let mut open = |state: &mut BrowserSessionState| {
+            BrowserSessionManager::new(state, &catalog, &mut effects, Default::default())
+                .open(OpenBrowserSession::disposable("alice", "default", 1))
+        };
+        let result = open(&mut state);
+        assert!(
+            matches!(&result, Err(error) if error.starts_with("ram_pressure"))
+                && state.disposable_profiles.is_empty()
+                && !profile_root.exists(),
+            "result: {result:?}, allocation rows: {}, profile root exists: {}",
+            state.disposable_profiles.len(),
+            profile_root.exists(),
+        );
+
+        fs::remove_file(&alert_path).unwrap();
+        fs::create_dir(&alert_path).unwrap();
+        assert_eq!(open(&mut state).unwrap_err(), "ram_guard_alert_unreadable");
+        assert!(state.disposable_profiles.is_empty());
+        assert!(!profile_root.exists());
+
+        fs::remove_dir(&alert_path).unwrap();
+        fs::write(&alert_path, br#"{"state":"cleared"}"#).unwrap();
+        // This is the fake runtime's launch error, reached after allocation.
+        assert_eq!(open(&mut state).unwrap_err(), "unused");
+        assert_eq!(state.disposable_profiles.len(), 1);
+        assert!(profile_root.join("disposable:default:1").is_dir());
     }
 
     #[test]

@@ -369,6 +369,7 @@ Retained-task recovery rechecks interrupted launch custody in the running host.
 It requires proven process and profile absence, preserves launch history, and
 leaves other profiles' claims unchanged. Continue through the original taskId.
 
+A current RAM alert refuses new disposable profiles with `ram_pressure` and leaves retained and service browsers unaffected.
 New-process memory pressure uses eligible owner cleanup and a bounded wait;
 continue existing tasks through their taskId. Completed session/tab history is
 bounded in active memory and retained durably. Use `agent-browser runtime history

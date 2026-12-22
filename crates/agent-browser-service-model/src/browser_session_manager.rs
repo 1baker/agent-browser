@@ -337,6 +337,11 @@ pub trait BrowserSessionEffects {
         tab: Option<&ManagedBrowserTab>,
     ) -> Result<(), String>;
 
+    /// Check host admission before allocating a new disposable profile.
+    fn admit_disposable_profile_allocation(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     fn allocate_disposable_profile(
         &mut self,
         policy: &BrowserDisposableProfilePolicy,
@@ -1676,6 +1681,7 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
                 {
                     return Ok(allocation.profile.clone());
                 }
+                self.effects.admit_disposable_profile_allocation()?;
                 self.enforce_disposable_quota(
                     policy_id,
                     &self.protected_session_ids.clone(),
