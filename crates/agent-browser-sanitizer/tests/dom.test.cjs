@@ -1665,7 +1665,13 @@ function handoffDocument(markers, frames, elements = [...markers, ...frames]) {
     return {
         baseURI: "https://publication.example/",
         get body() { throw new Error("a structural check must not read the body"); },
-        querySelectorAll: selector => selector === "*" ? elements : selector === "iframe[src]" ? frames : markers,
+        querySelectorAll(selector) {
+            if (selector === "*") return elements;
+            if (selector === "iframe, frame") {
+                return elements.filter(element => element.localName === "iframe" || element.localName === "frame");
+            }
+            return selector === "iframe[src]" ? frames : markers;
+        },
     };
 }
 
@@ -1846,4 +1852,64 @@ test("continues with sibling roots when a nested DOM API is unavailable", () => 
     const visible = handoffShadow(handoffDocument([widget], []));
     assert.equal(observeHandoff([], [], [missingApi]).human_needed, false);
     assert.equal(observeHandoff([], [], [missingApi, visible]).human_needed, true);
+});
+
+test("bounds shadow host discovery to 20,000 element visits", () => {
+    let reads = 0;
+    const element = {
+        get shadowRoot() {
+            reads++;
+            return null;
+        },
+    };
+    const result = observeHandoff([], [], Array(50_001).fill(element));
+    assert.equal(result.human_needed, false);
+    assert.ok(reads <= 20_000, `shadowRoot reads ${reads}`);
+});
+
+test("checks a visible same-origin iframe's computed style once", () => {
+    const frame = handoffFrame(handoffDocument([], []), {
+        attributes: { src: "/fixture" },
+    });
+    let reads = 0;
+    const result = vm.runInNewContext(`${script.trim()}(null)`, {
+        URL,
+        document: handoffDocument([], [frame]),
+        getComputedStyle(element) {
+            if (element === frame) reads++;
+            return element.style;
+        },
+    });
+    assert.equal(result.human_needed, false);
+    assert.equal(reads, 1);
+});
+
+test("discovers a child frame beyond the shadow host visit budget", () => {
+    const widget = handoffElement({ className: "cf-turnstile" });
+    const frame = handoffFrame(handoffDocument([widget], []));
+    const elements = [...Array(25_000).fill(handoffElement()), frame];
+    assert.equal(observeHandoff([], [], elements).human_needed, true);
+});
+
+test("checks provider frame origins in already queued roots when the root cap is full", () => {
+    const provider = handoffElement({
+        localName: "iframe", attributes: { src: "https://challenges.cloudflare.com/fixture" },
+    });
+    const emptyHosts = Array.from({ length: 30 }, () => handoffShadow(handoffDocument([], [])));
+    const providerHost = handoffShadow(handoffDocument([], [provider]));
+    assert.equal(observeHandoff([], [], [...emptyHosts, providerHost]).human_needed, true);
+});
+
+test("admits the first child in document order when only one root slot remains", () => {
+    const emptyHosts = Array.from({ length: 30 }, () => handoffShadow(handoffDocument([], [])));
+    const widget = handoffElement({ className: "cf-turnstile" });
+    const shadow = handoffShadow(handoffDocument([widget], []));
+    const frame = handoffFrame(handoffDocument([], []));
+    for (const [children, expected] of [[[shadow, frame], true], [[frame, shadow], false]]) {
+        const elements = [...emptyHosts, ...children];
+        for (const [index, element] of elements.entries()) {
+            element.compareDocumentPosition = other => index < elements.indexOf(other) ? 4 : 2;
+        }
+        assert.equal(observeHandoff([], [], elements).human_needed, expected);
+    }
 });

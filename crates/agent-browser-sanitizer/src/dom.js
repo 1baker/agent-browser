@@ -12,6 +12,8 @@
         // Detect visible challenges in open shadow roots and readable same-origin frames.
         const maxRoots = 32;
         const maxDepth = 4;
+        const maxElementVisits = 20_000;
+        let remainingElementVisits = maxElementVisits;
         const roots = [{ root: globalThis.document, view: globalThis, depth: 0 }];
         for (const { root, view, depth } of roots) {
             try {
@@ -20,37 +22,50 @@
                         && element.classList.contains("g-recaptcha")) continue;
                     if (visibleWidget(element, view)) return true;
                 }
-                for (const frame of root.querySelectorAll("iframe[src]")) {
+                const available = depth < maxDepth ? maxRoots - roots.length : 0;
+                const frames = [];
+                for (const frame of root.querySelectorAll("iframe, frame")) {
                     if (!visibleWidget(frame, view)) continue;
-                    let url;
-                    try {
-                        url = new URL(frame.getAttribute("src"), (root.host?.ownerDocument ?? root).baseURI);
-                    } catch {
-                        continue;
+                    const src = frame.localName === "iframe" ? frame.getAttribute("src") : null;
+                    if (src !== null) {
+                        try {
+                            const url = new URL(src, (root.host?.ownerDocument ?? root).baseURI);
+                            if (url.origin === "https://challenges.cloudflare.com"
+                                || url.origin === "https://newassets.hcaptcha.com"
+                                || ((url.origin === "https://www.google.com" || url.origin === "https://www.recaptcha.net")
+                                    && url.pathname.startsWith("/recaptcha/")
+                                    && url.searchParams.get("size") !== "invisible")) return true;
+                        } catch {
+                            // An invalid provider URL does not prevent checking the child document.
+                        }
                     }
-                    if (url.origin === "https://challenges.cloudflare.com"
-                        || url.origin === "https://newassets.hcaptcha.com"
-                        || ((url.origin === "https://www.google.com" || url.origin === "https://www.recaptcha.net")
-                            && url.pathname.startsWith("/recaptcha/")
-                            && url.searchParams.get("size") !== "invisible")) return true;
-                }
-                if (depth >= maxDepth || roots.length >= maxRoots) continue;
-                for (const element of root.querySelectorAll("*")) {
-                    if (roots.length >= maxRoots) break;
-                    const shadowRoot = element.shadowRoot;
-                    if (shadowRoot) roots.push({ root: shadowRoot, view, depth: depth + 1 });
-                    if (roots.length >= maxRoots) break;
-                    if (element.localName !== "iframe" && element.localName !== "frame") continue;
-                    if (!visibleWidget(element, view)) continue;
+                    if (frames.length >= available) continue;
                     try {
-                        const childDocument = element.contentDocument;
+                        const childDocument = frame.contentDocument;
                         if (childDocument) {
-                            roots.push({ root: childDocument, view: element.contentWindow, depth: depth + 1 });
+                            frames.push({ element: frame, root: childDocument, view: frame.contentWindow, depth: depth + 1 });
                         }
                     } catch {
                         // Cross-origin frame documents are inaccessible.
                     }
                 }
+                const shadows = [];
+                if (available > 0 && remainingElementVisits > 0) {
+                    for (const element of root.querySelectorAll("*")) {
+                        if (remainingElementVisits === 0 || shadows.length === available) break;
+                        remainingElementVisits--;
+                        const shadowRoot = element.shadowRoot;
+                        if (shadowRoot) shadows.push({ element, root: shadowRoot, view, depth: depth + 1 });
+                    }
+                }
+                const children = [...frames, ...shadows];
+                if (frames.length && shadows.length) {
+                    // Only candidates that could fit in the queue need ordering.
+                    const following = 4; // Node.DOCUMENT_POSITION_FOLLOWING
+                    children.sort((left, right) => left.element === right.element ? 0
+                        : left.element.compareDocumentPosition(right.element) & following ? -1 : 1);
+                }
+                roots.push(...children.slice(0, available));
             } catch {
                 // Missing DOM APIs make this root a negative observation.
             }
