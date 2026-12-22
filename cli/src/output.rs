@@ -5819,6 +5819,12 @@ Examples:
   Add --term-only to recover-host --apply to stop if TERM does not retire the source.
   agent-browser session supervisor remove messages-v4
   agent-browser --session test open example.com
+
+Startup refusals do not launch a daemon or start any supervised lanes:
+  runtime_takeover_in_progress      Confirm takeover has cleared. Wait at least 1000 ms.
+  runtime_takeover_journal_invalid  Inspect the journal and associated install transaction.
+  lane_port_occupied                Verify the listener's owner.
+  lane_preflight_failed             Inspect and correct the failed lane check.
 "##
         }
 

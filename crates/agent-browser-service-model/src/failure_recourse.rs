@@ -135,6 +135,32 @@ pub fn operator_focus_failure_code(error: &str) -> Option<&str> {
 }
 
 pub fn classify_service_failure(error: &str) -> ServiceFailureRecourse {
+    let code = error.split(':').next().unwrap_or_default();
+    let taking_over = error.starts_with("runtime_takeover_in_progress:");
+    if taking_over
+        || matches!(
+            code,
+            "supervisor_takeover_transaction_unreadable"
+                | "supervisor_takeover_transaction_invalid"
+                | "supervisor_takeover_transaction_schema_unsupported"
+        )
+    {
+        return ServiceFailureRecourse {
+            schema_version: SERVICE_FAILURE_RECOURSE_SCHEMA_VERSION.to_string(),
+            code: code.to_string(),
+            axis: ServiceFailureAxis::LifecycleOwner,
+            phase: ServiceFailurePhase::LaunchAdmission,
+            effect_state: ServiceEffectState::NoEffect,
+            retry_disposition: ServiceRetryDisposition::InspectBeforeRetry,
+            recommended_action: "inspect_install_transaction".to_string(),
+            safe_next_actions: std::iter::once("inspect_install_transaction")
+                .chain(taking_over.then_some("retryAfterMs=1000"))
+                .map(str::to_string)
+                .collect(),
+            hard_stops: vec!["blind_retry".to_string()],
+            ..ServiceFailureRecourse::default()
+        };
+    }
     // Emitted only by freshness input checks before the profile is changed.
     // Storage/commit errors keep their original uncertainty classification.
     if error.starts_with("profile_freshness_invalid:") {
@@ -1055,6 +1081,46 @@ mod tests {
                 "executableNextAction": null
             })
         );
+    }
+
+    #[test]
+    fn takeover_refusals_preserve_no_effect_and_inspection_recourse() {
+        let active = classify_service_failure("runtime_takeover_in_progress: fence is held");
+        assert_eq!(active.code, "runtime_takeover_in_progress");
+        assert_eq!(active.effect_state, ServiceEffectState::NoEffect);
+        assert_eq!(
+            active.retry_disposition,
+            ServiceRetryDisposition::InspectBeforeRetry
+        );
+        assert!(active
+            .safe_next_actions
+            .iter()
+            .any(|action| action == "retryAfterMs=1000"));
+
+        for (error, code) in [
+            (
+                "supervisor_takeover_transaction_unreadable:permission denied",
+                "supervisor_takeover_transaction_unreadable",
+            ),
+            (
+                "supervisor_takeover_transaction_invalid:bad json",
+                "supervisor_takeover_transaction_invalid",
+            ),
+            (
+                "supervisor_takeover_transaction_schema_unsupported",
+                "supervisor_takeover_transaction_schema_unsupported",
+            ),
+        ] {
+            let journal = classify_service_failure(error);
+            assert_eq!(journal.code, code);
+            assert_eq!(journal.effect_state, ServiceEffectState::NoEffect);
+            assert_eq!(
+                journal.retry_disposition,
+                ServiceRetryDisposition::InspectBeforeRetry
+            );
+            assert_eq!(journal.recommended_action, "inspect_install_transaction");
+            assert!(journal.hard_stops.iter().any(|stop| stop == "blind_retry"));
+        }
     }
 
     #[test]

@@ -2140,6 +2140,13 @@ their separate private files.
 Use `recover-host --apply --term-only` with the reviewed plan digest to stop
 the takeover if TERM fails to retire the source host.
 
+Startup refusals do not launch a daemon or start any supervised lanes.
+For `runtime_takeover_in_progress`, confirm the takeover has cleared and wait
+at least 1000 ms before retrying. For `runtime_takeover_journal_invalid`,
+inspect the journal and associated install transaction before retrying.
+For `lane_port_occupied`, verify the listener's owner. For
+`lane_preflight_failed`, inspect and correct the failed lane check.
+
 After an accepted workstation convergence, repeating `supervisor install` for
 the same lane and port may rebind its stale manifest to the exact selected
 generation. A clean candidate rollback may do the same only when that selected

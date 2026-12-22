@@ -114,12 +114,26 @@ fn print_json_error(message: impl AsRef<str>) {
 
 fn daemon_startup_error_details(error: &str) -> Option<serde_json::Value> {
     use runtime_host_supervisor_takeover::{AUTOSPAWN_TAKEOVER_ERROR, AUTOSPAWN_TAKEOVER_RETRY_MS};
-    (error == AUTOSPAWN_TAKEOVER_ERROR).then(|| {
-        json!({
+    if error == AUTOSPAWN_TAKEOVER_ERROR {
+        return Some(json!({
             "success": false,
             "type": "runtime_takeover_in_progress",
             "error": error,
             "retryAfterMs": AUTOSPAWN_TAKEOVER_RETRY_MS,
+        }));
+    }
+    let code = error.split(':').next()?;
+    matches!(
+        code,
+        "supervisor_takeover_transaction_unreadable"
+            | "supervisor_takeover_transaction_invalid"
+            | "supervisor_takeover_transaction_schema_unsupported"
+    )
+    .then(|| {
+        json!({
+            "success": false,
+            "type": "runtime_takeover_journal_invalid",
+            "error": error,
         })
     })
 }
@@ -4761,6 +4775,37 @@ fn command_targets_existing_daemon_before_prestart(cmd: &serde_json::Value) -> b
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
+
+    #[test]
+    fn takeover_invalid_journal_has_typed_startup_error() {
+        for error in [
+            "supervisor_takeover_transaction_invalid:bad json",
+            "supervisor_takeover_transaction_unreadable:permission denied",
+            "supervisor_takeover_transaction_schema_unsupported",
+        ] {
+            assert_eq!(
+                daemon_startup_error_details(error),
+                Some(json!({
+                    "success": false,
+                    "type": "runtime_takeover_journal_invalid",
+                    "error": error,
+                }))
+            );
+        }
+        assert!(
+            daemon_startup_error_details("supervisor_takeover_transaction_invalid_extra").is_none()
+        );
+        let takeover = "runtime_takeover_in_progress: retry when the supervisor takeover clears";
+        assert_eq!(
+            daemon_startup_error_details(takeover),
+            Some(json!({
+                "success": false,
+                "type": "runtime_takeover_in_progress",
+                "error": takeover,
+                "retryAfterMs": 1000,
+            }))
+        );
+    }
 
     #[test]
     fn navigation_echo_projects_urls_for_native_and_managed_actions() {
