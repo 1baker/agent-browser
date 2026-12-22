@@ -10,12 +10,13 @@ pub(crate) mod action_commands {
         AUTH_LOGIN_PREFERRED_SELECTOR_WINDOW_MS, AUTH_LOGIN_SELECTOR_POLL_INTERVAL_MS,
         AUTH_LOGIN_WAIT_UNTIL,
     };
-    use crate::native::observation_sanitizer::with_human_needed;
+    use crate::native::observation_sanitizer::{
+        isolated_world_unavailable_error, with_human_needed,
+    };
     use crate::native::screenshot::{self, ScreenshotOptions};
     use crate::native::service_diagnostics::truncate_utf8;
     use crate::native::snapshot::{self, SnapshotOptions};
     use crate::native::state;
-    use crate::native::webdriver::backend::BrowserBackend;
     use serde_json::{json, Map, Value};
     use std::env;
     use std::fs;
@@ -28,53 +29,14 @@ pub(crate) mod action_commands {
             .get("annotate")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if let Some(ref wb) = state.webdriver_backend {
-            if state.browser.is_none() {
-                if annotate {
-                    return Err(
-                        "Annotated screenshots are not yet implemented on the WebDriver backend"
-                            .to_string(),
-                    );
-                }
-                let origin = if crate::native::observation_sanitizer::detector_configured() {
-                    Some(wb.get_url().await.unwrap_or_default())
-                } else {
-                    None
-                };
-                let (base64_data, human_needed) = crate::native::observation_sanitizer::capture_with_dom(
-                    |expression| async move { wb.evaluate(&format!("return {expression};")).await },
-                    || cancellable(wb.screenshot(), cancellation.clone()),
-                    true,
-                    origin.as_deref(),
-                )
-                .await?;
-                let path = cmd.get("path").and_then(|v| v.as_str());
-                if let Some(p) = path {
-                    let bytes = base64::Engine::decode(
-                        &base64::engine::general_purpose::STANDARD,
-                        &base64_data,
-                    )
-                    .map_err(|e| format!("Base64 decode error: {}", e))?;
-                    std::fs::write(p, bytes)
-                        .map_err(|e| format!("Failed to write screenshot: {}", e))?;
-                    return Ok(with_human_needed(json!({ "path" : p }), human_needed));
-                }
-                let tmp = format!(
-                    "/tmp/screenshot-{}.png",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0)
+        if state.webdriver_backend.is_some() && state.browser.is_none() {
+            if annotate {
+                return Err(
+                    "Annotated screenshots are not yet implemented on the WebDriver backend"
+                        .to_string(),
                 );
-                let bytes = base64::Engine::decode(
-                    &base64::engine::general_purpose::STANDARD,
-                    &base64_data,
-                )
-                .map_err(|e| format!("Base64 decode error: {}", e))?;
-                std::fs::write(&tmp, bytes)
-                    .map_err(|e| format!("Failed to write screenshot: {}", e))?;
-                return Ok(with_human_needed(json!({ "path" : tmp }), human_needed));
             }
+            return Err(isolated_world_unavailable_error());
         }
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         let session_id = mgr.active_session_id()?.to_string();
@@ -191,6 +153,77 @@ mod tests {
     use std::fs;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message;
+
+    #[tokio::test]
+    async fn webdriver_screenshot_refuses_without_isolated_world() {
+        use super::handle_screenshot;
+        use crate::native::webdriver::{backend::WebDriverBackend, client::WebDriverClient};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let Some(home) = isolated_test_home(
+            concat!(
+                module_path!(),
+                "::webdriver_screenshot_refuses_without_isolated_world"
+            ),
+            None,
+        ) else {
+            return;
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut state = DaemonState::new();
+        state.browser = None;
+        state.webdriver_backend = Some(WebDriverBackend::new(WebDriverClient::new_with_session(
+            port,
+            "fixture".into(),
+        )));
+        let path = home.join("webdriver.png");
+        let command = json!({"path": path});
+        let mut connections = 0;
+        let fixture = async {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                connections += 1;
+                let mut socket = BufReader::new(socket);
+                let mut content_length = 0;
+                loop {
+                    let mut header = String::new();
+                    assert_ne!(socket.read_line(&mut header).await.unwrap(), 0);
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some(length) = header.strip_prefix("Content-Length: ") {
+                        content_length = length.trim().parse().unwrap();
+                    }
+                }
+                socket
+                    .read_exact(&mut vec![0; content_length])
+                    .await
+                    .unwrap();
+                let body = r#"{"value":"iVBORw0KGgo="}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        };
+        let result = tokio::select! {
+            result = handle_screenshot(&command, &mut state) => result,
+            () = fixture => unreachable!("loopback fixture stopped"),
+        };
+        assert_eq!(
+            result.unwrap_err(),
+            "sanitize_failed:dom_redaction:isolated_world_unavailable"
+        );
+        assert_eq!(connections, 0);
+        assert!(!path.exists());
+    }
 
     #[tokio::test]
     async fn pdf_refuses_valid_sanitizer_override_before_printing() {
