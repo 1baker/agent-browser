@@ -316,7 +316,8 @@ tab with the same target ID.
 
 Run `tab list --json` in the same managed session to see the indexes and target IDs.
 `tab close <n>` checks that the index still identifies the target from the last list.
-Use `tab close --target <targetId>` to close an exact target.
+Use `tab close --target <targetId>` to select a target by ID.
+An explicit index or target ID closes exactly the selected target or refuses.
 A successful tab close prints `Tab closed` with the URL host when available.
 If a managed creation remains pending, use
 `agent-browser --session <name> --json tab reconcile`. An adopted target reports

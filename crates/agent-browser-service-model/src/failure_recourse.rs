@@ -434,7 +434,11 @@ pub fn classify_service_failure(error: &str) -> ServiceFailureRecourse {
     if let Some((code, _)) = error.split_once(':') {
         if matches!(
             code,
-            "tab_close_invalid_selector"
+            "tab_close_argument_invalid"
+                | "tab_close_target_unknown"
+                | "tab_close_unowned"
+                | "tab_close_target_changed"
+                | "tab_close_invalid_selector"
                 | "service_tab_profile_selector_conflict"
                 | "service_tab_route_mismatch"
                 | "service_tab_target_selector_conflict"
@@ -446,6 +450,7 @@ pub fn classify_service_failure(error: &str) -> ServiceFailureRecourse {
                 | "tab_close_effect_uncertain"
                 | "tab_cleanup_pending"
         ) {
+            let invalid_argument = code == "tab_close_argument_invalid";
             return ServiceFailureRecourse {
                 schema_version: SERVICE_FAILURE_RECOURSE_SCHEMA_VERSION.to_string(),
                 code: code.to_string(),
@@ -463,11 +468,22 @@ pub fn classify_service_failure(error: &str) -> ServiceFailureRecourse {
                 } else {
                     ServiceEffectState::NoEffect
                 },
-                retry_disposition: ServiceRetryDisposition::InspectBeforeRetry,
-                recommended_action: "inspect_service_trace".to_string(),
+                retry_disposition: if invalid_argument {
+                    ServiceRetryDisposition::DoNotRetry
+                } else {
+                    ServiceRetryDisposition::InspectBeforeRetry
+                },
+                recommended_action: if invalid_argument {
+                    "correct_tab_close_selector"
+                } else {
+                    "inspect_service_trace"
+                }
+                .to_string(),
                 safe_next_actions: vec![
                     "inspect_service_trace".to_string(),
-                    if code == "service_tab_profile_selector_conflict" {
+                    if invalid_argument {
+                        "correct_tab_close_selector"
+                    } else if code == "service_tab_profile_selector_conflict" {
                         "compare_requested_profile_to_current_owner"
                     } else if code == "service_tab_route_mismatch" {
                         "compare_requested_session_to_current_handle"
@@ -956,6 +972,39 @@ mod tests {
     use super::*;
     use crate::{ProfileConnectionState, ProfileIdentityAssurance, ProfilePermission};
     use serde_json::json;
+
+    #[test]
+    fn invalid_tab_close_argument_has_typed_no_effect_recourse() {
+        let recourse = classify_service_failure("tab_close_argument_invalid: index out of range");
+        assert_eq!(recourse.code, "tab_close_argument_invalid");
+        assert_eq!(recourse.effect_state, ServiceEffectState::NoEffect);
+        assert_eq!(recourse.phase, ServiceFailurePhase::ChildAdmission);
+        assert_eq!(
+            recourse.retry_disposition,
+            ServiceRetryDisposition::DoNotRetry
+        );
+        assert_eq!(recourse.recommended_action, "correct_tab_close_selector");
+        assert!(recourse.hard_stops.iter().any(|stop| stop == "blind_retry"));
+    }
+
+    #[test]
+    fn exact_tab_close_refusals_require_inspection_before_retry() {
+        for code in [
+            "tab_close_target_unknown",
+            "tab_close_unowned",
+            "tab_close_target_changed",
+        ] {
+            let recourse = classify_service_failure(&format!("{code}: fixture detail"));
+            assert_eq!(recourse.code, code);
+            assert_eq!(recourse.effect_state, ServiceEffectState::NoEffect);
+            assert_eq!(recourse.phase, ServiceFailurePhase::ChildAdmission);
+            assert_eq!(
+                recourse.retry_disposition,
+                ServiceRetryDisposition::InspectBeforeRetry
+            );
+            assert!(recourse.hard_stops.iter().any(|stop| stop == "blind_retry"));
+        }
+    }
 
     fn child_evidence() -> crate::ProfileChildAccessEvidence {
         crate::ProfileChildAccessEvidence {

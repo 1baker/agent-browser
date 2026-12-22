@@ -1521,6 +1521,24 @@ async fn managed_window_new_names_the_expired_guard() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_window_new_names_the_duplicate_name_guard() {
+    managed_exact_close_fixture(
+        "managed_window_new_names_the_duplicate_name_guard",
+        "duplicate_name",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_tab_close_refuses_unrecorded_target_with_active_peer_session() {
+    managed_exact_close_fixture(
+        "managed_tab_close_refuses_unrecorded_target_with_active_peer_session",
+        "active_peer",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_tab_close_refuses_target_owned_by_another_session() {
     managed_exact_close_fixture(
         "managed_tab_close_refuses_target_owned_by_another_session",
@@ -1577,7 +1595,7 @@ async fn managed_exact_close_fixture(test_name: &str, scenario: &str) {
     let socket_dir = PathBuf::from(std::env::var_os("AGENT_BROWSER_SOCKET_DIR").unwrap());
     let (host, _, _, packets, cdp_server) = attached_managed_fixture(&socket_dir, PROFILE).await;
     let store = BrowserSessionSqliteStore::default_sqlite().unwrap();
-    if scenario == "foreign" {
+    if matches!(scenario, "foreign" | "active_peer") {
         let mut state = store.load_session_state().unwrap();
         let mut peer = state.sessions[SESSION].clone();
         peer.id = "peer-session".into();
@@ -1651,10 +1669,17 @@ async fn managed_exact_close_fixture(test_name: &str, scenario: &str) {
             }
             None
         }
-        "expired" => {
+        "expired" | "duplicate_name" => {
             let mut current = store.load_session_state().unwrap();
             let session = current.sessions.get_mut(SESSION).unwrap();
-            session.expires_at_ms = session.created_at_ms;
+            if scenario == "duplicate_name" {
+                let mut peer = session.clone();
+                peer.id = "duplicate-session".into();
+                peer.current_tab_id = None;
+                current.sessions.insert(peer.id.clone(), peer);
+            } else {
+                session.expires_at_ms = session.created_at_ms;
+            }
             store.save_session_state(&current).unwrap();
             let refused = send_managed_fixture_command(
                 &mut client,
@@ -1663,7 +1688,27 @@ async fn managed_exact_close_fixture(test_name: &str, scenario: &str) {
             )
             .await;
             assert_eq!(
-                refused["error"], "no_launch_browser_stale: expired",
+                refused["error"],
+                format!("no_launch_browser_stale: {scenario}"),
+                "{refused}"
+            );
+            assert!(!packets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| command["method"] == "Target.createTarget"));
+            None
+        }
+        "active_peer" => {
+            let refused = send_managed_fixture_command(
+                &mut client,
+                LANE,
+                json!({"id":"peer-close","action":"tab_close","sessionName":LANE,"index":index}),
+            )
+            .await;
+            assert_eq!(
+                refused["error"],
+                "tab_close_unowned: target lacks this named session's attachment or listing",
                 "{refused}"
             );
             None
