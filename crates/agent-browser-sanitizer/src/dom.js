@@ -1,35 +1,59 @@
 ((patterns, key, placeholders = "(?!)", phoneFormat = "(?!)", detect = false, viewportOnly = false, maskResetText = false) => {
     const challengePresent = () => {
-        try {
-            const visibleWidget = element => {
-                if (element.closest('[hidden], [data-size="invisible"], .grecaptcha-badge')
-                    || !(element.offsetWidth > 0 && element.offsetHeight > 0)) return false;
-                const style = globalThis.getComputedStyle(element);
-                return style.display !== "none" && style.visibility === "visible" && style.opacity !== "0"
-                    && (element.checkVisibility?.({ checkOpacity: true }) ?? true);
-            };
-            const markers = ".g-recaptcha, .h-captcha, .cf-turnstile, [role='dialog'][data-captcha]";
-            for (const element of document.querySelectorAll(markers)) {
-                if ((element.localName === "button" || element.localName === "input")
-                    && element.classList.contains("g-recaptcha")) continue;
-                if (visibleWidget(element)) return true;
-            }
-            for (const frame of document.querySelectorAll("iframe[src]")) {
-                if (!visibleWidget(frame)) continue;
-                let url;
-                try {
-                    url = new URL(frame.getAttribute("src"), document.baseURI);
-                } catch {
-                    continue;
+        const visibleWidget = (element, view) => {
+            if (element.closest('[hidden], [data-size="invisible"], .grecaptcha-badge')
+                || !(element.offsetWidth > 0 && element.offsetHeight > 0)) return false;
+            const style = typeof view?.getComputedStyle === "function"
+                ? view.getComputedStyle(element) : globalThis.getComputedStyle(element);
+            return style.display !== "none" && style.visibility === "visible" && style.opacity !== "0"
+                && (element.checkVisibility?.({ checkOpacity: true }) ?? true);
+        };
+        const markers = ".g-recaptcha, .h-captcha, .cf-turnstile, [role='dialog'][data-captcha]";
+        // Detect visible challenges in open shadow roots and readable same-origin frames.
+        const maxRoots = 32;
+        const maxDepth = 4;
+        const roots = [{ root: globalThis.document, view: globalThis, depth: 0 }];
+        for (const { root, view, depth } of roots) {
+            try {
+                for (const element of root.querySelectorAll(markers)) {
+                    if ((element.localName === "button" || element.localName === "input")
+                        && element.classList.contains("g-recaptcha")) continue;
+                    if (visibleWidget(element, view)) return true;
                 }
-                if (url.origin === "https://challenges.cloudflare.com"
-                    || url.origin === "https://newassets.hcaptcha.com"
-                    || ((url.origin === "https://www.google.com" || url.origin === "https://www.recaptcha.net")
-                        && url.pathname.startsWith("/recaptcha/")
-                        && url.searchParams.get("size") !== "invisible")) return true;
+                for (const frame of root.querySelectorAll("iframe[src]")) {
+                    if (!visibleWidget(frame, view)) continue;
+                    let url;
+                    try {
+                        url = new URL(frame.getAttribute("src"), (root.host?.ownerDocument ?? root).baseURI);
+                    } catch {
+                        continue;
+                    }
+                    if (url.origin === "https://challenges.cloudflare.com"
+                        || url.origin === "https://newassets.hcaptcha.com"
+                        || ((url.origin === "https://www.google.com" || url.origin === "https://www.recaptcha.net")
+                            && url.pathname.startsWith("/recaptcha/")
+                            && url.searchParams.get("size") !== "invisible")) return true;
+                }
+                if (depth >= maxDepth || roots.length >= maxRoots) continue;
+                for (const element of root.querySelectorAll("*")) {
+                    if (roots.length >= maxRoots) break;
+                    const shadowRoot = element.shadowRoot;
+                    if (shadowRoot) roots.push({ root: shadowRoot, view, depth: depth + 1 });
+                    if (roots.length >= maxRoots) break;
+                    if (element.localName !== "iframe" && element.localName !== "frame") continue;
+                    if (!visibleWidget(element, view)) continue;
+                    try {
+                        const childDocument = element.contentDocument;
+                        if (childDocument) {
+                            roots.push({ root: childDocument, view: element.contentWindow, depth: depth + 1 });
+                        }
+                    } catch {
+                        // Cross-origin frame documents are inaccessible.
+                    }
+                }
+            } catch {
+                // Missing DOM APIs make this root a negative observation.
             }
-        } catch {
-            // Missing DOM APIs must not change the sanitization result.
         }
         return false;
     };

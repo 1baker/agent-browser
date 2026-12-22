@@ -1661,18 +1661,18 @@ function handoffElement({
     };
 }
 
-function handoffDocument(markers, frames) {
+function handoffDocument(markers, frames, elements = [...markers, ...frames]) {
     return {
         baseURI: "https://publication.example/",
         get body() { throw new Error("a structural check must not read the body"); },
-        querySelectorAll: selector => selector === "iframe[src]" ? frames : markers,
+        querySelectorAll: selector => selector === "*" ? elements : selector === "iframe[src]" ? frames : markers,
     };
 }
 
-function observeHandoff(markers, frames) {
+function observeHandoff(markers, frames, elements) {
     return vm.runInNewContext(`${script.trim()}(null)`, {
         URL,
-        document: handoffDocument(markers, frames),
+        document: handoffDocument(markers, frames, elements),
         getComputedStyle: element => element.style,
     });
 }
@@ -1731,4 +1731,119 @@ test("a visible [publication site] widget still flags alongside an invisible mar
     const result = observeHandoff([invisible, visible], []);
     assert.equal(result.human_needed, true);
     assert.equal(result.human_needed_reason, "challenge");
+});
+
+test("requests handoff for a visible widget in an open shadow root", () => {
+    const host = handoffElement();
+    const widget = handoffElement({ className: "cf-turnstile" });
+    host.shadowRoot = handoffDocument([widget], []);
+    const result = observeHandoff([], [], [host]);
+    assert.equal(result.human_needed, true);
+    assert.equal(result.human_needed_reason, "challenge");
+});
+
+function handoffFrame(childDocument, options = {}) {
+    return Object.assign(handoffElement({ localName: "iframe", ...options }), {
+        contentDocument: childDocument,
+    });
+}
+
+function handoffShadow(root) {
+    return Object.assign(handoffElement(), { shadowRoot: root });
+}
+
+test("checks a visible same-origin child frame using its own computed style", () => {
+    const widget = handoffElement({
+        className: "cf-turnstile",
+        style: { visibility: "hidden" },
+    });
+    const frame = handoffFrame(handoffDocument([widget], []));
+    frame.contentWindow = {
+        getComputedStyle(element) {
+            assert.equal(this, frame.contentWindow);
+            assert.equal(element, widget);
+            return { display: "block", visibility: "visible", opacity: "1" };
+        },
+    };
+    const result = observeHandoff([], [], [frame]);
+    assert.equal(result.human_needed, true);
+    assert.equal(result.human_needed_reason, "challenge");
+});
+
+test("skips inaccessible and hidden child documents", () => {
+    const unreadable = handoffElement({ localName: "iframe" });
+    Object.defineProperty(unreadable, "contentDocument", {
+        get() { throw new Error("cross-origin frame"); },
+    });
+    const missing = handoffFrame(null, { localName: "frame" });
+    const widget = handoffElement({ className: "cf-turnstile" });
+    const hidden = handoffFrame(handoffDocument([widget], []), { style: { display: "none" } });
+    const roots = [unreadable, missing, hidden];
+    const result = observeHandoff([], [], roots);
+    assert.equal(result.human_needed, false);
+    assert.equal(result.human_needed_reason, null);
+    assert.equal(observeHandoff([], [], [...roots, handoffFrame(handoffDocument([widget], []))]).human_needed, true);
+});
+
+test("preserves marker exclusions in open shadow roots and child frames", () => {
+    for (const options of [
+        { attributes: { hidden: "" } },
+        { attributes: { "data-size": "invisible" } },
+        { parent: handoffElement({ className: "grecaptcha-badge" }) },
+        { width: 0 },
+        { height: 0 },
+        { style: { display: "none" } },
+        { style: { visibility: "hidden" } },
+        { style: { opacity: "0" } },
+        { localName: "button", className: "g-recaptcha" },
+        { localName: "input", className: "g-recaptcha" },
+    ]) {
+        const widget = handoffElement({ className: "cf-turnstile", ...options });
+        const root = handoffDocument([widget], []);
+        for (const element of [handoffShadow(root), handoffFrame(root)]) {
+            const result = observeHandoff([], [], [element]);
+            assert.equal(result.human_needed, false, JSON.stringify(options));
+            assert.equal(result.human_needed_reason, null);
+        }
+    }
+});
+
+test("resolves a relative provider iframe URL against the nested document", () => {
+    const provider = handoffElement({ localName: "iframe", attributes: { src: "anchor" } });
+    const child = handoffDocument([], [provider]);
+    child.baseURI = "https://www.google.com/recaptcha/api2/";
+    assert.equal(observeHandoff([], [], [handoffFrame(child)]).human_needed, true);
+
+    const shadow = handoffDocument([], [provider]);
+    const host = handoffShadow(shadow);
+    host.ownerDocument = child;
+    shadow.host = host;
+    assert.equal(observeHandoff([], [], [host]).human_needed, true);
+});
+
+test("checks roots at depth four and stops before deeper shadow roots", () => {
+    const widget = handoffElement({ className: "cf-turnstile" });
+    let element = handoffShadow(handoffDocument([widget], []));
+    for (let depth = 1; depth < 34; depth++) {
+        if (depth === 4) assert.equal(observeHandoff([], [], [element]).human_needed, true);
+        element = handoffShadow(handoffDocument([], [], [element]));
+    }
+    assert.equal(observeHandoff([], [], [element]).human_needed, false);
+});
+
+test("counts the top document toward the 32-root limit", () => {
+    const emptyHosts = Array.from({ length: 31 }, () => handoffShadow(handoffDocument([], [])));
+    const widget = handoffElement({ className: "cf-turnstile" });
+    const challengeHost = handoffShadow(handoffDocument([widget], []));
+    assert.equal(observeHandoff([], [], [...emptyHosts.slice(1), challengeHost]).human_needed, true);
+    assert.equal(observeHandoff([], [], [...emptyHosts, challengeHost]).human_needed, false);
+});
+
+test("continues with sibling roots when a nested DOM API is unavailable", () => {
+    const missingApi = handoffShadow(handoffDocument([], []));
+    missingApi.shadowRoot.querySelectorAll = undefined;
+    const widget = handoffElement({ className: "cf-turnstile" });
+    const visible = handoffShadow(handoffDocument([widget], []));
+    assert.equal(observeHandoff([], [], [missingApi]).human_needed, false);
+    assert.equal(observeHandoff([], [], [missingApi, visible]).human_needed, true);
 });

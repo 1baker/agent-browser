@@ -33,6 +33,7 @@ The JSON `data` object for `screenshot`, `get text`, and `snapshot` includes
 `"challenge"`. A clear result reports `false` and `null`. If the `get text` or
 `snapshot` check fails, the command still succeeds with `null` and
 `"check_unavailable"`.
+Detection includes visible widgets in open shadow roots and visible same-origin frames.
 When `human_needed` is `true`, stop automation and hand off to the operator.
 An empty snapshot reports `false` and `null`.
 
