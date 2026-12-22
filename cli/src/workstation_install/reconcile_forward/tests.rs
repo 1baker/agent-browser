@@ -383,6 +383,180 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn red_2312_resumes_admission_after_crash_between_accept_and_drain_removal() {
+    let mut fixture = Fixture::new();
+    let drain = leave_accepted_with_drain(&mut fixture);
+    let drain_path = Fixture::drain_path(&fixture.root);
+    let ledger_path = transaction_path(&fixture.root, TRANSACTION);
+    let ledger = fs::read(&ledger_path).unwrap();
+    let manifest = fixture.lane_manifest();
+    let dashboard = fixture.dashboard.load().unwrap();
+    let reloads = fixture.probes.reload_calls.get();
+    let dry = fixture.execute();
+    assert!(
+        matches!(&dry, Ok(report) if report["resume"] == true),
+        "{dry:?}"
+    );
+    let dry = dry.unwrap();
+    assert_eq!(dry["action"], "reconcile-forward");
+    assert_eq!(dry["changed"], false);
+    assert_eq!(dry["admissionDraining"], true);
+    assert_eq!(dry["state"], "accepted");
+    assert_eq!(dry["revision"], 14);
+    assert_eq!(fs::read(&drain_path).unwrap(), drain);
+
+    fixture.request.recovery_digest = Some(dry["recoveryDigest"].as_str().unwrap().to_owned());
+    let applied = fixture.execute().unwrap();
+    assert_eq!(applied["changed"], true);
+    assert_eq!(applied["resume"], true);
+    assert_eq!(applied["state"], "accepted");
+    assert_eq!(applied["admissionDraining"], false);
+    assert!(!drain_path.exists());
+    assert_eq!(fs::read(&ledger_path).unwrap(), ledger);
+    assert_eq!(fixture.lane_manifest(), manifest);
+    assert_eq!(fixture.dashboard.load().unwrap(), dashboard);
+    assert_eq!(fixture.probes.reload_calls.get(), reloads);
+}
+
+fn leave_accepted_with_drain(fixture: &mut Fixture) -> Vec<u8> {
+    let drain_path = Fixture::drain_path(&fixture.root);
+    let drain = fs::read(&drain_path).unwrap();
+    fixture.pin_apply();
+    assert_eq!(fixture.execute().unwrap()["revision"], 14);
+    assert!(!drain_path.exists());
+    fs::write(&drain_path, &drain).unwrap();
+    fixture.request.recovery_digest = None;
+    fixture.request.guard.expected_revision = 14;
+    drain
+}
+
+fn assert_resume_refused_without_writes(fixture: &Fixture, expected: &str) {
+    let drain_path = Fixture::drain_path(&fixture.root);
+    let ledger_path = transaction_path(&fixture.root, TRANSACTION);
+    let drain = fs::read(&drain_path).unwrap();
+    let ledger = fs::read(&ledger_path).unwrap();
+    assert_eq!(fixture.execute().unwrap_err(), expected);
+    assert_eq!(fs::read(&drain_path).unwrap(), drain);
+    assert_eq!(fs::read(&ledger_path).unwrap(), ledger);
+}
+
+#[test]
+fn resume_refuses_a_drain_with_the_wrong_transaction_generation_or_revision() {
+    let mut fixture = Fixture::new();
+    let drain_bytes = leave_accepted_with_drain(&mut fixture);
+    let mut drain: RuntimeAdmissionDrain = serde_json::from_slice(&drain_bytes).unwrap();
+    let drain_path = Fixture::drain_path(&fixture.root);
+
+    drain.transaction_id = "different-transaction".into();
+    write_private_json_atomic(&drain_path, &drain).unwrap();
+    assert_resume_refused_without_writes(&fixture, "reconcile_forward_resume_drain_mismatch");
+
+    drain.transaction_id = TRANSACTION.into();
+    drain.candidate_generation_id = "different-generation".into();
+    write_private_json_atomic(&drain_path, &drain).unwrap();
+    assert_resume_refused_without_writes(&fixture, "reconcile_forward_resume_drain_mismatch");
+
+    drain.candidate_generation_id = GENERATION.into();
+    drain.transaction_revision = 14;
+    write_private_json_atomic(&drain_path, &drain).unwrap();
+    assert_resume_refused_without_writes(&fixture, "reconcile_forward_resume_drain_mismatch");
+}
+
+#[test]
+fn resume_refuses_an_accepted_record_from_another_workflow() {
+    let mut fixture = Fixture::new();
+    leave_accepted_with_drain(&mut fixture);
+    let path = transaction_path(&fixture.root, TRANSACTION);
+    let mut accepted: UpgradeTransaction =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    accepted.dashboard_validation_summary = Some("another_workflow".into());
+    write_private_json_atomic(&path, &accepted).unwrap();
+    assert_resume_refused_without_writes(&fixture, "reconcile_forward_transaction_not_eligible");
+}
+
+#[test]
+fn resume_refuses_a_digest_pinned_to_the_previous_chrome_token() {
+    let mut fixture = Fixture::new();
+    leave_accepted_with_drain(&mut fixture);
+    fixture.pin_apply();
+    fixture.probes.chrome_changes_after = Some(0);
+    assert_resume_refused_without_writes(&fixture, "reconcile_forward_recovery_digest_changed");
+}
+
+#[test]
+fn resume_refuses_an_old_generation_lane_manifest() {
+    let mut fixture = Fixture::new();
+    leave_accepted_with_drain(&mut fixture);
+    write_private_json_atomic(
+        &session_supervisor::manifest_path(&fixture.supervisor, "fixture"),
+        &fixture.manifest,
+    )
+    .unwrap();
+    assert_resume_refused_without_writes(&fixture, "reconcile_forward_resume_not_applied");
+}
+
+#[test]
+fn resume_checks_the_selected_managed_backend() {
+    let mut fixture = Fixture::new();
+    remove_staged_shadow(&fixture);
+    leave_accepted_with_drain(&mut fixture);
+    fixture.pin_apply();
+
+    fixture.managed.healthy.store(false, Ordering::Relaxed);
+    assert_resume_refused_without_writes(&fixture, "reconcile_forward_resume_not_applied");
+
+    fixture.managed.healthy.store(true, Ordering::Relaxed);
+    let report = fixture.execute().unwrap();
+    assert_eq!(report["resume"], true);
+    assert_eq!(report["changed"], true);
+    assert!(!Fixture::drain_path(&fixture.root).exists());
+}
+
+#[test]
+fn resume_refuses_to_remove_drain_bytes_changed_during_apply() {
+    let mut fixture = Fixture::new();
+    let mut changed = leave_accepted_with_drain(&mut fixture);
+    fixture.pin_apply();
+    changed.push(b' ');
+    let path = Fixture::drain_path(&fixture.root);
+    let changed_path = path.clone();
+    let replacement = changed.clone();
+    *fixture.probes.on_peer.borrow_mut() = Box::new(move |call| {
+        if call == 2 {
+            fs::write(&changed_path, &replacement).unwrap();
+        }
+    });
+
+    let ledger_path = transaction_path(&fixture.root, TRANSACTION);
+    let ledger = fs::read(&ledger_path).unwrap();
+    assert_eq!(
+        fixture.execute().unwrap_err(),
+        "reconcile_forward_admission_changed"
+    );
+    assert_eq!(fs::read(&path).unwrap(), changed);
+    assert_eq!(fs::read(&ledger_path).unwrap(), ledger);
+}
+
+#[test]
+fn resume_refences_at_accepted_revision_if_chrome_changes_after_removal() {
+    let mut fixture = Fixture::new();
+    leave_accepted_with_drain(&mut fixture);
+    fixture.pin_apply();
+    fixture.probes.chrome_changes_after = Some(2);
+    let ledger_path = transaction_path(&fixture.root, TRANSACTION);
+    let ledger = fs::read(&ledger_path).unwrap();
+
+    assert_eq!(
+        fixture.execute().unwrap_err(),
+        "reconcile_forward_chrome_identity_changed"
+    );
+    let accepted = serde_json::from_slice(&ledger).unwrap();
+    let drain = require_drain(&Fixture::drain_path(&fixture.root), &accepted).unwrap();
+    assert_eq!(drain.transaction_revision, 14);
+    assert_eq!(fs::read(&ledger_path).unwrap(), ledger);
+}
+
+#[test]
 fn dry_run_then_apply_rebinds_and_reopens_without_replacing_processes() {
     let mut fixture = Fixture::new();
     let before = fixture.runtime.observe().unwrap();
