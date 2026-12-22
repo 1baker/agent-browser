@@ -70,6 +70,17 @@ fn cli(args: &[&str]) -> Result<Value, JsonRpcError> {
     Ok(value)
 }
 
+fn transport_start_issue(error: &str) -> JsonRpcError {
+    JsonRpcError {
+        code: -32602,
+        message: "Invalid params",
+        data: Some(json!({
+            "message": format!("workflow_transport_start_failed:{error}"),
+            "failure": crate::native::service_failure::classify_service_failure(error),
+        })),
+    }
+}
+
 fn ensure_transport(session: &str) -> Result<(), JsonRpcError> {
     let flags = crate::flags::parse_flags(&["--session".to_string(), session.to_string()]);
     let proxy = flags.proxy.as_deref().map(crate::parse_proxy);
@@ -88,8 +99,7 @@ fn ensure_transport(session: &str) -> Result<(), JsonRpcError> {
         use_real_keychain,
         ..DaemonOptions::from_flags(&flags)
     };
-    ensure_daemon(session, &options)
-        .map_err(|error| issue(format!("workflow_transport_start_failed:{error}")))?;
+    ensure_daemon(session, &options).map_err(|error| transport_start_issue(&error))?;
     Ok(())
 }
 
@@ -453,5 +463,55 @@ mod context_tests {
                 .unwrap()
                 .contains(&json!(field)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn workflow_transport_start_takeover() {
+        let error = super::transport_start_issue("runtime_takeover_in_progress:retryAfterMs=1000");
+        assert_eq!(error.code, -32602);
+        assert_eq!(error.message, "Invalid params");
+        let data = error.data.expect("transport startup error data");
+        assert_eq!(data.as_object().unwrap().len(), 2);
+        assert_eq!(
+            data["message"],
+            "workflow_transport_start_failed:runtime_takeover_in_progress:retryAfterMs=1000"
+        );
+        let failure = &data["failure"];
+        assert_eq!(failure["code"], "runtime_takeover_in_progress");
+        assert_eq!(failure["effectState"], "no_effect");
+        assert!(failure["safeNextActions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|action| action == "retryAfterMs=1000"));
+    }
+
+    #[test]
+    fn workflow_transport_start_invalid_journal() {
+        let error =
+            super::transport_start_issue("supervisor_takeover_transaction_invalid:bad json");
+        let data = error.data.expect("transport startup error data");
+        assert_eq!(
+            data["failure"]["code"],
+            "supervisor_takeover_transaction_invalid"
+        );
+        assert_eq!(
+            data["failure"]["recommendedAction"],
+            "inspect_install_transaction"
+        );
+    }
+
+    #[test]
+    fn workflow_transport_start_unrelated_error() {
+        let error = super::transport_start_issue("unrelated startup error");
+        let data = error.data.expect("transport startup error data");
+        assert_eq!(
+            data["message"],
+            "workflow_transport_start_failed:unrelated startup error"
+        );
+        assert!(data["failure"].is_object());
     }
 }
