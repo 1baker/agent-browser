@@ -797,3 +797,117 @@ fn managed_backend_cas_conflict_preserves_drain() {
         "old"
     );
 }
+
+fn stage_spare_runtime(runtime: &RuntimeHostIngressRepository) {
+    let ingress = runtime.observe().unwrap();
+    let mut spare = ingress.selected_backend().clone();
+    spare.generation_id = "spare".into();
+    spare.host_id = "spare-host".into();
+    runtime
+        .stage_candidate(ingress.revision, "spare-transaction", spare)
+        .unwrap();
+}
+
+#[test]
+fn refuses_runtime_ingress_mismatch() {
+    let fixture = Fixture::new();
+    stage_spare_runtime(&fixture.runtime);
+    fixture.assert_refused("reconcile_forward_runtime_ingress_mismatch");
+}
+
+#[test]
+fn refuses_runtime_ingress_changed_after_first_peer_check() {
+    let mut fixture = Fixture::new();
+    fixture.pin_apply();
+    let runtime = fixture.runtime.clone();
+    *fixture.probes.on_peer.borrow_mut() = Box::new(move |call| {
+        if call == 1 {
+            stage_spare_runtime(&runtime);
+        }
+    });
+
+    fixture.assert_refused("reconcile_forward_runtime_ingress_changed");
+}
+
+fn read_fixture_ledger(path: &Path) -> UpgradeTransaction {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn refuses_ledger_changed_before_acceptance() {
+    let mut fixture = Fixture::new();
+    fixture.pin_apply();
+    let ledger = transaction_path(&fixture.root, TRANSACTION);
+    let mut external = fixture.transaction.clone();
+    external.stop_reason = Some("external recovery update".into());
+    let external_write = external.clone();
+    let external_ledger = ledger.clone();
+    *fixture.probes.on_peer.borrow_mut() = Box::new(move |call| {
+        if call == 1 {
+            write_private_json_atomic(&external_ledger, &external_write).unwrap();
+        }
+    });
+
+    let error = fixture.execute().unwrap_err();
+    assert!(
+        error.starts_with("reconcile_forward_ledger_changed"),
+        "{error}"
+    );
+    assert!(Fixture::drain_path(&fixture.root).exists());
+    assert_eq!(read_fixture_ledger(&ledger), external);
+}
+
+#[test]
+fn refuses_missing_admission_drain() {
+    let fixture = Fixture::new();
+    let drain = Fixture::drain_path(&fixture.root);
+    fs::remove_file(&drain).unwrap();
+
+    let error = fixture.execute().unwrap_err();
+    assert!(
+        error.starts_with("reconcile_forward_admission_missing"),
+        "{error}"
+    );
+    assert!(!drain.exists());
+}
+
+#[test]
+fn refuses_changed_dashboard_shadow_manifest() {
+    let fixture = Fixture::new();
+    let staged = fixture.dashboard.load().unwrap();
+    remove_staged_shadow(&fixture);
+    let revision = fixture.dashboard.load().unwrap().revision;
+    let mut shadow = staged.candidate_backend().unwrap().clone();
+    shadow.runtime_manifest_sha256 = "b".repeat(64);
+    fixture.dashboard.stage_candidate(revision, shadow).unwrap();
+
+    fixture.assert_refused("reconcile_forward_dashboard_shadow_manifest_changed");
+}
+
+#[test]
+fn refuses_ledger_changed_after_acceptance() {
+    let mut fixture = Fixture::new();
+    fixture.pin_apply();
+    let ledger = transaction_path(&fixture.root, TRANSACTION);
+    let external_ledger = ledger.clone();
+    let written = std::rc::Rc::new(RefCell::new(None));
+    let peer_write = std::rc::Rc::clone(&written);
+    *fixture.probes.on_peer.borrow_mut() = Box::new(move |_| {
+        let mut transaction = read_fixture_ledger(&external_ledger);
+        if transaction.state == UpgradeTransactionState::Accepted {
+            assert!(peer_write.borrow().is_none());
+            transaction.stop_reason = Some("external acceptance update".into());
+            write_private_json_atomic(&external_ledger, &transaction).unwrap();
+            peer_write.replace(Some(transaction));
+        }
+    });
+
+    let error = fixture.execute().unwrap_err();
+    assert!(
+        error.starts_with("reconcile_forward_ledger_changed"),
+        "{error}"
+    );
+    assert!(Fixture::drain_path(&fixture.root).exists());
+    let external = written.take().expect("peer mutated the accepted ledger");
+    assert_eq!(read_fixture_ledger(&ledger), external);
+}
