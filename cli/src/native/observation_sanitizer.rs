@@ -648,6 +648,10 @@ impl CaptureFailure {
     }
 }
 
+pub(super) fn isolated_world_unavailable_error() -> String {
+    CaptureFailure::dom(ISOLATED_WORLD_UNAVAILABLE).response_error(true)
+}
+
 impl From<agent_browser_sanitizer::ScreenshotVerificationError> for CaptureFailure {
     fn from(error: agent_browser_sanitizer::ScreenshotVerificationError) -> Self {
         let mut failure = Self::new(error.code, error.reason);
@@ -859,6 +863,7 @@ where
     .await
 }
 
+#[cfg(test)]
 pub(super) async fn capture_with_dom<F, C>(
     evaluate: impl Fn(String) -> F,
     capture: impl Fn() -> C,
