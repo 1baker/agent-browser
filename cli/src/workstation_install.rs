@@ -2185,6 +2185,18 @@ fn list_install_transactions(root: &Path) -> Result<Value, String> {
 }
 
 fn inspect_install_transaction(root: &Path, transaction_id: &str) -> Result<Value, String> {
+    inspect_install_transaction_with_observer(
+        root,
+        transaction_id,
+        observe_transferred_browser_process,
+    )
+}
+
+fn inspect_install_transaction_with_observer(
+    root: &Path,
+    transaction_id: &str,
+    observe: impl Fn(u32) -> crate::process_identity::ProcessObservation,
+) -> Result<Value, String> {
     let path = transaction_path(root, transaction_id);
     let transaction: crate::runtime_adoption::UpgradeTransaction = serde_json::from_slice(
         &fs::read(&path).map_err(display_io("read exact install transaction", &path))?,
@@ -2236,6 +2248,26 @@ fn inspect_install_transaction(root: &Path, transaction_id: &str) -> Result<Valu
         serde_json::to_value(&transaction.service_state_migration)
             .map_err(|error| format!("install_transaction_serialize_failed:{error}"))?,
     );
+    let state = if transaction
+        .runtime_handoffs
+        .iter()
+        .any(|handoff| handoff.committed)
+    {
+        match read_transferred_browser_state(root) {
+            Ok(state) => state,
+            Err(reason) => {
+                object.insert(
+                    "transferredBrowserInspection".to_string(),
+                    serde_json::json!({ "status": "unavailable", "reason": reason }),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut missing_count = 0;
+    let mut unknown_count = 0;
     object.insert(
         "runtimeHandoffs".to_string(),
         Value::Array(
@@ -2243,6 +2275,37 @@ fn inspect_install_transaction(root: &Path, transaction_id: &str) -> Result<Valu
                 .runtime_handoffs
                 .iter()
                 .map(|handoff| {
+                    let mut browsers = Vec::new();
+                    if let Some(state) = state.as_ref().filter(|_| handoff.committed) {
+                        for owner in state.runtime_owner_registry.owners().values().filter(|owner| {
+                            owner.daemon_session_route == handoff.candidate_session
+                        }) {
+                            let (pid, observation, reason) =
+                                match state.browser_process_identities.get(&owner.browser_id) {
+                                    Some(identity) => {
+                                        let recorded = &identity.process_identity;
+                                        let (observation, reason) =
+                                            transferred_browser_observation(recorded, observe(recorded.pid));
+                                        (Some(recorded.pid), observation, reason)
+                                    }
+                                    None => (None, "identity_unrecorded", None),
+                                };
+                            match observation {
+                                "live" => {}
+                                "unknown" => unknown_count += 1,
+                                _ => missing_count += 1,
+                            }
+                            let mut browser = serde_json::json!({
+                                "browserId": owner.browser_id,
+                                "pid": pid,
+                                "observation": observation,
+                            });
+                            if let Some(reason) = reason {
+                                browser["reason"] = Value::String(reason.to_string());
+                            }
+                            browsers.push(browser);
+                        }
+                    }
                     serde_json::json!({
                         "sourceSession": handoff.source_session,
                         "candidateSession": handoff.candidate_session,
@@ -2250,12 +2313,97 @@ fn inspect_install_transaction(root: &Path, transaction_id: &str) -> Result<Valu
                         "committed": handoff.committed,
                         "sourceFinalized": handoff.source_finalized,
                         "rollbackRequiresOperatorRecovery": handoff.source_finalized || handoff.irreversible_source_revocation,
+                        "transferredBrowsers": browsers,
                     })
                 })
                 .collect(),
         ),
     );
+    object.insert(
+        "transferredBrowserMissingCount".to_string(),
+        Value::from(missing_count),
+    );
+    object.insert("unknownCount".to_string(), Value::from(unknown_count));
     Ok(summary)
+}
+
+fn read_transferred_browser_state(
+    root: &Path,
+) -> Result<Option<crate::native::service_model::ServiceState>, &'static str> {
+    let path = root.join(".agent-browser/service/state.json");
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let raw = String::from_utf8(bytes).map_err(|_| "state_invalid")?;
+            crate::native::service_store::parse_service_state_json(raw, &path)
+                .map(Some)
+                .map_err(|_| "state_invalid")
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("state_unreadable"),
+    }
+}
+
+// Inspect needs only kernel process birth data. Avoid the general Linux
+// observer's namespace fallback, which can start a transient service.
+#[cfg(target_os = "linux")]
+fn observe_transferred_browser_process(pid: u32) -> crate::process_identity::ProcessObservation {
+    use crate::process_identity::{
+        current_boot_epoch, ObservedProcessIdentity, ProcessObservation,
+    };
+
+    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return ProcessObservation::Missing
+        }
+        Err(error) => {
+            return ProcessObservation::Failed {
+                reason: error.to_string(),
+            }
+        }
+    };
+    let Some((_, fields)) = stat.rsplit_once(')') else {
+        return ProcessObservation::Failed {
+            reason: "invalid_process_stat".to_string(),
+        };
+    };
+    let mut fields = fields.split_whitespace();
+    if matches!(fields.next(), Some("Z" | "X" | "x")) {
+        return ProcessObservation::Missing;
+    }
+    // Field 22 is the start time. The iterator has already consumed field 3.
+    let start_token = current_boot_epoch()
+        .zip(fields.nth(18))
+        .map(|(boot, ticks)| format!("{boot}:{ticks}"));
+    ProcessObservation::Observed(ObservedProcessIdentity {
+        pid,
+        start_token,
+        executable_path: None,
+        browser_family: None,
+        command_line: None,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+use crate::process_identity::observe_process as observe_transferred_browser_process;
+
+fn transferred_browser_observation(
+    recorded: &crate::process_identity::RecordedProcessIdentity,
+    observation: crate::process_identity::ProcessObservation,
+) -> (&'static str, Option<&'static str>) {
+    use crate::process_identity::ProcessObservation;
+
+    match observation {
+        ProcessObservation::Missing => ("missing", None),
+        ProcessObservation::Failed { .. } => ("unknown", Some("probe_failed")),
+        ProcessObservation::Observed(observed) => match observed.start_token.as_deref() {
+            Some(token) if observed.pid == recorded.pid && token == recorded.start_token => {
+                ("live", None)
+            }
+            Some(_) => ("replaced", None),
+            None => ("unknown", Some("start_token_unavailable")),
+        },
+    }
 }
 
 fn run_workstation_upgrade_recover(args: &[String], json: bool) {
@@ -26197,6 +26345,296 @@ exit 83
         assert_eq!(fs::read(&path).unwrap(), before);
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn transferred_browser_fixture(
+        root: &Path,
+    ) -> (crate::runtime_adoption::UpgradeTransaction, PathBuf) {
+        use crate::runtime_adoption::{BrowserAdoptionMode, UpgradeRuntimeHandoff};
+
+        let mut transaction = new_upgrade_transaction(
+            &install_paths(root),
+            "generation-candidate".to_string(),
+            "a".repeat(64),
+            "b".repeat(64),
+        );
+        transaction.runtime_handoffs.push(UpgradeRuntimeHandoff {
+            source_session: "source".to_string(),
+            candidate_session: "handoff-red".to_string(),
+            source_socket_dir: None,
+            source_runtime_host: false,
+            source_process_identity: None,
+            mode: BrowserAdoptionMode::CooperativeTransfer,
+            committed: true,
+            source_finalized: false,
+            irreversible_source_revocation: false,
+        });
+        let path = transaction_path(root, &transaction.transaction_id);
+        write_private_json_atomic(&path, &transaction).unwrap();
+        (transaction, path)
+    }
+
+    fn transferred_browser_owner(
+        id: &str,
+        route: &str,
+    ) -> crate::runtime_owner_transfer::ProfileOwner {
+        use crate::runtime_owner_transfer::{ProfileOwner, ProfileOwnerState};
+
+        ProfileOwner {
+            owner_id: format!("owner-{id}"),
+            profile_identity_digest: format!("profile-{id}"),
+            state: ProfileOwnerState::Ready,
+            owner_generation: 1,
+            browser_id: id.to_string(),
+            daemon_session_route: route.to_string(),
+            process_instance_digest: "process-digest".to_string(),
+            browser_family: "chrome".to_string(),
+            cdp_endpoint_identity_digest: "cdp-digest".to_string(),
+            target_set_digest: "target-digest".to_string(),
+            pending_transfer: None,
+            last_transition: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn red_2396_inspect_reports_missing_transferred_browser() {
+        use crate::native::service_model::{ServiceBrowserProcessIdentity, ServiceState};
+        use crate::process_identity::RecordedProcessIdentity;
+        use crate::runtime_owner_transfer::RuntimeOwnerRegistry;
+
+        let root = env::temp_dir().join(format!("inspect-transfer-{}", uuid::Uuid::new_v4()));
+        let (transaction, transaction_path) = transferred_browser_fixture(&root);
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+
+        let state = ServiceState {
+            runtime_owner_registry: RuntimeOwnerRegistry::from_owner(transferred_browser_owner(
+                "transferred",
+                "handoff-red",
+            )),
+            browser_process_identities: std::collections::BTreeMap::from([(
+                "transferred".to_string(),
+                ServiceBrowserProcessIdentity {
+                    process_identity: RecordedProcessIdentity {
+                        pid,
+                        start_token: "fixture-start-token".to_string(),
+                        executable_path: None,
+                        browser_family: None,
+                    },
+                    user_data_dir: None,
+                    runtime_profile: None,
+                },
+            )]),
+            ..ServiceState::default()
+        };
+        let state_path = root.join(".agent-browser/service/state.json");
+        write_private_json_atomic(&state_path, &state).unwrap();
+        let before = (
+            fs::read(&transaction_path).unwrap(),
+            fs::read(&state_path).unwrap(),
+        );
+        let inspected = inspect_install_transaction(&root, &transaction.transaction_id).unwrap();
+        let after = (
+            fs::read(&transaction_path).unwrap(),
+            fs::read(&state_path).unwrap(),
+        );
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(
+            inspected
+                .pointer("/runtimeHandoffs/0/transferredBrowsers/0/observation")
+                .and_then(Value::as_str),
+            Some("missing")
+        );
+        assert_eq!(
+            inspected["runtimeHandoffs"][0]["transferredBrowsers"][0]["pid"],
+            pid
+        );
+        assert_eq!(inspected["transferredBrowserMissingCount"], 1);
+        assert_eq!(before, after);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inspect_transferred_browser_checks_live_identity_and_owner_route() {
+        use crate::native::service_model::{ServiceBrowserProcessIdentity, ServiceState};
+        use crate::process_identity::{
+            observe_process, ProcessObservation, RecordedProcessIdentity,
+        };
+        use crate::runtime_owner_transfer::edit_registry_fixture;
+
+        let root = env::temp_dir().join(format!("inspect-transfer-{}", uuid::Uuid::new_v4()));
+        let (mut transaction, transaction_path) = transferred_browser_fixture(&root);
+        let mut uncommitted = transaction.runtime_handoffs[0].clone();
+        uncommitted.committed = false;
+        transaction.runtime_handoffs.push(uncommitted);
+        write_private_json_atomic(&transaction_path, &transaction).unwrap();
+
+        let pid = std::process::id();
+        let ProcessObservation::Observed(observed) = observe_process(pid) else {
+            panic!("test process identity is unavailable");
+        };
+        let exact_token = observed.start_token.unwrap();
+        let mut state = ServiceState::default();
+        {
+            let mut registry = edit_registry_fixture(&mut state.runtime_owner_registry);
+            for (id, route) in [
+                ("live", "handoff-red"),
+                ("replaced", "handoff-red"),
+                ("unrecorded", "handoff-red"),
+                ("elsewhere", "other-route"),
+            ] {
+                let owner = transferred_browser_owner(id, route);
+                registry
+                    .owner_records
+                    .insert(owner.profile_identity_digest.clone(), owner);
+            }
+        }
+        for (id, token) in [
+            ("live", exact_token),
+            ("replaced", "wrong-token".to_string()),
+        ] {
+            state.browser_process_identities.insert(
+                id.to_string(),
+                ServiceBrowserProcessIdentity {
+                    process_identity: RecordedProcessIdentity {
+                        pid,
+                        start_token: token,
+                        executable_path: None,
+                        browser_family: None,
+                    },
+                    user_data_dir: None,
+                    runtime_profile: None,
+                },
+            );
+        }
+        write_private_json_atomic(&root.join(".agent-browser/service/state.json"), &state).unwrap();
+        let inspected = inspect_install_transaction(&root, &transaction.transaction_id).unwrap();
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(
+            inspected["runtimeHandoffs"][0]["transferredBrowsers"],
+            serde_json::json!([
+                { "browserId": "live", "pid": pid, "observation": "live" },
+                { "browserId": "replaced", "pid": pid, "observation": "replaced" },
+                { "browserId": "unrecorded", "pid": null, "observation": "identity_unrecorded" },
+            ])
+        );
+        assert_eq!(
+            inspected["runtimeHandoffs"][1]["transferredBrowsers"],
+            serde_json::json!([])
+        );
+        assert_eq!(inspected["transferredBrowserMissingCount"], 2);
+        assert_eq!(inspected["unknownCount"], 0);
+    }
+
+    #[test]
+    fn inspect_transferred_browser_reports_inconclusive_probes_separately() {
+        use crate::native::service_model::{ServiceBrowserProcessIdentity, ServiceState};
+        use crate::process_identity::{
+            ObservedProcessIdentity, ProcessObservation, RecordedProcessIdentity,
+        };
+        use crate::runtime_owner_transfer::RuntimeOwnerRegistry;
+
+        let root = env::temp_dir().join(format!("inspect-transfer-{}", uuid::Uuid::new_v4()));
+        let (transaction, _) = transferred_browser_fixture(&root);
+        let pid = std::process::id();
+        let state = ServiceState {
+            runtime_owner_registry: RuntimeOwnerRegistry::from_owner(transferred_browser_owner(
+                "transferred",
+                "handoff-red",
+            )),
+            browser_process_identities: std::collections::BTreeMap::from([(
+                "transferred".to_string(),
+                ServiceBrowserProcessIdentity {
+                    process_identity: RecordedProcessIdentity {
+                        pid,
+                        start_token: "fixture-start-token".to_string(),
+                        executable_path: None,
+                        browser_family: None,
+                    },
+                    user_data_dir: None,
+                    runtime_profile: None,
+                },
+            )]),
+            ..ServiceState::default()
+        };
+        write_private_json_atomic(&root.join(".agent-browser/service/state.json"), &state).unwrap();
+        let failed = inspect_install_transaction_with_observer(
+            &root,
+            &transaction.transaction_id,
+            |observed_pid| {
+                assert_eq!(observed_pid, pid);
+                ProcessObservation::Failed {
+                    reason: "fixture failure".to_string(),
+                }
+            },
+        )
+        .unwrap();
+        let no_token = inspect_install_transaction_with_observer(
+            &root,
+            &transaction.transaction_id,
+            |observed_pid| {
+                ProcessObservation::Observed(ObservedProcessIdentity {
+                    pid: observed_pid,
+                    start_token: None,
+                    executable_path: None,
+                    browser_family: None,
+                    command_line: None,
+                })
+            },
+        )
+        .unwrap();
+        fs::remove_dir_all(root).unwrap();
+
+        for (inspected, reason) in [
+            (failed, "probe_failed"),
+            (no_token, "start_token_unavailable"),
+        ] {
+            assert_eq!(
+                inspected["runtimeHandoffs"][0]["transferredBrowsers"],
+                serde_json::json!([{ "browserId": "transferred", "pid": pid, "observation": "unknown", "reason": reason }])
+            );
+            assert_eq!(inspected["transferredBrowserMissingCount"], 0);
+            assert_eq!(inspected["unknownCount"], 1);
+        }
+    }
+
+    #[test]
+    fn inspect_transferred_browser_handles_absent_invalid_and_unreadable_state() {
+        let root = env::temp_dir().join(format!("inspect-transfer-{}", uuid::Uuid::new_v4()));
+        let (transaction, _) = transferred_browser_fixture(&root);
+        let path = root.join(".agent-browser/service/state.json");
+        let absent = inspect_install_transaction(&root, &transaction.transaction_id).unwrap();
+        fs::create_dir_all(&path).unwrap();
+        let unreadable = inspect_install_transaction(&root, &transaction.transaction_id).unwrap();
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, b"{not valid JSON").unwrap();
+        let invalid = inspect_install_transaction(&root, &transaction.transaction_id).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{not valid JSON");
+        fs::remove_dir_all(root).unwrap();
+
+        assert!(absent.get("transferredBrowserInspection").is_none());
+        assert_eq!(
+            absent["runtimeHandoffs"][0]["transferredBrowsers"],
+            serde_json::json!([])
+        );
+        assert_eq!(absent["transferredBrowserMissingCount"], 0);
+        assert_eq!(absent["unknownCount"], 0);
+        for (mut inspected, reason) in
+            [(unreadable, "state_unreadable"), (invalid, "state_invalid")]
+        {
+            assert_eq!(
+                inspected
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("transferredBrowserInspection"),
+                Some(serde_json::json!({ "status": "unavailable", "reason": reason }))
+            );
+            assert_eq!(inspected, absent);
+        }
     }
 
     #[test]

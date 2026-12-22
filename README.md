@@ -710,6 +710,11 @@ For a failed supervisor takeover with both recorded hosts exited, follow the
 Use guarded resume with `--exited-cold-recovery --qualify-only` to check the
 transaction and listener state before applying an approved recovery packet.
 
+Inspect also reports `runtimeHandoffs[].transferredBrowsers` for committed
+handoffs. `transferredBrowserMissingCount` counts missing, replaced, and
+unrecorded identities. `unknownCount` counts inconclusive probes.
+`transferredBrowserInspection` gives a reason when state is unavailable.
+
 On Linux, a committed upgrade stopped by `post_commit_reconciliation_failed` can use
 `agent-browser install transactions reconcile-forward --help` for the guarded
 recovery command. The default dry run reports a recovery digest and the
