@@ -170,53 +170,160 @@ pub(crate) fn validate_manifest(manifest: &SessionSupervisorManifest) -> Result<
     Ok(())
 }
 
+const DEFAULT_MEMORY_HIGH: &str = "25%";
+const RESOURCE_ENVIRONMENT: [(&str, u64); 3] = [
+    ("AGENT_BROWSER_HOST_MEMORY_RESERVE_BYTES", u64::MAX),
+    ("AGENT_BROWSER_LAUNCH_PRESSURE_WAIT_MS", 60_000),
+    ("AGENT_BROWSER_TERMINAL_HISTORY_LIMIT", u64::MAX),
+];
+
+#[derive(Debug, PartialEq, Eq)]
+struct UnitResources {
+    memory_high: String,
+    environment: Vec<(&'static str, String)>,
+}
+
+pub(crate) fn render_unit(executable_path: &str) -> Result<String, String> {
+    render_unit_from_env(executable_path, |name| env::var(name))
+}
+
+fn render_unit_from_env(
+    executable_path: &str,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<String, String> {
+    validate_absolute_text_path(executable_path, "executable path")?;
+    // Soft throttling is configurable; no default hard cap kills active work.
+    let memory_high = match read_env("AGENT_BROWSER_RUNTIME_MEMORY_HIGH_BYTES") {
+        Ok(value) => parse_memory_high_bytes(&value)?.to_string(),
+        Err(env::VarError::NotPresent) => DEFAULT_MEMORY_HIGH.to_owned(),
+        Err(_) => return Err("runtime_memory_high_invalid".into()),
+    };
+    let mut environment = Vec::new();
+    for (name, maximum) in RESOURCE_ENVIRONMENT {
+        match read_env(name) {
+            Ok(value) => {
+                let number = parse_resource_environment(name, maximum, &value)?;
+                environment.push((name, number.to_string()));
+            }
+            Err(env::VarError::NotPresent) => {}
+            Err(_) => return Err(format!("runtime_resource_config_invalid:{name}")),
+        }
+    }
+    Ok(render_unit_with_resources(
+        executable_path,
+        &UnitResources {
+            memory_high,
+            environment,
+        },
+    ))
+}
+
+fn parse_memory_high_bytes(value: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|bytes| *bytes > 0)
+        .ok_or_else(|| "runtime_memory_high_invalid".into())
+}
+
+fn parse_resource_environment(name: &str, maximum: u64, value: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|number| *number <= maximum)
+        .ok_or_else(|| format!("runtime_resource_config_invalid:{name}"))
+}
+
 /// Keep private temporary storage alive independently of the host process.
 /// Retained browsers keep the bind mount after host retirement; systemd must
 /// not unlink its backing directory as it does for PrivateTmp.
 /// Keep retained child processes alive across host retirement as well; their
 /// lifetime is governed by explicit ownership-scoped cleanup instead of the
 /// service cgroup's stop operation.
-pub(crate) fn render_unit(executable_path: &str) -> Result<String, String> {
-    validate_absolute_text_path(executable_path, "executable path")?;
+fn render_unit_with_resources(executable_path: &str, resources: &UnitResources) -> String {
     let executable = systemd_quote(executable_path);
-    // Soft throttling is configurable; no default hard cap kills active work.
-    let memory_high = match env::var("AGENT_BROWSER_RUNTIME_MEMORY_HIGH_BYTES") {
-        Ok(value) => {
-            let bytes = value
-                .parse::<u64>()
-                .map_err(|_| "runtime_memory_high_invalid")?;
-            if bytes == 0 {
-                return Err("runtime_memory_high_invalid".into());
-            }
-            bytes.to_string()
-        }
-        Err(env::VarError::NotPresent) => "25%".to_string(),
-        Err(_) => return Err("runtime_memory_high_invalid".into()),
-    };
+    let memory_high = &resources.memory_high;
     let mut resource_environment = String::new();
-    for (name, maximum) in [
-        ("AGENT_BROWSER_HOST_MEMORY_RESERVE_BYTES", u64::MAX),
-        ("AGENT_BROWSER_LAUNCH_PRESSURE_WAIT_MS", 60_000),
-        ("AGENT_BROWSER_TERMINAL_HISTORY_LIMIT", u64::MAX),
-    ] {
-        match env::var(name) {
-            Ok(value) => {
-                let number = value
-                    .parse::<u64>()
-                    .map_err(|_| format!("runtime_resource_config_invalid:{name}"))?;
-                if number > maximum {
-                    return Err(format!("runtime_resource_config_invalid:{name}"));
-                }
-                resource_environment.push_str(&format!("Environment={name}={number}\n"));
-            }
-            Err(env::VarError::NotPresent) => {}
-            Err(_) => return Err(format!("runtime_resource_config_invalid:{name}")),
-        }
+    for (name, value) in &resources.environment {
+        resource_environment.push_str(&format!("Environment={name}={value}\n"));
     }
-    Ok(format!(
+    format!(
         "[Unit]\nDescription=Agent Browser user runtime host\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=simple\nExecStart={executable} session supervisor run-host\nRestart=on-failure\nRestartSec=2\nUnsetEnvironment={}\nKillMode=process\nMemoryHigh={memory_high}\nMemoryMax=infinity\n{resource_environment}NoNewPrivileges=true\nPrivateTmp=false\nStateDirectory=agent-browser/runtime-tmp/%N/tmp agent-browser/runtime-tmp/%N/var-tmp\nStateDirectoryMode=0700\nBindPaths=%S/agent-browser/runtime-tmp/%N/tmp:/tmp %S/agent-browser/runtime-tmp/%N/var-tmp:/var/tmp\n\n[Install]\nWantedBy=default.target\n",
         crate::native::daemon::DEV_TRANSITION_ENV
-    ))
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_installed_unit_resources(unit: &str) -> Result<UnitResources, String> {
+    let mut memory_high = None;
+    let mut environment = Vec::new();
+    for line in unit.lines().map(str::trim) {
+        if line.starts_with(['#', ';']) {
+            continue;
+        }
+        // The installer emits complete directives on individual lines.
+        if line.ends_with('\\') {
+            return Err("unsupported unit line continuation".into());
+        }
+        let Some((directive, value)) = line.split_once('=') else {
+            continue;
+        };
+        match directive.trim_end() {
+            "MemoryHigh" => {
+                if memory_high.is_some() {
+                    return Err("duplicate MemoryHigh".into());
+                }
+                let value = value.trim();
+                if value != DEFAULT_MEMORY_HIGH {
+                    parse_memory_high_bytes(value)?;
+                }
+                memory_high = Some(value.to_owned());
+            }
+            "Environment" => {
+                let assignment = value.trim();
+                let Some((name, value)) = assignment.split_once('=') else {
+                    return Err("unsupported Environment directive".into());
+                };
+                if let Some((name, maximum)) = RESOURCE_ENVIRONMENT
+                    .into_iter()
+                    .find(|(allowed, _)| *allowed == name)
+                {
+                    parse_resource_environment(name, maximum, value)?;
+                    environment.push((name, value.to_owned()));
+                } else if assignment.split_ascii_whitespace().any(|word| {
+                    word.trim_start_matches(['"', '\''])
+                        .split_once('=')
+                        .is_some_and(|(name, _)| {
+                            RESOURCE_ENVIRONMENT
+                                .iter()
+                                .any(|(allowed, _)| *allowed == name)
+                        })
+                }) {
+                    return Err("unsupported allowlisted Environment assignment".into());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(UnitResources {
+        memory_high: memory_high.ok_or("missing MemoryHigh")?,
+        environment,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_installed_unit_resources(path: &Path) -> Result<Option<UnitResources>, String> {
+    match fs::read_to_string(path) {
+        Ok(unit) => parse_installed_unit_resources(&unit).map(Some),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(format!("could not read installed unit: {error}")),
+    }
 }
 
 fn render_legacy_forwarder_unit(executable_path: &str) -> Result<String, String> {
@@ -949,12 +1056,24 @@ pub(crate) fn rebind_running_candidate_manifests(
     let executable_path = executable
         .to_str()
         .ok_or("reconcile_forward_invalid_executable")?;
+    let provenance = SessionSupervisorProvenance {
+        package_version: env!("CARGO_PKG_VERSION").to_owned(),
+        installed_at: current_timestamp(),
+        installed_by: "agent-browser reconcile-forward".to_owned(),
+    };
     let mut rebound = expected.to_vec();
     for manifest in &mut rebound {
         manifest.executable_path = executable_path.to_owned();
         manifest.executable_sha256 = executable_sha256.to_owned();
+        manifest.provenance = provenance.clone();
         validate_manifest(manifest)?;
     }
+    let unit = match read_installed_unit_resources(&unit_path(paths))
+        .map_err(|detail| format!("reconcile_forward_unit_resources_unproven:{detail}"))?
+    {
+        Some(resources) => render_unit_with_resources(executable_path, &resources),
+        None => render_unit(executable_path)?,
+    };
     let mut current = expected.to_vec();
     let verify = |expected: &[SessionSupervisorManifest]| -> Result<(), String> {
         recheck()?;
@@ -965,7 +1084,7 @@ pub(crate) fn rebind_running_candidate_manifests(
     };
     for (index, after) in rebound.iter().enumerate() {
         verify(&current)?;
-        write_manifest_and_unit(paths, after)?;
+        write_manifest_and_unit_with_rendered_unit(paths, after, Some(unit.as_bytes()))?;
         current[index] = after.clone();
     }
     verify(&rebound)?;
@@ -1081,6 +1200,14 @@ fn write_manifest_and_unit(
     paths: &SessionSupervisorPaths,
     manifest: &SessionSupervisorManifest,
 ) -> Result<(), String> {
+    write_manifest_and_unit_with_rendered_unit(paths, manifest, None)
+}
+
+fn write_manifest_and_unit_with_rendered_unit(
+    paths: &SessionSupervisorPaths,
+    manifest: &SessionSupervisorManifest,
+    rendered_unit: Option<&[u8]>,
+) -> Result<(), String> {
     validate_manifest(manifest)?;
     fs::create_dir_all(&paths.manifest_dir)
         .map_err(|error| format!("could not create supervisor manifest directory: {error}"))?;
@@ -1094,11 +1221,15 @@ fn write_manifest_and_unit(
         &[manifest_bytes.as_slice(), b"\n"].concat(),
         true,
     )?;
-    replace_file(
-        &unit_path(paths),
-        render_unit(&manifest.executable_path)?.as_bytes(),
-        false,
-    )?;
+    let unit;
+    let unit_bytes = match rendered_unit {
+        Some(unit_bytes) => unit_bytes,
+        None => {
+            unit = render_unit(&manifest.executable_path)?;
+            unit.as_bytes()
+        }
+    };
+    replace_file(&unit_path(paths), unit_bytes, false)?;
     replace_file(
         &legacy_unit_path(paths),
         render_legacy_forwarder_unit(&manifest.executable_path)?.as_bytes(),
@@ -2416,6 +2547,74 @@ mod tests {
             legacy_unit_path(&paths),
             PathBuf::from("/tmp/units/agent-browser-session@.service")
         );
+    }
+
+    #[test]
+    fn rendered_unit_resources_round_trip_in_order() {
+        for resources in [
+            UnitResources {
+                memory_high: DEFAULT_MEMORY_HIGH.into(),
+                environment: vec![],
+            },
+            UnitResources {
+                memory_high: "12345".into(),
+                environment: vec![
+                    ("AGENT_BROWSER_TERMINAL_HISTORY_LIMIT", "0".into()),
+                    ("AGENT_BROWSER_LAUNCH_PRESSURE_WAIT_MS", "60000".into()),
+                    (
+                        "AGENT_BROWSER_HOST_MEMORY_RESERVE_BYTES",
+                        u64::MAX.to_string(),
+                    ),
+                ],
+            },
+        ] {
+            let unit = render_unit_with_resources("/fixture/agent-browser", &resources);
+            assert_eq!(parse_installed_unit_resources(&unit), Ok(resources));
+        }
+    }
+
+    #[test]
+    fn installed_unit_ignores_similarly_named_environment_variables() {
+        let unit = "[Service]\nMemoryHigh=25%\nEnvironment=EXTRA_AGENT_BROWSER_LAUNCH_PRESSURE_WAIT_MS=10\n";
+        let resources = parse_installed_unit_resources(unit).unwrap();
+        assert!(resources.environment.is_empty());
+    }
+
+    #[test]
+    fn unit_renderer_matches_base_bytes_for_fixture_environment() {
+        let unit = render_unit_from_env("/fixture/agent-browser", |name| match name {
+            "AGENT_BROWSER_RUNTIME_MEMORY_HIGH_BYTES" => Ok("+012345".into()),
+            "AGENT_BROWSER_HOST_MEMORY_RESERVE_BYTES" => Ok("0".into()),
+            "AGENT_BROWSER_LAUNCH_PRESSURE_WAIT_MS" => Ok("05000".into()),
+            _ => Err(env::VarError::NotPresent),
+        })
+        .unwrap();
+        let base = r#"[Unit]
+Description=Agent Browser user runtime host
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart="/fixture/agent-browser" session supervisor run-host
+Restart=on-failure
+RestartSec=2
+UnsetEnvironment=AGENT_BROWSER_DEV_TRANSITION_ID
+KillMode=process
+MemoryHigh=12345
+MemoryMax=infinity
+Environment=AGENT_BROWSER_HOST_MEMORY_RESERVE_BYTES=0
+Environment=AGENT_BROWSER_LAUNCH_PRESSURE_WAIT_MS=5000
+NoNewPrivileges=true
+PrivateTmp=false
+StateDirectory=agent-browser/runtime-tmp/%N/tmp agent-browser/runtime-tmp/%N/var-tmp
+StateDirectoryMode=0700
+BindPaths=%S/agent-browser/runtime-tmp/%N/tmp:/tmp %S/agent-browser/runtime-tmp/%N/var-tmp:/var/tmp
+
+[Install]
+WantedBy=default.target
+"#;
+        assert_eq!(unit.as_bytes(), base.as_bytes());
     }
 
     #[test]

@@ -725,6 +725,8 @@ supervisor, the command promotes the verified shadow or stages and promotes
 the selected generation's managed dashboard backend if no shadow is recorded.
 A staging failure, verification failure, or ingress conflict leaves admission
 closed. The runtime host and protected Chromium process keep running.
+The rebind preserves the installed runtime host unit's resource settings and
+records reconcile-forward as the source of the updated lane manifests.
 
 For a committed forward adoption with two qualified runtime hosts, the reviewed recovery controller may run `install transactions resume` with `--forward-host-recovery <absolute-reviewed-request.json>`. See the [production recovery packet](docs/dev/receipts/2074-production-runtime-host-install-packet.md) for the reviewed inputs and stop conditions. Run the guarded command with `--qualify-only` first for a JSON report of the read-only preflight.
 
