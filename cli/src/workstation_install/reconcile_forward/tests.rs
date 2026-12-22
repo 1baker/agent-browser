@@ -354,14 +354,19 @@ impl Fixture {
     }
 
     fn assert_refused(&self, reason: &str) {
-        let error = self.execute().unwrap_err();
+        let error = self.refusal_with_drain_intact();
         assert!(error.contains(reason), "{error}");
+    }
+
+    fn refusal_with_drain_intact(&self) -> String {
+        let error = self.execute().unwrap_err();
         assert!(Self::drain_path(&self.root).exists());
         let bytes = fs::read(transaction_path(&self.root, TRANSACTION)).unwrap();
         assert_eq!(
             serde_json::from_slice::<UpgradeTransaction>(&bytes).unwrap(),
             self.transaction
         );
+        error
     }
 
     fn lane_manifest(&self) -> SessionSupervisorManifest {
@@ -552,7 +557,11 @@ fn refuses_ingress_cas_conflict_without_reopening_admission() {
             dashboard.rollback_candidate(revision, GENERATION).unwrap();
         }
     });
-    fixture.assert_refused("revision");
+    let error = fixture.refusal_with_drain_intact();
+    assert!(
+        error.starts_with("reconcile_forward_dashboard_cas_conflict"),
+        "{error}"
+    );
     assert_eq!(
         fixture
             .dashboard
