@@ -248,8 +248,9 @@ async fn challenge_task_start_dispatches_without_browser_and_replays_durably() {
         categories: HashSet::from(["service_challenge_task_start".to_string()]),
     });
 
-    let first = execute_command(&command, &mut daemon_state).await;
-    let replay = execute_command(&command, &mut daemon_state).await;
+    // Box the dispatcher futures to keep the test's async frame within the default stack.
+    let first = Box::pin(execute_command(&command, &mut daemon_state)).await;
+    let replay = Box::pin(execute_command(&command, &mut daemon_state)).await;
 
     assert!(action_skips_browser_launch("service_challenge_task_start"));
     assert!(daemon_state.browser.is_none());
@@ -266,7 +267,7 @@ async fn challenge_task_start_dispatches_without_browser_and_replays_durably() {
     assert!(!replay.to_string().contains("challenge-task-action-key-1"));
 
     let task_id = first["data"]["challengeTaskId"].as_str().unwrap();
-    let status = execute_command(
+    let status = Box::pin(execute_command(
         &json!({
             "id": "challenge-task-status-action-1",
             "action": "service_challenge_task_status",
@@ -274,7 +275,7 @@ async fn challenge_task_start_dispatches_without_browser_and_replays_durably() {
             "challengeTaskId": task_id,
         }),
         &mut daemon_state,
-    )
+    ))
     .await;
     assert_eq!(status["success"], true, "{status}");
     assert_eq!(status["data"]["state"], "ready");
@@ -286,8 +287,8 @@ async fn challenge_task_start_dispatches_without_browser_and_replays_durably() {
         "challengeTaskId": task_id,
         "operationId": "challenge-task-resume-operation-1",
     });
-    let completed = execute_command(&resume_command, &mut daemon_state).await;
-    let completed_replay = execute_command(&resume_command, &mut daemon_state).await;
+    let completed = Box::pin(execute_command(&resume_command, &mut daemon_state)).await;
+    let completed_replay = Box::pin(execute_command(&resume_command, &mut daemon_state)).await;
     assert_eq!(completed["success"], true, "{completed}");
     assert_eq!(completed["data"]["state"], "completed");
     assert_eq!(completed["data"]["receipt"]["admission"], "admitted");
@@ -297,7 +298,7 @@ async fn challenge_task_start_dispatches_without_browser_and_replays_durably() {
     let mut cancel_start = command.clone();
     cancel_start["id"] = json!("challenge-task-start-action-2");
     cancel_start["idempotencyKey"] = json!("challenge-task-action-key-2");
-    let cancel_ready = execute_command(&cancel_start, &mut daemon_state).await;
+    let cancel_ready = Box::pin(execute_command(&cancel_start, &mut daemon_state)).await;
     let cancel_task_id = cancel_ready["data"]["challengeTaskId"].as_str().unwrap();
     let cancel_command = json!({
         "id": "challenge-task-cancel-action-1",
@@ -306,7 +307,7 @@ async fn challenge_task_start_dispatches_without_browser_and_replays_durably() {
         "challengeTaskId": cancel_task_id,
         "operationId": "challenge-task-cancel-operation-1",
     });
-    let cancelled = execute_command(&cancel_command, &mut daemon_state).await;
+    let cancelled = Box::pin(execute_command(&cancel_command, &mut daemon_state)).await;
     assert_eq!(cancelled["success"], true, "{cancelled}");
     assert_eq!(cancelled["data"]["state"], "cancelled");
     assert_eq!(cancelled["data"]["effectPending"], false);
@@ -322,13 +323,13 @@ async fn challenge_task_start_dispatches_without_browser_and_replays_durably() {
         0
     );
 
-    let status = execute_command(
+    let status = Box::pin(execute_command(
         &json!({
             "id": "challenge-task-service-status-1",
             "action": "service_status",
         }),
         &mut daemon_state,
-    )
+    ))
     .await;
     assert_eq!(status["success"], true, "{status}");
     assert_eq!(status["data"]["challengeTaskSummary"]["totalCount"], 2);
