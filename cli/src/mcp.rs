@@ -5423,7 +5423,7 @@ fn call_service_mcp_tool(
         let result = crate::native::remote_view::open::chromiumq::request(&flags);
         let (payload, is_error) = match result {
             Ok(payload) => (payload, false),
-            Err(error) => (json!({"status":"refused","reason":error}), true),
+            Err(error) => (chromiumq_refusal_data(&error), true),
         };
         return Ok(tool_response_from_payload(
             name,
@@ -11136,6 +11136,15 @@ fn tool_response_from_daemon(
     })
 }
 
+/// Preserve the MCP refusal fields and attach machine-readable service recourse.
+fn chromiumq_refusal_data(error: &str) -> Value {
+    json!({
+        "status": "refused",
+        "reason": error,
+        "failure": crate::native::service_failure::classify_service_failure(error),
+    })
+}
+
 fn tool_response_from_payload(
     tool_name: &str,
     session: &str,
@@ -11337,6 +11346,41 @@ fn profile_lease_resource(uri: &str) -> Option<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chromiumq_refusal_reports_takeover_recourse() {
+        let reason = "runtime_takeover_in_progress: fence is held";
+        let data = chromiumq_refusal_data(reason);
+
+        assert_eq!(data["status"], "refused");
+        assert_eq!(data["reason"], reason);
+        assert_eq!(data["failure"]["code"], "runtime_takeover_in_progress");
+        assert_eq!(data["failure"]["effectState"], "no_effect");
+    }
+
+    #[test]
+    fn chromiumq_refusal_reports_invalid_journal_recourse() {
+        let data = chromiumq_refusal_data("supervisor_takeover_transaction_invalid:bad json");
+
+        assert_eq!(
+            data["failure"]["code"],
+            "supervisor_takeover_transaction_invalid"
+        );
+        assert_eq!(
+            data["failure"]["recommendedAction"],
+            "inspect_install_transaction"
+        );
+    }
+
+    #[test]
+    fn chromiumq_refusal_preserves_unrelated_reason() {
+        let reason = "unrelated chromiumQ refusal";
+        let data = chromiumq_refusal_data(reason);
+
+        assert_eq!(data["status"], "refused");
+        assert_eq!(data["reason"], reason);
+        assert!(data["failure"].is_object());
+    }
 
     #[test]
     fn profile_capability_arguments_use_the_service_state_authority_boundary() {

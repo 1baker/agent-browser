@@ -51,6 +51,8 @@ The refused startup does not launch a daemon or start any supervised lanes.
 - `lane_preflight_failed` means a configured lane failed another preflight
   check. Inspect the failed lane, correct the reported condition, and retry.
 
+MCP `chromiumq_open_or_attach` refusals include a typed `failure` object alongside `status` and `reason`.
+
 ## Current execution
 
 ### 2026-11-10 retained cache-only preparation Source
