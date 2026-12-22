@@ -522,6 +522,13 @@ their separate private files.
 Use `recover-host --apply --term-only` with the reviewed plan digest to stop
 the takeover if TERM fails to retire the source host.
 
+Startup refusals do not launch a daemon or start any supervised lanes.
+For `runtime_takeover_in_progress`, confirm the takeover has cleared and wait
+at least 1000 ms before retrying. For `runtime_takeover_journal_invalid`,
+inspect the journal and associated install transaction before retrying.
+For `lane_port_occupied`, verify the listener's owner. For
+`lane_preflight_failed`, inspect and correct the failed lane check.
+
 For a registered chromiumQ session with an ambiguous attachment or a current
 target closed externally, run
 `agent-browser --session <session> recover-attachment --json`. Recovery verifies

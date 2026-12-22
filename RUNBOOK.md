@@ -35,6 +35,22 @@ successes, and any failed or incomplete check prevents a passing batch.
 P246/#295 completes this bounded tooling repair with seven CLI regressions and
 existing tooling/selector gates passing; browser/runtime behavior is unchanged.
 
+## Runtime host startup refusals
+
+The refused startup does not launch a daemon or start any supervised lanes.
+
+- `runtime_takeover_in_progress` means a supervisor takeover is holding the
+  startup fence. Check that the takeover has cleared. Wait at least 1000 ms
+  before retrying.
+- `runtime_takeover_journal_invalid` means the supervisor takeover journal
+  could not be read or decoded, or uses an unsupported schema. Inspect the
+  takeover journal and any associated install transaction before retrying.
+- `lane_port_occupied` means a configured lane port already has a listener.
+  Inspect the lane and confirm the listener's owner before resolving the
+  conflict.
+- `lane_preflight_failed` means a configured lane failed another preflight
+  check. Inspect the failed lane, correct the reported condition, and retry.
+
 ## Current execution
 
 ### 2026-11-10 retained cache-only preparation Source

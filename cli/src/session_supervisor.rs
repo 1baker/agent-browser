@@ -354,13 +354,17 @@ pub(crate) fn run_session_supervisor(args: &[String], json_mode: bool) -> i32 {
             0
         }
         Err(error) => {
-            let diagnostic = error.diagnostic();
             if json_mode {
-                println!("{diagnostic}");
-            } else if let SupervisorCommandError::General(message) = error {
-                eprintln!("{message}");
+                println!("{}", error.diagnostic());
             } else {
-                eprintln!("{diagnostic}");
+                match error {
+                    SupervisorCommandError::General(message) => eprintln!("{message}"),
+                    SupervisorCommandError::LanePreflight(lanes) => {
+                        for lane in lanes {
+                            eprintln!("{}", lane.text_line());
+                        }
+                    }
+                }
             }
             1
         }
@@ -1143,6 +1147,19 @@ struct LanePreflight {
     port: u16,
     #[serde(flatten)]
     state: LanePreflightState,
+}
+
+impl LanePreflight {
+    fn text_line(&self) -> String {
+        let state = match &self.state {
+            LanePreflightState::Available => "available".to_string(),
+            LanePreflightState::Occupied { owner, .. } => format!("occupied (owner {owner})"),
+            LanePreflightState::Error { error } => {
+                format!("error ({})", error.replace(['\r', '\n'], " "))
+            }
+        };
+        format!("Lane {} (port {}): {state}", self.session, self.port)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -2030,16 +2047,30 @@ mod tests {
         occupied_lane.stream_port = busy.local_addr().unwrap().port();
         drop((free, invalid));
 
-        let diagnostic =
+        let available_port = available_lane.stream_port;
+        let occupied_port = occupied_lane.stream_port;
+        let error_port = error_lane.stream_port;
+        let refusal =
             preflight_supervised_lanes(&[available_lane, occupied_lane, error_lane], |lane| {
                 if lane.session == "drifted" {
-                    Err("executable_drift: fixture".into())
+                    Err("executable_drift: fixture\ncheck manifest".into())
                 } else {
                     Ok(())
                 }
             })
-            .unwrap_err()
-            .diagnostic();
+            .unwrap_err();
+        let SupervisorCommandError::LanePreflight(preflight) = &refusal else {
+            panic!("expected a lane preflight refusal");
+        };
+        assert_eq!(
+            preflight.iter().map(LanePreflight::text_line).collect::<Vec<_>>(),
+            [
+                format!("Lane available (port {available_port}): available"),
+                format!("Lane occupied (port {occupied_port}): occupied (owner unverified)"),
+                format!("Lane drifted (port {error_port}): error (executable_drift: fixture check manifest)"),
+            ]
+        );
+        let diagnostic = refusal.diagnostic();
         fs::remove_dir_all(root).unwrap();
         assert_eq!(diagnostic["type"], "lane_port_occupied");
         let lanes = diagnostic["lanes"].as_array().unwrap();
