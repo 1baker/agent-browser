@@ -2234,28 +2234,7 @@ mod tests {
             "AGENT_BROWSER_RUNTIME_HOST_SUPERVISOR_TAKEOVER_STATE",
             state_file.to_str().unwrap(),
         );
-        let mut transaction = SupervisorTakeoverTransaction {
-            schema_version: TRANSACTION_SCHEMA_VERSION.into(),
-            transaction_id: "takeover-fixture".into(),
-            revision: 1,
-            state: SupervisorTakeoverState::OperatorRecoveryRequired,
-            plan_digest: "a".repeat(64),
-            source_backend: selected_backend(root.clone()),
-            source_process_identity: RecordedProcessIdentity {
-                pid: 41,
-                start_token: "fixture".into(),
-                executable_path: None,
-                browser_family: None,
-            },
-            supervisor_manifest_digest: "b".repeat(64),
-            created_at: "fixture".into(),
-            updated_at: "fixture".into(),
-            replacement_pid: None,
-            accepted_ingress_revision: None,
-            failure: None,
-            parent_admission_transaction_id: None,
-            supersession: None,
-        };
+        let mut transaction = recovery_required_fixture(root.clone());
         write_transaction(&transaction).unwrap();
 
         let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -2299,6 +2278,95 @@ mod tests {
         drop(takeover);
         assert!(acquire_client_autospawn_lock().is_ok());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn takeover_fences_adoption_while_lock_is_held() {
+        let error = run_adoption_fixture(|_| Some(acquire_takeover_lock().unwrap())).unwrap_err();
+        assert_eq!(error, AUTOSPAWN_TAKEOVER_ERROR);
+        let diagnostic = crate::daemon_startup_error_details(&error).unwrap();
+        assert_eq!(diagnostic["type"], "runtime_takeover_in_progress");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn takeover_fences_adoption_while_journal_is_open() {
+        let error = run_adoption_fixture(|root| {
+            write_transaction(&recovery_required_fixture(root)).unwrap();
+            None
+        })
+        .unwrap_err();
+        assert_eq!(error, AUTOSPAWN_TAKEOVER_ERROR);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn takeover_allows_adoption_preflight_after_lock_release() {
+        let error = run_adoption_fixture(|_| {
+            drop(acquire_takeover_lock().unwrap());
+            None
+        })
+        .unwrap_err();
+        assert_eq!(error, "runtime_adopt_session_unregistered");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_adoption_fixture(
+        setup: impl FnOnce(PathBuf) -> Option<File>,
+    ) -> Result<Option<String>, String> {
+        use crate::connection::{prepare_daemon_for_adoption, DaemonOptions};
+
+        let root = std::env::temp_dir().join(format!("abt-{}", uuid::Uuid::new_v4()));
+        let state_file = root.join("supervisor-takeover.json");
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            crate::runtime_host::RUNTIME_HOST_ENV,
+            "AGENT_BROWSER_RUNTIME_HOST_SUPERVISOR_TAKEOVER_STATE",
+            "AGENT_BROWSER_TEST_ALLOW_LIVE_HOME",
+        ]);
+        guard.set("AGENT_BROWSER_SOCKET_DIR", root.to_str().unwrap());
+        guard.set(crate::runtime_host::RUNTIME_HOST_ENV, "1");
+        guard.set(
+            "AGENT_BROWSER_RUNTIME_HOST_SUPERVISOR_TAKEOVER_STATE",
+            state_file.to_str().unwrap(),
+        );
+        guard.remove("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME");
+        fs::create_dir(&root).unwrap();
+
+        let takeover = setup(root.clone());
+        let flags = crate::flags::parse_flags(&[]);
+        let options = DaemonOptions::from_flags(&flags);
+        let result = prepare_daemon_for_adoption("fixture-adopt", &options);
+        drop(takeover);
+        fs::remove_dir_all(root).unwrap();
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn recovery_required_fixture(root: PathBuf) -> SupervisorTakeoverTransaction {
+        SupervisorTakeoverTransaction {
+            schema_version: TRANSACTION_SCHEMA_VERSION.into(),
+            transaction_id: "takeover-fixture".into(),
+            revision: 1,
+            state: SupervisorTakeoverState::OperatorRecoveryRequired,
+            plan_digest: "a".repeat(64),
+            source_backend: selected_backend(root),
+            source_process_identity: RecordedProcessIdentity {
+                pid: 41,
+                start_token: "fixture".into(),
+                executable_path: None,
+                browser_family: None,
+            },
+            supervisor_manifest_digest: "b".repeat(64),
+            created_at: "fixture".into(),
+            updated_at: "fixture".into(),
+            replacement_pid: None,
+            accepted_ingress_revision: None,
+            failure: None,
+            parent_admission_transaction_id: None,
+            supersession: None,
+        }
     }
 
     fn selected_backend(socket_dir: PathBuf) -> RuntimeHostBackend {

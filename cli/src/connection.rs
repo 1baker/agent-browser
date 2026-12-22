@@ -1093,6 +1093,11 @@ pub(crate) fn prepare_daemon_for_adoption(
         cache_runtime_lane_config(session, options);
         return Ok(None);
     }
+    let _takeover_lock = if cfg!(target_os = "linux") && crate::runtime_host::admission_enabled() {
+        Some(crate::runtime_host_supervisor_takeover::acquire_client_autospawn_lock()?)
+    } else {
+        None
+    };
     let prior_daemon_exited = match read_daemon_process_identity(session) {
         Ok(identity) => {
             if crate::process_identity::recorded_process_is_running(&identity)? {
