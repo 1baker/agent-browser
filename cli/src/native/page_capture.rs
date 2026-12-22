@@ -289,6 +289,7 @@ mod tests {
         let fixture_mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let peer_mode = fixture_mode.clone();
         use std::sync::atomic::Ordering::Relaxed;
+        let (record_world, mut handoff_worlds) = tokio::sync::mpsc::unbounded_channel();
         let peer = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -300,7 +301,13 @@ mod tests {
                 let human_needed = mode != 1;
                 let result = match method {
                     "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "fixture"}}}),
-                    "Page.createIsolatedWorld" => json!({"executionContextId": 37}),
+                    "Page.createIsolatedWorld" => {
+                        let name = command["params"]["worldName"].as_str().unwrap();
+                        if name.starts_with("agent-browser-human-handoff") {
+                            record_world.send(name.to_owned()).unwrap();
+                        }
+                        json!({"executionContextId": 37})
+                    }
                     "Page.captureScreenshot" => json!({"data": image}),
                     "Accessibility.getFullAXTree" if mode == 2 => json!({"nodes": []}),
                     "Accessibility.getFullAXTree" => json!({"nodes": [{
@@ -313,7 +320,7 @@ mod tests {
                         "type": "string", "value": "[publication site]"
                     }}),
                     "Runtime.evaluate" if expression.ends_with(")(null)") => {
-                        assert_eq!(mode, 0, "empty snapshot must skip the check");
+                        assert_ne!(mode, 2, "empty snapshot must skip the check");
                         assert_eq!(command["params"]["contextId"], 37);
                         json!({"result": {"type": "object", "value": {
                             "human_needed": human_needed
@@ -375,12 +382,47 @@ mod tests {
         assert_eq!(clean["human_needed_reason"], Value::Null);
         assert_eq!(fs::read(&path).unwrap().as_slice(), pixels);
 
+        let clean_text = handle_gettext(&json!({"selector": "p"}), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(clean_text["human_needed"], false, "clean get text");
+        assert_eq!(clean_text["human_needed_reason"], Value::Null);
+
+        let clean_snapshot = handle_snapshot(&json!({}), &mut state).await.unwrap();
+        assert!(clean_snapshot["snapshot"]
+            .as_str()
+            .unwrap()
+            .contains("[publication site]"));
+        assert_eq!(clean_snapshot["human_needed"], false, "clean snapshot");
+        assert_eq!(clean_snapshot["human_needed_reason"], Value::Null);
+
         fixture_mode.store(2, Relaxed);
         let empty = handle_snapshot(&json!({}), &mut state).await.unwrap();
         assert_eq!(empty["snapshot"], "(empty page)");
         assert_eq!(empty["human_needed"], false);
         assert_eq!(empty["human_needed_reason"], Value::Null);
         peer.abort();
+
+        let mut names = Vec::new();
+        while let Ok(name) = handoff_worlds.try_recv() {
+            names.push(name);
+        }
+        assert!(
+            names.len() >= 2,
+            "expected repeated handoff checks: {names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .all(|name| name.starts_with("agent-browser-human-handoff-")),
+            "unexpected handoff world names: {names:?}"
+        );
+        let distinct: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            names.len(),
+            "repeated handoff world names: {names:?}"
+        );
     }
 
     async fn assert_pdf_refused(home: &std::path::Path, expected_error: &str) {

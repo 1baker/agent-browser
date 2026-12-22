@@ -489,10 +489,9 @@ pub(super) fn with_human_needed(mut data: Value, human_needed: bool) -> Value {
 }
 
 pub(super) async fn human_needed_cdp(client: &CdpClient, session: &str) -> bool {
-    // Reuse the read-only world across repeated text and snapshot observations.
-    let Ok(context) =
-        create_isolated_world(client, Some(session), "agent-browser-human-handoff").await
-    else {
+    // Create a fresh read-only world for each handoff check.
+    let name = format!("agent-browser-human-handoff-{}", uuid::Uuid::new_v4());
+    let Ok(context) = create_isolated_world(client, Some(session), &name).await else {
         return false;
     };
     evaluate(
