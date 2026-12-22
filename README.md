@@ -2152,6 +2152,7 @@ inspect the journal and associated install transaction before retrying.
 For `lane_port_occupied`, verify the listener's owner. For
 `lane_preflight_failed`, inspect and correct the failed lane check.
 `runtime adopt` and chromiumQ repair also refuse host startup with `runtime_takeover_in_progress` while the takeover lock is held or its journal is open.
+Supervisor takeover waits up to 65 s for a busy startup lock before reporting `lock busy`.
 
 After an accepted workstation convergence, repeating `supervisor install` for
 the same lane and port may rebind its stale manifest to the exact selected

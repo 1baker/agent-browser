@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::connection::DAEMON_START_TIMEOUT;
 use crate::process_identity::{
     BootEpochStatus, ProcessObservation, RecordedProcessIdentity, VerifiedProcessSignal,
     VerifiedProcessTermination,
@@ -27,6 +28,8 @@ const OUTCOME_SCHEMA_VERSION: &str = "agent-browser.runtime-host-supervisor-take
 const SOURCE_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLACEMENT_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const TAKEOVER_LOCK_WAIT: Duration = DAEMON_START_TIMEOUT.saturating_add(Duration::from_secs(5));
+const TAKEOVER_LOCK_POLL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1984,9 +1987,26 @@ pub(crate) fn acquire_client_autospawn_lock() -> Result<File, String> {
     Ok(lock)
 }
 
+/// Wait up to 65 s for a busy startup lock before reporting `lock busy`.
 fn acquire_takeover_lock() -> Result<File, String> {
-    try_acquire_takeover_lock(&transaction_path()?)?
-        .ok_or_else(|| "supervisor_takeover_lock_unavailable:lock busy".to_string())
+    acquire_takeover_lock_within(&transaction_path()?, TAKEOVER_LOCK_WAIT, TAKEOVER_LOCK_POLL)
+}
+
+fn acquire_takeover_lock_within(
+    state_path: &Path,
+    wait: Duration,
+    poll: Duration,
+) -> Result<File, String> {
+    let started = Instant::now();
+    loop {
+        if let Some(lock) = try_acquire_takeover_lock(state_path)? {
+            return Ok(lock);
+        }
+        std::thread::sleep(poll.min(wait.saturating_sub(started.elapsed())));
+        if started.elapsed() >= wait {
+            return Err("supervisor_takeover_lock_unavailable:lock busy".to_string());
+        }
+    }
 }
 
 fn try_acquire_takeover_lock(state_path: &Path) -> Result<Option<File>, String> {
@@ -2278,6 +2298,80 @@ mod tests {
         drop(takeover);
         assert!(acquire_client_autospawn_lock().is_ok());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn red_2398_b2_takeover_waits_for_brief_client_startup_hold() {
+        let (root, _guard) = takeover_lock_fixture();
+        let client_lock = acquire_client_autospawn_lock().unwrap();
+        let started = Instant::now();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(client_lock);
+        });
+        let takeover = acquire_takeover_lock();
+        let elapsed = started.elapsed();
+        release.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(takeover.is_ok(), "takeover: {:?}", takeover.err());
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn takeover_reports_lock_busy_when_wait_expires() {
+        let (root, _guard) = takeover_lock_fixture();
+        let client_lock = acquire_client_autospawn_lock().unwrap();
+        let wait = Duration::from_millis(200);
+        let started = Instant::now();
+        let result = acquire_takeover_lock_within(
+            &transaction_path().unwrap(),
+            wait,
+            Duration::from_millis(20),
+        );
+        let elapsed = started.elapsed();
+        drop(client_lock);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            result.unwrap_err(),
+            "supervisor_takeover_lock_unavailable:lock busy"
+        );
+        assert!(
+            elapsed >= wait && elapsed < Duration::from_secs(2),
+            "{elapsed:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn takeover_wait_covers_daemon_startup_budget() {
+        let wait = TAKEOVER_LOCK_WAIT;
+        assert!(wait >= DAEMON_START_TIMEOUT);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn takeover_lock_still_refuses_client_startup_immediately() {
+        let (root, _guard) = takeover_lock_fixture();
+        let takeover = acquire_takeover_lock().unwrap();
+        let started = Instant::now();
+        let result = acquire_client_autospawn_lock();
+        let elapsed = started.elapsed();
+        drop(takeover);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(result.unwrap_err(), AUTOSPAWN_TAKEOVER_ERROR);
+        assert!(elapsed < Duration::from_millis(100), "{elapsed:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn takeover_lock_fixture() -> (PathBuf, crate::test_utils::EnvGuard<'static>) {
+        let root = std::env::temp_dir().join(format!("abt-{}", uuid::Uuid::new_v4()));
+        let state_file = root.join("supervisor-takeover.json");
+        let key = "AGENT_BROWSER_RUNTIME_HOST_SUPERVISOR_TAKEOVER_STATE";
+        let guard = crate::test_utils::EnvGuard::new(&[key]);
+        guard.set(key, state_file.to_str().unwrap());
+        (root, guard)
     }
 
     #[cfg(target_os = "linux")]
