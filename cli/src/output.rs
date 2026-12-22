@@ -4813,7 +4813,9 @@ saves to a temporary directory with a generated filename.
 
 Screenshot JSON data includes boolean human_needed and human_needed_reason
 ("challenge" or null). The "check_unavailable" reason applies to get text and
-snapshot. When human_needed is true, stop automation and hand off to the operator.
+snapshot.
+Detection includes visible widgets in open shadow roots and visible same-origin frames.
+When human_needed is true, stop automation and hand off to the operator.
 
 Options:
   --full, -f           Capture full page (not just viewport)
@@ -4875,6 +4877,7 @@ Designed for AI agents to understand page structure.
 
 JSON data includes human_needed and human_needed_reason ("challenge" or null).
 A failed handoff check reports null and "check_unavailable" in those fields.
+Detection includes visible widgets in open shadow roots and visible same-origin frames.
 When human_needed is true, stop automation and hand off to the operator.
 Empty snapshots report false and null.
 
@@ -5051,8 +5054,9 @@ Subcommands:
 
 For get text, JSON data includes human_needed and human_needed_reason
 ("challenge" or null). A failed handoff check reports null and "check_unavailable"
-in those fields. When human_needed is true, stop automation and hand off to the
-operator.
+in those fields.
+Detection includes visible widgets in open shadow roots and visible same-origin frames.
+When human_needed is true, stop automation and hand off to the operator.
 
 Global Options:
   --json               Output as JSON
