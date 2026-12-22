@@ -5822,6 +5822,7 @@ Examples:
 
 Startup refusals do not launch a daemon or start any supervised lanes:
   runtime_takeover_in_progress      Confirm takeover has cleared. Wait at least 1000 ms.
+    runtime adopt and chromiumQ repair also refuse host startup with runtime_takeover_in_progress while the takeover lock is held or its journal is open.
   runtime_takeover_journal_invalid  Inspect the journal and associated install transaction.
   lane_port_occupied                Verify the listener's owner.
   lane_preflight_failed             Inspect and correct the failed lane check.
