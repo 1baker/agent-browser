@@ -682,6 +682,34 @@ fn validate_browser_family(value: &str) -> Result<(), String> {
     }
 }
 
+fn daemon_launch_profiles(flags: &Flags) -> (Option<String>, Option<&str>) {
+    use native::remote_view::open::chromiumq::{PROFILE, SESSION};
+
+    // An ordinary CLI request must not replace the registered lane's binding
+    // with a workstation launch default. Explicit selectors still reach the
+    // retained owner checks with their original identity.
+    if flags.session == SESSION
+        && flags.implicit_profile
+        && flags.cdp.is_none()
+        && flags.provider.is_none()
+        && !flags.auto_connect
+        && runtime_host::admission_enabled()
+        && native::browser_session_host::retained_chromiumq_name_registered(SESSION)
+            .unwrap_or(false)
+    {
+        let profile = flags
+            .configured_runtime_profiles
+            .get(PROFILE)
+            .and_then(Option::as_deref);
+        return (Some(PROFILE.to_owned()), profile);
+    }
+
+    (
+        runtime_profile_name_for_launch(flags),
+        flags.profile.as_deref(),
+    )
+}
+
 fn runtime_profile_name_for_launch(flags: &Flags) -> Option<String> {
     runtime_profile_name_for_launch_parts(
         flags.runtime_profile.as_deref(),
@@ -987,15 +1015,13 @@ fn runtime_profile_name_for_launch_parts(
     )
 }
 
-fn live_runtime_status_for_flags(flags: &Flags) -> Option<RuntimeStatus> {
-    let runtime_name = runtime_profile_name_for_launch(flags)?;
+fn live_runtime_status_for_flags(flags: &Flags, runtime_name: &str) -> Option<RuntimeStatus> {
     let configured_user_data_dir = flags
         .configured_runtime_profiles
-        .get(&runtime_name)
+        .get(runtime_name)
         .and_then(|path| path.as_deref())
         .map(std::path::Path::new);
-    let status =
-        runtime_status_with_user_data_dir(runtime_name.as_str(), configured_user_data_dir).ok()?;
+    let status = runtime_status_with_user_data_dir(runtime_name, configured_user_data_dir).ok()?;
     (status.browser_alive && status.devtools_port.is_some() && status.devtools_reachable)
         .then_some(status)
 }
@@ -3463,9 +3489,11 @@ fn main() {
             exit(1);
         }
     }
-    let selected_runtime_profile = runtime_profile_name_for_launch(&flags);
+    let (selected_runtime_profile, selected_profile) = daemon_launch_profiles(&flags);
     let live_runtime_status = if flags.cdp.is_none() && flags.provider.is_none() {
-        live_runtime_status_for_flags(&flags)
+        selected_runtime_profile
+            .as_deref()
+            .and_then(|profile| live_runtime_status_for_flags(&flags, profile))
     } else {
         None
     };
@@ -3482,7 +3510,7 @@ fn main() {
         proxy: proxy_server.as_deref(),
         proxy_username: proxy_username.as_deref(),
         proxy_password: proxy_password.as_deref(),
-        profile: daemon_profile_for_launch(flags.profile.as_deref(), live_runtime_status.as_ref()),
+        profile: daemon_profile_for_launch(selected_profile, live_runtime_status.as_ref()),
         use_real_keychain,
         keychain_password: keychain_password.as_deref(),
         cdp: flags.cdp.as_deref().or(live_runtime_cdp.as_deref()),

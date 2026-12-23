@@ -7100,6 +7100,7 @@ mod tests {
             cli_session: false,
             session_is_explicit: false,
             default_runtime_profile: None,
+            implicit_profile: true,
             configured_runtime_profiles: std::collections::HashMap::new(),
             configured_runtime_profile_browser_families: std::collections::HashMap::new(),
             manual_login_preferred_services: Vec::new(),

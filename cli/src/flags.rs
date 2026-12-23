@@ -1265,7 +1265,7 @@ fn extract_config_path(args: &[String]) -> Option<Option<String>> {
 }
 
 pub fn load_config(args: &[String]) -> Result<Config, String> {
-    load_config_with(args, Path::new(""), read_config_file)
+    load_config_with(args, Path::new(""), read_config_file).map(|(config, _)| config)
 }
 
 /// Read the route's launch profile configuration without printing config errors.
@@ -1282,13 +1282,14 @@ pub(crate) fn load_preflight_route_config(
             serde_json::from_str(&content).ok()
         },
     )
+    .map(|(config, _)| config)
 }
 
 fn load_config_with(
     args: &[String],
     project_root: &Path,
     read: impl Fn(&Path) -> Option<Config>,
-) -> Result<Config, String> {
+) -> Result<(Config, bool), String> {
     let explicit = extract_config_path(args)
         .map(|p| ("--config", p))
         .or_else(|| {
@@ -1303,7 +1304,12 @@ fn load_config_with(
         if !path.exists() {
             return Err(format!("config file not found: {}", path_str));
         }
-        return read(&path).ok_or_else(|| format!("failed to load config from {}", path_str));
+        return read(&path)
+            .map(|config| {
+                let implicit_profile = config.runtime_profile.is_none() && config.profile.is_none();
+                (config, implicit_profile)
+            })
+            .ok_or_else(|| format!("failed to load config from {}", path_str));
     }
 
     let user_config = dirs::home_dir()
@@ -1318,11 +1324,13 @@ fn load_config_with(
         None => user_config,
     };
 
+    // Profile overrides materialize defaults as if they were direct config fields.
+    let implicit_profile = merged.runtime_profile.is_none() && merged.profile.is_none();
     if let Some(runtime_profile_name) = selected_runtime_profile_from_sources(args, &merged) {
         apply_runtime_profile_overrides(&mut merged, &runtime_profile_name);
     }
 
-    Ok(merged)
+    Ok((merged, implicit_profile))
 }
 
 pub struct Flags {
@@ -1336,6 +1344,8 @@ pub struct Flags {
     /// True when the session came from CLI, environment or configuration.
     pub session_is_explicit: bool,
     pub default_runtime_profile: Option<String>,
+    /// True when CLI, environment and config supplied no direct profile selector.
+    pub implicit_profile: bool,
     pub configured_runtime_profiles: HashMap<String, Option<String>>,
     pub configured_runtime_profile_browser_families: HashMap<String, String>,
     pub manual_login_preferred_services: Vec<String>,
@@ -1592,10 +1602,11 @@ fn is_native_remote_view_open_dry_run(args: &[String]) -> bool {
 }
 
 pub fn parse_flags(args: &[String]) -> Flags {
-    let config = load_config(args).unwrap_or_else(|e| {
-        eprintln!("{} {}", color::warning_indicator(), e);
-        std::process::exit(1);
-    });
+    let (config, implicit_config_profile) = load_config_with(args, Path::new(""), read_config_file)
+        .unwrap_or_else(|e| {
+            eprintln!("{} {}", color::warning_indicator(), e);
+            std::process::exit(1);
+        });
 
     let default_runtime_profile = config.default_runtime_profile.clone();
     let configured_runtime_profiles = config
@@ -1710,6 +1721,8 @@ pub fn parse_flags(args: &[String]) -> Flags {
 
     let configured_session = env::var("AGENT_BROWSER_SESSION").ok().or(config.session);
     let session_is_explicit = configured_session.is_some();
+    let env_runtime_profile = env::var("AGENT_BROWSER_RUNTIME_PROFILE").ok();
+    let env_profile = env::var("AGENT_BROWSER_PROFILE").ok();
     let mut flags = Flags {
         json: env_var_is_truthy("AGENT_BROWSER_JSON") || config.json.unwrap_or(false),
         headed: env_var_is_truthy("AGENT_BROWSER_HEADED") || config.headed.unwrap_or(false),
@@ -1719,6 +1732,9 @@ pub fn parse_flags(args: &[String]) -> Flags {
         cli_session: false,
         session_is_explicit,
         default_runtime_profile,
+        implicit_profile: implicit_config_profile
+            && env_runtime_profile.is_none()
+            && env_profile.is_none(),
         configured_runtime_profiles,
         configured_runtime_profile_browser_families,
         manual_login_preferred_services,
@@ -1739,15 +1755,13 @@ pub fn parse_flags(args: &[String]) -> Flags {
         service_recovery_max_backoff_ms_source,
         browser_build_manifest_status,
         browser_build: None,
-        runtime_profile: env::var("AGENT_BROWSER_RUNTIME_PROFILE")
-            .ok()
-            .or(config.runtime_profile),
+        runtime_profile: env_runtime_profile.or(config.runtime_profile),
         headers: config.headers,
         executable_path,
         executable_path_source,
         cdp: config.cdp,
         extensions,
-        profile: env::var("AGENT_BROWSER_PROFILE").ok().or(config.profile),
+        profile: env_profile.or(config.profile),
         state: env::var("AGENT_BROWSER_STATE").ok().or(config.state),
         proxy: env::var("AGENT_BROWSER_PROXY")
             .ok()
@@ -2385,6 +2399,7 @@ pub fn parse_flags(args: &[String]) -> Flags {
         }
         i += 1;
     }
+    flags.implicit_profile &= !flags.cli_runtime_profile && !flags.cli_profile;
     flags
 }
 
