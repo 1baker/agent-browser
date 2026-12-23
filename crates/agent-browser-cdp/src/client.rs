@@ -1,11 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use tokio::sync::{broadcast, oneshot, Mutex};
+use tokio::sync::{broadcast, oneshot, Mutex, Notify};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
@@ -36,6 +37,105 @@ fn lock_pending(
     pending
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Default)]
+struct SessionNavigation {
+    loading: HashSet<String>,
+    children: HashSet<String>,
+}
+
+#[derive(Default)]
+struct NavigationTracker {
+    sessions: StdMutex<HashMap<String, SessionNavigation>>,
+    settled: Notify,
+}
+
+impl NavigationTracker {
+    fn lock_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, SessionNavigation>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn is_settled(&self, session_id: &str) -> bool {
+        self.lock_sessions()
+            .get(session_id)
+            .is_none_or(|session| session.loading.is_empty())
+    }
+
+    async fn wait_until_settled(&self, session_id: &str) {
+        loop {
+            // notify_waiters reaches futures created before the state check,
+            // including when the reader settles the session before our await.
+            let settled = self.settled.notified();
+            if self.is_settled(session_id) {
+                return;
+            }
+            settled.await;
+        }
+    }
+
+    fn observe(&self, event: &CdpEvent) {
+        let session_id = match event.method.as_str() {
+            "Target.detachedFromTarget" => event.params["sessionId"].as_str(),
+            _ => event.session_id.as_deref(),
+        };
+        let Some(session_id) = session_id.filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let frame_id = event.params["frameId"].as_str();
+        let wake = match event.method.as_str() {
+            "Page.frameStartedLoading" => {
+                if let Some(frame_id) = frame_id {
+                    let mut sessions = self.lock_sessions();
+                    let session = sessions.entry(session_id.to_owned()).or_default();
+                    if !session.children.contains(frame_id) {
+                        session.loading.insert(frame_id.to_owned());
+                    }
+                }
+                false
+            }
+            "Page.frameStoppedLoading" => self.remove_loading_frame(session_id, frame_id),
+            "Page.frameAttached" if event.params["parentFrameId"].is_string() => {
+                self.mark_child(session_id, frame_id)
+            }
+            "Page.frameNavigated" if event.params["frame"]["parentId"].is_string() => {
+                self.mark_child(session_id, event.params["frame"]["id"].as_str())
+            }
+            "Page.loadEventFired" => self
+                .lock_sessions()
+                .get_mut(session_id)
+                .is_some_and(|session| !std::mem::take(&mut session.loading).is_empty()),
+            "Target.detachedFromTarget" | "Inspector.detached" => self
+                .lock_sessions()
+                .remove(session_id)
+                .is_some_and(|session| !session.loading.is_empty()),
+            _ => false,
+        };
+        if wake {
+            self.settled.notify_waiters();
+        }
+    }
+
+    fn remove_loading_frame(&self, session_id: &str, frame_id: Option<&str>) -> bool {
+        let Some(frame_id) = frame_id else {
+            return false;
+        };
+        self.lock_sessions()
+            .get_mut(session_id)
+            .is_some_and(|session| session.loading.remove(frame_id) && session.loading.is_empty())
+    }
+
+    fn mark_child(&self, session_id: &str, frame_id: Option<&str>) -> bool {
+        let Some(frame_id) = frame_id else {
+            return false;
+        };
+        let mut sessions = self.lock_sessions();
+        let session = sessions.entry(session_id.to_owned()).or_default();
+        session.children.insert(frame_id.to_owned());
+        session.loading.remove(frame_id) && session.loading.is_empty()
+    }
 }
 
 struct PendingCommandRegistration {
@@ -91,6 +191,10 @@ pub enum CdpCommandError {
         method: String,
         timeout: std::time::Duration,
     },
+    NavigationPending {
+        method: String,
+        timeout: std::time::Duration,
+    },
     Protocol {
         method: String,
         message: String,
@@ -113,6 +217,7 @@ impl std::fmt::Display for CdpCommandError {
             Self::Timeout { method, .. } => {
                 write!(formatter, "CDP command timed out: {method}")
             }
+            Self::NavigationPending { .. } => formatter.write_str("navigation_pending"),
             Self::Protocol { method, message } => {
                 write!(formatter, "CDP error ({method}): {message}")
             }
@@ -147,6 +252,7 @@ pub struct CdpClient {
     >,
     next_id: AtomicU64,
     pending: PendingMap,
+    navigation: Arc<NavigationTracker>,
     event_tx: broadcast::Sender<CdpEvent>,
     raw_tx: broadcast::Sender<RawCdpMessage>,
     privacy: Arc<PrivacyGate>,
@@ -227,6 +333,8 @@ impl CdpClient {
         let (raw_tx, _) = broadcast::channel(4096);
         let reader_privacy = privacy.clone();
 
+        let navigation = Arc::new(NavigationTracker::default());
+        let reader_navigation = navigation.clone();
         let pending_clone = pending.clone();
         let event_tx_clone = event_tx.clone();
         let raw_tx_clone = raw_tx.clone();
@@ -306,6 +414,9 @@ impl CdpClient {
                         params: parsed.params.clone().unwrap_or(Value::Null),
                         session_id: parsed.session_id.clone(),
                     };
+                    // Keep internal loading state current even when the event
+                    // cannot be published. The tracker retains only IDs.
+                    reader_navigation.observe(&event);
                     reader_privacy.publish(|| {
                         let _ = event_tx_clone.send(event);
                     });
@@ -344,6 +455,7 @@ impl CdpClient {
             ws_tx,
             next_id: AtomicU64::new(1),
             pending,
+            navigation,
             event_tx,
             raw_tx,
             privacy,
@@ -479,6 +591,30 @@ impl CdpClient {
             .privacy
             .ordinary(false)
             .map_err(|code| CdpCommandError::PrivateWindow { code })?;
+        let session_id = session_id.filter(|id| !id.is_empty());
+        let started = session_id
+            .filter(|_| method.starts_with("Input.dispatch") || method == "Input.insertText")
+            .map(|_| Instant::now());
+        let remaining =
+            || started.map_or(timeout, |started| timeout.saturating_sub(started.elapsed()));
+        if let Some(session_id) = session_id.filter(|_| started.is_some()) {
+            if !self.navigation.is_settled(session_id)
+                && (tokio::time::timeout(
+                    remaining(),
+                    self.navigation.wait_until_settled(session_id),
+                )
+                .await
+                .is_err()
+                    || remaining().is_zero())
+            {
+                activity.settle();
+                return Err(CdpCommandError::NavigationPending {
+                    method: method.to_owned(),
+                    timeout,
+                });
+            }
+        }
+
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let method_name = method.to_string();
 
@@ -486,7 +622,7 @@ impl CdpClient {
             id,
             method: method_name.clone(),
             params,
-            session_id: session_id.filter(|s| !s.is_empty()).map(|s| s.to_string()),
+            session_id: session_id.map(str::to_owned),
         };
 
         let json = serde_json::to_string(&cmd).map_err(|error| {
@@ -501,17 +637,26 @@ impl CdpClient {
 
         let mut registration = PendingCommandRegistration::insert(id, tx, self.pending.clone());
 
-        {
+        let send = async {
             let mut ws_tx = self.ws_tx.lock().await;
-            if let Err(error) = ws_tx.send(Message::Text(json)).await {
-                return Err(CdpCommandError::Transport {
-                    method: method_name,
-                    message: error.to_string(),
-                });
-            }
-        }
+            ws_tx.send(Message::Text(json)).await
+        };
+        let send_result = if started.is_some() {
+            tokio::time::timeout(remaining(), send)
+                .await
+                .map_err(|_| CdpCommandError::Timeout {
+                    method: method_name.clone(),
+                    timeout,
+                })?
+        } else {
+            send.await
+        };
+        send_result.map_err(|error| CdpCommandError::Transport {
+            method: method_name.clone(),
+            message: error.to_string(),
+        })?;
 
-        let response = match tokio::time::timeout(timeout, rx).await {
+        let response = match tokio::time::timeout(remaining(), rx).await {
             Ok(Ok(resp)) => {
                 registration.disarm();
                 activity.settle();
@@ -1657,6 +1802,310 @@ mod tests {
         assert!(outcome.is_err());
         assert!(window.complete().is_err());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn input_waits_out_inflight_navigation_then_fails_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (start, ready) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ready.await.unwrap();
+            websocket
+                .send(Message::Text(
+                    json!({
+                        "method": "Page.frameStartedLoading",
+                        "params": {"frameId": "F1"},
+                        "sessionId": "S1"
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            let mut input_frames = 0;
+            while let Some(message) = websocket.next().await {
+                if let Message::Text(text) = message.unwrap() {
+                    let command: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    let method = command["method"].as_str().unwrap();
+                    if method.starts_with("Input.") {
+                        input_frames += 1;
+                    } else {
+                        assert_eq!(method, "Runtime.evaluate");
+                        websocket
+                            .send(Message::Text(
+                                json!({"id": command["id"], "result": {}}).to_string(),
+                            ))
+                            .await
+                            .unwrap();
+                        return input_frames;
+                    }
+                }
+            }
+            panic!("peer disconnected before the observation boundary");
+        });
+
+        let client = CdpClient::connect(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        let mut events = client.subscribe();
+        start.send(()).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.method, "Page.frameStartedLoading");
+
+        let budget = Duration::from_millis(300);
+        let started = tokio::time::Instant::now();
+        let error = client
+            .send_command_with_timeout(
+                "Input.dispatchMouseEvent",
+                Some(json!({"type": "mouseWheel", "x": 1, "y": 1, "deltaX": 0, "deltaY": 10})),
+                Some("S1"),
+                budget,
+            )
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        client
+            .send_command_with_timeout("Runtime.evaluate", None, Some("S1"), Duration::from_secs(2))
+            .await
+            .unwrap();
+        let input_frames = server.await.unwrap();
+
+        assert_eq!(
+            (error.to_string().as_str(), input_frames),
+            ("navigation_pending", 0)
+        );
+        assert_eq!(
+            error,
+            CdpCommandError::NavigationPending {
+                method: "Input.dispatchMouseEvent".to_owned(),
+                timeout: budget,
+            }
+        );
+        assert!(elapsed < budget + Duration::from_millis(100), "{elapsed:?}");
+    }
+
+    type NavigationPeer = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    async fn navigation_peer() -> (
+        CdpClient,
+        NavigationPeer,
+        tokio::sync::broadcast::Receiver<super::CdpEvent>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (client, peer) = tokio::join!(CdpClient::connect(&url), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        });
+        let client = client.unwrap();
+        let events = client.subscribe();
+        (client, peer, events)
+    }
+
+    async fn emit_navigation_event(
+        peer: &mut NavigationPeer,
+        events: &mut tokio::sync::broadcast::Receiver<super::CdpEvent>,
+        event: serde_json::Value,
+    ) {
+        peer.send(Message::Text(event.to_string())).await.unwrap();
+        let observed = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.method, event["method"].as_str().unwrap());
+    }
+
+    async fn expect_navigation_command(
+        peer: &mut NavigationPeer,
+        method: &str,
+        respond: bool,
+    ) -> serde_json::Value {
+        let frame = tokio::time::timeout(Duration::from_secs(2), peer.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let command: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(command["method"], method);
+        if respond {
+            peer.send(Message::Text(
+                json!({"id": command["id"], "result": {"received": true}}).to_string(),
+            ))
+            .await
+            .unwrap();
+        }
+        command
+    }
+
+    #[tokio::test]
+    async fn navigation_releases_waiting_input_on_stop_load_or_detach() {
+        for release in [
+            json!({"method": "Page.frameStoppedLoading", "params": {"frameId": "F1"}, "sessionId": "S1"}),
+            json!({"method": "Page.loadEventFired", "sessionId": "S1"}),
+            json!({"method": "Target.detachedFromTarget", "params": {"sessionId": "S1"}, "sessionId": "parent"}),
+            json!({"method": "Inspector.detached", "sessionId": "S1"}),
+        ] {
+            let (client, mut peer, mut events) = navigation_peer().await;
+            emit_navigation_event(
+                &mut peer,
+                &mut events,
+                json!({"method": "Page.frameStartedLoading", "params": {"frameId": "F1"}, "sessionId": "S1"}),
+            )
+            .await;
+
+            let budget = Duration::from_secs(2);
+            let input =
+                client.send_command_with_timeout("Input.insertText", None, Some("S1"), budget);
+            tokio::pin!(input);
+            assert!(futures_util::poll!(&mut input).is_pending());
+
+            // The ungated command marks the wire boundary while input is waiting.
+            let (barrier, _) = tokio::join!(
+                client.send_command_with_timeout("Page.navigate", None, Some("S1"), budget),
+                expect_navigation_command(&mut peer, "Page.navigate", true),
+            );
+            assert_eq!(barrier.unwrap()["received"], true);
+            emit_navigation_event(&mut peer, &mut events, release).await;
+
+            let (result, command) = tokio::join!(
+                input,
+                expect_navigation_command(&mut peer, "Input.insertText", true),
+            );
+            assert_eq!(result.unwrap()["received"], true);
+            assert_eq!(command["sessionId"], "S1");
+        }
+    }
+
+    #[tokio::test]
+    async fn navigation_ignores_child_frames_and_isolates_sessions() {
+        let (client, mut peer, mut events) = navigation_peer().await;
+        for event in [
+            json!({"method": "Page.frameStartedLoading", "params": {"frameId": "F1"}, "sessionId": "S2"}),
+            json!({"method": "Page.frameAttached", "params": {"frameId": "F2", "parentFrameId": "F1"}, "sessionId": "S1"}),
+            json!({"method": "Page.frameStartedLoading", "params": {"frameId": "F2"}, "sessionId": "S1"}),
+            json!({"method": "Page.frameStartedLoading", "params": {"frameId": "F3"}, "sessionId": "S1"}),
+            json!({"method": "Page.frameNavigated", "params": {"frame": {"id": "F3", "parentId": "F1"}}, "sessionId": "S1"}),
+        ] {
+            emit_navigation_event(&mut peer, &mut events, event).await;
+        }
+        for session in [Some("S1"), None, Some("")] {
+            let (result, command) = tokio::join!(
+                client.send_command_with_timeout(
+                    "Input.dispatchKeyEvent",
+                    None,
+                    session,
+                    Duration::from_secs(1),
+                ),
+                expect_navigation_command(&mut peer, "Input.dispatchKeyEvent", true),
+            );
+            assert_eq!(result.unwrap()["received"], true);
+            assert_eq!(
+                command["sessionId"].as_str(),
+                session.filter(|id| !id.is_empty())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn navigation_settles_during_private_publication_fence() {
+        let (client, mut peer, mut events) = navigation_peer().await;
+        emit_navigation_event(
+            &mut peer,
+            &mut events,
+            json!({"method": "Page.frameStartedLoading", "params": {"frameId": "F1"}, "sessionId": "S1"}),
+        )
+        .await;
+
+        let window = client
+            .begin_private_window("S1", std::time::Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        let (result, _) = tokio::join!(
+            client.send_private_command(&window, "Runtime.evaluate", None, Duration::from_secs(1)),
+            async {
+                peer.send(Message::Text(
+                    json!({
+                        "method": "Page.frameStoppedLoading",
+                        "params": {"frameId": "F1"},
+                        "sessionId": "S1"
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+                expect_navigation_command(&mut peer, "Runtime.evaluate", true).await
+            }
+        );
+        assert_eq!(result.unwrap()["received"], true);
+        window.complete().unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        let (result, frame) = tokio::join!(
+            client.send_command_with_timeout(
+                "Input.insertText",
+                None,
+                Some("S1"),
+                Duration::from_millis(300),
+            ),
+            async {
+                tokio::time::timeout(
+                    Duration::from_millis(600),
+                    expect_navigation_command(&mut peer, "Input.insertText", true),
+                )
+                .await
+            }
+        );
+        assert_eq!(result.unwrap()["received"], true);
+        assert_eq!(frame.unwrap()["sessionId"], "S1");
+        let (barrier, _) = tokio::join!(
+            client.send_command_with_timeout(
+                "Runtime.evaluate",
+                None,
+                Some("S1"),
+                Duration::from_secs(1)
+            ),
+            expect_navigation_command(&mut peer, "Runtime.evaluate", true),
+        );
+        assert_eq!(barrier.unwrap()["received"], true);
+    }
+
+    #[tokio::test]
+    async fn navigation_wait_and_response_share_the_command_budget() {
+        let (client, mut peer, mut events) = navigation_peer().await;
+        emit_navigation_event(
+            &mut peer,
+            &mut events,
+            json!({"method": "Page.frameStartedLoading", "params": {"frameId": "F1"}, "sessionId": "S1"}),
+        )
+        .await;
+        let budget = Duration::from_millis(300);
+        let started = tokio::time::Instant::now();
+        let (result, _) = tokio::join!(
+            client.send_command_with_timeout("Input.insertText", None, Some("S1"), budget),
+            async {
+                tokio::time::sleep(Duration::from_millis(175)).await;
+                emit_navigation_event(
+                    &mut peer,
+                    &mut events,
+                    json!({"method": "Page.loadEventFired", "sessionId": "S1"}),
+                )
+                .await;
+                expect_navigation_command(&mut peer, "Input.insertText", false).await
+            }
+        );
+        assert!(matches!(
+            result,
+            Err(CdpCommandError::Timeout { timeout, .. }) if timeout == budget
+        ));
+        assert!(started.elapsed() < budget + Duration::from_millis(100));
     }
 
     #[tokio::test]
