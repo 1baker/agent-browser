@@ -260,6 +260,8 @@ struct WorkstationInstallReport {
     /// Read-only classification of the Service State migration the candidate
     /// would stage after preflight and a stable runtime census.
     service_state_migration_preview: Value,
+    /// Pre-effect prediction of browser closures during supervisor takeover.
+    browsers_ending_with_host: BrowsersEndingWithHost,
     /// Exact, secret-free consequences of an explicitly requested destructive
     /// runtime replacement. Preserve-mode installs omit this field.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4007,6 +4009,8 @@ fn run_workstation_install_with_observer(
         browserless_upgrade_override_applied = true;
     }
     let service_state_migration_preview = workstation_service_state_migration_preview(&root);
+    let browsers_ending_with_host =
+        browsers_ending_with_host(&root, isolated_root, parsed.runtime_replacement_policy);
     if !host_plan.disk_space_ready {
         let mut error = format!(
                 "workstation installation requires at least {} bytes of free disk space; {} bytes are available",
@@ -4453,6 +4457,7 @@ fn run_workstation_install_with_observer(
         host_plan,
         candidate_presentation_prerequisite,
         service_state_migration_preview,
+        browsers_ending_with_host,
         runtime_replacement_plan,
         paths: WorkstationPaths {
             root: root.display().to_string(),
@@ -4501,6 +4506,26 @@ fn run_workstation_install_with_observer(
                 .and_then(Value::as_str)
                 .unwrap_or("blocked")
         );
+        let prediction = &report.browsers_ending_with_host;
+        if let Some(reason) = prediction.reason {
+            println!(
+                "  Browsers expected to close: {} ({reason}, {} listed)",
+                prediction.status,
+                prediction.browsers.len()
+            );
+        } else {
+            let ids = prediction
+                .browsers
+                .iter()
+                .map(|browser| browser.browser_id.as_str())
+                .collect::<Vec<_>>();
+            let details = if ids.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", ids.join(", "))
+            };
+            println!("  Browsers expected to close: {}{details}", ids.len());
+        }
         println!("  Next: {}", report.next_action);
     }
     if session_refresh_required {
@@ -4538,6 +4563,121 @@ fn complete_accepted_upgrade_supervisor_transition_with<T: Serialize>(
         "rebind": rebound,
         "takeover": takeover,
     }))
+}
+
+#[derive(Debug, Serialize)]
+struct BrowsersEndingWithHost {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    browsers: Vec<BrowserEndingWithHost>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserEndingWithHost {
+    browser_id: String,
+    pid: Option<u32>,
+    observation: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+/// Read the same lane manifests as takeover, propagating directory and entry
+/// failures for the prediction without changing supervisor enumeration.
+fn preview_has_supervised_lanes() -> Result<bool, &'static str> {
+    const UNREADABLE: &str = "supervisor_manifests_unreadable";
+
+    let paths = crate::session_supervisor::default_paths().map_err(|_| UNREADABLE)?;
+    let entries = match fs::read_dir(&paths.manifest_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return match fs::symlink_metadata(&paths.manifest_dir) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                _ => Err(UNREADABLE),
+            };
+        }
+        Err(_) => return Err(UNREADABLE),
+    };
+    let mut ports = std::collections::BTreeSet::new();
+    for entry in entries {
+        let path = entry.map_err(|_| UNREADABLE)?.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        if !fs::metadata(&path).map_err(|_| UNREADABLE)?.is_file() {
+            return Err(UNREADABLE);
+        }
+        let manifest = crate::session_supervisor::load_manifest(&path).map_err(|_| UNREADABLE)?;
+        if !ports.insert(manifest.stream_port) {
+            return Err(UNREADABLE);
+        }
+    }
+    Ok(!ports.is_empty())
+}
+
+/// Use only the owner registry and exact process observations for the
+/// cooperative takeover prediction. The result never gates installation.
+fn browsers_ending_with_host(
+    root: &Path,
+    isolated_root: bool,
+    policy: RuntimeReplacementPolicy,
+) -> BrowsersEndingWithHost {
+    use crate::runtime_owner_transfer::ProfileOwnerState;
+
+    let empty = |status, reason| BrowsersEndingWithHost {
+        status,
+        reason: Some(reason),
+        browsers: Vec::new(),
+    };
+    if isolated_root {
+        return empty("not_applicable", "isolated_root");
+    }
+    if policy == RuntimeReplacementPolicy::FullShutdown {
+        return empty("not_applicable", "full_shutdown_policy");
+    }
+    match preview_has_supervised_lanes() {
+        Ok(true) => {}
+        Ok(false) => return empty("not_applicable", "no_supervised_lanes"),
+        Err(reason) => return empty("unavailable", reason),
+    }
+    let state = match read_transferred_browser_state(root) {
+        Ok(state) => state,
+        Err(reason) => return empty("unavailable", reason),
+    };
+    let mut browsers = Vec::new();
+    if let Some(state) = state {
+        for owner in state.runtime_owner_registry.owners().values() {
+            if owner.state != ProfileOwnerState::Ready {
+                continue;
+            }
+            let (pid, observation, reason) =
+                match state.browser_process_identities.get(&owner.browser_id) {
+                    Some(identity) => {
+                        let recorded = &identity.process_identity;
+                        let (observation, reason) = transferred_browser_observation(
+                            recorded,
+                            observe_transferred_browser_process(recorded.pid),
+                        );
+                        (Some(recorded.pid), observation, reason)
+                    }
+                    None => (None, "unknown", Some("identity_unrecorded")),
+                };
+            if matches!(observation, "live" | "unknown") {
+                browsers.push(BrowserEndingWithHost {
+                    browser_id: owner.browser_id.clone(),
+                    pid,
+                    observation,
+                    reason,
+                });
+            }
+        }
+    }
+    BrowsersEndingWithHost {
+        status: "reported",
+        reason: None,
+        browsers,
+    }
 }
 
 /// Builds the source-free Service State migration preview without creating the
@@ -26345,6 +26485,18 @@ exit 83
         assert_eq!(fs::read(&path).unwrap(), before);
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn browsers_ending_with_host_full_shutdown_uses_its_own_plan() {
+        let report = browsers_ending_with_host(
+            Path::new("/unused"),
+            false,
+            RuntimeReplacementPolicy::FullShutdown,
+        );
+        assert_eq!(report.status, "not_applicable");
+        assert_eq!(report.reason, Some("full_shutdown_policy"));
+        assert!(report.browsers.is_empty());
     }
 
     fn transferred_browser_fixture(

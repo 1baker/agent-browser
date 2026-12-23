@@ -423,6 +423,11 @@ preserved without effect authority, so rollback readers can retain newer
 terminal bookkeeping. An already advertised recovery action does not require
 an upgrade merely to apply it.
 
+Dry-run and apply include `browsersEndingWithHost`, a pre-install prediction
+of which owned browsers are expected to close during a cooperative upgrade
+that moves the host under supervision. The report includes unknown process
+observations and explains when the prediction is unavailable or inapplicable.
+
 If stale workflow startup recommends `handoff prepare` and it returns
 `prepared=false` with `browserPresent=false`, no browser transfer candidate
 exists. Do not attempt candidate attachment or repeat the same handoff. On Linux, inspect

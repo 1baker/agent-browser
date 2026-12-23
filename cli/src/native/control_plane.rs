@@ -2500,6 +2500,112 @@ mod tests {
         let _ = std::fs::remove_dir_all(home);
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn browsers_ending_with_host_shutdown_closes_current_owner() {
+        use crate::native::browser::BrowserManager;
+        use crate::native::runtime_lifecycle::{
+            digest_json, RuntimeLifecycleAuthority, RuntimeLifecycleIntent,
+        };
+        use crate::runtime_owner_transfer::{
+            OwnerAuthorityClaim, ProfileOwner, ProfileOwnerState, RuntimeOwnerBinding,
+        };
+        use agent_browser_cdp::client::CdpClient;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        for current in [false, true] {
+            let lane = if current { "current" } else { "stale" };
+            let home = temp_home("shutdown-owner-cdp");
+            let guard = EnvGuard::new(&["HOME", "AGENT_BROWSER_SOCKET_DIR"]);
+            guard.set("HOME", home.to_str().unwrap());
+            guard.set("AGENT_BROWSER_SOCKET_DIR", home.to_str().unwrap());
+            let profile = crate::runtime_profile::runtime_profile_user_data_dir("fixture").unwrap();
+            std::fs::create_dir_all(&profile).unwrap();
+            let profile_digest =
+                agent_browser_lease_authority::canonical_profile_identity_digest(&profile).unwrap();
+            let repository = LockedServiceStateRepository::default_json().unwrap();
+            let mut child = tokio::process::Command::new("sleep")
+                .arg("60")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap();
+            let identity = crate::process_identity::capture_process_identity(pid, None, None)
+                .expect("capture fixture process");
+            let owner = ProfileOwner {
+                owner_id: "fixture-owner".into(),
+                profile_identity_digest: profile_digest.clone(),
+                state: ProfileOwnerState::Ready,
+                owner_generation: 2,
+                browser_id: format!("session:{lane}"),
+                daemon_session_route: lane.into(),
+                process_instance_digest: digest_json(&identity).unwrap(),
+                browser_family: "chrome".into(),
+                cdp_endpoint_identity_digest: "3".repeat(64),
+                target_set_digest: "4".repeat(64),
+                pending_transfer: None,
+                last_transition: None,
+            };
+            let mut claim = OwnerAuthorityClaim::from_owner(&owner);
+            RuntimeLifecycleAuthority::new(&repository)
+                .transition(RuntimeLifecycleIntent::RegisterCurrentOwner(owner))
+                .unwrap();
+            if !current {
+                claim.owner_generation -= 1;
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut methods = Vec::new();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let command: Value = serde_json::from_str(&text).unwrap();
+                    let method = command["method"].as_str().unwrap();
+                    methods.push(method.to_owned());
+                    if method == "Browser.close" {
+                        child.kill().await.unwrap();
+                    }
+                    ws.send(Message::Text(
+                        json!({"id": command["id"], "result": {}}).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+                if child.id().is_some() {
+                    child.kill().await.unwrap();
+                }
+                methods
+            });
+            let client = CdpClient::connect(&format!("ws://{address}"))
+                .await
+                .unwrap();
+            let mut state = DaemonState::new();
+            state.browser = Some(BrowserManager::recording_fixture(Arc::new(client)));
+            state.attached_runtime_profile = Some("fixture".into());
+            state.attached_browser_pid = Some(pid);
+            state.runtime_owner_binding = Some(RuntimeOwnerBinding {
+                claim,
+                effect_capable: true,
+            });
+
+            tokio::time::timeout(Duration::from_secs(15), close_browser(&mut state))
+                .await
+                .unwrap();
+            let methods = tokio::time::timeout(Duration::from_secs(5), peer)
+                .await
+                .unwrap()
+                .unwrap();
+            if current {
+                assert_eq!(methods, ["Browser.close"]);
+            } else {
+                assert!(methods.is_empty(), "{methods:?}");
+            }
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+
     #[test]
     fn persisted_job_result_excludes_response_only_desktop_pixels() {
         let request = control_request_for_mode_test(json!({ "action": "desktop_capture" }));

@@ -6066,6 +6066,9 @@ does not delete governed profiles, browsers, sessions, displays, routes, leases,
 handoffs, principals, capabilities, runtime owners, or lifecycle identities.
 Unknown successor fields and action types remain preserved without effect
 authority. An already advertised recovery action does not require an upgrade.
+Dry-run and apply include browsersEndingWithHost, a prediction of which owned
+browsers are expected to close when a cooperative upgrade moves the host under
+supervision. Unavailable or inapplicable predictions include a reason.
 Legacy migration materializes a persistent placeholder profile only for an
 inert session with no principal, work capability, browser, or tab. This repairs
 referential identity without granting authority; effect-bearing missing-profile

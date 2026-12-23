@@ -208,6 +208,11 @@ successor fields and action types are preserved without effect authority, so
 rollback readers retain newer terminal bookkeeping. An already advertised
 recovery action does not require an upgrade merely to apply it.
 
+Dry-run and apply include <code>browsersEndingWithHost</code>. This predicts
+which owned browsers are expected to close during a cooperative upgrade that
+moves the host under supervision. The report includes unknown process
+observations and gives a reason when a prediction is unavailable or inapplicable.
+
 Cooperative continuity is the default runtime replacement policy. When an old
 managed runtime cannot complete handoff, run a dry-run with
 <code>--runtime-replacement-policy full-shutdown</code> and review the returned
