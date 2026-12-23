@@ -414,8 +414,10 @@ impl CdpClient {
                         params: parsed.params.clone().unwrap_or(Value::Null),
                         session_id: parsed.session_id.clone(),
                     };
+                    // Keep internal loading state current even when the event
+                    // cannot be published. The tracker retains only IDs.
+                    reader_navigation.observe(&event);
                     reader_privacy.publish(|| {
-                        reader_navigation.observe(&event);
                         let _ = event_tx_clone.send(event);
                     });
                 }
@@ -2008,6 +2010,71 @@ mod tests {
                 session.filter(|id| !id.is_empty())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn navigation_settles_during_private_publication_fence() {
+        let (client, mut peer, mut events) = navigation_peer().await;
+        emit_navigation_event(
+            &mut peer,
+            &mut events,
+            json!({"method": "Page.frameStartedLoading", "params": {"frameId": "F1"}, "sessionId": "S1"}),
+        )
+        .await;
+
+        let window = client
+            .begin_private_window("S1", std::time::Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        let (result, _) = tokio::join!(
+            client.send_private_command(&window, "Runtime.evaluate", None, Duration::from_secs(1)),
+            async {
+                peer.send(Message::Text(
+                    json!({
+                        "method": "Page.frameStoppedLoading",
+                        "params": {"frameId": "F1"},
+                        "sessionId": "S1"
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+                expect_navigation_command(&mut peer, "Runtime.evaluate", true).await
+            }
+        );
+        assert_eq!(result.unwrap()["received"], true);
+        window.complete().unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        let (result, frame) = tokio::join!(
+            client.send_command_with_timeout(
+                "Input.insertText",
+                None,
+                Some("S1"),
+                Duration::from_millis(300),
+            ),
+            async {
+                tokio::time::timeout(
+                    Duration::from_millis(600),
+                    expect_navigation_command(&mut peer, "Input.insertText", true),
+                )
+                .await
+            }
+        );
+        assert_eq!(result.unwrap()["received"], true);
+        assert_eq!(frame.unwrap()["sessionId"], "S1");
+        let (barrier, _) = tokio::join!(
+            client.send_command_with_timeout(
+                "Runtime.evaluate",
+                None,
+                Some("S1"),
+                Duration::from_secs(1)
+            ),
+            expect_navigation_command(&mut peer, "Runtime.evaluate", true),
+        );
+        assert_eq!(barrier.unwrap()["received"], true);
     }
 
     #[tokio::test]
