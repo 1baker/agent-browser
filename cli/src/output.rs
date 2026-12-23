@@ -6446,6 +6446,7 @@ Examples:
 agent-browser desktop - Observe or run one guarded synthetic desktop transaction
 
 Usage:
+  agent-browser desktop view --display :N --xauthority PATH
   agent-browser desktop capture --browser-id <id> [--max-bytes <bytes>]
   agent-browser desktop locate --browser-id <id> --locator-id <id> [--max-candidates <count>] [--include-visualization]
   agent-browser desktop evidence observe --browser-id <id> [--episode-id <id>] [--evidence-surface stacking_or_occlusion|passkey_chooser] [--service-tab-handle-json <json> --trigger-selector <css>] [--include-frame]
@@ -6457,8 +6458,8 @@ its exact ready stream, route, and display allocation. It captures one PNG of
 the full desktop in physical pixels. This differs from `screenshot`, which
 captures page content through the Chrome DevTools Protocol (CDP).
 
-The caller cannot supply a display name, provider URL, output path, crop, or
-input option. The default response limit is 4194304 bytes, and the hard maximum
+For desktop capture, the caller cannot supply a display name, provider URL,
+output path, crop, or input option. The default response limit is 4194304 bytes, and the hard maximum
 is 16777216 bytes. Text output prints receipt metadata only. Add `--json` to
 receive the bounded `imageBase64` value in the immediate response.
 
@@ -7129,6 +7130,21 @@ Examples:
   # After connecting, run commands normally
   agent-browser snapshot
   agent-browser click @e1
+"##
+        }
+
+        "desktop view" => {
+            r##"
+agent-browser desktop view - Read-only viewing of a local X display in a Sixel terminal
+
+Usage:
+  agent-browser desktop view --display :N --xauthority PATH [--fps 1-15] [--stale-ms 250-5000] [--cell-px WxH]
+
+The display must be local, with N from 0 to 9999. The authority file must be a
+regular file owned by the current user. Symlinks are refused.
+Defaults: --fps 5, --stale-ms 1500, --cell-px 10x20 (each dimension 4-64).
+Frames stay in memory. The viewer sends no input. Press Ctrl-C to exit.
+The viewer requires TTY stdout and refuses CODEX_* and CLAUDE_CODE* environments.
 "##
         }
 
@@ -8064,6 +8080,8 @@ Streaming:
   stream view                Watch an existing session in a Sixel terminal
 
 Desktop observation:
+  desktop view --display :N --xauthority PATH
+                             View a local X display in a Sixel terminal
   desktop capture --browser-id <id>
                              Capture one service-bound desktop PNG receipt
   desktop locate --browser-id <id> --locator-id <id>

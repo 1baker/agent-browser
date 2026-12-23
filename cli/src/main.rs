@@ -2236,12 +2236,28 @@ fn run_attachment_recovery(session: &str, handoff: Option<&str>) {
 }
 
 fn main() {
+    let mut local_args = env::args_os().skip(1);
+    let first = local_args.next();
+    // Keep the local viewer out of daemon, install, and global flag handling.
+    if first.as_deref() == Some(std::ffi::OsStr::new("desktop"))
+        && local_args.next().as_deref() == Some(std::ffi::OsStr::new("view"))
+    {
+        let options = local_args
+            .map(std::ffi::OsString::into_string)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|_| {
+                eprintln!("desktop_view_invalid_option_encoding");
+                exit(2);
+            });
+        stream_view::run_desktop(&options);
+        return;
+    }
+
     if env::args_os().skip(1).any(|arg| arg == "--qualify-only") {
         workstation_install::run_qualify_only(env::args_os().skip(1));
     }
 
-    let mut local_args = env::args_os().skip(1);
-    if local_args.next().as_deref() == Some(std::ffi::OsStr::new("sanitize")) {
+    if first.as_deref() == Some(std::ffi::OsStr::new("sanitize")) {
         exit(sanitize_audit::run(local_args));
     }
 

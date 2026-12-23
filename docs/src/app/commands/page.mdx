@@ -640,6 +640,12 @@ agent-browser --session test-s0 stream view
 In plain English: the viewer displays the session's current tab in the pane.
 It refits the next image after a resize and clears the display when you press
 Ctrl-C. Run `stream view --help` for `--fps`, `--stale-ms`, and `--cell-px`.
+
+Run `agent-browser desktop view --display :N --xauthority PATH` in an interactive
+Sixel terminal to watch a local TrueColor X display. Use a display number from
+0 to 9999 and a regular, non-symlink authority file owned by your user. The
+command is human-only and sends no input. It uses the same viewer options as
+`stream view` and clears stale frames in the same way.
 Terminal frames are human-only. The viewer refuses non-TTY stdout and
 environments with agent markers. It persists no frame data.
 For registered chromiumQ, run managed `tab list` for the session and
