@@ -580,6 +580,139 @@ fn authelia_semantics_acknowledgment_requires_own_durable_phase_and_never_claims
 }
 
 #[cfg(target_os = "linux")]
+type NamespaceMkdirHook = (&'static [u8], Box<dyn FnOnce()>);
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static BEFORE_NAMESPACE_MKDIR: std::cell::RefCell<Option<NamespaceMkdirHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn before_namespace_mkdir(name: &std::ffi::CStr) {
+    let hook = BEFORE_NAMESPACE_MKDIR.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|(target, _)| *target == name.to_bytes())
+        {
+            slot.take()
+        } else {
+            None
+        }
+    });
+    if let Some((_, create)) = hook {
+        create();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_with_competing_creator(
+    namespace: &std::path::Path,
+    create: impl FnOnce() + 'static,
+) -> Result<std::fs::File, super::PrivateEpochHold> {
+    BEFORE_NAMESPACE_MKDIR.with(|slot| {
+        assert!(slot
+            .replace(Some((b"contended", Box::new(create))))
+            .is_none());
+    });
+
+    let result = open_namespace(namespace);
+    BEFORE_NAMESPACE_MKDIR.with(|slot| {
+        assert!(slot.take().is_none(), "competing creator hook did not run");
+    });
+    result
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_namespace_mkdir_race_recovers() {
+    let fixture = Fixture::new();
+    let contended = fixture.0.join("contended");
+    let namespace = contended.join("leaf");
+    let result = open_with_competing_creator(&namespace, move || {
+        fs::create_dir(&contended).unwrap();
+        fs::set_permissions(&contended, fs::Permissions::from_mode(0o700)).unwrap();
+    });
+
+    assert!(result.is_ok(), "namespace open failed: {:?}", result.err());
+    assert!(namespace.is_dir());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_namespace_mkdir_race_refuses_wrong_mode() {
+    let fixture = Fixture::new();
+    let contended = fixture.0.join("contended");
+    let namespace = contended.join("leaf");
+    let result = open_with_competing_creator(&namespace, move || {
+        fs::create_dir(&contended).unwrap();
+        fs::set_permissions(&contended, fs::Permissions::from_mode(0o755)).unwrap();
+    });
+
+    assert_eq!(
+        result.unwrap_err(),
+        super::PrivateEpochHold::NamespaceTraverse
+    );
+    assert!(!namespace.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_namespace_mkdir_race_refuses_symlink() {
+    let fixture = Fixture::new();
+    let contended = fixture.0.join("contended");
+    let namespace = contended.join("leaf");
+    let target = fixture.0.clone();
+    let result = open_with_competing_creator(&namespace, move || {
+        std::os::unix::fs::symlink(target, contended).unwrap();
+    });
+
+    assert_eq!(
+        result.unwrap_err(),
+        super::PrivateEpochHold::NamespaceTraverse
+    );
+    assert!(!fixture.0.join("leaf").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_namespace_refuses_foreign_owner() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = Fixture::new();
+    let metadata = fs::metadata(&fixture.0).unwrap();
+    let owner = metadata.uid();
+    assert!(directory_metadata_valid(&metadata, owner));
+    assert!(!directory_metadata_valid(&metadata, owner.wrapping_add(1)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_epoch_namespace_concurrent_creators_all_open() {
+    use std::sync::Barrier;
+
+    const THREADS: usize = 8;
+    let fixture = Fixture::new();
+    let namespace = fixture.0.join("contended").join("leaf");
+    let start = Barrier::new(THREADS);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    open_namespace(&namespace)
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap().unwrap();
+        }
+    });
+    assert!(namespace.is_dir());
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn private_epoch_wrong_mode_namespace() {
     let directory = Fixture::new();

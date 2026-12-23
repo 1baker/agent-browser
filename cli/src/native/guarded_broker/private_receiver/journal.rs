@@ -465,17 +465,18 @@ pub(super) fn check_directory(file: &File) -> Result<(), PrivateEpochHold> {
     let m = file
         .metadata()
         .map_err(|_| PrivateEpochHold::NamespaceOwnerMode)?;
-    if !directory_metadata_valid(&m) {
+    if !directory_metadata_valid(&m, unsafe { libc::geteuid() }) {
         return Err(PrivateEpochHold::NamespaceOwnerMode);
     }
     Ok(())
 }
 #[cfg(target_os = "linux")]
-fn directory_metadata_valid(metadata: &std::fs::Metadata) -> bool {
+pub(super) fn directory_metadata_valid(
+    metadata: &std::fs::Metadata,
+    expected_uid: libc::uid_t,
+) -> bool {
     use std::os::unix::fs::MetadataExt;
-    metadata.is_dir()
-        && metadata.uid() == unsafe { libc::geteuid() }
-        && metadata.mode() & 0o7777 == 0o700
+    metadata.is_dir() && metadata.uid() == expected_uid && metadata.mode() & 0o7777 == 0o700
 }
 
 #[cfg(target_os = "linux")]
@@ -639,33 +640,49 @@ fn open_root(path: &std::path::Path, create: bool) -> Result<File, PrivateEpochH
     while let Some(component) = components.next() {
         let name = std::ffi::CString::new(component.as_bytes())
             .map_err(|_| PrivateEpochHold::NamespaceTraverse)?;
-        let mut next = open_directory_at(&directory, &name);
-        let mut created = false;
-        if create
+        let next = open_directory_at(&directory, &name);
+        let next = if create
             && next
                 .as_ref()
                 .is_err_and(|error| error.raw_os_error() == Some(libc::ENOENT))
         {
-            if guard_effect(|| unsafe {
-                libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700)
-            }) != 0
-            {
-                return Err(PrivateEpochHold::NamespaceTraverse);
-            }
-            created = true;
-            next = open_directory_at(&directory, &name);
-        }
-        let next = next.map_err(|_| PrivateEpochHold::NamespaceTraverse)?;
-        if created || components.peek().is_none() {
-            check_directory(&next)?;
-        }
-        if created {
-            // A durable file inside a newly created directory is insufficient:
-            // sync its entry in the already-anchored parent before any effect.
+            #[cfg(test)]
+            super::tests::before_namespace_mkdir(&name);
+            // Capture errno inside the effect so nothing can clobber it.
+            let created = match guard_effect(|| {
+                if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            }) {
+                Ok(()) => true,
+                // Lost a creation race: reopen and check it as if created here.
+                Err(error) if error.raw_os_error() == Some(libc::EEXIST) => false,
+                Err(_) => return Err(PrivateEpochHold::NamespaceTraverse),
+            };
+            let next = open_directory_at(&directory, &name)
+                .map_err(|_| PrivateEpochHold::NamespaceTraverse)?;
+            check_directory(&next).map_err(|error| {
+                if created {
+                    error
+                } else {
+                    PrivateEpochHold::NamespaceTraverse
+                }
+            })?;
+            // Sync the component and its entry in the already-anchored parent,
+            // including when another caller won the mkdir race.
             guard_effect(|| next.sync_all()).map_err(|_| PrivateEpochHold::NamespaceTraverse)?;
             guard_effect(|| directory.sync_all())
                 .map_err(|_| PrivateEpochHold::NamespaceTraverse)?;
-        }
+            next
+        } else {
+            let next = next.map_err(|_| PrivateEpochHold::NamespaceTraverse)?;
+            if components.peek().is_none() {
+                check_directory(&next)?;
+            }
+            next
+        };
         directory = next;
     }
     Ok(directory)
