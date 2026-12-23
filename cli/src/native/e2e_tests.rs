@@ -42,6 +42,8 @@ fn get_data(resp: &Value) -> &Value {
 fn native_test_fixture_html(name: &str) -> &'static str {
     match name {
         "drag_probe" => include_str!("test_fixtures/drag_probe.html"),
+        "handoff_widget_hidden" => include_str!("test_fixtures/handoff_widget_hidden.html"),
+        "handoff_widget_visible" => include_str!("test_fixtures/handoff_widget_visible.html"),
         "html5_drag_probe" => include_str!("test_fixtures/html5_drag_probe.html"),
         "pointer_capture_probe" => include_str!("test_fixtures/pointer_capture_probe.html"),
         "upload_probe" => include_str!("test_fixtures/upload_probe.html"),
@@ -181,6 +183,86 @@ async fn e2e_launch_navigate_evaluate_close() {
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     assert_success(&resp);
     assert_eq!(get_data(&resp)["closed"], true);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_human_handoff_flag_tracks_visible_widget() {
+    let home = e2e_temp_home("human-handoff-widget");
+    let (profile_dir, profile) = e2e_temp_profile("human-handoff-widget");
+    let guard = EnvGuard::new(&["HOME", "AGENT_BROWSER_SESSION"]);
+    guard.set("HOME", home.to_str().unwrap());
+    guard.set("AGENT_BROWSER_SESSION", "e2e-human-handoff-widget");
+
+    let mut state = DaemonState::new();
+    let launch = execute_command(
+        &json!({
+            "id": "handoff-launch",
+            "action": "launch",
+            "headless": true,
+            "profile": profile,
+        }),
+        &mut state,
+    )
+    .await;
+
+    let mut observations = Vec::new();
+    for (fixture, expected, reason) in [
+        ("handoff_widget_visible", true, json!("challenge")),
+        ("handoff_widget_hidden", false, Value::Null),
+    ] {
+        let navigation = execute_command(
+            &json!({
+                "id": format!("{fixture}-navigate"),
+                "action": "navigate",
+                "url": native_test_fixture_url(fixture),
+            }),
+            &mut state,
+        )
+        .await;
+        let mut responses = Vec::new();
+        for action in ["gettext", "snapshot", "screenshot"] {
+            let mut command = json!({ "id": format!("{fixture}-{action}"), "action": action });
+            match action {
+                "gettext" => command["selector"] = json!("body"),
+                "screenshot" => command["path"] = json!(home.join(format!("{fixture}.png"))),
+                _ => {}
+            }
+            responses.push((action, execute_command(&command, &mut state).await));
+        }
+        observations.push((fixture, expected, reason, navigation, responses));
+    }
+
+    // Release the browser and its files before checking observations, including mutation failures.
+    let close = execute_command(
+        &json!({ "id": "handoff-close", "action": "close" }),
+        &mut state,
+    )
+    .await;
+    drop(state);
+    drop(guard);
+    std::fs::remove_dir_all(&profile_dir).expect("remove handoff test profile");
+    std::fs::remove_dir_all(&home).expect("remove handoff test home");
+
+    assert_success(&launch);
+    assert_success(&close);
+    for (fixture, expected, reason, navigation, responses) in observations {
+        assert_success(&navigation);
+        for (action, response) in responses {
+            assert_success(&response);
+            let data = get_data(&response);
+            assert_eq!(
+                data.get("human_needed"),
+                Some(&json!(expected)),
+                "{fixture} {action}: human_needed",
+            );
+            assert_eq!(
+                data.get("human_needed_reason"),
+                Some(&reason),
+                "{fixture} {action}: human_needed_reason",
+            );
+        }
+    }
 }
 
 #[tokio::test]
