@@ -1,4 +1,4 @@
-use super::{LookupFailure, Options, BLOCKED};
+use super::{DesktopOptions, LookupFailure, Options, BLOCKED};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use image::imageops::FilterType;
@@ -27,11 +27,18 @@ const END: &[u8] = b"\x1b\\";
 const CLEANUP: &[u8] = b"\x1b\\\x1b[2J\x1b[H\x1b[?25h";
 const PAUSED: &[u8] = b"\x1b\\\x1b[2J\x1b[H[paused: no frames]";
 const DISCONNECTED: &str = "stream view: stream disconnected";
+mod desktop;
+
 type Size = (u16, u16);
 
 struct Frame {
     received: Instant,
-    jpeg: String,
+    pixels: FramePixels,
+}
+
+enum FramePixels {
+    Jpeg(String),
+    Rgb(RgbImage),
 }
 
 /// Open the same TTY on a separate file description so nonblocking writes
@@ -132,19 +139,30 @@ fn fit((width, height): (u32, u32), (cols, rows): Size) -> (u32, u32) {
 type Raster = ((u32, u32), Vec<u8>);
 
 fn render(frame: &Frame, size: Size) -> Option<Raster> {
-    let jpeg = base64::engine::general_purpose::STANDARD
-        .decode(&frame.jpeg)
+    let decoded;
+    let rgb = match &frame.pixels {
+        FramePixels::Jpeg(jpeg) => {
+            decoded = decode_jpeg(jpeg)?;
+            &decoded
+        }
+        FramePixels::Rgb(rgb) => rgb,
+    };
+    let (width, height) = fit(rgb.dimensions(), (size.0.min(4096), size.1.min(4096)));
+    let scaled = image::imageops::resize(rgb, width, height, FilterType::Triangle);
+    Some(((width, height), sixel(&scaled)))
+}
+
+fn decode_jpeg(jpeg: &str) -> Option<RgbImage> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(jpeg)
         .ok()?;
-    let mut reader = ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Jpeg);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
-    let rgb = reader.decode().ok()?.into_rgb8();
-    let (width, height) = fit(rgb.dimensions(), (size.0.min(4096), size.1.min(4096)));
-    let scaled = image::imageops::resize(&rgb, width, height, FilterType::Triangle);
-    Some(((width, height), sixel(&scaled)))
+    Some(reader.decode().ok()?.into_rgb8())
 }
 
 /// Encode bands of six rows with a fixed 216-color RGB palette.
@@ -332,7 +350,7 @@ async fn connect_and_read(
                         }
                         if let Ok(Envelope { kind, data: Some(jpeg) }) = serde_json::from_str(&text) {
                             if kind == "frame" {
-                                frames.send_replace(Some(Arc::new(Frame { received, jpeg })));
+                                frames.send_replace(Some(Arc::new(Frame { received, pixels: FramePixels::Jpeg(jpeg) })));
                             }
                         }
                     }
@@ -369,17 +387,51 @@ pub(super) async fn view(session: String, options: Options) -> Result<(), String
                 .map_err(|reason| reason.to_string())?
         }
     };
-    let terminal = open_terminal().map_err(|_| "stream view: could not open stdout terminal")?;
+    show(Source::Stream(endpoint), options, interrupt, terminate).await
+}
+
+pub(super) async fn desktop_view(desktop: DesktopOptions, options: Options) -> Result<(), String> {
+    let interrupt = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
+    let terminate = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
+    show(Source::Desktop(desktop), options, interrupt, terminate).await
+}
+
+enum Source {
+    Stream(tokio_tungstenite::tungstenite::handshake::client::Request),
+    Desktop(DesktopOptions),
+}
+
+async fn show(
+    source: Source,
+    options: Options,
+    mut interrupt: tokio::signal::unix::Signal,
+    mut terminate: tokio::signal::unix::Signal,
+) -> Result<(), String> {
+    let terminal_error = match source {
+        Source::Stream(_) => "stream view: could not open stdout terminal",
+        Source::Desktop(_) => "desktop_view_terminal_unavailable",
+    };
+    let terminal = open_terminal().map_err(|_| terminal_error)?;
     let resize = signal(SignalKind::window_change()).map_err(|error| error.to_string())?;
     let (tx, rx) = watch::channel(None);
     let (stop, shutdown) = oneshot::channel();
-    let mut socket = tokio::spawn(connect_and_read(endpoint, tx, shutdown));
+    // Keep the sender alive until the producer's result has been observed.
+    let (mut worker, disconnected) = match source {
+        Source::Stream(endpoint) => (
+            tokio::spawn(connect_and_read(endpoint, tx.clone(), shutdown)),
+            DISCONNECTED,
+        ),
+        Source::Desktop(desktop) => (
+            tokio::spawn(desktop::capture(desktop, options.fps, tx.clone(), shutdown)),
+            desktop::DISCONNECTED,
+        ),
+    };
 
     let result = tokio::select! {
         biased;
         _ = interrupt.recv() => Ok(()),
         _ = terminate.recv() => Ok(()),
-        _ = &mut socket => Err(DISCONNECTED),
+        result = &mut worker => result.unwrap_or(Err(disconnected)),
         result = display(&terminal, resize, rx, options) => result,
     };
     let _ = stop.send(());
@@ -391,8 +443,8 @@ pub(super) async fn view(session: String, options: Options) -> Result<(), String
         Ok(())
     })
     .await;
-    if !socket.is_finished() {
-        let _ = timeout(WRITE_LIMIT, &mut socket).await;
+    if !worker.is_finished() {
+        let _ = timeout(WRITE_LIMIT, &mut worker).await;
     }
     cleanup.and(result).map_err(str::to_string)
 }

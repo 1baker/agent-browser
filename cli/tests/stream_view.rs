@@ -218,6 +218,32 @@ async fn stream_view_agent_markers_refuse_before_lookup_on_a_tty() {
     }
 }
 
+#[tokio::test]
+async fn x11_desktop_view_refuses_agent_markers_on_a_tty() {
+    for marker in ["CODEX_TEST", "CLAUDE_CODE", "CLAUDE_CODE_TEST"] {
+        let mut command = Command::new(VIEWER);
+        command
+            .env_clear()
+            .env("HOME", std::env::var_os("HOME").unwrap())
+            .env(marker, "")
+            .args([
+                "desktop",
+                "view",
+                "--display",
+                ":0",
+                "--xauthority",
+                "unused",
+            ]);
+        let mut tty = Pty::spawn_command(&mut command);
+        assert_eq!(tty.finish().await.code(), Some(2), "{marker}");
+        assert!(
+            contains(&tty.output, b"desktop view is human-only"),
+            "{marker}: {:?}",
+            String::from_utf8_lossy(&tty.output)
+        );
+    }
+}
+
 impl Drop for Pty {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {

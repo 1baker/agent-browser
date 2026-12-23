@@ -2948,6 +2948,8 @@ Guarded batches check every step before applying page actions.
 
 | Option | Description |
 |--------|-------------|
+| `--display :N` | Select a local X display for `desktop view` (0–9999) |
+| `--xauthority <path>` | Supply the current user’s regular X authority file for `desktop view` |
 | `--ms <100..10000>` | Required duration in milliseconds for `hold` |
 | `--button left` | Select the left mouse button for `hold` (default) |
 | `--session <name>` | Use isolated session (or `AGENT_BROWSER_SESSION` env) |
@@ -3996,6 +3998,12 @@ prepares the loopback stream when the session lane is missing.
 If lookup fails, the CLI prints a reason code such as `lane_absent`,
 `retained_owner_unavailable`, or `retained_lane_mismatch`. See
 `stream view --help` for the complete list.
+
+To view a local TrueColor X display in an interactive Sixel terminal, run
+`agent-browser desktop view --display :N --xauthority PATH` with the display
+number and the path to your regular, non-symlink X authority file. The desktop
+viewer is human-only, sends no input, and keeps its frames in memory. Use
+`desktop view --help` for frame rate, stale-frame timing, and terminal sizing.
 
 To bind to a specific port, set `AGENT_BROWSER_STREAM_PORT`:
 

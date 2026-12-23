@@ -581,6 +581,11 @@ The default disposable session inactivity limit is 30 minutes.
 
 ### Human terminal viewing
 
+For a local X display, a human can run
+`agent-browser desktop view --display :N --xauthority PATH` in an interactive
+Sixel terminal. The viewer uses the explicit authority file and sends no input.
+It refuses agent-marked environments just like `stream view`.
+
 `agent-browser stream view` is an operator command for an interactive Sixel
 terminal. Its frames are human-only. The viewer refuses agent-marked
 environments and non-TTY stdout. On an enabled retained managed session, it

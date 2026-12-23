@@ -1,4 +1,4 @@
-//! Human-only terminal viewer for an already-running session stream.
+//! Human-only terminal viewers for an existing session stream or local X display.
 
 use std::io::{self, IsTerminal};
 use std::process::exit;
@@ -109,32 +109,117 @@ impl Options {
 }
 
 pub(crate) fn run(args: &[String], options: &[String]) {
-    if options.iter().any(|arg| arg == "-h" || arg == "--help") {
-        crate::output::print_command_help("stream view");
+    run_view("stream view", options, Options::parse, |options| {
+        platform_view(args, options)
+    });
+}
+
+pub(crate) fn run_desktop(options: &[String]) {
+    run_view(
+        "desktop view",
+        options,
+        DesktopOptions::parse,
+        |(desktop, options)| {
+            #[cfg(unix)]
+            {
+                viewer_runtime("desktop view", unix::desktop_view(desktop, options))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (desktop.display, desktop.authority, options);
+                Err("desktop_view_requires_unix".into())
+            }
+        },
+    );
+}
+
+fn run_view<T>(
+    command: &str,
+    args: &[String],
+    parse: impl FnOnce(&[String]) -> Result<T, &'static str>,
+    view: impl FnOnce(T) -> Result<(), String>,
+) {
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        crate::output::print_command_help(command);
         return;
     }
-    let options = Options::parse(options).unwrap_or_else(|error| {
-        eprintln!("{error}. Use agent-browser stream view --help.");
+    let options = parse(args).unwrap_or_else(|error| {
+        eprintln!("{error}. Use agent-browser {command} --help.");
         exit(2);
     });
     if !io::stdout().is_terminal() {
-        eprintln!("stream view needs an interactive terminal");
+        eprintln!("{command} needs an interactive terminal");
         exit(2);
     }
     if std::env::vars_os().any(|(name, _)| {
         let name = name.as_encoded_bytes();
         name.starts_with(b"CODEX_") || name.starts_with(b"CLAUDE_CODE")
     }) {
-        eprintln!("stream view is human-only and refuses agent-marked environments");
+        eprintln!("{command} is human-only and refuses agent-marked environments");
         exit(2);
     }
-    if let Err(error) = platform_view(args, options) {
+    if let Err(error) = view(options) {
         // A stalled TTY can also own stderr. The Unix viewer reports a
         // blocked output through its bounded cleanup path.
         if error != BLOCKED {
             eprintln!("{error}");
         }
         exit(1);
+    }
+}
+
+struct DesktopOptions {
+    display: u16,
+    authority: std::path::PathBuf,
+}
+
+impl DesktopOptions {
+    fn parse(args: &[String]) -> Result<(Self, Options), &'static str> {
+        let mut display = None;
+        let mut authority = None;
+        let mut viewer = Vec::new();
+        let mut pairs = args.chunks_exact(2);
+        for pair in &mut pairs {
+            let value = &pair[1];
+            match pair[0].as_str() {
+                "--display" if display.is_none() => display = Some(Self::parse_display(value)?),
+                "--xauthority" if authority.is_none() && !value.is_empty() => {
+                    authority = Some(value.into());
+                }
+                "--display" => return Err("desktop_view_duplicate_display"),
+                "--xauthority" if value.is_empty() => {
+                    return Err("desktop_view_xauthority_required")
+                }
+                "--xauthority" => return Err("desktop_view_duplicate_xauthority"),
+                "--fps" | "--stale-ms" | "--cell-px" => viewer.extend_from_slice(pair),
+                _ => return Err("desktop_view_unknown_option"),
+            }
+        }
+        if let [flag] = pairs.remainder() {
+            return Err(match flag.as_str() {
+                "--display" => "desktop_view_display_required",
+                "--xauthority" => "desktop_view_xauthority_required",
+                _ => "desktop_view_missing_option_value",
+            });
+        }
+        let desktop = Self {
+            display: display.ok_or("desktop_view_display_required")?,
+            authority: authority.ok_or("desktop_view_xauthority_required")?,
+        };
+        Ok((desktop, Options::parse(&viewer)?))
+    }
+
+    fn parse_display(value: &str) -> Result<u16, &'static str> {
+        const INVALID: &str = "desktop_view_invalid_display";
+        let digits = value.strip_prefix(':').ok_or(INVALID)?;
+        if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(INVALID);
+        }
+        digits
+            .parse::<u16>()
+            .ok()
+            .filter(|n| *n <= 9999)
+            .ok_or(INVALID)
     }
 }
 
@@ -159,11 +244,19 @@ fn platform_view(args: &[String], options: Options) -> Result<(), String> {
     if !crate::validation::is_valid_session_name(&session) {
         return Err("stream view: invalid session name".into());
     }
+    viewer_runtime("stream view", unix::view(session, options))
+}
+
+#[cfg(unix)]
+fn viewer_runtime(
+    command: &str,
+    view: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| "stream view: could not start viewer".to_string())?;
-    let result = runtime.block_on(unix::view(session, options));
+        .map_err(|_| format!("{command}: could not start viewer"))?;
+    let result = runtime.block_on(view);
     runtime.shutdown_background();
     result
 }
@@ -195,5 +288,74 @@ mod tests {
         ] {
             assert!(Options::parse(&args.map(String::from)).is_err(), "{args:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+
+    #[test]
+    fn x11_desktop_view_display_and_options() {
+        for (argument, number) in [(":0", 0), (":0042", 42), (":9999", 9999)] {
+            assert_eq!(DesktopOptions::parse_display(argument), Ok(number));
+        }
+        for argument in [
+            "",
+            ":",
+            ":10000",
+            ":4.1",
+            "localhost:4",
+            "unix:4",
+            "tcp/:4",
+            " :4",
+            ":4 ",
+            ":+4",
+            ":٤",
+        ] {
+            assert_eq!(
+                DesktopOptions::parse_display(argument),
+                Err("desktop_view_invalid_display"),
+                "{argument:?}"
+            );
+        }
+        let parse = |args: &[&str]| {
+            DesktopOptions::parse(&args.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            parse(&["--display", ":4"]).err(),
+            Some("desktop_view_xauthority_required")
+        );
+        assert_eq!(
+            parse(&[
+                "--display",
+                ":4",
+                "--xauthority",
+                "authority",
+                "--fps",
+                "16"
+            ])
+            .err(),
+            Some("--fps must be 1–15")
+        );
+        let (desktop, options) = parse(&[
+            "--display",
+            ":4",
+            "--xauthority",
+            "authority",
+            "--fps",
+            "15",
+            "--stale-ms",
+            "250",
+            "--cell-px",
+            "4x64",
+        ])
+        .unwrap();
+        assert_eq!(desktop.display, 4);
+        assert_eq!(desktop.authority, std::path::Path::new("authority"));
+        assert_eq!(
+            (options.fps, options.stale, options.cell),
+            (15, Duration::from_millis(250), (4, 64))
+        );
     }
 }
