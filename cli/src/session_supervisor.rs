@@ -2014,7 +2014,7 @@ fn run_command_with_timeout(mut command: Command, timeout: Duration) -> Result<O
     }
 }
 
-fn load_manifest(path: &Path) -> Result<SessionSupervisorManifest, String> {
+pub(crate) fn load_manifest(path: &Path) -> Result<SessionSupervisorManifest, String> {
     let bytes = fs::read(path).map_err(|error| format!("manifest unavailable: {error}"))?;
     let manifest: SessionSupervisorManifest =
         serde_json::from_slice(&bytes).map_err(|error| format!("invalid_manifest: {error}"))?;
