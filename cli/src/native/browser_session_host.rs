@@ -5172,12 +5172,23 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    async fn check_retained_stream_warmup(socket_dir: PathBuf, host: DefaultBrowserSessionHost) {
+    #[test]
+    fn retained_lane_chromiumq_implicit_profile_preserves_owner_binding() {
+        chromiumq_fixture("retained_lane_chromiumq_implicit_profile_preserves_owner_binding");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn check_retained_stream_warmup(
+        socket_dir: PathBuf,
+        host: DefaultBrowserSessionHost,
+        implicit_profile: bool,
+    ) {
         use super::super::{daemon::RetainedBrokerSocketFixture, remote_view::open::chromiumq};
         use tokio::{io::BufReader, net::UnixStream};
 
         let fixture = RetainedBrokerSocketFixture::new(socket_dir.clone(), "default", host);
-        *fixture.shared_host().lock().unwrap() = None;
+        let fixture_owner = fixture.shared_host();
+        *fixture_owner.lock().unwrap() = None;
         let (client, socket) = UnixStream::pair().unwrap();
         let server = tokio::spawn(async move { fixture.serve(socket).await });
         let mut client = BufReader::new(client);
@@ -5205,10 +5216,27 @@ mod tests {
         assert!(stream_before.is_some());
         assert_eq!(fs::read(&stream_file).ok(), stream_before);
 
-        // A warm-up without explicit configuration must allow ordinary
-        // dispatch to commit its later profile binding without rebinding the stream.
+        // An ordinary request can commit configuration after passive warm-up.
+        let args = [
+            "--session",
+            chromiumq::SESSION,
+            "--json",
+            "stream",
+            "status",
+        ];
+        let mut args = args.map(str::to_owned).to_vec();
+        if !implicit_profile {
+            args.splice(
+                0..0,
+                ["--runtime-profile".into(), "different-profile".into()],
+            );
+        }
+        let flags = crate::flags::parse_flags(&args);
+        assert_eq!(flags.runtime_profile.as_deref(), Some("different-profile"));
+        let (runtime_profile, profile) = crate::daemon_launch_profiles(&flags);
         let config = crate::runtime_host::RuntimeLaneConfig {
-            runtime_profile: Some("different-profile".into()),
+            runtime_profile,
+            profile: profile.map(str::to_owned),
             session_name: Some(chromiumq::SESSION.into()),
             ..Default::default()
         };
@@ -5227,7 +5255,32 @@ mod tests {
         assert_eq!(ordinary["success"], true);
         assert_eq!(ordinary["data"]["port"], status["data"]["port"]);
         let changed = retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
-        assert_eq!(changed["error"], "retained_lane_mismatch");
+        if implicit_profile {
+            assert_eq!(
+                changed["success"], true,
+                "implicit profile changed owner binding: {changed}"
+            );
+            assert_eq!(changed["data"]["port"], status["data"]["port"]);
+            assert!(changed["data"]["terminalTicket"].is_string());
+
+            {
+                let mut shared = fixture_owner.lock().unwrap();
+                let owner = shared.as_mut().unwrap();
+                let sessions = &mut owner.persisted_state.sessions;
+                let mut duplicate = sessions
+                    .values()
+                    .find(|session| session.name == chromiumq::SESSION)
+                    .unwrap()
+                    .clone();
+                duplicate.id = "duplicate-session".into();
+                sessions.insert(duplicate.id.clone(), duplicate);
+            }
+            let duplicate =
+                retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+            assert_eq!(duplicate["error"], "retained_lane_mismatch");
+        } else {
+            assert_eq!(changed["error"], "retained_lane_mismatch");
+        }
         drop(client);
         server.await.unwrap();
     }
@@ -5620,7 +5673,10 @@ mod tests {
         const CHILD_MODE: &str = "AB_CHROMIUMQ_FIXTURE_CHILD_MODE";
         let test = format!("native::browser_session_host::tests::{case}");
         let stream_viewer = case == "retained_stream_viewer_receives_frame_after_attach";
-        let warmup = case == "retained_stream_viewer_warmup_uses_existing_owner";
+        let implicit_profile =
+            case == "retained_lane_chromiumq_implicit_profile_preserves_owner_binding";
+        let warmup =
+            implicit_profile || case == "retained_stream_viewer_warmup_uses_existing_owner";
         let compare_stream_status = case == "retained_stream_view_status_matches_ordinary_status";
         let post_recovery = case.starts_with("recover_attachment_");
         let missing_worker = case == "recover_attachment_refuses_unverified_worker";
@@ -5729,7 +5785,8 @@ mod tests {
                                     compare_retained_stream_status(socket_dir, host).await
                                 }
                                 "stream-warmup" => {
-                                    check_retained_stream_warmup(socket_dir, host).await
+                                    check_retained_stream_warmup(socket_dir, host, implicit_profile)
+                                        .await
                                 }
                                 _ => check_retained_stream_viewer(socket_dir, host).await,
                             }
@@ -6301,15 +6358,21 @@ mod tests {
             });
         });
 
-        let config = root.0.join("config.json");
-        fs::write(
-            &config,
-            json!({
-                "runtimeProfiles":{"baker-personal":{"userDataDir":profile}}
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let config = if implicit_profile {
+            root.0.join(".agent-browser/config.json")
+        } else {
+            root.0.join("config.json")
+        };
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let mut config_json = json!({
+            "runtimeProfiles":{"baker-personal":{"userDataDir":profile}}
+        });
+        if implicit_profile {
+            config_json["defaultRuntimeProfile"] = json!("different-profile");
+            config_json["runtimeProfiles"]["different-profile"] =
+                json!({"userDataDir":root.0.join("different-profile")});
+        }
+        fs::write(&config, config_json.to_string()).unwrap();
 
         let marker = root.0.join("unexpected-launch");
         let launcher = root.0.join("launcher");
@@ -6321,9 +6384,15 @@ mod tests {
         .unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
         let child_in = |mode: &str, home: &Path| {
-            Command::new(std::env::current_exe().unwrap())
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.env_clear();
+            if implicit_profile {
+                child.current_dir(home);
+            } else {
+                child.env("AGENT_BROWSER_CONFIG", &config);
+            }
+            child
                 .args(["--exact", &test, "--nocapture"])
-                .env_clear()
                 .env("HOME", home)
                 .env("AGENT_BROWSER_TEST_ALLOW_LIVE_HOME", "1")
                 .env(CHILD_MODE, mode)
@@ -6334,7 +6403,6 @@ mod tests {
                 )
                 .env("AB_CHROMIUMQ_FIXTURE_PID", pid.to_string())
                 .env("AB_CHROMIUMQ_FIXTURE_CDP", &endpoint)
-                .env("AGENT_BROWSER_CONFIG", &config)
                 .env("AGENT_BROWSER_SOCKET_DIR", &root.0)
                 .env("AGENT_BROWSER_RUNTIME_HOST", "1")
                 .env(
