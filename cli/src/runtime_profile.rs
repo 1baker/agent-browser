@@ -257,6 +257,34 @@ pub fn write_runtime_state(state: &RuntimeState) -> Result<(), String> {
         .map_err(|e| format!("Failed to write runtime state {}: {}", path.display(), e))
 }
 
+/// Collect PID references without inspecting browser endpoints or opening profiles.
+pub(crate) fn observe_browser_pids(root: &Path) -> Result<std::collections::BTreeSet<u32>, String> {
+    let mut pids = std::collections::BTreeSet::new();
+    let entries = match fs::read_dir(root.join(AGENT_BROWSER_DIR).join(RUNTIME_PROFILES_DIR)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(pids),
+        Err(error) => return Err(error.to_string()),
+    };
+    for entry in entries {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if path.metadata().map_err(|error| error.to_string())?.is_dir() {
+            match fs::read(path.join(RUNTIME_STATE_FILENAME)) {
+                Ok(bytes) => {
+                    let state: RuntimeState =
+                        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                    pids.insert(state.browser_pid);
+                    if let Some(identity) = state.process_identity {
+                        pids.insert(identity.pid);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+    Ok(pids)
+}
+
 pub fn read_runtime_state(runtime_profile: &str) -> Result<Option<RuntimeState>, String> {
     let path = runtime_profile_state_path(runtime_profile)?;
     let raw = match fs::read_to_string(&path) {

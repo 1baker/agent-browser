@@ -190,6 +190,41 @@ fn browser_record_directory() -> Result<std::path::PathBuf, String> {
         .join("browser-launches"))
 }
 
+/// Read the launch identities while retaining usable rows from a partial inventory.
+pub(crate) fn observe_browser_launch_records(
+    service_dir: &Path,
+) -> (Vec<RecordedProcessIdentity>, bool) {
+    let entries = match fs::read_dir(service_dir.join("browser-launches")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return (Vec::new(), false),
+        Err(_) => return (Vec::new(), true),
+    };
+    let mut identities = Vec::new();
+    let mut unreadable = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            unreadable = true;
+            continue;
+        };
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        match fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<BrowserLaunchProjection>(&bytes).ok())
+        {
+            Some(record)
+                if record.identity.pid != 0 && !record.identity.start_token.trim().is_empty() =>
+            {
+                identities.push(record.identity);
+            }
+            _ => unreadable = true,
+        }
+    }
+    (identities, unreadable)
+}
+
 fn browser_record_path(pid: u32, token: &str) -> Result<std::path::PathBuf, String> {
     let birth = Sha256::digest(token.as_bytes());
     Ok(browser_record_directory()?.join(format!("{pid}-{birth:x}.json")))

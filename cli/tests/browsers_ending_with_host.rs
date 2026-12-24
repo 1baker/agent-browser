@@ -11,7 +11,11 @@ struct Home(PathBuf);
 impl Home {
     fn new() -> Self {
         let home = Self(std::env::temp_dir().join(format!("ab-ending-{}", uuid::Uuid::new_v4())));
-        fs::create_dir(&home.0).unwrap();
+        // CLI flag resolution takes the ordinary Service State lock before
+        // dispatch. Include that existing lock in the fixture snapshot.
+        let service = home.state();
+        fs::create_dir_all(service.parent().unwrap()).unwrap();
+        fs::write(service.with_file_name("state.json.lock"), []).unwrap();
         home
     }
 
@@ -178,7 +182,9 @@ fn browsers_ending_with_host_dry_run_lists_live_owner() {
     assert_eq!(
         result["browsersEndingWithHost"],
         json!({
-            "status": "reported",
+            "status": "incomplete",
+            "gaps": ["host_unidentified"],
+            "browsersWithoutOwner": [],
             "browsers": [{"browserId": "session:fixture", "pid": pid, "observation": "live"}]
         })
     );
@@ -187,7 +193,7 @@ fn browsers_ending_with_host_dry_run_lists_live_owner() {
     assert!(String::from_utf8(output.stdout)
         .unwrap()
         .lines()
-        .any(|line| line == "  Browsers expected to close: 1 (session:fixture)"));
+        .any(|line| line == "  Browsers expected to close: 1 (session:fixture) (incomplete: host_unidentified)"));
     assert_eq!(fs::read(home.state()).unwrap(), state_bytes);
     assert_eq!(fs::read(home.manifest()).unwrap(), manifest_bytes);
 }
@@ -218,7 +224,9 @@ fn browsers_ending_with_host_excludes_dead_and_replaced_and_reports_unrecorded()
     assert_eq!(
         report(&mut home.command())["browsersEndingWithHost"],
         json!({
-            "status": "reported",
+            "status": "incomplete",
+            "gaps": ["host_unidentified", "owner_unproven"],
+            "browsersWithoutOwner": [],
             "browsers": [{
                 "browserId": "session:unrecorded",
                 "pid": null,
@@ -253,7 +261,7 @@ fn browsers_ending_with_host_reports_applicability_and_missing_state() {
     write_json(&home.manifest(), manifest());
     assert_eq!(
         report(&mut home.command())["browsersEndingWithHost"],
-        json!({"status": "reported", "browsers": []})
+        json!({"status": "incomplete", "browsers": [], "browsersWithoutOwner": [], "gaps": ["host_unidentified"]})
     );
     assert_empty_prediction(
         &report(
@@ -299,5 +307,350 @@ fn browsers_ending_with_host_reports_unavailable_inputs_without_blocking() {
         &report(&mut home.command()),
         "unavailable",
         "supervisor_manifests_unreadable",
+    );
+}
+
+#[test]
+fn browsers_ending_with_host_lists_live_launch_without_owner() {
+    let home = Home::new();
+    write_json(&home.manifest(), manifest());
+    let child = Process(Command::new("sleep").arg("60").spawn().unwrap());
+    let pid = child.0.id();
+    write_browser_launch(&home, pid, &start_token(pid));
+
+    let result = report(&mut home.command());
+    assert_eq!(
+        result
+            .pointer("/browsersEndingWithHost/browsersWithoutOwner/0/pid")
+            .and_then(Value::as_u64),
+        Some(u64::from(pid))
+    );
+    let prediction = &result["browsersEndingWithHost"];
+    assert_eq!(prediction["status"], "incomplete");
+    assert_eq!(
+        prediction["gaps"],
+        json!(["holder_unproven", "host_unidentified"])
+    );
+    assert_eq!(prediction["browsers"], json!([]));
+    assert_eq!(
+        prediction["browsersWithoutOwner"],
+        json!([{
+            "pid": pid, "hostChild": false, "expectedOutcome": "unknown", "reason": "holder_unproven"
+        }])
+    );
+}
+
+fn write_browser_launch(home: &Home, pid: u32, token: &str) {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(token.as_bytes());
+    let path = home
+        .state()
+        .parent()
+        .unwrap()
+        .join("browser-launches")
+        .join(format!("{pid}-{digest:x}.json"));
+    write_json(
+        &path,
+        json!({
+            "identity": {"pid": pid, "startToken": token},
+            "display": null,
+            "profileDirectory": home.0.join("fixture-profile"),
+            "disposable": true,
+            "createdAt": "2026-01-01T00:00:00Z"
+        }),
+    );
+}
+
+fn write_selected_host(home: &Home, pid: u32, token: &str) -> PathBuf {
+    let socket_dir = home.0.join("fixture-sockets");
+    write_json(
+        &home.0.join(".agent-browser/runtime-host-ingress.json"),
+        json!({
+            "schemaVersion": "agent-browser.runtime-host-ingress.v1",
+            "revision": 1,
+            "bootEpoch": start_token(pid).rsplit_once(':').unwrap().0,
+            "activeTransactionId": null,
+            "selectedBackend": {
+                "topology": "single_host",
+                "generationId": "fixture-generation",
+                "socketDir": socket_dir,
+                "binarySha256": "a".repeat(64),
+                "hostId": "fixture-host",
+                "pid": pid,
+                "socketIdentity": "fixture-socket"
+            },
+            "candidateBackend": null,
+            "fallbackBackend": null
+        }),
+    );
+    write_json(
+        &socket_dir.join("runtime-host.identity.json"),
+        json!({"pid": pid, "startToken": token}),
+    );
+    socket_dir
+}
+
+fn fixture_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn visit(
+        root: &Path,
+        dir: &Path,
+        files: &mut std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
+    ) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap().to_owned();
+            if entry.file_type().unwrap().is_dir() {
+                files.insert(relative, None);
+                visit(root, &path, files);
+            } else {
+                files.insert(relative, Some(fs::read(path).unwrap()));
+            }
+        }
+    }
+    let mut files = std::collections::BTreeMap::new();
+    visit(root, root, &mut files);
+    files
+}
+
+fn read_only_prediction(home: &Home) -> Value {
+    let before = fixture_snapshot(&home.0);
+    let output = report(&mut home.command());
+    let after = fixture_snapshot(&home.0);
+    assert!(
+        before.keys().eq(after.keys()),
+        "dry-run changed fixture entries: before {:?}, after {:?}",
+        before.keys(),
+        after.keys()
+    );
+    for (path, contents) in before {
+        assert!(after[&path] == contents, "dry-run modified {path:?}");
+    }
+    output["browsersEndingWithHost"].clone()
+}
+
+#[test]
+fn browsers_ending_with_host_reports_lanes_and_unrecorded_children() {
+    let home = Home::new();
+    write_json(&home.manifest(), manifest());
+    let host = Process(Command::new("sleep").arg("60").spawn().unwrap());
+    let socket_dir = write_selected_host(&home, host.0.id(), &start_token(host.0.id()));
+    fs::write(socket_dir.join("fixture.stream"), b"fixture").unwrap();
+
+    assert_eq!(
+        read_only_prediction(&home)["gaps"],
+        json!(["lane_unproven"])
+    );
+    let browser = Process(Command::new("sleep").arg("60").spawn().unwrap());
+    let pid = browser.0.id();
+    write_owners(
+        &home,
+        &[(
+            "session:fixture",
+            Some(process_identity(pid, &start_token(pid))),
+        )],
+    );
+    let proven = read_only_prediction(&home);
+    assert_eq!(proven["status"], "reported");
+    assert_eq!(proven["browsers"][0]["pid"], pid);
+    assert_eq!(proven["browsersWithoutOwner"], json!([]));
+
+    let runner = std::process::id();
+    write_selected_host(&home, runner, &start_token(runner));
+    assert_eq!(
+        read_only_prediction(&home)["gaps"],
+        json!(["host_child_unrecorded"])
+    );
+    write_browser_launch(&home, host.0.id(), &start_token(host.0.id()));
+    let prediction = read_only_prediction(&home);
+    assert_eq!(prediction["browsersWithoutOwner"][0]["hostChild"], true);
+}
+
+#[test]
+fn browsers_ending_with_host_reports_unreadable_inputs_and_replaced_host() {
+    let home = Home::new();
+    write_json(&home.manifest(), manifest());
+    let host = Process(Command::new("sleep").arg("60").spawn().unwrap());
+    write_selected_host(&home, host.0.id(), "replaced");
+    let service = home.state();
+    let service = service.parent().unwrap();
+    write_json(
+        &service.join("browser-launches/bad.json"),
+        json!({"invalid": true}),
+    );
+    fs::write(service.join("runtime.sqlite3"), b"invalid").unwrap();
+
+    let prediction = read_only_prediction(&home);
+    assert_eq!(prediction["status"], "incomplete");
+    assert_eq!(
+        prediction["gaps"],
+        json!([
+            "host_unidentified",
+            "launch_records_unreadable",
+            "session_store_unreadable"
+        ])
+    );
+}
+
+fn session_store_fixture(
+    home: &Home,
+    pid: u32,
+    token: Option<&str>,
+    wal: bool,
+) -> rusqlite::Connection {
+    use agent_browser_service_model::{
+        BrowserSessionState, ManagedBrowserInstance, BROWSER_SESSION_STATE_SCHEMA_V1,
+    };
+
+    let service_file = home.state();
+    let service = service_file.parent().unwrap();
+    fs::create_dir_all(service).unwrap();
+    let db = rusqlite::Connection::open(service.join("runtime.sqlite3")).unwrap();
+    if wal {
+        db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+    }
+    db.execute_batch(
+        "CREATE TABLE state_documents (kind TEXT PRIMARY KEY, schema_version TEXT NOT NULL, json TEXT NOT NULL);
+         PRAGMA user_version=2;",
+    ).unwrap();
+    let id = "browser:fixture";
+    let mut state = BrowserSessionState::default();
+    state.browsers.insert(
+        id.into(),
+        ManagedBrowserInstance {
+            id: id.into(),
+            profile_id: "profile-a".into(),
+            pid,
+            cdp_endpoint: "http://127.0.0.1:9222".into(),
+            desktop: None,
+            active_session_ids: vec![],
+        },
+    );
+    db.execute(
+        "INSERT INTO state_documents VALUES (?1, ?2, ?3)",
+        (
+            "browser_session_state",
+            BROWSER_SESSION_STATE_SCHEMA_V1,
+            serde_json::to_string(&state).unwrap(),
+        ),
+    )
+    .unwrap();
+    if let Some(token) = token {
+        let contract: Value = serde_json::from_str(include_str!(
+            "../../docs/dev/contracts/remote-view-application-r3.v1.fixture.json"
+        ))
+        .unwrap();
+        let intent_id = uuid::Uuid::new_v4().to_string();
+        let ledger = json!({"records": {
+            &intent_id: {
+                "schemaVersion": 1,
+                "intent": {"intentId": intent_id, "profileId": "profile-a", "assignment": contract["assignment"]},
+                "observedBrowserId": id, "observedPid": pid,
+                "observedProcessIdentity": {
+                    "pid": pid, "startToken": token, "executablePath": "/usr/bin/sleep"
+                },
+                "published": true
+            }
+        }});
+        db.execute(
+            "INSERT INTO state_documents VALUES (?1, ?2, ?3)",
+            (
+                "browser_launch_custody",
+                "agent-browser.browser-launch-custody.v1",
+                ledger.to_string(),
+            ),
+        )
+        .unwrap();
+    }
+    db
+}
+
+#[test]
+fn browsers_ending_with_host_requires_current_session_custody_and_no_profile_holder() {
+    for wal in [false, true] {
+        let home = Home::new();
+        write_json(&home.manifest(), manifest());
+        let process = Process(Command::new("sleep").arg("60").spawn().unwrap());
+        let pid = process.0.id();
+        let token = start_token(pid);
+        write_browser_launch(&home, pid, &token);
+        let db = session_store_fixture(&home, pid, Some(&token), wal);
+        let path = home.state().with_file_name("runtime.sqlite3");
+        assert_eq!(path.with_extension("sqlite3-wal").exists(), wal);
+        assert_eq!(path.with_extension("sqlite3-shm").exists(), wal);
+
+        let prediction = read_only_prediction(&home);
+        assert_eq!(prediction["browsers"], json!([]));
+        assert_eq!(
+            prediction["browsersWithoutOwner"],
+            json!([{
+                "pid": pid, "browserId": "browser:fixture", "hostChild": false,
+                "expectedOutcome": "kept", "reason": "session_manager_released"
+            }])
+        );
+        assert_eq!(prediction["gaps"], json!(["host_unidentified"]));
+        let text = home.command().output().unwrap();
+        assert!(text.status.success());
+        let text = String::from_utf8(text.stdout).unwrap();
+        assert!(text.contains("Browsers expected to close: 0 (incomplete: host_unidentified)"));
+        assert!(text.contains(&format!("Browsers without an owner: {pid} (kept)")));
+        assert!(!text.contains("127.0.0.1:9222"));
+
+        let profile_state = home
+            .0
+            .join(".agent-browser/runtime-profiles/fixture/runtime-state.json");
+        write_json(
+            &profile_state,
+            json!({
+                "runtimeProfile": "fixture", "userDataDir": "/fixture", "browserPid": pid
+            }),
+        );
+        let prediction = read_only_prediction(&home);
+        assert_eq!(
+            prediction["browsersWithoutOwner"][0]["expectedOutcome"],
+            "unknown"
+        );
+        assert_eq!(
+            prediction["gaps"],
+            json!(["holder_unproven", "host_unidentified"])
+        );
+
+        fs::write(&profile_state, b"{ invalid").unwrap();
+        assert_eq!(
+            read_only_prediction(&home)["browsersWithoutOwner"][0]["expectedOutcome"],
+            "unknown"
+        );
+        fs::remove_file(profile_state).unwrap();
+        db.execute(
+            "DELETE FROM state_documents WHERE kind = 'browser_launch_custody'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            read_only_prediction(&home)["browsersWithoutOwner"][0]["expectedOutcome"],
+            "unknown"
+        );
+
+        let launch_dir = home.state().parent().unwrap().join("browser-launches");
+        fs::remove_dir_all(launch_dir).unwrap();
+        let without_token = read_only_prediction(&home);
+        assert_eq!(without_token["browsersWithoutOwner"][0]["pid"], pid);
+        assert_eq!(
+            without_token["browsersWithoutOwner"][0]["expectedOutcome"],
+            "unknown"
+        );
+    }
+}
+
+#[test]
+fn browsers_ending_with_host_excludes_replaced_launch_token() {
+    let home = Home::new();
+    write_json(&home.manifest(), manifest());
+    let child = Process(Command::new("sleep").arg("60").spawn().unwrap());
+    write_browser_launch(&home, child.0.id(), "replaced");
+    assert_eq!(
+        read_only_prediction(&home)["browsersWithoutOwner"],
+        json!([])
     );
 }
