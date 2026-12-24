@@ -197,7 +197,7 @@ pub(crate) fn publish_recovery(
     let inventory = runtime.block_on(read_verified_targets(&client, browser.pid))?;
     let new_id = uuid::Uuid::new_v4().to_string();
     let now_ms = current_unix_ms();
-    let (next, report) = plan_recovery(
+    let (mut next, report) = plan_recovery(
         &state, browser, session_id, handoff_id, &inventory, &new_id, now_ms,
     )?;
 
@@ -209,6 +209,24 @@ pub(crate) fn publish_recovery(
     )?;
     if verified != next || verified_report != report {
         return Err(BINDING_CHANGED.into());
+    }
+    if !next.idle_closed_browsers.contains_key(&browser.id) {
+        let session = next.sessions.get_mut(session_id).ok_or(BINDING_CHANGED)?;
+        let now_ms = current_unix_ms();
+        if session.expires_at_ms <= now_ms {
+            use crate::native::browser_session_host::{
+                configured_session_idle_timeout_ms, SESSION_IDLE_TIMEOUT_ENV,
+            };
+
+            let timeout_ms = configured_session_idle_timeout_ms()?;
+            if timeout_ms == 0 {
+                return Err(format!(
+                    "browser_session_config_invalid:{SESSION_IDLE_TIMEOUT_ENV}:must be positive"
+                ));
+            }
+            session.expires_at_ms = now_ms.saturating_add(timeout_ms);
+            session.last_activity_at_ms = now_ms;
+        }
     }
     store.compare_and_save_verified_attachment(&state, &next, |transaction, current_catalog| {
         if recovery_profile(current_catalog)? != profile

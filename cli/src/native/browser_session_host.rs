@@ -22,6 +22,7 @@ use super::browser_session_runtime::{
 use super::browser_session_store::BrowserSessionJsonStore;
 use super::browser_session_store::{BrowserProfileCatalogLoad, BrowserSessionSqliteStore};
 
+pub(super) const SESSION_IDLE_TIMEOUT_ENV: &str = "AGENT_BROWSER_SESSION_IDLE_TIMEOUT_MS";
 const DEFAULT_SESSION_IDLE_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_DISPOSABLE_CLEANUP_DELAY_MS: u64 = 300_000;
 const DEFAULT_DISPOSABLE_POLICY_ID: &str = "default";
@@ -1392,13 +1393,14 @@ fn reap_browser_session_host<P: BrowserSessionPersistence, E: BrowserSessionEffe
     Ok(())
 }
 
+pub(super) fn configured_session_idle_timeout_ms() -> Result<u64, String> {
+    configured_u64(SESSION_IDLE_TIMEOUT_ENV, DEFAULT_SESSION_IDLE_TIMEOUT_MS)
+}
+
 pub(crate) fn load_default_browser_session_host() -> Result<DefaultBrowserSessionHost, String> {
     let legacy_state_path = super::service_store::default_service_state_path()?;
     let store = BrowserSessionSqliteStore::default_sqlite()?;
-    let session_idle_timeout_ms = configured_u64(
-        "AGENT_BROWSER_SESSION_IDLE_TIMEOUT_MS",
-        DEFAULT_SESSION_IDLE_TIMEOUT_MS,
-    )?;
+    let session_idle_timeout_ms = configured_session_idle_timeout_ms()?;
     let cleanup_delay_ms = configured_u64(
         "AGENT_BROWSER_DISPOSABLE_CLEANUP_DELAY_MS",
         DEFAULT_DISPOSABLE_CLEANUP_DELAY_MS,
@@ -5171,6 +5173,36 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn recover_attachment_renews_expired_session_on_cold_host() {
+        chromiumq_fixture("recover_attachment_renews_expired_session_on_cold_host");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recover_attachment_renews_expired_session_on_loaded_host() {
+        chromiumq_fixture("recover_attachment_renews_expired_session_on_loaded_host");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recover_attachment_refuses_expired_idle_closed_session() {
+        chromiumq_fixture("recover_attachment_refuses_expired_idle_closed_session");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recover_attachment_refuses_zero_timeout_for_expired_session() {
+        chromiumq_fixture("recover_attachment_refuses_zero_timeout_for_expired_session");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recover_attachment_ignores_zero_timeout_for_unexpired_session() {
+        chromiumq_fixture("recover_attachment_ignores_zero_timeout_for_unexpired_session");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn recover_attachment_rejects_cold_binding_mismatch() {
         chromiumq_fixture("recover_attachment_rejects_cold_binding_mismatch");
     }
@@ -5716,7 +5748,14 @@ mod tests {
         let missing_worker = case == "recover_attachment_refuses_unverified_worker";
         let cold_binding_mismatch = case == "recover_attachment_rejects_cold_binding_mismatch";
         let cold_load_failure = case == "recover_attachment_leaves_host_empty_on_load_failure";
-        let cold_host = cold_binding_mismatch
+        let renew_expired = case.starts_with("recover_attachment_renews_expired_session_");
+        let idle_closed = case == "recover_attachment_refuses_expired_idle_closed_session";
+        let zero_expired = case == "recover_attachment_refuses_zero_timeout_for_expired_session";
+        let zero_unexpired =
+            case == "recover_attachment_ignores_zero_timeout_for_unexpired_session";
+        let expired = renew_expired || idle_closed || zero_expired;
+        let cold_host = case == "recover_attachment_renews_expired_session_on_cold_host"
+            || cold_binding_mismatch
             || cold_load_failure
             || case == "recover_attachment_rebuilds_worker_after_host_restart";
         const HANDOFF: &str = "fixture-handoff";
@@ -5872,6 +5911,30 @@ mod tests {
                     let browser = host.state.browsers["fixture-browser"].clone();
                     let _ = host.manager().unwrap();
                     assert_eq!(host.effects.browser_is_live(&browser), Ok(true));
+                    let mut before_recovery = store.load_session_state().unwrap();
+                    if expired {
+                        // Simulate inactivity after loading the host, without sleeping or reaping.
+                        let mut expired_state = before_recovery.clone();
+                        expired_state
+                            .sessions
+                            .get_mut(SESSION)
+                            .unwrap()
+                            .expires_at_ms = 1;
+                        if idle_closed {
+                            expired_state
+                                .idle_closed_browsers
+                                .insert(browser.id.clone(), 2);
+                        }
+                        if zero_expired {
+                            // Recovery would otherwise publish a new handoff for the current tab.
+                            expired_state.remote_view_tab_handoffs.clear();
+                        }
+                        let mut writer = BrowserSessionSqliteStore::default_sqlite().unwrap();
+                        writer
+                            .compare_and_save_session_state(&before_recovery, &expired_state)
+                            .unwrap();
+                        before_recovery = expired_state;
+                    }
                     let socket_dir = crate::connection::get_socket_path(SESSION)
                         .parent()
                         .unwrap()
@@ -5957,19 +6020,18 @@ mod tests {
                             } else {
                                 "recover-registered"
                             };
-                            Command::new(std::env::current_exe().unwrap())
-                                .args(["--exact", &test, "--nocapture"])
-                                .env(CHILD_MODE, mode)
-                                .output()
-                                .unwrap()
+                            let mut child = Command::new(std::env::current_exe().unwrap());
+                            child.args(["--exact", &test, "--nocapture"]).env(CHILD_MODE, mode);
+                            if zero_expired || zero_unexpired {
+                                child.env("AGENT_BROWSER_SESSION_IDLE_TIMEOUT_MS", "0");
+                            } else if renew_expired {
+                                child.env("AGENT_BROWSER_SESSION_IDLE_TIMEOUT_MS", "120000");
+                            }
+                            child.output().unwrap()
                         })
                         .await
                         .unwrap();
-                        if cold_load_failure {
-                            assert_eq!(child.status.code(), Some(2), "{child:?}");
-                        } else {
-                            assert!(child.status.success(), "{child:?}");
-                        }
+                        let status = child.status.code();
                         let stdout = String::from_utf8(child.stdout).unwrap();
                         let payload = stdout
                             .lines()
@@ -5979,6 +6041,23 @@ mod tests {
                             })
                             .unwrap();
                         let report: Value = serde_json::from_str(payload).unwrap();
+                        if idle_closed || zero_expired {
+                            assert_eq!(status, Some(2), "{report}");
+                            if zero_expired {
+                                assert!(report["error"].as_str().unwrap().starts_with(
+                                    "browser_session_config_invalid:AGENT_BROWSER_SESSION_IDLE_TIMEOUT_MS:"
+                                ), "{report}");
+                                assert_eq!(store.load_session_state().unwrap(), before_recovery);
+                                refresh_server.abort();
+                            } else {
+                                assert_eq!(report["error"], "chromiumq_attachment_worker_unverified:binding");
+                                let after = store.load_session_state().unwrap();
+                                assert_eq!(after.sessions, before_recovery.sessions);
+                                refresh_server.await.unwrap();
+                            }
+                            return Vec::new();
+                        }
+                        assert_eq!(status, Some(if cold_load_failure { 2 } else { 0 }), "{report}");
                         if cold_binding_mismatch || cold_load_failure {
                             let suffix = if cold_binding_mismatch {
                                 "binding"
@@ -5997,6 +6076,15 @@ mod tests {
                         assert_eq!(report["targetId"], "fixture-target");
                         assert_eq!(report["liveHandoffCount"], 1);
                         refresh_server.await.unwrap();
+                        let saved = store.load_session_state().unwrap();
+                        if renew_expired {
+                            let session = &saved.sessions[SESSION];
+                            assert!(session.expires_at_ms > current_unix_ms());
+                            assert!(session.last_activity_at_ms > before_recovery.sessions[SESSION].last_activity_at_ms);
+                            assert_eq!(session.expires_at_ms - session.last_activity_at_ms, 120_000);
+                        } else {
+                            assert_eq!(saved.sessions, before_recovery.sessions);
+                        }
 
                         let (client, socket) = tokio::net::UnixStream::pair().unwrap();
                         let server = tokio::spawn(async move { fixture.serve(socket).await });
@@ -6623,7 +6711,7 @@ mod tests {
                 !marker.exists(),
                 "post-recovery request tried to launch a browser"
             );
-            if cold_binding_mismatch || cold_load_failure {
+            if cold_binding_mismatch || cold_load_failure || idle_closed || zero_expired {
                 assert_eq!(results, json!([]));
                 assert!(browser_process.0.try_wait().unwrap().is_none());
                 drop(std::net::TcpStream::connect(address).unwrap());
@@ -6852,6 +6940,15 @@ mod tests {
         recovery_store
             .compare_and_save_session_state(&initial, &broken)
             .unwrap();
+        let mut expired = broken.clone();
+        expired
+            .sessions
+            .get_mut("fixture-session")
+            .unwrap()
+            .expires_at_ms = 1;
+        recovery_store
+            .compare_and_save_session_state(&broken, &expired)
+            .unwrap();
         // target-5 is a physical peer without an owner row.
         new_targets.store(5, Ordering::Relaxed);
         assert_eq!(
@@ -6876,7 +6973,10 @@ mod tests {
             "chromiumq_attachment_binding_changed"
         );
         new_targets.store(5, Ordering::Relaxed);
-        assert_eq!(recovery_store.load_session_state().unwrap(), broken);
+        assert_eq!(recovery_store.load_session_state().unwrap(), expired);
+        recovery_store
+            .compare_and_save_session_state(&expired, &broken)
+            .unwrap();
 
         commands.lock().unwrap().clear();
         let recovered = recover("recover");
