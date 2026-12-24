@@ -2576,6 +2576,23 @@ pub(crate) async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Res
         urls: cmd.get("urls").and_then(|v| v.as_bool()).unwrap_or(false),
     };
     state.ref_map.clear();
+    let generation = crate::native::observation_sanitizer::observation_generation()?;
+    if generation.has_sets() {
+        return cancellable(
+            snapshot::take_scoped_snapshot(
+                &mgr.client,
+                &session_id,
+                &options,
+                &mut state.ref_map,
+                state.active_frame_id.as_deref(),
+                &state.iframe_sessions,
+                &generation,
+            ),
+            cancellation,
+        )
+        .await;
+    }
+
     let (tree, handoff_check) = cancellable(
         snapshot::take_snapshot_with_human_needed(
             &mgr.client,
@@ -2591,17 +2608,7 @@ pub(crate) async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Res
     let url = cancellable(mgr.get_url(), cancellation)
         .await
         .unwrap_or_default();
-    let refs: serde_json::Map<String, Value> = state
-        .ref_map
-        .entries_sorted()
-        .into_iter()
-        .map(|(ref_id, entry)| {
-            let mut obj = serde_json::Map::new();
-            obj.insert("role".into(), Value::String(entry.role));
-            obj.insert("name".into(), Value::String(entry.name));
-            (ref_id, Value::Object(obj))
-        })
-        .collect();
+    let refs = snapshot::snapshot_refs(&state.ref_map);
     crate::native::observation_sanitizer::sanitize_json_at(
         Some(&url),
         json!({ "snapshot" : tree, "origin" : url, "refs" : refs }),

@@ -8312,6 +8312,8 @@ Configuration:
 
   Browser observation exports always redact emails, tokens, phones, and card numbers.
   Use ~/.agent-browser/sanitizer.json to add rules or adjust OCR confidence.
+  Optional named sets can scope snapshot rules by URL, title, or both.
+  Unknown pages and other observations use all enabled sets.
   Set AGENT_BROWSER_DETECTOR_URL on the runtime host to a literal loopback endpoint
   to mask detected site-specific values. Detector or queue failures refuse output.
   Screenshots mask opaque media and matching form fields before OCR verification.

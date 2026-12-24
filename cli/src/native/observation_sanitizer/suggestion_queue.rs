@@ -644,6 +644,50 @@ mod tests {
     }
 
     #[test]
+    fn sanitizer_rule_edits_preserve_named_sets_without_dashboard_rows() {
+        let directory = temp_dir();
+        let directory = directory.as_ref();
+        let config = serde_json::json!({
+            "minimum_ocr_confidence": 80,
+            "rules": [{"replacement": "[place]", "patterns": ["Fixture Place"]}],
+            "sets": [{
+                "name": "private-fixture",
+                "scope": {"title": {"value": "Fixture Notebook"}},
+                "rules": [{"replacement": "[person]", "patterns": ["Synthetic Person"]}]
+            }]
+        });
+        fs::write(directory.join(CONFIG), serde_json::to_vec(&config).unwrap()).unwrap();
+        record(
+            directory,
+            "example.test",
+            &[Finding {
+                kind: Kind::Person,
+                value: "Approved Fixture".into(),
+            }],
+        )
+        .unwrap();
+        let suggestion = rows(directory).unwrap().pop().unwrap();
+        decide(directory, &suggestion.id, Decision::Approve).unwrap();
+        let check_sets = || {
+            let saved: Value =
+                serde_json::from_slice(&fs::read(directory.join(CONFIG)).unwrap()).unwrap();
+            assert_eq!(saved["sets"], config["sets"]);
+        };
+        check_sets();
+        assert_eq!(configured_rules(directory).unwrap().len(), 2);
+        for action in [RuleAction::Disable, RuleAction::Enable, RuleAction::Delete] {
+            let rule = configured_rules(directory)
+                .unwrap()
+                .into_iter()
+                .find(|rule| rule.placeholder == "[place]")
+                .unwrap();
+            update_rule(directory, &rule.id, action).unwrap();
+            check_sets();
+        }
+        assert_eq!(configured_rules(directory).unwrap().len(), 1);
+    }
+
+    #[test]
     fn sanitizer_suggestion_queue_never_repeats_a_retained_rejection() {
         let directory = temp_dir();
         let directory = directory.as_ref();

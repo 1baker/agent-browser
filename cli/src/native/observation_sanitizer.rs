@@ -11,7 +11,7 @@ pub(crate) use suggestion_queue::{ConfiguredRule, Decision, DecisionError, RuleA
 use suggestion_queue::{Finding, QUEUE_ERROR};
 
 use agent_browser_cdp::{client::CdpClient, types::EvaluateResult};
-use agent_browser_sanitizer::{RuleSummary, Sanitizer, FAILED, INCONCLUSIVE};
+use agent_browser_sanitizer::{PageContext, RuleSummary, Sanitizer, FAILED, INCONCLUSIVE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -42,10 +42,16 @@ struct StatsState {
 }
 
 // The exact compile input is used internally for generation identity only.
-struct Generation {
+pub(super) struct Generation {
     input: String,
     sanitizer: Sanitizer,
     rules: Vec<RuleSummary>,
+}
+
+impl Generation {
+    pub(super) fn has_sets(&self) -> bool {
+        self.sanitizer.has_sets()
+    }
 }
 
 #[derive(Default)]
@@ -187,9 +193,29 @@ impl StatsStore {
         observe: impl FnOnce(&mut Observation<'_>) -> Result<T, &'static str>,
     ) -> Result<T, String> {
         let generation = self.load(directory)?;
+        self.observe_generation(
+            directory,
+            &generation,
+            PageContext::default(),
+            site,
+            detector,
+            observe,
+        )
+    }
+
+    fn observe_generation<T>(
+        &self,
+        directory: Option<&Path>,
+        generation: &Arc<Generation>,
+        page: PageContext<'_>,
+        site: String,
+        detector: Result<Option<&dyn SiteDetector>, &'static str>,
+        observe: impl FnOnce(&mut Observation<'_>) -> Result<T, &'static str>,
+    ) -> Result<T, String> {
+        let sanitizer = generation.sanitizer.for_page(page);
         let result = (|| {
             let mut observation = Observation {
-                sanitizer: &generation.sanitizer,
+                sanitizer: &sanitizer,
                 counts: vec![0; generation.rules.len()],
                 detector: detector?,
                 site,
@@ -205,7 +231,7 @@ impl StatsStore {
             }
             Ok((value, observation.counts, 0))
         })();
-        self.finish(&generation, result.map_err(str::to_owned), None)
+        self.finish(generation, result.map_err(str::to_owned), None)
     }
 
     fn response(&self, directory: Option<&Path>) -> Value {
@@ -351,6 +377,38 @@ pub(super) fn observe_batch_at<T>(
         configured_detector().map(|detector| detector.map(|client| client as &dyn SiteDetector));
     STATS.observe_batch(
         config_directory().as_deref(),
+        site_for_url(origin),
+        detector,
+        observe,
+    )
+}
+
+pub(super) fn observation_generation() -> Result<Arc<Generation>, String> {
+    STATS.load(config_directory().as_deref())
+}
+
+#[cfg(test)]
+pub(super) fn test_generation(config: &str) -> Arc<Generation> {
+    let sanitizer = Sanitizer::from_config(config).unwrap();
+    Arc::new(Generation {
+        rules: sanitizer.rule_summaries(),
+        sanitizer,
+        input: config.to_owned(),
+    })
+}
+
+pub(super) fn observe_generation_at<T>(
+    generation: &Arc<Generation>,
+    page: PageContext<'_>,
+    origin: Option<&str>,
+    observe: impl FnOnce(&mut Observation<'_>) -> Result<T, &'static str>,
+) -> Result<T, String> {
+    let detector =
+        configured_detector().map(|detector| detector.map(|client| client as &dyn SiteDetector));
+    STATS.observe_generation(
+        config_directory().as_deref(),
+        generation,
+        page,
         site_for_url(origin),
         detector,
         observe,
@@ -3438,6 +3496,47 @@ mod tests {
         assert_eq!(reset["counts"], json!([0, 0, 0, 0, 0, 0]));
         assert_eq!(reset["refusals"], json!([]));
         assert!(reset["since_unix_ms"].as_u64() >= snapshot["since_unix_ms"].as_u64());
+    }
+
+    #[test]
+    fn sanitizer_stats_keep_named_set_indexes_and_scope_inputs_private() {
+        let config = TestConfig::new();
+        config.write(
+            r#"{
+            "minimum_ocr_confidence":80,"rules":[],
+            "sets":[{"name":"private-set-name","scope":{"title":{"value":"Fixture Notebook"}},
+                "rules":[{"replacement":"[person]","patterns":["Synthetic Person"]}]}]
+        }"#,
+        );
+        let directory = config.directory();
+        let store = StatsStore::default();
+        let generation = store.load(directory).unwrap();
+        for title in ["Fixture Notebook", "Other Fixture"] {
+            store
+                .observe_generation(
+                    directory,
+                    &generation,
+                    PageContext {
+                        url: Some("https://private-context.example/"),
+                        title: Some(title),
+                    },
+                    "(none)".into(),
+                    Ok(None),
+                    |observation| observation.json(json!("Synthetic Person fixture@example.test")),
+                )
+                .unwrap();
+        }
+        let stats = store.response(directory);
+        assert_eq!(stats["counts"], json!([2, 0, 0, 0, 1]));
+        assert_eq!(stats["rules"][4]["scope"], "page-scoped");
+        for private in [
+            "private-set-name",
+            "Fixture Notebook",
+            "Other Fixture",
+            "private-context.example",
+        ] {
+            assert!(!stats.to_string().contains(private));
+        }
     }
 
     #[test]

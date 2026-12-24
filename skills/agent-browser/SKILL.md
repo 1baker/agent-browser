@@ -52,6 +52,14 @@ OCR confidence threshold, copy the shipped `sanitizer.json` to `~/.agent-browser
 Tesseract and English language data. The default confidence threshold is 80.
 The threshold applies to OCR words that closely resemble a protected original.
 An image with no recognized words passes the OCR check.
+
+The optional `sets` array groups personal rules by name. Only `snapshot` can
+skip an enabled set, when stable reads of the top-level URL and title establish
+a scope mismatch. On page drift or an unavailable read, and for all other
+observations, apply every enabled set. Baseline and top-level rules always
+apply. Add `sets` only after all binaries sharing the config support it and
+remove it before rollback.
+
 During screenshot capture, the sanitizer masks media, cross-origin frames, and
 form fields that match redaction rules. It suppresses CSS images and generated
 content, then restores the page after capture. The image still goes through OCR.
