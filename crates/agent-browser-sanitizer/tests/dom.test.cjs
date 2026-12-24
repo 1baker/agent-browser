@@ -1913,3 +1913,37 @@ test("admits the first child in document order when only one root slot remains",
         assert.equal(observeHandoff([], [], elements).human_needed, expected);
     }
 });
+
+for (const moveAfterApply of [false, true]) {
+    test(moveAfterApply ? "media movement after detector edits refuses capture"
+        : "detector edits that reflow media move its cover", () => {
+        const text = "[publication site] Sample Person";
+        const replacement = "[publication site] [person]";
+        const expression = `${script.trim()}([], "restoreFixture", "(?!)", "(?!)", true, false)`;
+        let offset = 0;
+        const page = evaluate({
+            text, elements: [{ localName: "img", initialColor: "blue" }],
+        }, expression, undefined, ({ elements: [, image], rendered }) => {
+            image.getBoundingClientRect = () => ({
+                left: 20 + rendered().length * 8 + offset, top: 10, width: 120, height: 40,
+            });
+        });
+        assert.equal(page.report.ok, true);
+        const restore = page.context.restoreFixture;
+        const result = restore.applyDetector([replacement]);
+        assert.equal(result.rendered, replacement, result.guard);
+        assert.equal(page.overlays.size, 1);
+        if (moveAfterApply) offset = 30;
+        assert.equal(restore.checkDetector("pre_capture"),
+            moveAfterApply ? "post_apply_check_failed:mask_check_failed:media" : true);
+        const outcome = restore.outcome();
+        assert.equal(outcome.undo, true);
+        assert.equal(outcome.reason, moveAfterApply ? "integrity:mask_check_failed:media" : "ok");
+        assert.equal(page.rendered(), text);
+        assert.equal(page.overlays.size, 0);
+        const image = page.elements[1];
+        assert.equal(image.style.getPropertyValue("visibility"), "");
+        assert.equal(image.style.getPropertyValue("opacity"), "");
+        assert.equal(image.style.getPropertyValue("color"), "blue");
+    });
+}
