@@ -1099,8 +1099,9 @@ impl DefaultBrowserSessionHost {
     }
 }
 
-/// Refresh only the initialized managed worker addressed by an explicit
-/// recovery command. This must never enter ordinary session admission.
+/// Refresh the registered managed worker addressed by an explicit recovery
+/// command, rebuilding its host after restart if necessary. This must never
+/// enter ordinary session admission.
 pub(crate) async fn refresh_shared_chromiumq_worker(
     shared: SharedBrowserSessionHost,
     name: String,
@@ -1119,7 +1120,19 @@ pub(crate) async fn refresh_shared_chromiumq_worker(
     }
     tokio::task::spawn_blocking(move || {
         let mut shared = shared.try_lock().map_err(|_| WorkerGate::HostLock)?;
-        let host = shared.as_mut().ok_or(WorkerGate::ManagerOwned)?;
+        let mut cold_host = None;
+        let host = if let Some(host) = shared.as_mut() {
+            host
+        } else {
+            let state = BrowserSessionSqliteStore::default_session_state_read_only()
+                .map_err(|_| WorkerGate::Binding)?
+                .ok_or(WorkerGate::Binding)?;
+            binding
+                .validate_registration(&state)
+                .map_err(|_| WorkerGate::Binding)?;
+            cold_host
+                .insert(load_default_browser_session_host().map_err(|_| WorkerGate::ManagerOwned)?)
+        };
         host.refresh_before_ordinary_command()
             .map_err(|_| WorkerGate::Binding)?;
         binding
@@ -1136,6 +1149,9 @@ pub(crate) async fn refresh_shared_chromiumq_worker(
             .as_ref()
             .ok_or(WorkerGate::ManagerOwned)?
             .refresh_chromiumq_attachment(binding)?;
+        if let Some(host) = cold_host {
+            *shared = Some(host);
+        }
         Ok(acknowledgement)
     })
     .await
@@ -5149,6 +5165,24 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn recover_attachment_rebuilds_worker_after_host_restart() {
+        chromiumq_fixture("recover_attachment_rebuilds_worker_after_host_restart");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recover_attachment_rejects_cold_binding_mismatch() {
+        chromiumq_fixture("recover_attachment_rejects_cold_binding_mismatch");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recover_attachment_leaves_host_empty_on_load_failure() {
+        chromiumq_fixture("recover_attachment_leaves_host_empty_on_load_failure");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn recover_attachment_refuses_unverified_worker() {
         chromiumq_fixture("recover_attachment_refuses_unverified_worker");
     }
@@ -5680,6 +5714,11 @@ mod tests {
         let compare_stream_status = case == "retained_stream_view_status_matches_ordinary_status";
         let post_recovery = case.starts_with("recover_attachment_");
         let missing_worker = case == "recover_attachment_refuses_unverified_worker";
+        let cold_binding_mismatch = case == "recover_attachment_rejects_cold_binding_mismatch";
+        let cold_load_failure = case == "recover_attachment_leaves_host_empty_on_load_failure";
+        let cold_host = cold_binding_mismatch
+            || cold_load_failure
+            || case == "recover_attachment_rebuilds_worker_after_host_restart";
         const HANDOFF: &str = "fixture-handoff";
         use super::super::remote_view::open::chromiumq::SESSION;
         if let Ok(mode) = std::env::var(CHILD_MODE) {
@@ -5735,6 +5774,20 @@ mod tests {
                     Ok(
                         json!({"currentTabId":host.state.sessions["fixture-session"].current_tab_id}),
                     )
+                }
+                "recover-mismatched-binding" => {
+                    use super::super::remote_view::open::chromiumq::recovery::{
+                        publish_recovery, WORKER_REFRESH_ACTION,
+                    };
+                    let (_, binding) = publish_recovery(SESSION, None).unwrap();
+                    let mut binding = binding.unwrap();
+                    binding.target_id = "wrong-target".into();
+                    let response = crate::connection::send_to_current_existing_daemon_classified(
+                        json!({"id":"mismatched-binding","action":WORKER_REFRESH_ACTION,"binding":binding}),
+                        SESSION,
+                    )
+                    .unwrap();
+                    Ok(json!({"success":response.success,"error":response.error}))
                 }
                 "recover-registered" => {
                     let args =
@@ -5867,6 +5920,28 @@ mod tests {
                             "host-default",
                             host,
                         );
+                        if cold_host {
+                            *fixture.shared_host().lock().unwrap() = None;
+                        }
+                        if cold_binding_mismatch || cold_load_failure {
+                            let database =
+                                BrowserSessionSqliteStore::default_sqlite_path().unwrap();
+                            let archive = fs::read_dir(database.parent().unwrap())
+                                .unwrap()
+                                .map(|entry| entry.unwrap().path())
+                                .find(|path| {
+                                    path.file_name()
+                                        .unwrap()
+                                        .to_string_lossy()
+                                        .starts_with("migration-archive-")
+                                })
+                                .unwrap();
+                            // The publisher only needs the database. Holding the archive
+                            // makes the normal loader fail, so a binding refusal here also
+                            // proves validation ran before the loader.
+                            fs::rename(&archive, archive.with_file_name("held-fixture-archive"))
+                                .unwrap();
+                        }
                         let listener = tokio::net::UnixListener::bind(
                             crate::connection::get_socket_path(SESSION),
                         )
@@ -5877,24 +5952,51 @@ mod tests {
                             refresh_router.serve(socket).await;
                         });
                         let child = tokio::task::spawn_blocking(move || {
+                            let mode = if cold_binding_mismatch {
+                                "recover-mismatched-binding"
+                            } else {
+                                "recover-registered"
+                            };
                             Command::new(std::env::current_exe().unwrap())
                                 .args(["--exact", &test, "--nocapture"])
-                                .env(CHILD_MODE, "recover-registered")
+                                .env(CHILD_MODE, mode)
                                 .output()
                                 .unwrap()
                         })
                         .await
                         .unwrap();
-                        assert!(child.status.success(), "{child:?}");
-                        refresh_server.await.unwrap();
+                        if cold_load_failure {
+                            assert_eq!(child.status.code(), Some(2), "{child:?}");
+                        } else {
+                            assert!(child.status.success(), "{child:?}");
+                        }
                         let stdout = String::from_utf8(child.stdout).unwrap();
-                        let report: Value = serde_json::from_str(
-                            stdout.lines().find(|line| line.starts_with('{')).unwrap(),
-                        )
-                        .unwrap();
+                        let payload = stdout
+                            .lines()
+                            .find_map(|line| {
+                                line.strip_prefix("fixture-result=")
+                                    .or_else(|| line.starts_with('{').then_some(line))
+                            })
+                            .unwrap();
+                        let report: Value = serde_json::from_str(payload).unwrap();
+                        if cold_binding_mismatch || cold_load_failure {
+                            let suffix = if cold_binding_mismatch {
+                                "binding"
+                            } else {
+                                "manager_owned"
+                            };
+                            assert_eq!(
+                                report["error"],
+                                format!("chromiumq_attachment_worker_unverified:{suffix}")
+                            );
+                            refresh_server.await.unwrap();
+                            assert!(fixture.shared_host().lock().unwrap().is_none());
+                            return Vec::new();
+                        }
                         assert_eq!(report["sessionId"], SESSION);
                         assert_eq!(report["targetId"], "fixture-target");
                         assert_eq!(report["liveHandoffCount"], 1);
+                        refresh_server.await.unwrap();
 
                         let (client, socket) = tokio::net::UnixStream::pair().unwrap();
                         let server = tokio::spawn(async move { fixture.serve(socket).await });
@@ -6521,6 +6623,13 @@ mod tests {
                 !marker.exists(),
                 "post-recovery request tried to launch a browser"
             );
+            if cold_binding_mismatch || cold_load_failure {
+                assert_eq!(results, json!([]));
+                assert!(browser_process.0.try_wait().unwrap().is_none());
+                drop(std::net::TcpStream::connect(address).unwrap());
+                network.join().unwrap();
+                return;
+            }
             assert_eq!(results[0]["error"], "no_launch_session_absent", "{results}");
             assert_eq!(
                 results[1]["data"]["results"][0]["result"]["tabs"][0]["targetId"], "fixture-target",
