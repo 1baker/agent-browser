@@ -2514,8 +2514,11 @@ mod tests {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
-        for current in [false, true] {
-            let lane = if current { "current" } else { "stale" };
+        for (lane, current) in [
+            ("stale", Some(false)),
+            ("current", Some(true)),
+            ("unbound", None),
+        ] {
             let home = temp_home("shutdown-owner-cdp");
             let guard = EnvGuard::new(&["HOME", "AGENT_BROWSER_SOCKET_DIR"]);
             guard.set("HOME", home.to_str().unwrap());
@@ -2548,10 +2551,12 @@ mod tests {
                 last_transition: None,
             };
             let mut claim = OwnerAuthorityClaim::from_owner(&owner);
-            RuntimeLifecycleAuthority::new(&repository)
-                .transition(RuntimeLifecycleIntent::RegisterCurrentOwner(owner))
-                .unwrap();
-            if !current {
+            if current.is_some() {
+                RuntimeLifecycleAuthority::new(&repository)
+                    .transition(RuntimeLifecycleIntent::RegisterCurrentOwner(owner))
+                    .unwrap();
+            }
+            if current == Some(false) {
                 claim.owner_generation -= 1;
             }
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2585,7 +2590,7 @@ mod tests {
             state.browser = Some(BrowserManager::recording_fixture(Arc::new(client)));
             state.attached_runtime_profile = Some("fixture".into());
             state.attached_browser_pid = Some(pid);
-            state.runtime_owner_binding = Some(RuntimeOwnerBinding {
+            state.runtime_owner_binding = current.map(|_| RuntimeOwnerBinding {
                 claim,
                 effect_capable: true,
             });
@@ -2597,7 +2602,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            if current {
+            if current != Some(false) {
                 assert_eq!(methods, ["Browser.close"]);
             } else {
                 assert!(methods.is_empty(), "{methods:?}");

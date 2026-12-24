@@ -85,6 +85,16 @@ fn ledger(connection: &Connection) -> Result<Ledger, LaunchCustodyStoreError> {
     }
     Ok(ledger)
 }
+pub(super) fn published_records(
+    connection: &Connection,
+) -> Result<Vec<BrowserLaunchCustodyRecord>, LaunchCustodyStoreError> {
+    Ok(ledger(connection)?
+        .records
+        .into_values()
+        .filter(|record| record.published)
+        .collect())
+}
+
 /// Exact terminal retirement evidence, used to advance acquisition request
 /// custody. Provider inventory absence alone cannot establish this condition.
 pub(super) fn assignment_release_completed(

@@ -4524,7 +4524,26 @@ fn run_workstation_install_with_observer(
             } else {
                 format!(" ({})", ids.join(", "))
             };
-            println!("  Browsers expected to close: {}{details}", ids.len());
+            let incomplete = if prediction.gaps.is_empty() {
+                String::new()
+            } else {
+                format!(" (incomplete: {})", prediction.gaps.join(", "))
+            };
+            println!(
+                "  Browsers expected to close: {}{details}{incomplete}",
+                ids.len()
+            );
+            if let Some(unowned) = &prediction.browsers_without_owner {
+                let outcomes = unowned
+                    .iter()
+                    .map(|row| format!("{} ({})", row.pid, row.expected_outcome))
+                    .collect::<Vec<_>>();
+                if outcomes.is_empty() {
+                    println!("  Browsers without an owner: 0");
+                } else {
+                    println!("  Browsers without an owner: {}", outcomes.join(", "));
+                }
+            }
         }
         println!("  Next: {}", report.next_action);
     }
@@ -4571,6 +4590,36 @@ struct BrowsersEndingWithHost {
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
     browsers: Vec<BrowserEndingWithHost>,
+    #[serde(
+        rename = "browsersWithoutOwner",
+        skip_serializing_if = "Option::is_none"
+    )]
+    browsers_without_owner: Option<Vec<BrowserWithoutOwner>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    gaps: Vec<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserWithoutOwner {
+    pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    browser_id: Option<String>,
+    host_child: bool,
+    expected_outcome: &'static str,
+    reason: &'static str,
+}
+
+impl BrowserWithoutOwner {
+    fn unknown(pid: u32, host_child: bool) -> Self {
+        Self {
+            pid,
+            browser_id: None,
+            host_child,
+            expected_outcome: "unknown",
+            reason: "holder_unproven",
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -4616,8 +4665,8 @@ fn preview_has_supervised_lanes() -> Result<bool, &'static str> {
     Ok(!ports.is_empty())
 }
 
-/// Use only the owner registry and exact process observations for the
-/// cooperative takeover prediction. The result never gates installation.
+/// Predict the disposition of recorded browsers during cooperative takeover.
+/// Any unresolved evidence stays visible without gating installation.
 fn browsers_ending_with_host(
     root: &Path,
     isolated_root: bool,
@@ -4629,6 +4678,8 @@ fn browsers_ending_with_host(
         status,
         reason: Some(reason),
         browsers: Vec::new(),
+        browsers_without_owner: None,
+        gaps: Vec::new(),
     };
     if isolated_root {
         return empty("not_applicable", "isolated_root");
@@ -4646,6 +4697,7 @@ fn browsers_ending_with_host(
         Err(reason) => return empty("unavailable", reason),
     };
     let mut browsers = Vec::new();
+    let mut live_routes = std::collections::BTreeSet::new();
     if let Some(state) = state {
         for owner in state.runtime_owner_registry.owners().values() {
             if owner.state != ProfileOwnerState::Ready {
@@ -4663,6 +4715,9 @@ fn browsers_ending_with_host(
                     }
                     None => (None, "unknown", Some("identity_unrecorded")),
                 };
+            if observation == "live" {
+                live_routes.insert(owner.daemon_session_route.clone());
+            }
             if matches!(observation, "live" | "unknown") {
                 browsers.push(BrowserEndingWithHost {
                     browser_id: owner.browser_id.clone(),
@@ -4673,11 +4728,226 @@ fn browsers_ending_with_host(
             }
         }
     }
-    BrowsersEndingWithHost {
+    let mut report = BrowsersEndingWithHost {
         status: "reported",
         reason: None,
         browsers,
+        browsers_without_owner: None,
+        gaps: Vec::new(),
+    };
+    observe_unowned_browsers(root, &mut report, &live_routes);
+    report
+}
+
+/// Add read-only launch and holder evidence to the cooperative takeover prediction.
+fn observe_unowned_browsers(
+    root: &Path,
+    report: &mut BrowsersEndingWithHost,
+    live_routes: &std::collections::BTreeSet<String>,
+) {
+    use crate::process_identity::ProcessObservation;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let service_dir = root.join(".agent-browser/service");
+    let mut gaps = BTreeSet::new();
+    let mut candidates = BTreeMap::<u32, BrowserWithoutOwner>::new();
+    let owned_pids: BTreeSet<_> = report.browsers.iter().filter_map(|row| row.pid).collect();
+    if report
+        .browsers
+        .iter()
+        .any(|row| row.observation == "unknown")
+    {
+        gaps.insert("owner_unproven");
     }
+    let host = preview_selected_host();
+    if host.is_none() {
+        gaps.insert("host_unidentified");
+    }
+    let host_child = |pid| {
+        host.as_ref()
+            .is_some_and(|host| process_parent_pid(pid) == Some(host.pid))
+    };
+
+    let (launches, launch_gap) =
+        crate::native::desktop_inventory::observe_browser_launch_records(&service_dir);
+    if launch_gap {
+        gaps.insert("launch_records_unreadable");
+    }
+    for identity in launches {
+        let (observation, _) = transferred_browser_observation(
+            &identity,
+            observe_transferred_browser_process(identity.pid),
+        );
+        if matches!(observation, "live" | "unknown") && !owned_pids.contains(&identity.pid) {
+            candidates.insert(
+                identity.pid,
+                BrowserWithoutOwner::unknown(identity.pid, host_child(identity.pid)),
+            );
+        }
+    }
+
+    match crate::native::browser_session_store::BrowserSessionSqliteStore::observe_holder_records(
+        &service_dir,
+    ) {
+        Ok(Some(records)) => {
+            if records.unreadable {
+                gaps.insert("session_store_unreadable");
+            }
+            let profile_pids = crate::runtime_profile::observe_browser_pids(root);
+            for record in records.custody {
+                let Some(identity) = record.observed_process_identity else {
+                    continue;
+                };
+                let (observation, _) = transferred_browser_observation(
+                    &identity,
+                    observe_transferred_browser_process(identity.pid),
+                );
+                if !matches!(observation, "live" | "unknown") || owned_pids.contains(&identity.pid)
+                {
+                    continue;
+                }
+                let id = record.observed_browser_id;
+                let kept = observation == "live"
+                    && id.as_ref().is_some_and(|id| {
+                        records
+                            .state
+                            .browsers
+                            .get(id)
+                            .is_some_and(|row| row.pid == identity.pid && &row.id == id)
+                    })
+                    && profile_pids
+                        .as_ref()
+                        .is_ok_and(|pids| !pids.contains(&identity.pid));
+                let row = candidates.entry(identity.pid).or_insert_with(|| {
+                    BrowserWithoutOwner::unknown(identity.pid, host_child(identity.pid))
+                });
+                if kept {
+                    row.expected_outcome = "kept";
+                    row.reason = "session_manager_released";
+                    row.browser_id = id;
+                } else if row.browser_id.is_none() {
+                    row.browser_id = id;
+                }
+            }
+            for browser in records.state.browsers.values() {
+                if !owned_pids.contains(&browser.pid)
+                    && !matches!(
+                        observe_transferred_browser_process(browser.pid),
+                        ProcessObservation::Missing
+                    )
+                {
+                    let row = candidates.entry(browser.pid).or_insert_with(|| {
+                        BrowserWithoutOwner::unknown(browser.pid, host_child(browser.pid))
+                    });
+                    if row.browser_id.is_none() {
+                        row.browser_id = Some(browser.id.clone());
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(_) => {
+            gaps.insert("session_store_unreadable");
+        }
+    }
+    if candidates
+        .values()
+        .any(|row| row.expected_outcome == "unknown")
+    {
+        gaps.insert("holder_unproven");
+    }
+    if let Some(host) = host {
+        let unexplained_lane = match fs::read_dir(&host.socket_dir) {
+            Ok(entries) => entries.into_iter().any(|entry| match entry {
+                Ok(entry) => {
+                    let path = entry.path();
+                    path.extension().is_some_and(|ext| ext == "stream")
+                        && path
+                            .file_stem()
+                            .and_then(|name| name.to_str())
+                            .is_none_or(|route| !live_routes.contains(route))
+                }
+                Err(_) => true,
+            }),
+            Err(_) => true,
+        };
+        if unexplained_lane {
+            gaps.insert("lane_unproven");
+        }
+        match preview_host_has_unrecorded_child(host.pid, |pid| {
+            owned_pids.contains(&pid) || candidates.contains_key(&pid)
+        }) {
+            Some(true) => {
+                gaps.insert("host_child_unrecorded");
+            }
+            Some(false) => {}
+            None => {
+                gaps.insert("host_unidentified");
+            }
+        }
+    }
+    report.browsers_without_owner = Some(candidates.into_values().collect());
+    if !gaps.is_empty() {
+        report.status = "incomplete";
+        report.gaps = gaps.into_iter().collect();
+    }
+}
+
+fn preview_selected_host() -> Option<RuntimeHostBackend> {
+    let registry = RuntimeHostIngressRepository::new(RuntimeHostIngressRepository::default_path())
+        .observe()
+        .ok()?;
+    let host = registry.selected_backend();
+    if registry.boot_epoch_status() != BootEpochStatus::Current
+        || host.topology != crate::runtime_host_ingress::RuntimeHostTopology::SingleHost
+    {
+        return None;
+    }
+    let identity: crate::process_identity::RecordedProcessIdentity =
+        serde_json::from_slice(&fs::read(host.socket_dir.join("runtime-host.identity.json")).ok()?)
+            .ok()?;
+    (identity.pid == host.pid
+        && transferred_browser_observation(
+            &identity,
+            observe_transferred_browser_process(host.pid),
+        )
+        .0 == "live")
+        .then(|| host.clone())
+}
+
+#[cfg(target_os = "linux")]
+fn preview_host_has_unrecorded_child(
+    host_pid: u32,
+    recorded: impl Fn(u32) -> bool,
+) -> Option<bool> {
+    for entry in fs::read_dir("/proc").ok()? {
+        let entry = entry.ok()?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        if process_parent_pid(pid) == Some(host_pid)
+            && !recorded(pid)
+            && matches!(
+                observe_transferred_browser_process(pid),
+                crate::process_identity::ProcessObservation::Observed(_)
+            )
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn preview_host_has_unrecorded_child(
+    _host_pid: u32,
+    _recorded: impl Fn(u32) -> bool,
+) -> Option<bool> {
+    None
 }
 
 /// Builds the source-free Service State migration preview without creating the

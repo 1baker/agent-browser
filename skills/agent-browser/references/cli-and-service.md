@@ -107,10 +107,12 @@ capability, runtime owner, or lifecycle identity. Preserve unknown fields and
 action types without granting effect authority. Do not require an upgrade
 merely to run a recovery action the installed generation already advertises.
 
-Use `browsersEndingWithHost` in the workstation dry-run or apply report to see
-which owned browsers are expected to close when a cooperative upgrade moves
-the host under supervision. The prediction includes unknown process observations
-and gives a reason when it is unavailable or inapplicable.
+Use `browsersEndingWithHost` in the workstation dry-run or apply report for a
+cooperative upgrade that moves the host under supervision. It predicts which
+owned browsers are expected to close and whether each listed browser without
+an owner is expected to be kept or has an unknown outcome. An `incomplete`
+report lists evidence gaps and may omit a browser. Unavailable or inapplicable
+predictions include a reason.
 
 Terminal orphaned remote-view evidence may be preserved through inert browser
 and released-session placeholders only when the process identity is confirmed

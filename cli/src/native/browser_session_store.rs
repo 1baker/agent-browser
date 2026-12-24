@@ -76,6 +76,12 @@ pub(crate) struct BrowserRuntimeBackupStatus {
     pub(crate) sha256: Option<String>,
 }
 
+pub(crate) struct BrowserHolderRecords {
+    pub(crate) unreadable: bool,
+    pub(crate) state: BrowserSessionState,
+    pub(crate) custody: Vec<agent_browser_service_model::BrowserLaunchCustodyRecord>,
+}
+
 /// Transactional authority for the P220-owned session and profile aggregates.
 ///
 /// Legacy JSON is read only at the one-time migration boundary. Once the
@@ -220,6 +226,40 @@ impl BrowserSessionSqliteStore {
         .map_err(|_| unavailable())?;
         validate_runtime_schema(&connection).map_err(|_| unavailable())?;
         Ok(Self { connection })
+    }
+
+    /// Read session rows and published custody from the same sidecar-safe snapshot.
+    pub(crate) fn observe_holder_records(
+        service_dir: &Path,
+    ) -> Result<Option<BrowserHolderRecords>, String> {
+        let path = service_dir.join(BROWSER_RUNTIME_DATABASE_FILENAME);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+            Ok(_) => {}
+        }
+        let store = match fs::symlink_metadata(sqlite_sidecar_path(&path, "-wal")) {
+            Ok(_) => Self::open_for_chromiumq_check(&path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::open_standalone_copy(&path)?
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let snapshot = store
+            .connection
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        let state = load_optional_document(
+            &snapshot,
+            SESSION_STATE_DOCUMENT,
+            BROWSER_SESSION_STATE_SCHEMA_V1,
+        );
+        let custody = super::browser_launch_custody_store::published_records(&snapshot);
+        Ok(Some(BrowserHolderRecords {
+            unreadable: state.is_err() || custody.is_err(),
+            state: state.unwrap_or_default(),
+            custody: custody.unwrap_or_default(),
+        }))
     }
 
     /// Read the current managed inventory without creating or migrating runtime state.

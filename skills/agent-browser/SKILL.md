@@ -255,8 +255,11 @@ and `browserPresent=false`, there is no candidate to attach. On Linux, inspect
 `agent-browser install workstation --dry-run --runtime-replacement-policy preserve --json`
 and follow its plan before retrying. Keep profiles, peers and unresolved effect
 custody intact; this read-only plan does not authorize a reset or host restart.
-Read `browsersEndingWithHost` for owned browsers expected to close during a
-cooperative upgrade that moves the host under supervision.
+Read `browsersEndingWithHost` for the predicted closures of owned browsers
+during a cooperative upgrade that moves the host under supervision. Check
+`browsersWithoutOwner` for browsers predicted to be kept or with unknown
+outcomes. If the report is `incomplete`, review its gaps and account for
+browsers that may be missing from the list.
 
 Retirement permits diagnostic reads but fences handoff writes. On lock timeout,
 run `agent-browser service jobs --json`, then refresh the access plan. Reconcile
