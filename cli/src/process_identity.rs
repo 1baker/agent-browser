@@ -330,6 +330,12 @@ pub fn observe_process(pid: u32) -> ProcessObservation {
     platform_process_identity(pid)
 }
 
+/// Observe a process without starting the namespace observer service.
+#[cfg(target_os = "linux")]
+pub(crate) fn observe_process_read_only(pid: u32) -> ProcessObservation {
+    linux_process_identity(pid, false)
+}
+
 /// Observe the current Unix process group for launch identity binding.
 /// Non-Unix platforms return no process-group evidence.
 pub fn observe_process_group_id(pid: u32) -> Option<u32> {

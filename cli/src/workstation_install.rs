@@ -2348,7 +2348,9 @@ fn read_transferred_browser_state(
 // Inspect needs only kernel process birth data. Avoid the general Linux
 // observer's namespace fallback, which can start a transient service.
 #[cfg(target_os = "linux")]
-fn observe_transferred_browser_process(pid: u32) -> crate::process_identity::ProcessObservation {
+pub(crate) fn observe_transferred_browser_process(
+    pid: u32,
+) -> crate::process_identity::ProcessObservation {
     use crate::process_identity::{
         current_boot_epoch, ObservedProcessIdentity, ProcessObservation,
     };
@@ -2399,9 +2401,7 @@ fn transferred_browser_observation(
         ProcessObservation::Missing => ("missing", None),
         ProcessObservation::Failed { .. } => ("unknown", Some("probe_failed")),
         ProcessObservation::Observed(observed) => match observed.start_token.as_deref() {
-            Some(token) if observed.pid == recorded.pid && token == recorded.start_token => {
-                ("live", None)
-            }
+            Some(_) if browser_birth_matches(recorded, &observed) => ("live", None),
             Some(_) => ("replaced", None),
             None => ("unknown", Some("start_token_unavailable")),
         },
@@ -4739,6 +4739,35 @@ fn browsers_ending_with_host(
     report
 }
 
+/// S3's evidence that the session manager will release a live browser.
+pub(crate) fn session_manager_keeps_browser(
+    record: &agent_browser_service_model::BrowserLaunchCustodyRecord,
+    observed: &crate::process_identity::ObservedProcessIdentity,
+    state: &agent_browser_service_model::BrowserSessionState,
+    profile_pids: Option<&std::collections::BTreeSet<u32>>,
+) -> bool {
+    record.published
+        && record
+            .observed_process_identity
+            .as_ref()
+            .is_some_and(|identity| browser_birth_matches(identity, observed))
+        && record.observed_browser_id.as_ref().is_some_and(|id| {
+            state
+                .browsers
+                .get(id)
+                .is_some_and(|row| row.pid == observed.pid && &row.id == id)
+        })
+        && profile_pids.is_some_and(|pids| !pids.contains(&observed.pid))
+}
+
+pub(crate) fn browser_birth_matches(
+    recorded: &crate::process_identity::RecordedProcessIdentity,
+    observed: &crate::process_identity::ObservedProcessIdentity,
+) -> bool {
+    recorded.pid == observed.pid
+        && observed.start_token.as_deref() == Some(recorded.start_token.as_str())
+}
+
 /// Add read-only launch and holder evidence to the cooperative takeover prediction.
 fn observe_unowned_browsers(
     root: &Path,
@@ -4794,30 +4823,23 @@ fn observe_unowned_browsers(
                 gaps.insert("session_store_unreadable");
             }
             let profile_pids = crate::runtime_profile::observe_browser_pids(root);
-            for record in records.custody {
-                let Some(identity) = record.observed_process_identity else {
+            for record in records
+                .custody
+                .into_iter()
+                .filter(|record| record.published)
+            {
+                let Some(identity) = record.observed_process_identity.as_ref() else {
                     continue;
                 };
-                let (observation, _) = transferred_browser_observation(
-                    &identity,
-                    observe_transferred_browser_process(identity.pid),
-                );
+                let process = observe_transferred_browser_process(identity.pid);
+                let kept = matches!(&process, ProcessObservation::Observed(observed)
+                    if session_manager_keeps_browser(&record, observed, &records.state, profile_pids.as_ref().ok()));
+                let (observation, _) = transferred_browser_observation(identity, process);
                 if !matches!(observation, "live" | "unknown") || owned_pids.contains(&identity.pid)
                 {
                     continue;
                 }
                 let id = record.observed_browser_id;
-                let kept = observation == "live"
-                    && id.as_ref().is_some_and(|id| {
-                        records
-                            .state
-                            .browsers
-                            .get(id)
-                            .is_some_and(|row| row.pid == identity.pid && &row.id == id)
-                    })
-                    && profile_pids
-                        .as_ref()
-                        .is_ok_and(|pids| !pids.contains(&identity.pid));
                 let row = candidates.entry(identity.pid).or_insert_with(|| {
                     BrowserWithoutOwner::unknown(identity.pid, host_child(identity.pid))
                 });
@@ -4874,9 +4896,11 @@ fn observe_unowned_browsers(
         if unexplained_lane {
             gaps.insert("lane_unproven");
         }
-        match preview_host_has_unrecorded_child(host.pid, |pid| {
-            owned_pids.contains(&pid) || candidates.contains_key(&pid)
-        }) {
+        match preview_host_has_unrecorded_child(
+            host.pid,
+            |pid| owned_pids.contains(&pid) || candidates.contains_key(&pid),
+            observe_transferred_browser_process,
+        ) {
             Some(true) => {
                 gaps.insert("host_child_unrecorded");
             }
@@ -4916,36 +4940,44 @@ fn preview_selected_host() -> Option<RuntimeHostBackend> {
 }
 
 #[cfg(target_os = "linux")]
-fn preview_host_has_unrecorded_child(
-    host_pid: u32,
-    recorded: impl Fn(u32) -> bool,
-) -> Option<bool> {
-    for entry in fs::read_dir("/proc").ok()? {
-        let entry = entry.ok()?;
-        let Some(pid) = entry
+pub(crate) fn direct_child_pids(host_pid: u32) -> io::Result<Vec<u32>> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let Some(pid) = entry?
             .file_name()
             .to_str()
             .and_then(|name| name.parse().ok())
         else {
             continue;
         };
-        if process_parent_pid(pid) == Some(host_pid)
-            && !recorded(pid)
-            && matches!(
-                observe_transferred_browser_process(pid),
-                crate::process_identity::ProcessObservation::Observed(_)
-            )
-        {
-            return Some(true);
+        if process_parent_pid(pid) == Some(host_pid) {
+            children.push(pid);
         }
     }
-    Some(false)
+    Ok(children)
+}
+
+#[cfg(target_os = "linux")]
+fn preview_host_has_unrecorded_child(
+    host_pid: u32,
+    recorded: impl Fn(u32) -> bool,
+    observe: impl Fn(u32) -> crate::process_identity::ProcessObservation,
+) -> Option<bool> {
+    use crate::process_identity::ProcessObservation;
+
+    Some(
+        direct_child_pids(host_pid)
+            .ok()?
+            .into_iter()
+            .any(|pid| !recorded(pid) && !matches!(observe(pid), ProcessObservation::Missing)),
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
 fn preview_host_has_unrecorded_child(
     _host_pid: u32,
     _recorded: impl Fn(u32) -> bool,
+    _observe: impl Fn(u32) -> crate::process_identity::ProcessObservation,
 ) -> Option<bool> {
     None
 }
@@ -26755,6 +26787,29 @@ exit 83
         assert_eq!(fs::read(&path).unwrap(), before);
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn browsers_ending_with_host_reports_unrecorded_child_when_probe_fails() {
+        use crate::process_identity::ProcessObservation;
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let host = std::process::id();
+        let recorded = |pid| pid != child.id();
+        let failed =
+            preview_host_has_unrecorded_child(host, recorded, |_| ProcessObservation::Failed {
+                reason: "fixture stat probe failed".into(),
+            });
+        let missing =
+            preview_host_has_unrecorded_child(host, recorded, |_| ProcessObservation::Missing);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(failed, Some(true));
+        assert_eq!(missing, Some(false));
     }
 
     #[test]

@@ -85,13 +85,13 @@ fn ledger(connection: &Connection) -> Result<Ledger, LaunchCustodyStoreError> {
     }
     Ok(ledger)
 }
-pub(super) fn published_records(
+pub(super) fn observed_records(
     connection: &Connection,
 ) -> Result<Vec<BrowserLaunchCustodyRecord>, LaunchCustodyStoreError> {
     Ok(ledger(connection)?
         .records
         .into_values()
-        .filter(|record| record.published)
+        .filter(|record| record.observed_process_identity.is_some())
         .collect())
 }
 

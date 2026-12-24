@@ -646,31 +646,117 @@ fn remove_absent_runtime_host_authority_artifacts(socket_dir: &Path) -> Result<(
 
 #[cfg(target_os = "linux")]
 fn runtime_host_has_live_browser_child(runtime_pid: u32) -> Result<bool, String> {
-    use crate::native::service_store::{JsonServiceStateStore, ServiceStateStore};
+    use crate::process_identity::observe_process_read_only;
+    use crate::workstation_install::direct_child_pids;
 
-    let state = JsonServiceStateStore::new(JsonServiceStateStore::default_path()?).load()?;
-    for browser_pid in state.browsers.values().filter_map(|browser| browser.pid) {
-        let stat = match fs::read_to_string(format!("/proc/{browser_pid}/stat")) {
-            Ok(stat) => stat,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(format!(
-                    "superseded_runtime_browser_parent_unreadable:{browser_pid}:{error}"
-                ));
-            }
+    let children = direct_child_pids(runtime_pid)
+        .map_err(|_| format!("superseded_runtime_browser_parent_unreadable:{runtime_pid}"))?;
+    retirement_check_children(&children, observe_process_read_only)
+}
+
+#[cfg(target_os = "linux")]
+fn retirement_check_children(
+    children: &[u32],
+    observe_executable: impl Fn(u32) -> crate::process_identity::ProcessObservation,
+) -> Result<bool, String> {
+    use crate::native::browser_session_store::BrowserSessionSqliteStore;
+    use crate::native::desktop_inventory::observe_browser_launch_records;
+    use crate::native::service_store::{JsonServiceStateStore, ServiceStateStore};
+    use crate::process_identity::ProcessObservation;
+    use crate::runtime_owner_transfer::ProfileOwnerState;
+    use crate::workstation_install::{
+        browser_birth_matches, observe_transferred_browser_process, session_manager_keeps_browser,
+    };
+
+    let mut live = Vec::new();
+    for &pid in children {
+        match observe_transferred_browser_process(pid) {
+            ProcessObservation::Missing => {}
+            ProcessObservation::Observed(child) if child.start_token.is_some() => live.push(child),
+            _ => return Ok(true),
+        }
+    }
+    if live.is_empty() {
+        return Ok(false);
+    }
+
+    let state_unreadable = || "superseded_runtime_browser_state_unreadable".to_string();
+    let state_path = JsonServiceStateStore::default_path().map_err(|_| state_unreadable())?;
+    let service_dir = state_path.parent().ok_or_else(state_unreadable)?;
+    let root = service_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(state_unreadable)?;
+    let state = JsonServiceStateStore::new(state_path.clone())
+        .load_without_recovery()
+        .map_err(|_| state_unreadable())?;
+    let (launches, launch_gap) = observe_browser_launch_records(service_dir);
+    let holders = BrowserSessionSqliteStore::observe_holder_records(service_dir);
+    let profiles = crate::runtime_profile::observe_browser_pids(root);
+
+    for child in live {
+        let pid = child.pid;
+        let identity_for = |id| {
+            state
+                .browser_process_identities
+                .get(id)
+                .map(|row| &row.process_identity)
         };
-        let Some(after_name) = stat.rsplit_once(") ").map(|(_, value)| value) else {
-            return Err(format!(
-                "superseded_runtime_browser_stat_invalid:{browser_pid}"
-            ));
-        };
-        let parent_pid = after_name
-            .split_whitespace()
-            .nth(1)
-            .and_then(|value| value.parse::<u32>().ok())
-            .ok_or_else(|| format!("superseded_runtime_browser_stat_invalid:{browser_pid}"))?;
-        if parent_pid == runtime_pid {
+        let state_browser = state.browsers.values().any(|row| {
+            row.pid == Some(pid)
+                && identity_for(&row.id)
+                    .is_none_or(|identity| browser_birth_matches(identity, &child))
+        });
+        let ready_owner = state.runtime_owner_registry.owners().values().any(|owner| {
+            owner.state == ProfileOwnerState::Ready
+                && identity_for(&owner.browser_id)
+                    .is_some_and(|identity| browser_birth_matches(identity, &child))
+        });
+        if state_browser || ready_owner {
             return Ok(true);
+        }
+
+        let mut has_record = launches
+            .iter()
+            .any(|identity| browser_birth_matches(identity, &child))
+            || profiles.as_ref().is_ok_and(|pids| pids.contains(&pid));
+        if let Ok(Some(records)) = &holders {
+            let mut matching_custody = records.custody.iter().filter(|record| {
+                record
+                    .observed_process_identity
+                    .as_ref()
+                    .is_some_and(|identity| browser_birth_matches(identity, &child))
+            });
+            if matching_custody.clone().any(|record| !record.published) {
+                return Ok(true);
+            }
+            if !launch_gap
+                && !records.unreadable
+                && matching_custody.clone().any(|record| {
+                    session_manager_keeps_browser(
+                        record,
+                        &child,
+                        &records.state,
+                        profiles.as_ref().ok(),
+                    )
+                })
+            {
+                continue;
+            }
+            has_record |= matching_custody.next().is_some()
+                || records.state.browsers.values().any(|row| row.pid == pid);
+        }
+        if has_record {
+            return Ok(true);
+        }
+
+        match observe_executable(pid) {
+            ProcessObservation::Missing => {}
+            ProcessObservation::Observed(process)
+                if process.pid == pid
+                    && process.start_token == child.start_token
+                    && process.browser_family.is_none() => {}
+            _ => return Ok(true),
         }
     }
     Ok(false)
@@ -2210,6 +2296,312 @@ mod tests {
     use super::*;
     use crate::runtime_adoption::{RuntimeCensusRecord, RuntimeDisposition};
     use crate::session_supervisor::{SessionSupervisorManifest, SessionSupervisorProvenance};
+
+    #[cfg(target_os = "linux")]
+    struct RetirementChild(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl RetirementChild {
+        fn spawn() -> Self {
+            Self(
+                std::process::Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+
+        fn identity(&self) -> crate::process_identity::RecordedProcessIdentity {
+            crate::process_identity::capture_process_identity(self.pid(), None, None).unwrap()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for RetirementChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_retirement_launch(identity: &crate::process_identity::RecordedProcessIdentity) {
+        let state_path = crate::native::service_store::default_service_state_path().unwrap();
+        let launches = state_path.parent().unwrap().join("browser-launches");
+        fs::create_dir_all(&launches).unwrap();
+        fs::write(
+            launches.join("fixture.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "identity": identity,
+                "profileDirectory": "/fixture/profile",
+                "disposable": false,
+                "createdAt": "2026-12-24T00:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retirement_check_sees_recorded_child_without_state_row() {
+        let state_path = crate::native::service_store::default_service_state_path().unwrap();
+        assert!(!state_path.exists());
+        let child = RetirementChild::spawn();
+        write_retirement_launch(&child.identity());
+        assert_eq!(
+            runtime_host_has_live_browser_child(std::process::id()),
+            Ok(true)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn retirement_store_fixture(child: &RetirementChild, published: bool) -> rusqlite::Connection {
+        use agent_browser_service_model::{
+            BrowserSessionState, ManagedBrowserInstance, BROWSER_SESSION_STATE_SCHEMA_V1,
+        };
+        use serde_json::json;
+
+        let db_path =
+            crate::native::browser_session_store::BrowserSessionSqliteStore::default_sqlite_path()
+                .unwrap();
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let db = rusqlite::Connection::open(db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE state_documents (kind TEXT PRIMARY KEY, schema_version TEXT NOT NULL, json TEXT NOT NULL);
+             PRAGMA user_version=2;",
+        ).unwrap();
+        let browser_id = "browser:fixture";
+        let mut state = BrowserSessionState::default();
+        if published {
+            state.browsers.insert(
+                browser_id.into(),
+                ManagedBrowserInstance {
+                    id: browser_id.into(),
+                    profile_id: "profile-a".into(),
+                    pid: child.pid(),
+                    cdp_endpoint: "http://127.0.0.1:9222".into(),
+                    desktop: None,
+                    active_session_ids: vec![],
+                },
+            );
+        }
+        db.execute(
+            "INSERT INTO state_documents VALUES (?1, ?2, ?3)",
+            (
+                "browser_session_state",
+                BROWSER_SESSION_STATE_SCHEMA_V1,
+                serde_json::to_string(&state).unwrap(),
+            ),
+        )
+        .unwrap();
+        let contract: serde_json::Value = serde_json::from_str(include_str!(
+            "../../docs/dev/contracts/remote-view-application-r3.v1.fixture.json"
+        ))
+        .unwrap();
+        let intent_id = uuid::Uuid::new_v4().to_string();
+        let ledger = json!({"records": {
+            &intent_id: {
+                "schemaVersion": 1,
+                "intent": {"intentId": intent_id, "profileId": "profile-a", "assignment": contract["assignment"]},
+                "observedBrowserId": browser_id,
+                "observedPid": child.pid(),
+                "observedProcessIdentity": child.identity(),
+                "published": published
+            }
+        }});
+        db.execute(
+            "INSERT INTO state_documents VALUES (?1, ?2, ?3)",
+            (
+                "browser_launch_custody",
+                "agent-browser.browser-launch-custody.v1",
+                ledger.to_string(),
+            ),
+        )
+        .unwrap();
+        db
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retirement_check_allows_kept_child_until_profile_names_it() {
+        let child = RetirementChild::spawn();
+        write_retirement_launch(&child.identity());
+        let _db = retirement_store_fixture(&child, true);
+        let refuse_executable_probe = |_| crate::process_identity::ProcessObservation::Failed {
+            reason: "fixture executable unavailable".into(),
+        };
+        let check = || retirement_check_children(&[child.pid()], refuse_executable_probe);
+        assert_eq!(check(), Ok(false));
+
+        let state_path = crate::native::service_store::default_service_state_path().unwrap();
+        let profile = state_path
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("runtime-profiles/fixture/runtime-state.json");
+        fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        fs::write(
+            &profile,
+            serde_json::json!({
+                "runtimeProfile": "fixture", "userDataDir": "/fixture", "browserPid": child.pid()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(check(), Ok(true));
+
+        fs::write(&profile, b"{ invalid").unwrap();
+        assert_eq!(check(), Ok(true));
+        fs::remove_file(&profile).unwrap();
+        fs::write(
+            state_path
+                .parent()
+                .unwrap()
+                .join("browser-launches/invalid.json"),
+            b"{ invalid",
+        )
+        .unwrap();
+        assert_eq!(check(), Ok(true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retirement_check_refuses_unpublished_custody_child() {
+        let child = RetirementChild::spawn();
+        let _db = retirement_store_fixture(&child, false);
+        assert_eq!(
+            retirement_check_children(&[child.pid()], |_| {
+                panic!("a matching custody record decides without an executable probe")
+            }),
+            Ok(true)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retirement_check_refuses_ready_owner_and_state_row_even_with_kept_custody() {
+        use crate::native::service_model::{
+            BrowserProcess, ServiceBrowserProcessIdentity, ServiceState,
+        };
+        use crate::runtime_owner_transfer::{
+            ProfileOwner, ProfileOwnerState, RuntimeOwnerRegistry,
+        };
+
+        let child = RetirementChild::spawn();
+        let _db = retirement_store_fixture(&child, true);
+        let state_path = crate::native::service_store::default_service_state_path().unwrap();
+        let id = "browser:fixture";
+        let mut state = ServiceState {
+            runtime_owner_registry: RuntimeOwnerRegistry::from_owner(ProfileOwner {
+                owner_id: "fixture-owner".into(),
+                profile_identity_digest: "a".repeat(64),
+                state: ProfileOwnerState::Ready,
+                owner_generation: 1,
+                browser_id: id.into(),
+                daemon_session_route: "fixture-route".into(),
+                process_instance_digest: "b".repeat(64),
+                browser_family: "chrome".into(),
+                cdp_endpoint_identity_digest: "c".repeat(64),
+                target_set_digest: "d".repeat(64),
+                pending_transfer: None,
+                last_transition: None,
+            }),
+            ..ServiceState::default()
+        };
+        state.browser_process_identities.insert(
+            id.into(),
+            ServiceBrowserProcessIdentity {
+                process_identity: child.identity(),
+                user_data_dir: None,
+                runtime_profile: None,
+            },
+        );
+        fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let check = || {
+            retirement_check_children(&[child.pid()], |_| {
+                panic!("session or lane records decide without probing the executable")
+            })
+        };
+        assert_eq!(check(), Ok(true));
+
+        state
+            .browser_process_identities
+            .get_mut(id)
+            .unwrap()
+            .process_identity
+            .start_token = "stale-owner".into();
+        fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(check(), Ok(false));
+
+        state.runtime_owner_registry = RuntimeOwnerRegistry::default();
+        state.browser_process_identities.clear();
+        state.browsers.insert(
+            id.into(),
+            BrowserProcess {
+                id: id.into(),
+                pid: Some(child.pid()),
+                ..BrowserProcess::default()
+            },
+        );
+        fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(check(), Ok(true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retirement_check_allows_non_browser_with_stale_launch_token() {
+        use crate::process_identity::observe_process_read_only;
+        let child = RetirementChild::spawn();
+        let mut stale = child.identity();
+        stale.start_token = "replaced-birth".into();
+        write_retirement_launch(&stale);
+        assert_eq!(
+            retirement_check_children(&[child.pid()], observe_process_read_only),
+            Ok(false)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retirement_check_unreadable_store_refuses_only_browser_or_unknown_child() {
+        use crate::process_identity::{observe_process_read_only, ProcessObservation};
+
+        let child = RetirementChild::spawn();
+        let db =
+            crate::native::browser_session_store::BrowserSessionSqliteStore::default_sqlite_path()
+                .unwrap();
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        fs::write(db, b"invalid SQLite database").unwrap();
+
+        assert_eq!(runtime_host_has_live_browser_child(child.pid()), Ok(false));
+        assert_eq!(
+            retirement_check_children(&[child.pid()], observe_process_read_only),
+            Ok(false)
+        );
+        assert_eq!(
+            retirement_check_children(&[child.pid()], |pid| {
+                let ProcessObservation::Observed(mut observed) = observe_process_read_only(pid)
+                else {
+                    panic!("fixture process was not observed");
+                };
+                observed.browser_family = Some("chrome".into());
+                ProcessObservation::Observed(observed)
+            }),
+            Ok(true)
+        );
+        assert_eq!(
+            retirement_check_children(&[child.pid()], |_| ProcessObservation::Failed {
+                reason: "fixture executable unavailable".into(),
+            }),
+            Ok(true)
+        );
+    }
 
     fn census(classifications: &[RuntimeClassification]) -> StableRuntimeCensus {
         StableRuntimeCensus {
