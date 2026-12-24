@@ -228,7 +228,7 @@ impl BrowserSessionSqliteStore {
         Ok(Self { connection })
     }
 
-    /// Read session rows and published custody from the same sidecar-safe snapshot.
+    /// Read session rows and observed custody from the same sidecar-safe snapshot.
     pub(crate) fn observe_holder_records(
         service_dir: &Path,
     ) -> Result<Option<BrowserHolderRecords>, String> {
@@ -254,7 +254,7 @@ impl BrowserSessionSqliteStore {
             SESSION_STATE_DOCUMENT,
             BROWSER_SESSION_STATE_SCHEMA_V1,
         );
-        let custody = super::browser_launch_custody_store::published_records(&snapshot);
+        let custody = super::browser_launch_custody_store::observed_records(&snapshot);
         Ok(Some(BrowserHolderRecords {
             unreadable: state.is_err() || custody.is_err(),
             state: state.unwrap_or_default(),
