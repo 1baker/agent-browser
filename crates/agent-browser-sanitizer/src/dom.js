@@ -93,6 +93,7 @@
     const changes = [];
     const masks = [];
     const paintMasks = [];
+    const repositionCovers = [];
     const pseudoRoots = new Set();
     const undo = [];
     const checks = [];
@@ -376,31 +377,39 @@
         parent.appendChild(node);
     };
     const paintMediaMask = (node, kind, padding = 0) => {
-        const rect = node.getBoundingClientRect();
-        // Round outwards so fractional CSS pixels cannot leave exposed edges.
-        const left = Math.floor(rect.left - padding);
-        const top = Math.floor(rect.top - padding);
-        const width = Math.ceil(rect.left + rect.width + padding) - left;
-        const height = Math.ceil(rect.top + rect.height + padding) - top;
         const owner = ownerDocument.call(node);
         const paintDocument = defaultView.call(owner) ? owner : document;
         const overlay = paintDocument.createElement("div");
         const color = "rgb(128, 128, 128)";
         const properties = {
             all: "initial", display: "block", position: "fixed",
-            left: `${left}px`, top: `${top}px`,
-            width: `${width}px`, height: `${height}px`,
             "z-index": "2147483647", "pointer-events": "none",
             "background-color": color,
         };
         for (const [name, value] of Object.entries(properties)) {
             overlay.style.setProperty(name, value, "important");
         }
+        let bounds;
+        const reposition = () => {
+            const rect = node.getBoundingClientRect();
+            // Round outwards so fractional CSS pixels cannot leave exposed edges.
+            const left = Math.floor(rect.left - padding);
+            const top = Math.floor(rect.top - padding);
+            const width = Math.ceil(rect.left + rect.width + padding) - left;
+            const height = Math.ceil(rect.top + rect.height + padding) - top;
+            bounds = { left, top, width, height };
+            for (const [name, value] of Object.entries(bounds)) {
+                overlay.style.setProperty(name, `${value}px`, "important");
+            }
+        };
+        reposition();
+        repositionCovers.push(reposition);
         appendTemporary(paintDocument.documentElement, overlay);
         const check = () => {
             const style = computed(node);
             const paint = computed(overlay);
             const box = overlay.getBoundingClientRect();
+            const { left, top, width, height } = bounds;
             const source = node.getBoundingClientRect();
             return style.visibility === "hidden" && style.opacity === "0"
                 && paint.visibility === "visible" && paint.opacity === "1"
@@ -1043,8 +1052,19 @@
                 if (JSON.stringify(renderedNow()) !== JSON.stringify(after)) {
                     return "post_apply_rendered_text_changed";
                 }
-                if (!checks.every(([reason, check]) => reason === "text_check_failed" || check())) {
-                    return "post_apply_check_failed";
+                const failed = checks.find(([reason, check]) => reason !== "text_check_failed" && !check());
+                if (failed) {
+                    const [reason] = failed;
+                    const known = [
+                        "viewport_check_failed",
+                        "mask_check_failed:media",
+                        "mask_check_failed:frame",
+                        "mask_check_failed:css_image",
+                        "mask_check_failed:pseudo",
+                        "mask_check_failed:control",
+                        "mask_check_failed:detector_text",
+                    ];
+                    return known.includes(reason) ? `post_apply_check_failed:${reason}` : "post_apply_check_failed";
                 }
                 return true;
             };
@@ -1082,6 +1102,9 @@
                     node.data = next;
                 }
                 effective = effective.map((value, index) => edits[index] ?? value);
+                // Refresh only for our synchronous text edits. Capture checks
+                // still compare against these bounds and refuse later movement.
+                for (const reposition of repositionCovers) reposition();
                 after = renderedNow();
                 const appliedViews = projections();
                 acceptedViews = appliedViews;
