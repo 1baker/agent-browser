@@ -890,3 +890,19 @@ lanes:
     validation_status: Source and fixture evidence recorded on the assigned builder-work branch
     limitations: [Inventory and fixture scope only]
     updated_at: 2026-12-12
+
+  - id: WT1862-S1
+    product_lane: PL-PLATFORM
+    objective: Let operators scope named sanitizer sets to stable snapshot pages
+    plan: https://github.com/1baker/work-tracker/issues/1862#issuecomment-8025989083
+    branch: platform/1862-sanitizer-sets-5abb1c100389
+    target: main
+    accountable_owner: 1baker
+    work_items: [1baker/work-tracker#1862]
+    plan_state: OPEN
+    custody_state: ACTIVE_WORKTREE
+    dependencies: []
+    overlaps: []
+    validation_status: Source fixture and review evidence recorded on the assigned builder-work branch
+    limitations: [Source and synthetic fixture scope only]
+    updated_at: 2026-12-24

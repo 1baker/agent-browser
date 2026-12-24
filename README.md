@@ -3358,6 +3358,37 @@ OCR confidence threshold, copy the shipped `sanitizer.json` to `~/.agent-browser
 Tesseract and English language data. The default confidence threshold is 80.
 The threshold applies to OCR words that closely resemble a protected original.
 An image with no recognized words passes the OCR check.
+
+Use the optional `sets` array to group personal rules. For example, a set entry
+can look like this.
+
+```json
+{
+  "name": "lab-notes",
+  "scope": {
+    "url": {"value": "https://lab.example.test/notes"},
+    "title": {"value": "Notebook"}
+  },
+  "rules": [{"replacement": "[person]", "patterns": ["Synthetic Person"]}]
+}
+```
+
+In plain English: `snapshot` applies this set on pages where the full URL and
+title match, and when either page read fails or the page changes during capture.
+When both reads agree, a mismatch in either field skips the set. URL matching
+includes the query and fragment. Other observations, including screenshots and
+diffs, apply every enabled set.
+
+Names must be unique and contain 1–40 lowercase ASCII letters, digits, or
+hyphens. Sets are enabled by default. Each scope field uses a case-insensitive
+literal substring by default. Use `"mode": "regex"` for a regular expression or
+`"match_case": true` for case-sensitive matching. An omitted scope or blank
+scope values impose no page restrictions. Baseline and top-level rules always
+run first, followed by enabled sets in file order.
+
+Add `sets` only after every binary using the config supports it. Older binaries
+refuse observations when that field is present. Remove it before rolling back.
+
 During screenshot capture, the sanitizer masks media, cross-origin frames, and
 form fields that match redaction rules. It suppresses CSS images and generated
 content, then restores the page after capture. The image still goes through OCR.

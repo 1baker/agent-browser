@@ -24,6 +24,10 @@ use tokio::{
 mod literals;
 mod numeric;
 mod ocr;
+mod scope;
+
+pub use scope::PageContext;
+use scope::{Scope, SetConfig};
 
 use numeric::Validator;
 
@@ -120,6 +124,12 @@ fn placeholder_pattern() -> &'static Regex {
 struct Config {
     minimum_ocr_confidence: f64,
     rules: Vec<RuleConfig>,
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "scope::deserialize_sets"
+    )]
+    sets: Option<Vec<SetConfig>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -148,10 +158,20 @@ struct Rule {
     domains: Vec<Regex>,
     dom_patterns: Vec<(String, bool)>,
     validator: Validator,
+    original_tokens: HashSet<Vec<char>>,
+    page_scoped: bool,
 }
 
+struct RuleSet {
+    indexes: Range<usize>,
+    scope: Scope,
+}
+
+#[derive(Clone)]
 pub struct Sanitizer {
-    rules: Vec<Rule>,
+    rules: Arc<[Rule]>,
+    sets: Option<Arc<[RuleSet]>>,
+    skipped: Vec<Range<usize>>,
     original_tokens: HashSet<Vec<char>>,
     minimum_ocr_confidence: f64,
 }
@@ -285,7 +305,9 @@ impl Sanitizer {
                 } else {
                     "operator"
                 },
-                scope: if rule.domains.is_empty() {
+                scope: if rule.page_scoped {
+                    "page-scoped".into()
+                } else if rule.domains.is_empty() {
                     "all sites".into()
                 } else {
                     format!("{} domains", rule.domains.len())
@@ -326,7 +348,14 @@ impl Sanitizer {
             let count = Self::from_config(contents)?.rules.len();
             return Ok((None, count));
         }
-        let candidate = serde_json::to_string_pretty(&config).map_err(|_| FAILED)?;
+        let candidate = if config.sets.is_some() {
+            let mut candidate = serde_json::to_value(&config).map_err(|_| FAILED)?;
+            let original: Value = serde_json::from_str(contents).map_err(|_| FAILED)?;
+            candidate["sets"] = original["sets"].clone();
+            serde_json::to_string_pretty(&candidate).map_err(|_| FAILED)?
+        } else {
+            serde_json::to_string_pretty(&config).map_err(|_| FAILED)?
+        };
         let count = Self::from_config(&candidate)?.rules.len();
         Ok((Some(candidate.into_bytes()), count))
     }
@@ -338,7 +367,6 @@ impl Sanitizer {
             return Err(FAILED);
         }
         let mut rules = Vec::new();
-        let mut original_tokens = HashSet::new();
         let baseline = BASELINE_RULES
             .into_iter()
             .map(|(replacement, patterns, validator)| {
@@ -358,60 +386,145 @@ impl Sanitizer {
             .filter(|rule| rule.enabled)
             .map(|rule| (rule, Validator::Text));
         for (rule, validator) in baseline.chain(operator) {
-            let placeholder = rule.replacement.as_str();
-            if !PLACEHOLDERS.contains(&placeholder)
-                || (!matches!(placeholder, "[host]" | "[publication site]")
-                    && rule.patterns.is_empty()
-                    && rule.domains.is_empty())
-            {
-                return Err(FAILED);
-            }
-            for domain in &rule.domains {
-                let distinctive = |label: &str| {
-                    ![
-                        "test", "com", "org", "net", "invalid", "example", "local", "internal",
-                        "www",
-                    ]
-                    .iter()
-                    .any(|generic| label.eq_ignore_ascii_case(generic))
-                };
-                if distinctive(domain) {
-                    original_tokens.extend(ocr::tokens(domain));
-                }
-                // A suffix carries meaning in the whole hostname. As a standalone
-                // fuzzy token it can reject unrelated words such as "best".
-                if let Some((host, _suffix)) = domain.rsplit_once('.') {
-                    original_tokens.extend(
-                        host.split('.')
-                            .filter(|label| distinctive(label))
-                            .flat_map(ocr::tokens),
-                    );
-                }
-            }
-            if validator == Validator::Text {
-                for pattern in &rule.patterns {
-                    for literal in literals::pattern_literals(pattern) {
-                        original_tokens.extend(ocr::tokens(&literal));
-                    }
-                }
-            }
-            let mut dom_patterns: Vec<_> = rule
-                .patterns
-                .iter()
-                .map(|pattern| (pattern.clone(), false))
-                .collect();
-            let patterns = rule
-                .patterns
-                .into_iter()
-                .map(|pattern| {
-                    let compiled = Regex::new(&format!("(?i:{pattern})")).map_err(|_| FAILED)?;
-                    if compiled.is_match("") {
+            rules.push(Self::compile_rule(rule, validator, false)?);
+        }
+        let sets = config
+            .sets
+            .map(|configured| {
+                let mut names = HashSet::new();
+                let mut sets = Vec::new();
+                for set in configured {
+                    if !(1..=40).contains(&set.name.len())
+                        || !set.name.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                        })
+                        || !names.insert(set.name)
+                    {
                         return Err(FAILED);
                     }
-                    Ok(compiled)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let domains = rule.domains.into_iter().map(|domain| {
+                    let scope = Scope::compile(set.scope)?;
+                    let start = rules.len();
+                    for rule in set.rules.into_iter().filter(|rule| rule.enabled) {
+                        let compiled =
+                            Self::compile_rule(rule, Validator::Text, scope.is_scoped())?;
+                        if set.enabled {
+                            rules.push(compiled);
+                        }
+                    }
+                    if set.enabled && scope.is_scoped() {
+                        sets.push(RuleSet {
+                            indexes: start..rules.len(),
+                            scope,
+                        });
+                    }
+                }
+                Ok::<Arc<[RuleSet]>, &'static str>(sets.into())
+            })
+            .transpose()?;
+        let original_tokens = rules
+            .iter()
+            .flat_map(|rule| rule.original_tokens.iter().cloned())
+            .collect();
+        Ok(Self {
+            rules: rules.into(),
+            sets,
+            skipped: Vec::new(),
+            original_tokens,
+            minimum_ocr_confidence: config.minimum_ocr_confidence,
+        })
+    }
+
+    /// Report whether the configuration uses the named sets field.
+    pub fn has_sets(&self) -> bool {
+        self.sets.is_some()
+    }
+
+    /// Select once for an observation, preserving the original rule indexes.
+    pub fn for_page(&self, page: PageContext<'_>) -> Cow<'_, Self> {
+        let Some(sets) = &self.sets else {
+            return Cow::Borrowed(self);
+        };
+        let skipped: Vec<_> = sets
+            .iter()
+            .filter(|set| !set.scope.applies(page))
+            .map(|set| set.indexes.clone())
+            .collect();
+        if skipped.is_empty() && self.skipped.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        let mut selected = Self {
+            rules: Arc::clone(&self.rules),
+            sets: self.sets.clone(),
+            skipped,
+            original_tokens: HashSet::new(),
+            minimum_ocr_confidence: self.minimum_ocr_confidence,
+        };
+        selected.original_tokens = selected
+            .redaction_order()
+            .flat_map(|(_, rule)| rule.original_tokens.iter().cloned())
+            .collect();
+        Cow::Owned(selected)
+    }
+
+    fn compile_rule(
+        rule: RuleConfig,
+        validator: Validator,
+        page_scoped: bool,
+    ) -> Result<Rule, &'static str> {
+        let mut original_tokens = HashSet::new();
+        let placeholder = rule.replacement.as_str();
+        if !PLACEHOLDERS.contains(&placeholder)
+            || (!matches!(placeholder, "[host]" | "[publication site]")
+                && rule.patterns.is_empty()
+                && rule.domains.is_empty())
+        {
+            return Err(FAILED);
+        }
+        for domain in &rule.domains {
+            let distinctive = |label: &str| {
+                ![
+                    "test", "com", "org", "net", "invalid", "example", "local", "internal", "www",
+                ]
+                .iter()
+                .any(|generic| label.eq_ignore_ascii_case(generic))
+            };
+            if distinctive(domain) {
+                original_tokens.extend(ocr::tokens(domain));
+            }
+            // A suffix carries meaning in the whole hostname. As a standalone
+            // fuzzy token it can reject unrelated words such as "best".
+            if let Some((host, _suffix)) = domain.rsplit_once('.') {
+                original_tokens.extend(
+                    host.split('.')
+                        .filter(|label| distinctive(label))
+                        .flat_map(ocr::tokens),
+                );
+            }
+        }
+        if validator == Validator::Text {
+            for pattern in &rule.patterns {
+                for literal in literals::pattern_literals(pattern) {
+                    original_tokens.extend(ocr::tokens(&literal));
+                }
+            }
+        }
+        let mut dom_patterns: Vec<_> = rule
+            .patterns
+            .iter()
+            .map(|pattern| (pattern.clone(), false))
+            .collect();
+        let patterns = rule
+            .patterns
+            .into_iter()
+            .map(|pattern| {
+                let compiled = Regex::new(&format!("(?i:{pattern})")).map_err(|_| FAILED)?;
+                if compiled.is_match("") {
+                    return Err(FAILED);
+                }
+                Ok(compiled)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let domains = rule.domains.into_iter().map(|domain| {
                 if domain.is_empty() || !domain.split('.').all(|label| {
                     !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
                 }) {
@@ -426,18 +539,14 @@ impl Sanitizer {
                     regex::escape(&domain)
                 )).map_err(|_| FAILED)
             }).collect::<Result<Vec<_>, _>>()?;
-            rules.push(Rule {
-                replacement: rule.replacement,
-                patterns,
-                domains,
-                dom_patterns,
-                validator,
-            });
-        }
-        Ok(Self {
-            rules,
+        Ok(Rule {
+            replacement: rule.replacement,
+            patterns,
+            domains,
+            dom_patterns,
+            validator,
             original_tokens,
-            minimum_ocr_confidence: config.minimum_ocr_confidence,
+            page_scoped,
         })
     }
 
@@ -503,6 +612,7 @@ impl Sanitizer {
         BASELINE_ORDER
             .into_iter()
             .chain(BASELINE_RULES.len()..self.rules.len())
+            .filter(|index| !self.skipped.iter().any(|range| range.contains(index)))
             .map(|index| (index, &self.rules[index]))
     }
 
@@ -1755,6 +1865,157 @@ mod tests {
         assert_eq!(
             configured.verify_ocr(&tsv(&[("examp1e.internal", 79.9)]), &[], &[]),
             Err(INCONCLUSIVE)
+        );
+    }
+}
+
+#[cfg(test)]
+mod named_set_tests {
+    use super::*;
+
+    const CONFIG: &str = r#"{
+        "minimum_ocr_confidence":80,
+        "rules":[],
+        "sets":[{
+            "name":"lab-notes",
+            "scope":{"url":{"value":"https://lab.example.test/notes?view=full#entries"},"title":{"value":"Notebook"}},
+            "rules":[{"replacement":"[person]","patterns":["Synthetic Person"]}]
+        }]
+    }"#;
+
+    #[test]
+    fn named_scoped_set_loads_and_masks_without_page_context() {
+        let sanitizer = Sanitizer::from_config(CONFIG).expect("named set config");
+        assert_eq!(sanitizer.sanitize_text("Synthetic Person"), "[person]");
+    }
+
+    #[test]
+    fn page_selection_shares_indexes_and_verification() {
+        let sanitizer = Sanitizer::from_config(CONFIG).unwrap();
+        let matching = "https://LAB.example.test/notes?view=full#entries";
+        let other = "https://lab.example.test/notes?view=full#other";
+        let input = "Synthetic Person fixture@example.test";
+        let cases = [
+            (Some(matching), Some("NOTEBOOK"), true),
+            (Some(other), Some("Notebook"), false),
+            (Some(matching), Some("Index"), false),
+            (None, Some("Notebook"), true),
+            (Some(matching), None, true),
+            (None, None, true),
+            (Some(other), None, false),
+        ];
+        for (url, title, applies) in cases {
+            let selected = sanitizer.for_page(PageContext { url, title });
+            let (text, counts) = selected.sanitize_text_counted(input);
+            assert_eq!(counts, [1, 0, 0, 0, u32::from(applies)]);
+            assert_eq!(
+                text,
+                if applies {
+                    "[person] [email]"
+                } else {
+                    "Synthetic Person [email]"
+                }
+            );
+            assert!(selected.verify_text(&text, &[]).is_ok());
+            assert_eq!(
+                selected
+                    .sanitize_dom("fixture")
+                    .contains("Synthetic Person"),
+                applies
+            );
+            assert_eq!(
+                selected
+                    .original_tokens
+                    .contains(&"synthetic".chars().collect::<Vec<_>>()),
+                applies
+            );
+            let summaries = serde_json::to_value(selected.rule_summaries()).unwrap();
+            assert_eq!(summaries[4]["index"], 4);
+            assert_eq!(summaries[4]["scope"], "page-scoped");
+            let output = summaries.to_string();
+            for private in [
+                "lab-notes",
+                "lab.example.test",
+                "Notebook",
+                "Synthetic Person",
+            ] {
+                assert!(!output.contains(private));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_sets_refuse_config() {
+        let config: Value = serde_json::from_str(CONFIG).unwrap();
+        let mut duplicate = config.clone();
+        duplicate["sets"]
+            .as_array_mut()
+            .unwrap()
+            .push(config["sets"][0].clone());
+        for invalid in [
+            duplicate.to_string(),
+            r#"{"minimum_ocr_confidence":80,"rules":[],"sets":null}"#.to_owned(),
+            CONFIG.replace("lab-notes", "UPPER"),
+            CONFIG.replace("lab-notes", ""),
+            CONFIG.replace(r#""value":"Notebook""#, r#""value":"[","mode":"regex""#),
+            CONFIG.replace(
+                r#""value":"Notebook""#,
+                r#""value":"Notebook","mode":"literal""#,
+            ),
+            CONFIG.replace(
+                r#""value":"Notebook""#,
+                r#""value":"Notebook","extra":true"#,
+            ),
+            CONFIG.replace("[person]", "[custom]"),
+        ] {
+            assert_eq!(Sanitizer::from_config(&invalid).err(), Some(FAILED));
+        }
+    }
+
+    #[test]
+    fn top_level_rules_precede_sets_and_sets_keep_file_order() {
+        let sanitizer = Sanitizer::from_config(r#"{
+            "minimum_ocr_confidence": 80,
+            "rules": [{"replacement":"[place]","patterns":["Top Fixture"]}],
+            "sets": [
+                {"name":"first","rules":[{"replacement":"[person]","patterns":["Top Fixture","Shared Fixture"]}]},
+                {"name":"second","rules":[{"replacement":"[organization]","patterns":["Shared Fixture"]}]}
+            ]
+        }"#).unwrap();
+        assert_eq!(
+            sanitizer.sanitize_text("Top Fixture Shared Fixture fixture@example.test"),
+            "[place] [person] [email]"
+        );
+    }
+
+    #[test]
+    fn regex_case_and_blank_fields_follow_config() {
+        let config = CONFIG
+            .replace(
+                r#""value":"Notebook""#,
+                r#""value":"^Notebook[0-9]+$","mode":"regex","match_case":true"#,
+            )
+            .replace("https://lab.example.test/notes?view=full#entries", "   ");
+        let sanitizer = Sanitizer::from_config(&config).unwrap();
+        for (title, expected) in [
+            ("Notebook12", "[person]"),
+            ("notebook12", "Synthetic Person"),
+            ("Notebook", "Synthetic Person"),
+        ] {
+            let selected = sanitizer.for_page(PageContext {
+                url: Some("https://other.test/"),
+                title: Some(title),
+            });
+            assert_eq!(selected.sanitize_text("Synthetic Person"), expected);
+        }
+        let disabled = config.replace(
+            r#""name":"lab-notes""#,
+            r#""name":"lab-notes","enabled":false"#,
+        );
+        let sanitizer = Sanitizer::from_config(&disabled).unwrap();
+        assert_eq!(
+            sanitizer.sanitize_text("Synthetic Person"),
+            "Synthetic Person"
         );
     }
 }

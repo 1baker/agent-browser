@@ -1,6 +1,11 @@
 use std::collections::HashMap;
 
-use serde_json::Value;
+use serde_json::{json, Value};
+
+use super::observation_sanitizer::{self, Generation};
+use agent_browser_sanitizer::PageContext;
+use std::sync::Arc;
+use std::time::Duration;
 
 use super::element::{resolve_ax_session, RefMap};
 use agent_browser_cdp::client::CdpClient;
@@ -228,6 +233,7 @@ pub async fn take_snapshot(
         ref_map,
         frame_id,
         iframe_sessions,
+        None,
     )
     .await
     .map(|(text, _)| text)
@@ -248,6 +254,7 @@ pub(super) async fn take_snapshot_with_human_needed(
         ref_map,
         frame_id,
         iframe_sessions,
+        None,
     )
     .await?;
     let handoff_check = if has_observation {
@@ -258,6 +265,149 @@ pub(super) async fn take_snapshot_with_human_needed(
     Ok((text, handoff_check))
 }
 
+// An optional page read must not consume the normal observation deadline.
+const PAGE_IDENTITY_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(PartialEq, Eq)]
+struct PageIdentity {
+    url: String,
+    title: String,
+}
+
+async fn read_page_identity(client: &CdpClient, session_id: &str) -> Option<PageIdentity> {
+    let response = client
+        .send_command_with_timeout(
+            "Runtime.evaluate",
+            Some(json!({
+                "expression": "({url: location.href, title: document.title})",
+                "returnByValue": true,
+            })),
+            Some(session_id),
+            PAGE_IDENTITY_TIMEOUT,
+        )
+        .await
+        .ok()?;
+    if response.get("exceptionDetails").is_some() {
+        return None;
+    }
+    let value = response.pointer("/result/value")?;
+    let url = value.get("url")?.as_str()?.to_owned();
+    if url.is_empty() {
+        return None;
+    }
+    Some(PageIdentity {
+        url,
+        title: value.get("title")?.as_str()?.to_owned(),
+    })
+}
+
+/// Capture the tree and joined-name inputs without applying any rules yet.
+pub(super) async fn capture_snapshot(
+    client: &CdpClient,
+    session_id: &str,
+    options: &SnapshotOptions,
+    ref_map: &mut RefMap,
+    frame_id: Option<&str>,
+    iframe_sessions: &HashMap<String, String>,
+) -> Result<(String, Vec<String>, bool), String> {
+    let mut names = Vec::new();
+    let (text, has_observation) = take_snapshot_inner(
+        client,
+        session_id,
+        options,
+        ref_map,
+        frame_id,
+        iframe_sessions,
+        Some(&mut names),
+    )
+    .await?;
+    Ok((text, names, has_observation))
+}
+
+pub(super) fn snapshot_refs(ref_map: &RefMap) -> serde_json::Map<String, Value> {
+    ref_map
+        .entries_sorted()
+        .into_iter()
+        .map(|(id, entry)| (id, json!({"role": entry.role, "name": entry.name})))
+        .collect()
+}
+
+/// Bracket the tree and refs with top-level reads before selecting page rules.
+pub(super) async fn take_scoped_snapshot(
+    client: &CdpClient,
+    session_id: &str,
+    options: &SnapshotOptions,
+    ref_map: &mut RefMap,
+    frame_id: Option<&str>,
+    iframe_sessions: &HashMap<String, String>,
+    generation: &Arc<Generation>,
+) -> Result<Value, String> {
+    let before = read_page_identity(client, session_id).await;
+    let (tree, names, has_observation) = capture_snapshot(
+        client,
+        session_id,
+        options,
+        ref_map,
+        frame_id,
+        iframe_sessions,
+    )
+    .await?;
+    let refs = snapshot_refs(ref_map);
+    let after = read_page_identity(client, session_id).await;
+    let page = before
+        .as_ref()
+        .filter(|before| Some(*before) == after.as_ref());
+    let context = page.map_or_else(PageContext::default, |page| PageContext {
+        url: Some(&page.url),
+        title: Some(&page.title),
+    });
+    // Keep origin in the response even when the two reads disagree, as before.
+    let origin = match after {
+        Some(page) => page.url,
+        None => {
+            let response = client
+                .send_command_with_timeout(
+                    "Page.getFrameTree",
+                    None,
+                    Some(session_id),
+                    PAGE_IDENTITY_TIMEOUT,
+                )
+                .await;
+            response
+                .ok()
+                .and_then(|response| {
+                    response
+                        .pointer("/frameTree/frame/url")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default()
+        }
+    };
+    let handoff_check = if has_observation {
+        observation_sanitizer::human_needed_cdp(client, session_id).await
+    } else {
+        Some(false)
+    };
+    observation_sanitizer::observe_generation_at(
+        generation,
+        context,
+        Some(&origin),
+        |observation| {
+            let tree = if has_observation {
+                observation.text(&tree)?
+            } else {
+                tree
+            };
+            for frame_names in names {
+                observation.verify_joined(&frame_names)?;
+            }
+            observation.json(json!({"snapshot": tree, "origin": &origin, "refs": refs}))
+        },
+    )
+    .map(|data| observation_sanitizer::with_human_needed(data, handoff_check))
+}
+
 async fn take_snapshot_inner(
     client: &CdpClient,
     session_id: &str,
@@ -265,6 +415,7 @@ async fn take_snapshot_inner(
     ref_map: &mut RefMap,
     frame_id: Option<&str>,
     iframe_sessions: &HashMap<String, String>,
+    mut raw_names: Option<&mut Vec<String>>,
 ) -> Result<(String, bool), String> {
     client
         .send_command_no_params("DOM.enable", Some(session_id))
@@ -549,13 +700,14 @@ async fn take_snapshot_inner(
             if let Ok(child_fid) = resolve_iframe_frame_id(client, session_id, bid).await {
                 // Snapshot the child frame; errors are silently ignored
                 // (e.g. cross-origin iframes)
-                if let Ok(child_text) = Box::pin(take_snapshot(
+                if let Ok((child_text, _)) = Box::pin(take_snapshot_inner(
                     client,
                     session_id,
                     options,
                     ref_map,
                     Some(&child_fid),
                     iframe_sessions,
+                    raw_names.as_deref_mut(),
                 ))
                 .await
                 {
@@ -614,16 +766,22 @@ async fn take_snapshot_inner(
         return Ok(("(empty page)".to_string(), false));
     }
 
-    let origin = super::observation_sanitizer::document_origin(client, session_id).await;
-    super::observation_sanitizer::observe_batch_at(origin.as_deref(), |observation| {
+    // Adjacent text nodes, one per line, so a value split across lines is rejoined.
+    let names: Vec<&str> = tree_nodes
+        .iter()
+        .map(|node| node.name.as_str())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let names = names.join("\n");
+    if let Some(raw_names) = raw_names {
+        raw_names.push(names);
+        return Ok((trimmed, true));
+    }
+
+    let origin = observation_sanitizer::document_origin(client, session_id).await;
+    observation_sanitizer::observe_batch_at(origin.as_deref(), |observation| {
         let sanitized = observation.text(&trimmed)?;
-        // Adjacent text nodes, one per line, so a value split across lines is rejoined.
-        let names: Vec<&str> = tree_nodes
-            .iter()
-            .map(|node| node.name.as_str())
-            .filter(|name| !name.is_empty())
-            .collect();
-        observation.verify_joined(&names.join("\n"))?;
+        observation.verify_joined(&names)?;
         Ok((sanitized, true))
     })
 }
@@ -1638,5 +1796,105 @@ mod tests {
         promote_hidden_inputs(&mut nodes, &cursor_elements);
 
         assert_eq!(nodes[0].role, "LabelText"); // unchanged
+    }
+}
+
+#[cfg(test)]
+mod page_scope_tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    #[tokio::test]
+    async fn snapshot_only_narrows_on_matching_identity_reads() {
+        let generation = observation_sanitizer::test_generation(
+            r#"{"minimum_ocr_confidence":80,"rules":[],"sets":[{
+                "name":"fixture",
+                "scope":{"url":{"value":"?view=full#notes"},"title":{"value":"Notebook"}},
+                "rules":[{"replacement":"[person]","patterns":["Synthetic Person"]}]
+            }]}"#,
+        );
+        let matched = ("https://fixture.test/?view=full#notes", "Notebook");
+        let other_url = ("https://fixture.test/?view=full#index", "Notebook");
+        let other_title = ("https://fixture.test/?view=full#index", "Directory");
+        for (before, after, expected) in [
+            (Some(matched), Some(matched), "[person]"),
+            (Some(other_url), Some(other_url), "Synthetic Person"),
+            (Some(other_title), Some(other_url), "[person]"),
+            (Some(other_url), Some(matched), "[person]"),
+            (None, Some(other_url), "[person]"),
+            (Some(other_url), None, "[person]"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (connection, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(connection).await.unwrap();
+                let mut identities = [before, after].into_iter();
+                let mut tree_read = false;
+                while let Some(Ok(Message::Text(message))) = socket.next().await {
+                    let command: Value = serde_json::from_str(&message).unwrap();
+                    let id = &command["id"];
+                    let result = match command["method"].as_str().unwrap() {
+                        "Runtime.evaluate"
+                            if command["params"]["expression"]
+                                == "({url: location.href, title: document.title})" =>
+                        {
+                            assert_eq!(command["sessionId"], "fixture-top");
+                            assert_eq!(command["params"]["returnByValue"], true);
+                            assert_eq!(tree_read, identities.len() == 1);
+                            match identities.next().expect("two identity reads") {
+                                Some((url, title)) => {
+                                    json!({"result": {"type":"object","value":{"url":url,"title":title}}})
+                                }
+                                None => {
+                                    let response = json!({"id":id,"error":{"code":-32000,"message":"fixture failure"}});
+                                    socket
+                                        .send(Message::Text(response.to_string()))
+                                        .await
+                                        .unwrap();
+                                    continue;
+                                }
+                            }
+                        }
+                        "Accessibility.getFullAXTree" => {
+                            assert_eq!(identities.len(), 1);
+                            tree_read = true;
+                            json!({"nodes":[{
+                                "nodeId":"1","ignored":false,
+                                "role":{"type":"role","value":"button"},
+                                "name":{"type":"computedString","value":"Synthetic Person"}
+                            }]})
+                        }
+                        "Runtime.evaluate" => json!({"result":{"type":"object","value":[]}}),
+                        "Page.getFrameTree" => {
+                            json!({"frameTree":{"frame":{"id":"root","url":"https://fixture.test/"}}})
+                        }
+                        "Page.createIsolatedWorld" => json!({"executionContextId": 37}),
+                        _ => json!({}),
+                    };
+                    let response = json!({"id":id,"result":result});
+                    socket
+                        .send(Message::Text(response.to_string()))
+                        .await
+                        .unwrap();
+                }
+            });
+            let client = CdpClient::connect(&endpoint).await.unwrap();
+            let response = take_scoped_snapshot(
+                &client,
+                "fixture-top",
+                &SnapshotOptions::default(),
+                &mut RefMap::new(),
+                None,
+                &HashMap::new(),
+                &generation,
+            )
+            .await
+            .unwrap();
+            assert!(response["snapshot"].as_str().unwrap().contains(expected));
+            assert_eq!(response["refs"]["e1"]["name"], expected);
+            server.abort();
+        }
     }
 }

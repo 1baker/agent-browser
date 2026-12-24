@@ -288,14 +288,18 @@ pub(crate) mod action_commands {
         ProcessExitObservation, WaitUntil,
     };
     use crate::native::diff;
-    use crate::native::observation_sanitizer::{load, sanitize_json_at};
+    use crate::native::observation_sanitizer::{
+        load, observation_generation, observe_generation_at, sanitize_json_at, Generation,
+    };
     use crate::native::screenshot::{self, ScreenshotOptions};
     use crate::native::service_diagnostics::truncate_utf8;
     use crate::native::snapshot::{self, SnapshotOptions};
     use crate::native::state;
+    use agent_browser_sanitizer::PageContext;
     use serde_json::{json, Map, Value};
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
     pub(crate) async fn handle_diff_snapshot(
         cmd: &Value,
@@ -321,15 +325,30 @@ pub(crate) mod action_commands {
             selector,
             ..SnapshotOptions::default()
         };
-        let current = snapshot::take_snapshot(
-            &mgr.client,
-            &session_id,
-            &options,
-            &mut state.ref_map,
-            state.active_frame_id.as_deref(),
-            &state.iframe_sessions,
-        )
-        .await?;
+        let generation = observation_generation()?;
+        let (current, names) = if generation.has_sets() {
+            let (current, names, _) = snapshot::capture_snapshot(
+                &mgr.client,
+                &session_id,
+                &options,
+                &mut state.ref_map,
+                state.active_frame_id.as_deref(),
+                &state.iframe_sessions,
+            )
+            .await?;
+            (current, names)
+        } else {
+            let current = snapshot::take_snapshot(
+                &mgr.client,
+                &session_id,
+                &options,
+                &mut state.ref_map,
+                state.active_frame_id.as_deref(),
+                &state.iframe_sessions,
+            )
+            .await?;
+            (current, Vec::new())
+        };
         let baseline = cmd.get("baseline").and_then(|v| v.as_str());
         let baseline_text = match baseline {
             Some(b) if std::path::Path::new(b).exists() => {
@@ -342,35 +361,89 @@ pub(crate) mod action_commands {
             &baseline_text,
             &current,
             Some(mgr.active_page_url().unwrap_or_default()),
+            &generation,
+            &names,
         )
     }
     pub(super) fn snapshot_diff_response(
         baseline: &str,
         current: &str,
         origin: Option<&str>,
+        generation: &Arc<Generation>,
+        names: &[String],
     ) -> Result<Value, String> {
-        let baseline = load()?.sanitize_text(baseline);
-        let result = diff::diff_snapshots(&baseline, current);
-        sanitize_json_at(
-            origin,
+        let compare = |baseline: &str, current: &str| {
+            let result = diff::diff_snapshots(baseline, current);
             json!({
                 "diff": result.diff,
                 "additions": result.additions,
                 "removals": result.removals,
                 "unchanged": result.unchanged,
                 "changed": result.changed,
-            }),
-        )
+            })
+        };
+        if generation.has_sets() {
+            return observe_generation_at(
+                generation,
+                PageContext::default(),
+                origin,
+                |observation| {
+                    let baseline = observation.text(baseline)?;
+                    let current = observation.text(current)?;
+                    for frame_names in names {
+                        observation.verify_joined(frame_names)?;
+                    }
+                    observation.json(compare(&baseline, &current))
+                },
+            );
+        }
+
+        let baseline = load()?.sanitize_text(baseline);
+        sanitize_json_at(origin, compare(&baseline, current))
     }
 
     #[test]
     fn sanitizer_export_redacts_removed_text_in_snapshot_diff() {
-        let response =
-            snapshot_diff_response("- link: fixture@example.test", "- link: ACS", None).unwrap();
+        let response = snapshot_diff_response(
+            "- link: fixture@example.test",
+            "- link: ACS",
+            None,
+            &observation_generation().unwrap(),
+            &[],
+        )
+        .unwrap();
         let diff = response["diff"].as_str().unwrap();
         assert!(diff.contains("[email]"));
         assert!(diff.contains("ACS"));
         assert!(!diff.contains("fixture@example.test"));
+    }
+
+    #[test]
+    fn sanitizer_sets_diff_normalizes_both_inputs_without_page_scope() {
+        let generation = crate::native::observation_sanitizer::test_generation(
+            r#"{"minimum_ocr_confidence":80,"rules":[],"sets":[{
+                "name":"fixture","scope":{"url":{"value":"/notes"}},
+                "rules":[{"replacement":"[person]","patterns":["Synthetic Person"]}]
+            }]}"#,
+        );
+        let input = "- button: Synthetic Person";
+        let origin = Some("https://fixture.test/outside-notebook");
+        let equal = snapshot_diff_response(input, input, origin, &generation, &[]).unwrap();
+        assert_eq!(equal["additions"], 0);
+        assert_eq!(equal["removals"], 0);
+        let changed = snapshot_diff_response(
+            input,
+            "- heading: Synthetic Person",
+            origin,
+            &generation,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(changed["additions"], 1);
+        assert_eq!(changed["removals"], 1);
+        let diff = changed["diff"].as_str().unwrap();
+        assert!(!diff.contains("Synthetic Person"));
+        assert_eq!(diff.matches("[person]").count(), 2);
     }
 
     pub(crate) async fn handle_diff_url(
