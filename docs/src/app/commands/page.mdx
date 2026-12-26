@@ -649,9 +649,20 @@ and looks up the active page again. Run `stream view --help` for `--fps` and
 Run `agent-browser desktop view --display :N --xauthority PATH` in an interactive
 Sixel terminal to watch a local TrueColor X display. Use a display number from
 0 to 9999 and a regular, non-symlink authority file owned by your user. The
-command is human-only and sends no input. Use `--stale-ms` to set when the
+command is human-only. By default it sends no input. Use `--stale-ms` to set when the
 desktop viewer clears a stale image and shows its pause message. While
 capture continues, unchanged pictures stay visible without redrawing.
+
+Add `--input` to send keyboard, mouse and bracketed paste events to the X
+display while the picture is current. The X server must support XTEST and the
+viewer needs the per-display input directory under `$XDG_RUNTIME_DIR`. Human
+input reserves the display for five seconds after the last activity. Ctrl+C
+goes to the desktop and Ctrl+] exits. Without input enabled, Ctrl+C exits.
+
+Cleanup restores the saved terminal settings and disables mouse modes 1003
+and 1006 and bracketed paste mode 2004. Pastes over 10,000 characters are
+dropped. An X client that reads a temporary key mapping more than one second
+after the key event may show a different character.
 Terminal frames are human-only. The viewer refuses non-TTY stdout and
 environments with agent markers. It persists no frame data.
 For registered chromiumQ, run managed `tab list` for the session and

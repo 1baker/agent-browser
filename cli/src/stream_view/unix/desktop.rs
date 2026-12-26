@@ -15,7 +15,7 @@ use x11rb::errors::ReplyError;
 use x11rb::image::{Image, PixelLayout};
 use x11rb::protocol::xproto::{ConnectionExt, VisualClass, Window};
 use x11rb::reexports::x11rb_protocol::{parse_display::ConnectAddress, xauth::Family};
-use x11rb::rust_connection::{DefaultStream, RustConnection};
+use x11rb::rust_connection::{DefaultStream, RustConnection, Stream};
 
 pub(super) const DISCONNECTED: &str = "desktop_view_display_disconnected";
 const UNSUPPORTED_VISUAL: &str = "desktop_view_unsupported_visual";
@@ -96,6 +96,24 @@ fn authority_cookie(
     Ok(wildcard)
 }
 
+/// Use only the local display and cookie from the validated authority file.
+pub(super) fn connect<S: Stream>(
+    options: &DesktopOptions,
+    wrap: impl FnOnce(DefaultStream) -> S,
+) -> Result<RustConnection<S>, &'static str> {
+    let authority = open_authority(&options.authority)?;
+    // Construct the Unix socket address from the validated display number.
+    // The normal x11rb connect helper would also consult ambient authority.
+    let address = ConnectAddress::Socket(format!("/tmp/.X11-unix/X{}", options.display));
+    let (stream, (_, local_address)) =
+        DefaultStream::connect(&address).map_err(|_| "desktop_view_display_unavailable")?;
+    let cookie = authority_cookie(BufReader::new(authority), &local_address, options.display)
+        .map_err(|_| "desktop_view_xauthority_invalid")?
+        .ok_or("desktop_view_xauthority_no_matching_cookie")?;
+    RustConnection::connect_to_stream_with_auth_info(wrap(stream), 0, COOKIE_NAME.to_vec(), cookie)
+        .map_err(|_| "desktop_view_display_setup_failed")
+}
+
 struct Capture {
     connection: RustConnection,
     root: Window,
@@ -104,22 +122,7 @@ struct Capture {
 
 impl Capture {
     fn connect(options: DesktopOptions) -> Result<Self, &'static str> {
-        let authority = open_authority(&options.authority)?;
-        // Construct the Unix socket address from the validated display number.
-        // The normal x11rb connect helper would also consult ambient authority.
-        let address = ConnectAddress::Socket(format!("/tmp/.X11-unix/X{}", options.display));
-        let (stream, (_, local_address)) =
-            DefaultStream::connect(&address).map_err(|_| "desktop_view_display_unavailable")?;
-        let cookie = authority_cookie(BufReader::new(authority), &local_address, options.display)
-            .map_err(|_| "desktop_view_xauthority_invalid")?
-            .ok_or("desktop_view_xauthority_no_matching_cookie")?;
-        let connection = RustConnection::connect_to_stream_with_auth_info(
-            stream,
-            0,
-            COOKIE_NAME.to_vec(),
-            cookie,
-        )
-        .map_err(|_| "desktop_view_display_setup_failed")?;
+        let connection = connect(&options, |stream| stream)?;
         let screen = &connection.setup().roots[0];
         let visual = screen
             .allowed_depths

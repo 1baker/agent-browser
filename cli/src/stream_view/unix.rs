@@ -36,6 +36,7 @@ const RETRY_INITIAL: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 const DISCONNECTED: &str = "stream view: stream disconnected";
 mod desktop;
+mod input;
 mod palette;
 
 type Size = (u16, u16);
@@ -56,7 +57,7 @@ enum FramePixels {
 
 /// Open the same TTY on a separate file description so nonblocking writes
 /// never change the shell's stdout flags.
-fn open_terminal() -> io::Result<AsyncFd<File>> {
+fn open_terminal(read: bool) -> io::Result<AsyncFd<File>> {
     let mut path = [0; 4096];
     let error = unsafe { libc::ttyname_r(libc::STDOUT_FILENO, path.as_mut_ptr(), path.len()) };
     if error != 0 {
@@ -64,6 +65,7 @@ fn open_terminal() -> io::Result<AsyncFd<File>> {
     }
     let path = unsafe { CStr::from_ptr(path.as_ptr()) };
     let file = OpenOptions::new()
+        .read(read)
         .write(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(OsStr::from_bytes(path.to_bytes()))?;
@@ -85,7 +87,13 @@ fn pixel_size(tmux: Option<Size>, pixels: Size, cells: Size, cell: Size) -> Opti
         })
 }
 
-async fn pane_pixels(status_rows: u16) -> Option<Size> {
+#[derive(Clone, Copy)]
+struct TerminalGeometry {
+    pixels: Size,
+    cells: Size,
+}
+
+async fn pane_pixels(status_rows: u16) -> Option<TerminalGeometry> {
     std::env::var_os("TMUX").filter(|socket| !socket.is_empty())?;
     let pane = std::env::var("TMUX_PANE").ok()?;
     let mut command = tokio::process::Command::new("tmux");
@@ -114,16 +122,26 @@ async fn pane_pixels(status_rows: u16) -> Option<Size> {
         .collect::<Result<_, _>>()
         .ok()?;
     match sizes.as_slice() {
-        [cols, rows, width, height] => positive((
-            cols.checked_mul(*width)?,
-            rows.checked_sub(status_rows)?.checked_mul(*height)?,
-        )),
+        [cols, rows, width, height] => {
+            let rows = rows.checked_sub(status_rows)?;
+            let pixels = positive((cols.checked_mul(*width)?, rows.checked_mul(*height)?))?;
+            Some(TerminalGeometry {
+                pixels,
+                cells: (*cols, rows),
+            })
+        }
         _ => None,
     }
 }
 
-async fn terminal_size(fd: std::os::fd::RawFd, cell: Size, status_rows: u16) -> Option<Size> {
-    let pane = pane_pixels(status_rows).await;
+async fn terminal_size(
+    fd: std::os::fd::RawFd,
+    cell: Size,
+    status_rows: u16,
+) -> Option<TerminalGeometry> {
+    if let Some(pane) = pane_pixels(status_rows).await {
+        return Some(pane);
+    }
     let mut size = libc::winsize {
         ws_row: 0,
         ws_col: 0,
@@ -135,17 +153,20 @@ async fn terminal_size(fd: std::os::fd::RawFd, cell: Size, status_rows: u16) -> 
     let rows = size.ws_row.saturating_sub(status_rows);
     if status_rows != 0 {
         if rows == 0 {
-            return pane;
+            return None;
         }
         size.ws_ypixel =
             (u32::from(size.ws_ypixel) * u32::from(rows) / u32::from(size.ws_row)) as u16;
     }
-    pixel_size(
-        pane,
+    let pixels = pixel_size(
+        None,
         (size.ws_xpixel, size.ws_ypixel),
         (size.ws_col, rows),
         cell,
-    )
+    )?;
+    let cells = positive((size.ws_col, rows))
+        .unwrap_or(((pixels.0 / cell.0).max(1), (pixels.1 / cell.1).max(1)));
+    Some(TerminalGeometry { pixels, cells })
 }
 
 fn fit((width, height): (u32, u32), (cols, rows): Size) -> (u32, u32) {
@@ -529,8 +550,21 @@ async fn show(
     } else {
         "desktop_view_terminal_unavailable"
     };
-    let terminal = open_terminal().map_err(|_| terminal_error)?;
+    let input_options = match &source {
+        Source::Desktop(desktop) if desktop.input => Some(desktop.clone()),
+        _ => None,
+    };
+    let terminal = open_terminal(input_options.is_some()).map_err(|_| terminal_error)?;
     let resize = signal(SignalKind::window_change()).map_err(|error| error.to_string())?;
+    let mut hangup = input_options
+        .as_ref()
+        .map(|_| signal(SignalKind::hangup()))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let mut input = match input_options {
+        Some(options) => Some(input::Input::start(options, &terminal).await?),
+        None => None,
+    };
     let (tx, rx) = watch::channel(None);
     let (stop, shutdown) = oneshot::channel();
 
@@ -565,10 +599,20 @@ async fn show(
         biased;
         _ = interrupt.recv() => Ok(()),
         _ = terminate.recv() => Ok(()),
+        _ = async {
+            match &mut hangup {
+                Some(hangup) => { hangup.recv().await; }
+                None => std::future::pending().await,
+            }
+        } => Ok(()),
         result = &mut worker => result.unwrap_or_else(|_| Err(disconnected.into())),
-        result = display(&terminal, resize, rx, options, stream) => result.map_err(str::to_string),
+        result = display(&terminal, resize, rx, options, stream, input.as_mut()) => result.map_err(str::to_string),
     };
     let _ = stop.send(());
+    let input_cleanup = match input.as_mut() {
+        Some(input) => input.close(&terminal).await.map_err(str::to_string),
+        None => Ok(()),
+    };
     let cleanup = bounded_write(WRITE_LIMIT, async {
         write_bytes(&terminal, CLEANUP).await?;
         if result.as_ref().is_err_and(|error| error == BLOCKED) {
@@ -580,7 +624,10 @@ async fn show(
     if !worker.is_finished() {
         let _ = timeout(WRITE_LIMIT, &mut worker).await;
     }
-    cleanup.map_err(str::to_string).and(result)
+    cleanup
+        .map_err(str::to_string)
+        .and(input_cleanup)
+        .and(result)
 }
 
 async fn display(
@@ -589,6 +636,7 @@ async fn display(
     mut frames: watch::Receiver<Option<Arc<Frame>>>,
     options: Options,
     stream: bool,
+    mut input: Option<&mut input::Input>,
 ) -> Result<(), &'static str> {
     use std::os::fd::AsRawFd;
 
@@ -607,12 +655,15 @@ async fn display(
     type Rendered = (
         Option<Instant>,
         u64,
-        Size,
+        TerminalGeometry,
         Arc<RgbImage>,
         Option<Vec<u8>>,
         Arc<Frame>,
     );
     let mut jobs = tokio::task::JoinSet::<Option<Rendered>>::new();
+    let mut input_bytes = [0; 4096];
+    let mut input_tick = tokio::time::interval(Duration::from_millis(10));
+    input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let tick = (pending.is_some() && jobs.is_empty()).then_some(next_render);
         tokio::select! {
@@ -631,12 +682,20 @@ async fn display(
                         }
                     }
                 }
+                if let Some(input) = input.as_deref_mut() {
+                    input.invalidate()?;
+                }
                 bounded_write(CLEAR_LIMIT, write_bytes(terminal, PAUSED)).await?;
                 deadline = None;
                 clear = true;
                 resize_generation += 1;
             }
             _ = resize.recv() => {
+                if let Some(input) = input.as_deref_mut() {
+                    input.invalidate()?;
+                    // Don't reactivate input on the pre-resize capture.
+                    last_frame = None;
+                }
                 resize_generation += 1;
                 clear = true;
                 pending = last_frame.clone();
@@ -666,24 +725,27 @@ async fn display(
                 }
             }
             Some(result) = jobs.join_next() => {
-                let Ok(Some((expires, generation, size, pixels, image, frame))) = result else {
+                let Ok(Some((expires, generation, geometry, pixels, image, frame))) = result else {
                     continue;
                 };
                 if expires.is_some_and(|at| Instant::now() >= at) || generation != resize_generation {
                     continue;
                 }
+                let size = geometry.pixels;
                 let update_status = stream && (image.is_some()
                     || last_status.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)));
                 if image.is_none() && !update_status {
                     continue;
                 }
-                let prefix = if clear || drawn.as_ref().is_some_and(|(previous, previous_pixels)| {
+                let notice_visible = input.as_ref().is_some_and(|input| input.redraw_for_notice());
+                let prefix = if clear || notice_visible || drawn.as_ref().is_some_and(|(previous, previous_pixels)| {
                     *previous != size || previous_pixels.dimensions() != pixels.dimensions()
                 }) {
                     CLEAR
                 } else {
                     HOME
                 };
+                let mut quit = false;
                 let operation = async {
                     write_bytes(terminal, prefix).await?;
                     if update_status {
@@ -696,7 +758,11 @@ async fn display(
                         if stream {
                             write_bytes(terminal, b"\x1b[2;1H").await?;
                         }
-                        write_bytes(terminal, image).await?;
+                        if let Some(input) = input.as_deref_mut() {
+                            quit = input.write_picture(terminal, image).await?;
+                        } else {
+                            write_bytes(terminal, image).await?;
+                        }
                     }
                     Ok(())
                 };
@@ -707,6 +773,9 @@ async fn display(
                 match timeout_at(output_deadline, bounded_write(WRITE_LIMIT, operation)).await {
                     Ok(result) => result?,
                     Err(_) => {
+                        if let Some(input) = input.as_deref_mut() {
+                            input.invalidate()?;
+                        }
                         pending = frames.borrow_and_update().clone();
                         last_frame = pending.clone();
                         deadline = pending.as_ref().map(|frame| frame.received + options.stale)
@@ -721,13 +790,38 @@ async fn display(
                         continue;
                     }
                 }
+                if quit {
+                    return Ok(());
+                }
                 if update_status {
                     last_status = Some(Instant::now());
                 }
                 if image.is_some() {
                     clear = false;
+                    if let (Some(input), FramePixels::Rgb(desktop)) = (input.as_deref_mut(), &frame.pixels) {
+                        input.drawn(input::Picture {
+                            cells: geometry.cells,
+                            viewport: size,
+                            drawn: pixels.dimensions(),
+                            desktop: desktop.dimensions(),
+                        });
+                        input.show_notice(terminal).await?;
+                    }
                     drawn = Some((size, pixels));
                 }
+            }
+            _ = input_tick.tick(), if input.is_some() => {
+                let input = input.as_deref_mut().unwrap();
+                input.step(Instant::now())?;
+                input.show_notice(terminal).await?;
+            }
+            result = input::read(terminal, &mut input_bytes), if input.is_some() => {
+                let input = input.as_deref_mut().unwrap();
+                let size = result?;
+                if input.receive(&input_bytes[..size])? {
+                    return Ok(());
+                }
+                input.show_notice(terminal).await?;
             }
             _ = timer(tick) => {
                 let frame = pending.take().expect("render timer requires a pending frame");
@@ -736,17 +830,19 @@ async fn display(
                     continue;
                 }
                 let generation = resize_generation;
-                let previous = if clear { None } else { drawn.clone() };
+                let redraw = input.as_ref().is_some_and(|input| input.redraw_for_notice());
+                let previous = if clear || redraw { None } else { drawn.clone() };
                 next_render = Instant::now() + interval;
                 jobs.spawn(async move {
-                    let size = terminal_size(fd, options.cell, u16::from(stream)).await?;
+                    let geometry = terminal_size(fd, options.cell, u16::from(stream)).await?;
+                    let size = geometry.pixels;
                     tokio::task::spawn_blocking(move || {
                         let pixels = Arc::new(scale_frame(&frame, size)?);
                         let unchanged = previous.is_some_and(|(previous_size, previous_pixels)| {
                             previous_size == size && previous_pixels == pixels
                         });
                         let image = (!unchanged).then(|| sixel(&pixels));
-                        Some((expires, generation, size, pixels, image, frame))
+                        Some((expires, generation, geometry, pixels, image, frame))
                     }).await.ok()?
                 });
             }
@@ -941,6 +1037,18 @@ mod tests {
 
     #[tokio::test]
     async fn stream_view_still_desktop_stays_visible_then_recovers_from_pause() {
+        // Re-run only this fixture with a clean environment. Mutating the
+        // process environment would race the other tests in this executable.
+        if std::env::var_os("TMUX").is_some() || std::env::var_os("TMUX_PANE").is_some() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "stream_view::unix::tests::stream_view_still_desktop_stays_visible_then_recovers_from_pause"])
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         use std::io::Read;
         use std::os::fd::FromRawFd;
 
@@ -986,6 +1094,7 @@ mod tests {
                 cell: (10, 20),
             },
             false,
+            None,
         );
         tokio::pin!(display);
         let fixture = async {

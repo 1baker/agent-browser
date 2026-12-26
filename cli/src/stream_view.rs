@@ -127,7 +127,7 @@ pub(crate) fn run_desktop(options: &[String]) {
             }
             #[cfg(not(unix))]
             {
-                let _ = (desktop.display, desktop.authority, options);
+                let _ = (desktop.display, desktop.authority, desktop.input, options);
                 Err("desktop_view_requires_unix".into())
             }
         },
@@ -169,9 +169,11 @@ fn run_view<T>(
     }
 }
 
+#[derive(Clone)]
 struct DesktopOptions {
     display: u16,
     authority: std::path::PathBuf,
+    input: bool,
 }
 
 impl DesktopOptions {
@@ -179,10 +181,21 @@ impl DesktopOptions {
         let mut display = None;
         let mut authority = None;
         let mut viewer = Vec::new();
-        let mut pairs = args.chunks_exact(2);
-        for pair in &mut pairs {
-            let value = &pair[1];
-            match pair[0].as_str() {
+        let mut input = false;
+        let mut args = args.iter();
+        while let Some(flag) = args.next() {
+            if flag == "--input" {
+                if std::mem::replace(&mut input, true) {
+                    return Err("desktop_view_duplicate_input");
+                }
+                continue;
+            }
+            let value = args.next().ok_or_else(|| match flag.as_str() {
+                "--display" => "desktop_view_display_required",
+                "--xauthority" => "desktop_view_xauthority_required",
+                _ => "desktop_view_missing_option_value",
+            })?;
+            match flag.as_str() {
                 "--display" if display.is_none() => display = Some(Self::parse_display(value)?),
                 "--xauthority" if authority.is_none() && !value.is_empty() => {
                     authority = Some(value.into());
@@ -192,20 +205,16 @@ impl DesktopOptions {
                     return Err("desktop_view_xauthority_required")
                 }
                 "--xauthority" => return Err("desktop_view_duplicate_xauthority"),
-                "--fps" | "--stale-ms" | "--cell-px" => viewer.extend_from_slice(pair),
+                "--fps" | "--stale-ms" | "--cell-px" => {
+                    viewer.extend([flag.clone(), value.clone()]);
+                }
                 _ => return Err("desktop_view_unknown_option"),
             }
-        }
-        if let [flag] = pairs.remainder() {
-            return Err(match flag.as_str() {
-                "--display" => "desktop_view_display_required",
-                "--xauthority" => "desktop_view_xauthority_required",
-                _ => "desktop_view_missing_option_value",
-            });
         }
         let desktop = Self {
             display: display.ok_or("desktop_view_display_required")?,
             authority: authority.ok_or("desktop_view_xauthority_required")?,
+            input,
         };
         Ok((desktop, Options::parse(&viewer)?))
     }
@@ -297,6 +306,22 @@ mod desktop_tests {
     use super::*;
 
     #[test]
+    fn stream_view_desktop_input_flag_is_valueless_unique_and_desktop_only() {
+        let required = ["--display", ":4", "--xauthority", "authority"];
+        for index in [0, 2, 4] {
+            let mut args: Vec<_> = required.iter().map(ToString::to_string).collect();
+            args.insert(index, "--input".into());
+            assert!(DesktopOptions::parse(&args).unwrap().0.input);
+            args.push("--input".into());
+            assert_eq!(
+                DesktopOptions::parse(&args).err(),
+                Some("desktop_view_duplicate_input")
+            );
+        }
+        assert!(Options::parse(&["--input".into()]).is_err());
+    }
+
+    #[test]
     fn x11_desktop_view_display_and_options() {
         for (argument, number) in [(":0", 0), (":0042", 42), (":9999", 9999)] {
             assert_eq!(DesktopOptions::parse_display(argument), Ok(number));
@@ -360,3 +385,7 @@ mod desktop_tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/support/view_x11.rs"]
+mod view_x11;

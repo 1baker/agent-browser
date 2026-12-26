@@ -7140,17 +7140,21 @@ Examples:
 
         "desktop view" => {
             r##"
-agent-browser desktop view - Read-only viewing of a local X display in a Sixel terminal
+agent-browser desktop view - View a local X display in a Sixel terminal
 
 Usage:
-  agent-browser desktop view --display :N --xauthority PATH [--fps 1-15] [--stale-ms 250-5000] [--cell-px WxH]
+  agent-browser desktop view --display :N --xauthority PATH [--input] [--fps 1-15] [--stale-ms 250-5000] [--cell-px WxH]
 
 The display must be local, with N from 0 to 9999. The authority file must be a
 regular file owned by the current user. Symlinks are refused.
 Defaults: --fps 5, --stale-ms 1500, --cell-px 10x20 (each dimension 4-64).
 Frames stay in memory. The picture fits the pane and redraws when pixels change.
 Still captures keep it visible. If capture stops, it shows [paused: no frames].
-The viewer sends no input. Press Ctrl-C to exit.
+By default the viewer sends no input. Press Ctrl-C to exit.
+With --input, keys, clicks, drags and wheel input go to the current picture
+through XTEST. Ctrl-C goes to the desktop and Ctrl-] exits. Human input gives
+the viewer a five-second turn on that display. Cleanup restores terminal
+settings and turns off mouse modes 1003 and 1006 and paste mode 2004.
 The viewer requires TTY stdout and refuses CODEX_* and CLAUDE_CODE* environments.
 "##
         }
