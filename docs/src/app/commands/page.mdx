@@ -638,7 +638,9 @@ agent-browser --session test-s0 stream view
 ```
 
 In plain English: the viewer displays the session's current tab in the pane.
-A still page keeps the last image with its local receipt time above it.
+A still page keeps the last image without redrawing, with the local receipt
+time above it. Retained viewing can continue after command-session expiry
+without renewing the session.
 Resize to refit that image, or press Ctrl-C to exit and clear the display.
 If the connection drops, the viewer clears the image, shows `[reconnecting]`,
 and looks up the active page again. Run `stream view --help` for `--fps` and
@@ -648,7 +650,8 @@ Run `agent-browser desktop view --display :N --xauthority PATH` in an interactiv
 Sixel terminal to watch a local TrueColor X display. Use a display number from
 0 to 9999 and a regular, non-symlink authority file owned by your user. The
 command is human-only and sends no input. Use `--stale-ms` to set when the
-desktop viewer clears a stale image and shows its pause message.
+desktop viewer clears a stale image and shows its pause message. While
+capture continues, unchanged pictures stay visible without redrawing.
 Terminal frames are human-only. The viewer refuses non-TTY stdout and
 environments with agent markers. It persists no frame data.
 For registered chromiumQ, run managed `tab list` for the session and

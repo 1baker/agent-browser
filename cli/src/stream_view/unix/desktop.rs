@@ -299,7 +299,7 @@ mod tests {
             received: Instant::now(),
             pixels: FramePixels::Rgb(pixels),
         };
-        let (size, sixel) = super::super::render(&frame, (4, 4)).unwrap();
+        let (size, sixel) = super::super::render(&frame, (4, 6)).unwrap();
         assert_eq!(size, (4, 4));
         assert_eq!(
             sixel,

@@ -85,12 +85,15 @@ impl Pty {
     }
 
     fn spawn_command(command: &mut Command) -> Self {
-        Self::spawn_with_pty(command, false)
+        Self::spawn_with_pty(command, false, window(160, 120))
     }
 
-    fn spawn_with_pty(command: &mut Command, controlling_terminal: bool) -> Self {
+    fn spawn_with_pty(
+        command: &mut Command,
+        controlling_terminal: bool,
+        size: libc::winsize,
+    ) -> Self {
         let (mut master, mut slave) = (-1, -1);
-        let size = window(160, 120);
         let result = unsafe {
             libc::openpty(
                 &mut master,
@@ -419,6 +422,50 @@ async fn stream_view_endpoint_and_view_only_distinct_pixels() {
 }
 
 #[tokio::test]
+async fn stream_view_skips_equal_pixels_and_redraws_on_resize_and_reconnect() {
+    let fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
+    let mut pty = Pty::spawn(&fixture, &[]);
+    let mut socket = pty.connect(&fixture).await;
+
+    socket.send(frame(0)).await.unwrap();
+    pty.until(|bytes| images(bytes).len() == 1).await;
+    socket.send(frame(0)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    pty.read();
+    assert_eq!(images(&pty.output).len(), 1);
+    let status_updates = |bytes: &[u8]| {
+        let label = b"] Last frame";
+        bytes
+            .windows(label.len())
+            .filter(|label_bytes| *label_bytes == label)
+            .count()
+    };
+    assert_eq!(status_updates(&pty.output), 1);
+
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    socket.send(frame(0)).await.unwrap();
+    pty.until(|bytes| status_updates(bytes) == 2).await;
+    assert_eq!(images(&pty.output).len(), 1);
+    socket.send(frame(0)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    pty.read();
+    assert_eq!(status_updates(&pty.output), 2);
+
+    socket.send(frame(1)).await.unwrap();
+    pty.until(|bytes| images(bytes).len() == 2).await;
+    pty.resize(160, 120);
+    pty.until(|bytes| images(bytes).len() == 3).await;
+    socket.close(None).await.unwrap();
+    pty.until(|bytes| contains(bytes, RECONNECTING)).await;
+
+    let mut reconnected = pty.connect(&fixture).await;
+    reconnected.send(frame(1)).await.unwrap();
+    pty.until(|bytes| images(bytes).len() == 4).await;
+    pty.signal(libc::SIGINT);
+    assert!(pty.finish().await.success());
+}
+
+#[tokio::test]
 async fn stream_view_resize_and_sigterm_cleanup() {
     let fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
     let mut pty = Pty::spawn(&fixture, &[]);
@@ -567,7 +614,9 @@ async fn stream_view_limits_burst_to_requested_frame_rate() {
     let first = tokio::time::Instant::now();
     for index in 0..20_u8 {
         tokio::time::sleep_until(first + Duration::from_millis(u64::from(index) * 50)).await;
-        socket.send(frame(index)).await.unwrap();
+        // Keep adjacent 200 ms samples distinct even though the fixture has
+        // only four colour arrangements.
+        socket.send(frame(index / 3)).await.unwrap();
         pty.read();
     }
     tokio::time::sleep_until(first + Duration::from_secs(1)).await;
@@ -596,11 +645,11 @@ fn stream_view_help_and_invalid_flag_exit_codes() {
     assert!(contains(&invalid.stderr, b"--fps must be"));
 }
 
-// Only the PM runs this test. Its two servers use an isolated private HOME
-// and explicitly named sockets rather than the user's tmux environment.
+// Only the PM runs this test. Both servers use private sockets and a private home.
 #[tokio::test]
 #[ignore = "PM-only nested tmux execution on private sockets"]
 async fn stream_view_sixel_survives_two_nested_tmux_servers() {
+    use base64::Engine;
     use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;
 
@@ -614,9 +663,15 @@ async fn stream_view_sixel_survives_two_nested_tmux_servers() {
                 .env("PATH", std::env::var_os("PATH").unwrap())
                 .env("HOME", &self.0)
                 .env("TERM", "xterm-256color")
-                .args(["-S"])
+                .arg("-S")
                 .arg(self.0.join(socket));
             command
+        }
+
+        fn check(&self, args: &[&str]) -> String {
+            let output = self.tmux("inner").args(args).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
         }
     }
 
@@ -637,65 +692,121 @@ async fn stream_view_sixel_survives_two_nested_tmux_servers() {
         .create(&path)
         .unwrap();
     let servers = Servers(path);
+    let fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
     let write = |name, bytes: &[u8]| std::fs::write(servers.0.join(name), bytes).unwrap();
-    write("tmux.conf", b"set -g status off\nset -g default-terminal screen-256color\nset -as terminal-features 'xterm*:sixel'\nset -as terminal-features 'screen*:sixel'\nset -as terminal-features 'tmux*:sixel'\n");
-    write(
-        "outer.sh",
-        br#"exec tmux -S "$HOME/inner" -f "$HOME/tmux.conf" new-session /bin/sh "$HOME/inner.sh""#,
-    );
+    write("tmux.conf", b"set -g status off\nset -g history-limit 5000\nset -g default-terminal screen-256color\nset -as terminal-features 'xterm*:sixel'\nset -as terminal-features 'screen*:sixel'\nset -as terminal-features 'tmux*:sixel'\n");
+    write("outer.sh", br#"exec env -u TMUX -u TMUX_PANE tmux -S "$HOME/inner" -f "$HOME/tmux.conf" new-session /bin/sh "$HOME/inner.sh""#);
     write(
         "inner.sh",
-        br#"printf 'frame-ready\n'
+        br#"printf '\033[H'
+i=0
+while [ "$i" -lt 20 ]; do
+    printf 'history fixture row %s\n' "$i"
+    i=$((i + 1))
+done
+printf 'frame-ready'
 tmux -S "$HOME/inner" wait-for show-frame
-cat "$HOME/frame.six"
-exec sleep 20
+exec "$VIEWER_FIXTURE_BIN" --session "$VIEWER_FIXTURE_SESSION" stream view --cell-px 10x20
 "#,
     );
-    write("frame.six", include_bytes!("fixtures/stream_view_4x4.six"));
+
+    let size = libc::winsize {
+        ws_row: 21,
+        ws_col: 100,
+        ws_xpixel: 1000,
+        ws_ypixel: 420,
+    };
     let mut launcher = servers.tmux("outer");
     launcher
+        .env("VIEWER_FIXTURE_BIN", VIEWER)
+        .env("VIEWER_FIXTURE_SESSION", SESSION)
+        .env("AGENT_BROWSER_SOCKET_DIR", &fixture.root)
+        .env("AGENT_BROWSER_RUNTIME_HOST", "0")
         .arg("-f")
         .arg(servers.0.join("tmux.conf"))
         .args(["new-session", "/bin/sh"])
         .arg(servers.0.join("outer.sh"));
-    let mut pty = Pty::spawn_with_pty(&mut launcher, true);
+    let mut pty = Pty::spawn_with_pty(&mut launcher, true, size);
     pty.until(|bytes| contains(bytes, b"frame-ready")).await;
-
+    assert_eq!(
+        servers.check(&["display-message", "-p", "#{pane_height}"]),
+        "21"
+    );
+    assert_eq!(
+        servers.check(&["show-options", "-gv", "history-limit"]),
+        "5000"
+    );
     for socket in ["outer", "inner"] {
-        let features = servers
+        let output = servers
             .tmux(socket)
             .args(["list-clients", "-F", "#{client_termfeatures}"])
             .output()
             .unwrap();
-        assert!(features.status.success(), "{socket}: {features:?}");
+        assert!(output.status.success(), "{socket}: {output:?}");
+        let features = String::from_utf8(output.stdout).unwrap();
         assert!(
-            !features.stdout.is_empty(),
-            "{socket} has no attached client"
+            features.trim().split(',').any(|feature| feature == "sixel"),
+            "{socket}: {features}"
         );
-        if !String::from_utf8_lossy(&features.stdout)
-            .trim()
-            .split(',')
-            .any(|feature| feature == "sixel")
-        {
-            eprintln!("{socket} tmux client has no Sixel support");
-            return;
+    }
+    let cells = servers.check(&["display-message", "-p", "#{client_cell_height}"]);
+    // Detached/virtual terminal layers may report zero, in which case the
+    // fixture passes the viewer the same 20 px fallback.
+    assert!(matches!(cells.as_str(), "" | "0" | "20"), "{cells}");
+
+    let before: usize = servers
+        .check(&["display-message", "-p", "#{history_size}"])
+        .parse()
+        .unwrap();
+    let capture = servers.0.join("pane-output");
+    servers.check(&["pipe-pane", r#"cat > "$HOME/pane-output""#]);
+    servers.check(&["wait-for", "-S", "show-frame"]);
+    let mut socket = pty.connect(&fixture).await;
+    for index in 0..10 {
+        let mut random = 1_u32 + index;
+        let noise = image::RgbImage::from_fn(1000, 400, |x, _| {
+            if x >= 330 {
+                return image::Rgb([240; 3]);
+            }
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            image::Rgb([random as u8; 3])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 92)
+            .encode_image(&noise)
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        socket
+            .send(Message::Text(
+                serde_json::json!({"type":"frame","data":data}).to_string(),
+            ))
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            pty.read();
+            let raw = std::fs::read(&capture).unwrap_or_default();
+            let frames = images(&raw);
+            if let Some(frame) = frames.get(index as usize) {
+                assert!(
+                    frame.len() > 100_000,
+                    "frame {index}: {} bytes",
+                    frame.len()
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "frame {index} did not arrive");
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
-    assert!(servers
-        .tmux("inner")
-        .args(["wait-for", "-S", "show-frame"])
-        .status()
-        .unwrap()
-        .success());
-    pty.until(|bytes| {
-        images(bytes)
-            .iter()
-            .filter_map(|image| icy_sixel::SixelImage::decode(image).ok())
-            .any(|image| {
-                let pixels = image.pixels.chunks_exact(4);
-                pixels.clone().any(|pixel| pixel == [255, 0, 0, 255])
-                    && pixels.clone().any(|pixel| pixel == [0, 255, 0, 255])
-            })
-    })
-    .await;
+    // Round-trip a command after tmux has received the final complete frame.
+    let after: usize = servers
+        .check(&["display-message", "-p", "#{history_size}"])
+        .parse()
+        .unwrap();
+    eprintln!("nested tmux history_size: {before} -> {after}");
+    assert_eq!(after, before);
 }

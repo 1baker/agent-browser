@@ -4029,8 +4029,9 @@ enable Sixel for the client terminal type at each layer. For example, use
 and add equivalent entries for `screen*` and `tmux*` in nested servers.
 For a retained managed session, enable streaming for that session and run
 `stream view`. The daemon authorizes the terminal connection, and the viewer
-shows the session’s active page. On a still page it keeps the last image,
-with the local time of that frame above it. On disconnect or 30 seconds
+shows the session’s active page. Retained viewing can continue after the
+command session expires without renewing it. A still page keeps its picture
+without redrawing, with the latest frame time above it. On disconnect or 30 seconds
 without a frame or pong, the viewer clears the image, shows `[reconnecting]`,
 and looks up the active page again. Closing the last terminal viewer stops
 the screencast. Frames stay in memory.
@@ -4044,8 +4045,10 @@ If lookup fails, the CLI prints a reason code such as `lane_absent`,
 To view a local TrueColor X display in an interactive Sixel terminal, run
 `agent-browser desktop view --display :N --xauthority PATH` with the display
 number and the path to your regular, non-symlink X authority file. The desktop
-viewer is human-only, sends no input, and keeps its frames in memory. Use
-`desktop view --help` for frame rate, stale-frame timing, and terminal sizing.
+viewer is human-only, sends no input, and keeps its frames in memory. Both
+viewers fit the picture to the pane and skip unchanged pixels. If desktop
+capture stops, the viewer shows `[paused: no frames]`. Use `desktop view --help`
+for frame rate, stale-frame timing, and terminal sizing.
 
 To bind to a specific port, set `AGENT_BROWSER_STREAM_PORT`:
 

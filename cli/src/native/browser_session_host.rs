@@ -125,7 +125,7 @@ impl RetainedStreamTarget {
             == 1
             && state.sessions.get(&self.session_id).is_some_and(|session| {
                 session.name == self.lane
-                    && session.expires_at_ms > current_unix_ms()
+                    // Terminal projection can outlast the command lease.
                     && session.browser_id == self.browser.id
                     && session.profile_id == self.browser.profile_id
                     && session.current_tab_id.as_ref() == Some(&self.tab.id)
@@ -5604,6 +5604,7 @@ mod tests {
             super::super::remote_view::open::chromiumq::SESSION,
             host,
         );
+        let owner = fixture.shared_host();
         let (client, socket) = UnixStream::pair().unwrap();
         let server = tokio::spawn(async move { fixture.serve(socket).await });
         let mut client = BufReader::new(client);
@@ -5673,14 +5674,49 @@ mod tests {
         .await
         .is_err());
 
+        // Move the fixture past expiry without issuing a session command that
+        // could renew it. Update both copies as the real host would observe them.
+        let expired_state = {
+            let mut guard = owner.lock().unwrap();
+            let host = guard.as_mut().unwrap();
+            let session = host
+                .state
+                .sessions
+                .values_mut()
+                .find(|session| session.name == super::super::remote_view::open::chromiumq::SESSION)
+                .unwrap();
+            session.expires_at_ms = current_unix_ms() - 1;
+            host.commit_state().unwrap();
+            let state = host.state.clone();
+            assert_eq!(
+                host.execute_exact_tab_close(
+                    super::super::remote_view::open::chromiumq::SESSION,
+                    &json!({"action":"tab_close","index":0}),
+                )
+                .unwrap_err(),
+                "tab_close_unowned: managed session is ambiguous or expired"
+            );
+            state
+        };
         let second_status =
             retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+        assert_eq!(second_status["success"], true, "{second_status}");
         let (mut second, _) = tokio_tungstenite::connect_async(
             crate::stream_view::viewer_request(&second_status["data"]).unwrap(),
         )
         .await
         .unwrap();
         receive_frame(&mut second, &jpeg).await;
+        // The original subscription must still be active after expiry.
+        viewer.send(Message::Ping(vec![17])).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), viewer.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Message::Pong(vec![17])
+        );
         viewer
             .send(Message::Text(
                 json!({"type":"input_mouse","eventType":"mousePressed",
@@ -5717,6 +5753,30 @@ mod tests {
         .await
         .expect("last terminal viewer did not stop the screencast");
         bare.close(None).await.unwrap();
+        let expired_endpoint =
+            retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+        let (mut reconnected, _) = tokio_tungstenite::connect_async(
+            crate::stream_view::viewer_request(&expired_endpoint["data"]).unwrap(),
+        )
+        .await
+        .unwrap();
+        receive_frame(&mut reconnected, &jpeg).await;
+        reconnected.close(None).await.unwrap();
+        {
+            let mut guard = owner.lock().unwrap();
+            let host = guard.as_mut().unwrap();
+            assert_eq!(host.state.sessions, expired_state.sessions);
+            assert_eq!(
+                host.persistence.load_session_state().unwrap().sessions,
+                expired_state.sessions
+            );
+            host.state
+                .idle_closed_browsers
+                .insert("fixture-browser".into(), current_unix_ms());
+            host.commit_state().unwrap();
+        }
+        let closed = retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+        assert_eq!(closed["success"], false, "{closed}");
         assert_frames_not_persisted(
             &socket_dir,
             &jpeg,

@@ -26,6 +26,7 @@ const HOME: &[u8] = b"\x1b[H";
 const CLEAR: &[u8] = b"\x1b[2J\x1b[H";
 const HIDE: &[u8] = b"\x1b[?25l";
 const END: &[u8] = b"\x1b\\";
+const RESET: &[u8] = b"\x1b\\\x1b[2J\x1b[H";
 const CLEANUP: &[u8] = b"\x1b\\\x1b[2J\x1b[H\x1b[?25h";
 const PAUSED: &[u8] = b"\x1b\\\x1b[2J\x1b[H[paused: no frames]";
 const RECONNECTING: &[u8] = b"\x1b\\\x1b[2J\x1b[H[reconnecting]";
@@ -35,6 +36,7 @@ const RETRY_INITIAL: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 const DISCONNECTED: &str = "stream view: stream disconnected";
 mod desktop;
+mod palette;
 
 type Size = (u16, u16);
 
@@ -47,6 +49,7 @@ enum FramePixels {
     Jpeg {
         data: String,
         time: chrono::DateTime<chrono::Local>,
+        connection: u64,
     },
     Rgb(RgbImage),
 }
@@ -155,9 +158,18 @@ fn fit((width, height): (u32, u32), (cols, rows): Size) -> (u32, u32) {
     }
 }
 
-type Raster = ((u32, u32), Vec<u8>);
+#[cfg(test)]
+fn render(frame: &Frame, size: Size) -> Option<((u32, u32), Vec<u8>)> {
+    let pixels = scale_frame(frame, size)?;
+    Some((pixels.dimensions(), sixel(&pixels)))
+}
 
-fn render(frame: &Frame, size: Size) -> Option<Raster> {
+fn scale_frame(frame: &Frame, size: Size) -> Option<RgbImage> {
+    // Sixel writes a complete final band even when the raster ends mid-band.
+    let height_limit = size.1.min(4096) / 6 * 6;
+    if height_limit == 0 {
+        return None;
+    }
     let decoded;
     let rgb = match &frame.pixels {
         FramePixels::Jpeg { data, .. } => {
@@ -166,9 +178,13 @@ fn render(frame: &Frame, size: Size) -> Option<Raster> {
         }
         FramePixels::Rgb(rgb) => rgb,
     };
-    let (width, height) = fit(rgb.dimensions(), (size.0.min(4096), size.1.min(4096)));
-    let scaled = image::imageops::resize(rgb, width, height, FilterType::Triangle);
-    Some(((width, height), sixel(&scaled)))
+    let (width, height) = fit(rgb.dimensions(), (size.0.min(4096), height_limit));
+    Some(image::imageops::resize(
+        rgb,
+        width,
+        height,
+        FilterType::Triangle,
+    ))
 }
 
 fn decode_jpeg(jpeg: &str) -> Option<RgbImage> {
@@ -184,48 +200,25 @@ fn decode_jpeg(jpeg: &str) -> Option<RgbImage> {
     Some(reader.decode().ok()?.into_rgb8())
 }
 
-/// Encode bands of six rows with a fixed 216-color RGB palette.
+/// Encode six-row bands using contiguous registers from the frame palette.
 fn sixel(image: &RgbImage) -> Vec<u8> {
-    const COLORS: usize = 216;
     let (width, height) = image.dimensions();
-    let mut image_colors = [false; COLORS];
-    let indices: Vec<_> = image
-        .pixels()
-        .map(|pixel| {
-            let [r, g, b] = pixel.0.map(|channel| (usize::from(channel) + 25) / 51);
-            let index = 36 * r + 6 * g + b;
-            image_colors[index] = true;
-            index
-        })
-        .collect();
+    let (palette, indices) = palette::index(image);
     let mut out = format!("\x1bP0;1;0q\"1;1;{width};{height}").into_bytes();
-    let mut registers = [0; COLORS];
-    let mut palette_len = 0;
-    for (color, used) in image_colors.into_iter().enumerate() {
-        if used {
-            let register = palette_len;
-            registers[color] = register;
-            palette_len += 1;
-            write!(
-                &mut out,
-                "#{register};2;{};{};{}",
-                (color / 36) * 20,
-                ((color / 6) % 6) * 20,
-                (color % 6) * 20
-            )
-            .unwrap();
-        }
+    for (register, [r, g, b]) in palette.iter().copied().enumerate() {
+        write!(&mut out, "#{register};2;{r};{g};{b}").unwrap();
     }
+    let palette_len = palette.len();
     let width = width as usize;
     let mut masks = vec![vec![0_u8; width]; palette_len];
     for (band, rows) in indices.chunks(6 * width).enumerate() {
         if band != 0 {
             out.push(b'-');
         }
-        let mut extents = [0; COLORS];
+        let mut extents = [0; 256];
         for (row, pixels) in rows.chunks(width).enumerate() {
             for (column, color) in pixels.iter().copied().enumerate() {
-                let register = registers[color];
+                let register = usize::from(color);
                 masks[register][column] |= 1 << row;
                 extents[register] = extents[register].max(column + 1);
             }
@@ -337,6 +330,7 @@ fn response_request(response: crate::connection::Response) -> Result<Request, Lo
 async fn connect_and_read(
     endpoint: Request,
     frames: &watch::Sender<Option<Arc<Frame>>>,
+    connection: u64,
     ping_interval: Duration,
     idle_limit: Duration,
     shutdown: &mut oneshot::Receiver<()>,
@@ -385,7 +379,11 @@ async fn connect_and_read(
                                 idle_at = received + idle_limit;
                                 frames.send_replace(Some(Arc::new(Frame {
                                     received,
-                                    pixels: FramePixels::Jpeg { data: jpeg, time: chrono::Local::now() },
+                                    pixels: FramePixels::Jpeg {
+                                        data: jpeg,
+                                        time: chrono::Local::now(),
+                                        connection,
+                                    },
                                 })));
                             }
                         }
@@ -440,11 +438,20 @@ where
     F: std::future::Future<Output = Result<Request, LookupFailure>>,
 {
     let mut delay = RETRY_INITIAL;
+    let mut connection = 0;
     loop {
         let started = Instant::now();
-        if connect_and_read(endpoint, &frames, PING_INTERVAL, STREAM_IDLE, &mut shutdown)
-            .await
-            .is_ok()
+        connection += 1;
+        if connect_and_read(
+            endpoint,
+            &frames,
+            connection,
+            PING_INTERVAL,
+            STREAM_IDLE,
+            &mut shutdown,
+        )
+        .await
+        .is_ok()
         {
             return Ok(());
         }
@@ -593,9 +600,18 @@ async fn display(
     let mut last_frame = None;
     let mut deadline = None;
     let mut clear = true;
-    let mut last_size = None;
+    let mut drawn: Option<(Size, Arc<RgbImage>)> = None;
+    let mut last_status: Option<Instant> = None;
+    let mut last_connection = None;
     let mut resize_generation = 0_u64;
-    type Rendered = (Option<Instant>, u64, Raster, Arc<Frame>);
+    type Rendered = (
+        Option<Instant>,
+        u64,
+        Size,
+        Arc<RgbImage>,
+        Option<Vec<u8>>,
+        Arc<Frame>,
+    );
     let mut jobs = tokio::task::JoinSet::<Option<Rendered>>::new();
     loop {
         let tick = (pending.is_some() && jobs.is_empty()).then_some(next_render);
@@ -606,6 +622,7 @@ async fn display(
                 // watch slot, even if this task has not processed it yet.
                 if frames.has_changed().unwrap_or(false) {
                     pending = frames.borrow_and_update().clone();
+                    last_frame = pending.clone();
                     if let Some(frame) = &pending {
                         let latest = frame.received + options.stale;
                         if Instant::now() < latest {
@@ -617,23 +634,31 @@ async fn display(
                 bounded_write(CLEAR_LIMIT, write_bytes(terminal, PAUSED)).await?;
                 deadline = None;
                 clear = true;
+                resize_generation += 1;
             }
             _ = resize.recv() => {
                 resize_generation += 1;
                 clear = true;
-                if stream {
-                    pending = last_frame.clone();
-                }
+                pending = last_frame.clone();
             }
             changed = frames.changed() => {
                 changed.map_err(|_| DISCONNECTED)?;
                 pending = frames.borrow_and_update().clone();
+                last_frame = pending.clone();
                 if stream {
-                    last_frame = pending.clone();
-                    if pending.is_none() {
+                    let connection = pending.as_ref().and_then(|frame| match &frame.pixels {
+                        FramePixels::Jpeg { connection, .. } => Some(*connection),
+                        FramePixels::Rgb(_) => None,
+                    });
+                    // A watch receiver can skip the empty slot between two
+                    // connections. The new connection still needs one draw.
+                    if last_connection != connection {
                         resize_generation += 1;
                         jobs.abort_all();
                         clear = true;
+                        last_connection = connection;
+                    }
+                    if pending.is_none() {
                         bounded_write(CLEAR_LIMIT, write_bytes(terminal, RECONNECTING)).await?;
                     }
                 } else if let Some(frame) = &pending {
@@ -641,21 +666,39 @@ async fn display(
                 }
             }
             Some(result) = jobs.join_next() => {
-                let Ok(Some((expires, generation, (size, image), frame))) = result else {
+                let Ok(Some((expires, generation, size, pixels, image, frame))) = result else {
                     continue;
                 };
                 if expires.is_some_and(|at| Instant::now() >= at) || generation != resize_generation {
                     continue;
                 }
-                let prefix = if clear || last_size != Some(size) { CLEAR } else { HOME };
+                let update_status = stream && (image.is_some()
+                    || last_status.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)));
+                if image.is_none() && !update_status {
+                    continue;
+                }
+                let prefix = if clear || drawn.as_ref().is_some_and(|(previous, previous_pixels)| {
+                    *previous != size || previous_pixels.dimensions() != pixels.dimensions()
+                }) {
+                    CLEAR
+                } else {
+                    HOME
+                };
                 let operation = async {
                     write_bytes(terminal, prefix).await?;
-                    if let FramePixels::Jpeg { time, .. } = &frame.pixels {
-                        let status = format!("[{}] Last frame", time.format("%H:%M:%S"));
-                        write_bytes(terminal, status.as_bytes()).await?;
-                        write_bytes(terminal, b"\x1b[2;1H").await?;
+                    if update_status {
+                        if let FramePixels::Jpeg { time, .. } = &frame.pixels {
+                            let status = format!("[{}] Last frame", time.format("%H:%M:%S"));
+                            write_bytes(terminal, status.as_bytes()).await?;
+                        }
                     }
-                    write_bytes(terminal, &image).await
+                    if let Some(image) = &image {
+                        if stream {
+                            write_bytes(terminal, b"\x1b[2;1H").await?;
+                        }
+                        write_bytes(terminal, image).await?;
+                    }
+                    Ok(())
                 };
                 // Recheck age before drawing and cancel even a partial DCS
                 // at the frame's own deadline.
@@ -664,16 +707,27 @@ async fn display(
                 match timeout_at(output_deadline, bounded_write(WRITE_LIMIT, operation)).await {
                     Ok(result) => result?,
                     Err(_) => {
-                        bounded_write(CLEAR_LIMIT, write_bytes(terminal, PAUSED)).await?;
-                        if deadline.is_some_and(|deadline| deadline <= output_deadline) {
-                            deadline = None;
-                        }
+                        pending = frames.borrow_and_update().clone();
+                        last_frame = pending.clone();
+                        deadline = pending.as_ref().map(|frame| frame.received + options.stale)
+                            .filter(|at| *at > Instant::now());
+                        let reset = if deadline.is_some() {
+                            RESET
+                        } else {
+                            PAUSED
+                        };
+                        bounded_write(CLEAR_LIMIT, write_bytes(terminal, reset)).await?;
                         clear = true;
                         continue;
                     }
                 }
-                clear = false;
-                last_size = Some(size);
+                if update_status {
+                    last_status = Some(Instant::now());
+                }
+                if image.is_some() {
+                    clear = false;
+                    drawn = Some((size, pixels));
+                }
             }
             _ = timer(tick) => {
                 let frame = pending.take().expect("render timer requires a pending frame");
@@ -682,11 +736,17 @@ async fn display(
                     continue;
                 }
                 let generation = resize_generation;
+                let previous = if clear { None } else { drawn.clone() };
+                next_render = Instant::now() + interval;
                 jobs.spawn(async move {
                     let size = terminal_size(fd, options.cell, u16::from(stream)).await?;
                     tokio::task::spawn_blocking(move || {
-                        let raster = render(&frame, size)?;
-                        Some((expires, generation, raster, frame))
+                        let pixels = Arc::new(scale_frame(&frame, size)?);
+                        let unchanged = previous.is_some_and(|(previous_size, previous_pixels)| {
+                            previous_size == size && previous_pixels == pixels
+                        });
+                        let image = (!unchanged).then(|| sixel(&pixels));
+                        Some((expires, generation, size, pixels, image, frame))
                     }).await.ok()?
                 });
             }
@@ -793,6 +853,207 @@ mod tests {
         assert_eq!(pixel_size(None, (0, 0), cells, cell), Some((800, 480)));
         assert_eq!(fit((1280, 720), (800, 600)), (800, 450));
         assert_eq!(fit((720, 1280), (800, 600)), (337, 600));
+    }
+
+    #[test]
+    fn stream_view_bands_fit_both_viewers() {
+        let frame = Frame {
+            received: Instant::now(),
+            pixels: FramePixels::Rgb(RgbImage::new(1, 1920)),
+        };
+        for rows in 5..=60 {
+            for cell in [16, 20, 32] {
+                for status_rows in [0, 1] {
+                    let free_pixels = (rows - status_rows) * cell;
+                    let ((_, height), _) = render(&frame, (80, free_pixels)).unwrap();
+                    assert!(
+                        height.div_ceil(6) * 6 <= u32::from(free_pixels),
+                        "{rows} rows, {cell} px cells, {status_rows} status rows"
+                    );
+                }
+            }
+        }
+    }
+
+    fn text_and_gradient(width: u32, height: u32) -> RgbImage {
+        RgbImage::from_fn(width, height, |x, y| {
+            // Repeat strokes across the gradient to model dark body text.
+            if y % 25 < 12 && (x % 13 < 2 || y % 25 == 11) {
+                return image::Rgb([26, 30, 33]);
+            }
+            let r = (255 * x / width) as u8;
+            let g = (255 * y / height) as u8;
+            image::Rgb([r, g, r / 2 + g / 2])
+        })
+    }
+
+    #[test]
+    fn stream_view_adaptive_color_improves_mean_error() {
+        let source = text_and_gradient(192, 120);
+        let encoded = sixel(&source);
+        let text = std::str::from_utf8(&encoded).unwrap();
+        let mut defined = 0;
+        for command in text.split('#').skip(1) {
+            if let Some((register, _)) = command.split_once(";2;") {
+                assert_eq!(register.parse::<usize>().unwrap(), defined);
+                defined += 1;
+            } else {
+                let digits = command.trim_start_matches(|ch: char| ch.is_ascii_digit());
+                let register = &command[..command.len() - digits.len()];
+                assert!(register.parse::<usize>().unwrap() < defined);
+            }
+        }
+        assert!((1..=256).contains(&defined));
+        let decoded = icy_sixel::SixelImage::decode(&encoded).unwrap();
+        let mut actual = 0_u64;
+        let mut baseline = 0_u64;
+        for (source, decoded) in source.pixels().zip(decoded.pixels.chunks_exact(4)) {
+            for (original, channel) in source.0.into_iter().zip(decoded) {
+                actual += u64::from(original.abs_diff(*channel));
+                let fixed = ((u16::from(original) + 25) / 51 * 51) as u8;
+                baseline += u64::from(original.abs_diff(fixed));
+            }
+        }
+        assert!(
+            actual < baseline,
+            "absolute RGB error {actual} vs {baseline}"
+        );
+    }
+
+    #[test]
+    #[ignore = "release-only encoder benchmark"]
+    fn stream_view_render_speed() {
+        assert!(!cfg!(debug_assertions), "run with --release");
+        let source = text_and_gradient(1480, 900);
+        std::hint::black_box(sixel(&source));
+        let mut timings = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let start = std::time::Instant::now();
+            let encoded = std::hint::black_box(sixel(&source));
+            timings.push(start.elapsed());
+            drop(encoded);
+        }
+        timings.sort_unstable();
+        let median = (timings[9] + timings[10]) / 2;
+        eprintln!("1480x900 Sixel encode median (20 samples): {median:?}");
+        assert!(median < Duration::from_millis(150));
+    }
+
+    #[tokio::test]
+    async fn stream_view_still_desktop_stays_visible_then_recovers_from_pause() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+
+        let (mut master, mut slave) = (-1, -1);
+        let size = libc::winsize {
+            ws_row: 10,
+            ws_col: 10,
+            ws_xpixel: 100,
+            ws_ypixel: 200,
+        };
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &size,
+                )
+            },
+            0
+        );
+        let master = unsafe { File::from_raw_fd(master) };
+        let slave = unsafe { File::from_raw_fd(slave) };
+        for fd in [&master, &slave] {
+            use std::os::fd::AsRawFd;
+            assert_eq!(
+                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+                0
+            );
+        }
+        let source = AsyncFd::new(master).unwrap();
+        let terminal = AsyncFd::new(slave).unwrap();
+        let (tx, rx) = watch::channel(None);
+        let stale = Duration::from_millis(300);
+        let display = display(
+            &terminal,
+            signal(SignalKind::window_change()).unwrap(),
+            rx,
+            Options {
+                fps: 15,
+                stale,
+                cell: (10, 20),
+            },
+            false,
+        );
+        tokio::pin!(display);
+        let fixture = async {
+            let capture = || {
+                tx.send_replace(Some(Arc::new(Frame {
+                    received: Instant::now(),
+                    pixels: FramePixels::Rgb(RgbImage::new(3, 2)),
+                })));
+            };
+            let mut output = Vec::new();
+            let mut bytes = [0; 4096];
+            let count = |output: &[u8], marker: &[u8]| {
+                output
+                    .windows(marker.len())
+                    .filter(|window| *window == marker)
+                    .count()
+            };
+            capture();
+            loop {
+                let mut ready = source.readable().await.unwrap();
+                if let Ok(read) = ready.try_io(|fd| fd.get_ref().read(&mut bytes)) {
+                    output.extend_from_slice(&bytes[..read.unwrap()]);
+                    if count(&output, END) == 1 {
+                        break;
+                    }
+                }
+            }
+            let mut receipts = tokio::time::interval(Duration::from_millis(40));
+            for _ in 0..12 {
+                receipts.tick().await;
+                capture();
+            }
+            // Drain after more than one stale interval of equal captures.
+            while let Ok(read) = source.get_ref().read(&mut bytes) {
+                output.extend_from_slice(&bytes[..read]);
+            }
+            assert_eq!(count(&output, b"\x1bP"), 1, "unchanged captures redrew");
+            assert_eq!(count(&output, PAUSED), 0, "live captures went stale");
+
+            while count(&output, PAUSED) == 0 {
+                let mut ready = source.readable().await.unwrap();
+                if let Ok(read) = ready.try_io(|fd| fd.get_ref().read(&mut bytes)) {
+                    output.extend_from_slice(&bytes[..read.unwrap()]);
+                }
+            }
+            capture();
+            while count(&output, END) < 3 {
+                let mut ready = source.readable().await.unwrap();
+                if let Ok(read) = ready.try_io(|fd| fd.get_ref().read(&mut bytes)) {
+                    output.extend_from_slice(&bytes[..read.unwrap()]);
+                }
+            }
+            assert_eq!(count(&output, b"\x1bP"), 2);
+            assert!(
+                output.windows(2).rposition(|window| window == b"\x1bP")
+                    > output
+                        .windows(PAUSED.len())
+                        .rposition(|window| window == PAUSED)
+            );
+        };
+        timeout(Duration::from_secs(4), async {
+            tokio::select! {
+                () = fixture => (),
+                result = &mut display => panic!("display exited: {result:?}"),
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -926,6 +1187,7 @@ mod tests {
             let result = connect_and_read(
                 endpoint,
                 &frames,
+                0,
                 Duration::from_millis(75),
                 Duration::from_millis(300),
                 &mut shutdown,
