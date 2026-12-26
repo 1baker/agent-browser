@@ -597,13 +597,16 @@ The default disposable session inactivity limit is 30 minutes.
 For a local X display, a human can run
 `agent-browser desktop view --display :N --xauthority PATH` in an interactive
 Sixel terminal. The viewer uses the explicit authority file and sends no input.
-It refuses agent-marked environments just like `stream view`.
+It refuses agent-marked environments just like `stream view`. Both viewers fit
+the pane and skip unchanged pictures. Desktop capture shows a pause message
+when it stops.
 
 `agent-browser stream view` is an operator command for an interactive Sixel
 terminal. Its frames are human-only. The viewer refuses agent-marked
 environments and non-TTY stdout. On an enabled retained managed session, it
-uses the authenticated daemon lookup to display the active page. It retains
-the last image on a still page and shows its local frame time. On a dropped
+uses the authenticated daemon lookup to display the active page, including
+after command-session expiry. Viewing does not renew the session. It retains
+the last image on a still page and shows the local frame time. On a dropped
 connection it clears the image and looks up the active page again. Closing
 the last viewer stops the screencast. For registered chromiumQ, the operator runs managed `tab list`
 for the session, then `chromiumq --check`, before opening the viewer. For

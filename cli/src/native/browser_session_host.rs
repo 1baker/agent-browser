@@ -125,7 +125,7 @@ impl RetainedStreamTarget {
             == 1
             && state.sessions.get(&self.session_id).is_some_and(|session| {
                 session.name == self.lane
-                    && session.expires_at_ms > current_unix_ms()
+                    // Terminal projection can outlast the command lease.
                     && session.browser_id == self.browser.id
                     && session.profile_id == self.browser.profile_id
                     && session.current_tab_id.as_ref() == Some(&self.tab.id)
@@ -5585,6 +5585,44 @@ mod tests {
             }).await.expect("retained tab list succeeded but the viewer did not receive a frame with an active screencast");
         }
 
+        // Control messages can share the socket with the latest picture.
+        async fn receive_control(
+            viewer: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+            jpeg: &[u8],
+        ) -> Message {
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    match viewer.next().await.unwrap().unwrap() {
+                        Message::Text(text) => {
+                            let frame: Value = serde_json::from_str(&text).unwrap();
+                            let payload = base64::engine::general_purpose::STANDARD
+                                .decode(frame["data"].as_str().unwrap())
+                                .unwrap();
+                            assert_eq!(payload, jpeg);
+                        }
+                        control => return control,
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        }
+
+        async fn wait_for_stopped(client: &mut BufReader<UnixStream>) {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let status =
+                        retained_stream_fixture_exchange(client, "stream_status", false).await;
+                    if status["data"]["screencasting"] == false {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("last terminal viewer did not stop the screencast");
+        }
+
         fn assert_frames_not_persisted(root: &Path, jpeg: &[u8], encoded: &[u8]) {
             for entry in fs::read_dir(root).unwrap() {
                 let entry = entry.unwrap();
@@ -5604,6 +5642,7 @@ mod tests {
             super::super::remote_view::open::chromiumq::SESSION,
             host,
         );
+        let owner = fixture.shared_host();
         let (client, socket) = UnixStream::pair().unwrap();
         let server = tokio::spawn(async move { fixture.serve(socket).await });
         let mut client = BufReader::new(client);
@@ -5644,7 +5683,7 @@ mod tests {
 
         let endpoint = crate::output::stream_status_endpoint(&status["data"]).unwrap();
         let reserved = format!("{endpoint}{}", crate::native::stream::TERMINAL_PATH);
-        assert!(tokio_tungstenite::connect_async(reserved).await.is_err());
+        assert!(tokio_tungstenite::connect_async(&reserved).await.is_err());
         let request = crate::stream_view::viewer_request(&status["data"]).unwrap();
         let (mut viewer, _) = tokio_tungstenite::connect_async(request.clone())
             .await
@@ -5673,14 +5712,46 @@ mod tests {
         .await
         .is_err());
 
+        // Move the fixture past expiry without issuing a session command that
+        // could renew it. Update both copies as the real host would observe them.
+        let expired_state = {
+            let mut guard = owner.lock().unwrap();
+            let host = guard.as_mut().unwrap();
+            let session = host
+                .state
+                .sessions
+                .values_mut()
+                .find(|session| session.name == super::super::remote_view::open::chromiumq::SESSION)
+                .unwrap();
+            session.expires_at_ms = current_unix_ms() - 1;
+            host.commit_state().unwrap();
+            let state = host.state.clone();
+            assert_eq!(
+                host.execute_exact_tab_close(
+                    super::super::remote_view::open::chromiumq::SESSION,
+                    &json!({"action":"tab_close","index":0}),
+                )
+                .unwrap_err(),
+                "tab_close_unowned: managed session is ambiguous or expired"
+            );
+            state
+        };
+        assert!(tokio_tungstenite::connect_async(&reserved).await.is_err());
         let second_status =
             retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+        assert_eq!(second_status["success"], true, "{second_status}");
         let (mut second, _) = tokio_tungstenite::connect_async(
             crate::stream_view::viewer_request(&second_status["data"]).unwrap(),
         )
         .await
         .unwrap();
         receive_frame(&mut second, &jpeg).await;
+        // The original subscription stays active after expiry.
+        viewer.send(Message::Ping(vec![17])).await.unwrap();
+        assert_eq!(
+            receive_control(&mut viewer, &jpeg).await,
+            Message::Pong(vec![17])
+        );
         viewer
             .send(Message::Text(
                 json!({"type":"input_mouse","eventType":"mousePressed",
@@ -5689,11 +5760,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let closed = timeout(Duration::from_secs(3), viewer.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let closed = receive_control(&mut viewer, &jpeg).await;
         let Message::Close(Some(close)) = closed else {
             panic!("input was not rejected");
         };
@@ -5704,19 +5771,33 @@ mod tests {
         let remaining = retained_stream_fixture_exchange(&mut client, "stream_status", false).await;
         assert_eq!(remaining["data"]["screencasting"], true, "{remaining}");
         second.close(None).await.unwrap();
-        timeout(Duration::from_secs(5), async {
-            loop {
-                let status =
-                    retained_stream_fixture_exchange(&mut client, "stream_status", false).await;
-                if status["data"]["screencasting"] == false {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("last terminal viewer did not stop the screencast");
+        wait_for_stopped(&mut client).await;
         bare.close(None).await.unwrap();
+        let expired_endpoint =
+            retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+        let (mut reconnected, _) = tokio_tungstenite::connect_async(
+            crate::stream_view::viewer_request(&expired_endpoint["data"]).unwrap(),
+        )
+        .await
+        .unwrap();
+        receive_frame(&mut reconnected, &jpeg).await;
+        reconnected.close(None).await.unwrap();
+        wait_for_stopped(&mut client).await;
+        {
+            let mut guard = owner.lock().unwrap();
+            let host = guard.as_mut().unwrap();
+            assert_eq!(host.state.sessions, expired_state.sessions);
+            assert_eq!(
+                host.persistence.load_session_state().unwrap().sessions,
+                expired_state.sessions
+            );
+            host.state
+                .idle_closed_browsers
+                .insert("fixture-browser".into(), current_unix_ms());
+            host.commit_state().unwrap();
+        }
+        let closed = retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
+        assert_eq!(closed["success"], false, "{closed}");
         assert_frames_not_persisted(
             &socket_dir,
             &jpeg,
@@ -6676,26 +6757,26 @@ mod tests {
             assert_eq!(call("publish-before-restart"), json!({"published":true}));
             assert_eq!(call("stream-viewer"), json!({"streamViewer":true}));
             let methods = commands.lock().unwrap();
+            let capture_methods: Vec<_> = methods
+                .iter()
+                .map(String::as_str)
+                .filter(|method| {
+                    matches!(
+                        *method,
+                        "Page.startScreencast" | "Page.stopScreencast" | "Page.screencastFrameAck"
+                    )
+                })
+                .collect();
             assert_eq!(
-                methods
-                    .iter()
-                    .filter(|method| *method == "Page.startScreencast")
-                    .count(),
-                1
-            );
-            assert_eq!(
-                methods
-                    .iter()
-                    .filter(|method| *method == "Page.stopScreencast")
-                    .count(),
-                1
-            );
-            assert_eq!(
-                methods
-                    .iter()
-                    .filter(|method| *method == "Page.screencastFrameAck")
-                    .count(),
-                1
+                capture_methods,
+                [
+                    "Page.startScreencast",
+                    "Page.screencastFrameAck",
+                    "Page.stopScreencast",
+                    "Page.startScreencast",
+                    "Page.screencastFrameAck",
+                    "Page.stopScreencast",
+                ]
             );
             assert!(!methods.iter().any(|method| method.starts_with("Input.")));
             drop(methods);

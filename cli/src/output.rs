@@ -7148,7 +7148,9 @@ Usage:
 The display must be local, with N from 0 to 9999. The authority file must be a
 regular file owned by the current user. Symlinks are refused.
 Defaults: --fps 5, --stale-ms 1500, --cell-px 10x20 (each dimension 4-64).
-Frames stay in memory. The viewer sends no input. Press Ctrl-C to exit.
+Frames stay in memory. The picture fits the pane and redraws when pixels change.
+Still captures keep it visible. If capture stops, it shows [paused: no frames].
+The viewer sends no input. Press Ctrl-C to exit.
 The viewer requires TTY stdout and refuses CODEX_* and CLAUDE_CODE* environments.
 "##
         }
@@ -7164,7 +7166,8 @@ Defaults: --fps 5, --cell-px 10x20 (each dimension 4-64).
 --stale-ms is accepted for compatibility and affects only desktop view.
 Use the same build as the session daemon. Press Ctrl-C to exit.
 The viewer keeps the last frame and shows its local receipt time above the
-image. Resizing refits that frame even if the page is still.
+image. Unchanged pixels do not redraw. Resizing refits that frame.
+Retained viewing can continue after command-session expiry without renewing it.
 If the stream closes or goes 30 seconds without a frame or pong, the viewer
 clears the image, shows [reconnecting], and retries with fresh authorization.
 Pings are sent every 10 seconds. Retry delays increase from 250 ms to 5 s.
