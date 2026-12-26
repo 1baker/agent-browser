@@ -5608,6 +5608,21 @@ mod tests {
             .unwrap()
         }
 
+        async fn wait_for_stopped(client: &mut BufReader<UnixStream>) {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let status =
+                        retained_stream_fixture_exchange(client, "stream_status", false).await;
+                    if status["data"]["screencasting"] == false {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("last terminal viewer did not stop the screencast");
+        }
+
         fn assert_frames_not_persisted(root: &Path, jpeg: &[u8], encoded: &[u8]) {
             for entry in fs::read_dir(root).unwrap() {
                 let entry = entry.unwrap();
@@ -5668,7 +5683,7 @@ mod tests {
 
         let endpoint = crate::output::stream_status_endpoint(&status["data"]).unwrap();
         let reserved = format!("{endpoint}{}", crate::native::stream::TERMINAL_PATH);
-        assert!(tokio_tungstenite::connect_async(reserved).await.is_err());
+        assert!(tokio_tungstenite::connect_async(&reserved).await.is_err());
         let request = crate::stream_view::viewer_request(&status["data"]).unwrap();
         let (mut viewer, _) = tokio_tungstenite::connect_async(request.clone())
             .await
@@ -5721,6 +5736,7 @@ mod tests {
             );
             state
         };
+        assert!(tokio_tungstenite::connect_async(&reserved).await.is_err());
         let second_status =
             retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
         assert_eq!(second_status["success"], true, "{second_status}");
@@ -5755,18 +5771,7 @@ mod tests {
         let remaining = retained_stream_fixture_exchange(&mut client, "stream_status", false).await;
         assert_eq!(remaining["data"]["screencasting"], true, "{remaining}");
         second.close(None).await.unwrap();
-        timeout(Duration::from_secs(5), async {
-            loop {
-                let status =
-                    retained_stream_fixture_exchange(&mut client, "stream_status", false).await;
-                if status["data"]["screencasting"] == false {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("last terminal viewer did not stop the screencast");
+        wait_for_stopped(&mut client).await;
         bare.close(None).await.unwrap();
         let expired_endpoint =
             retained_stream_fixture_exchange(&mut client, "stream_status", true).await;
@@ -5777,6 +5782,7 @@ mod tests {
         .unwrap();
         receive_frame(&mut reconnected, &jpeg).await;
         reconnected.close(None).await.unwrap();
+        wait_for_stopped(&mut client).await;
         {
             let mut guard = owner.lock().unwrap();
             let host = guard.as_mut().unwrap();
@@ -6751,26 +6757,26 @@ mod tests {
             assert_eq!(call("publish-before-restart"), json!({"published":true}));
             assert_eq!(call("stream-viewer"), json!({"streamViewer":true}));
             let methods = commands.lock().unwrap();
+            let capture_methods: Vec<_> = methods
+                .iter()
+                .map(String::as_str)
+                .filter(|method| {
+                    matches!(
+                        *method,
+                        "Page.startScreencast" | "Page.stopScreencast" | "Page.screencastFrameAck"
+                    )
+                })
+                .collect();
             assert_eq!(
-                methods
-                    .iter()
-                    .filter(|method| *method == "Page.startScreencast")
-                    .count(),
-                1
-            );
-            assert_eq!(
-                methods
-                    .iter()
-                    .filter(|method| *method == "Page.stopScreencast")
-                    .count(),
-                1
-            );
-            assert_eq!(
-                methods
-                    .iter()
-                    .filter(|method| *method == "Page.screencastFrameAck")
-                    .count(),
-                1
+                capture_methods,
+                [
+                    "Page.startScreencast",
+                    "Page.screencastFrameAck",
+                    "Page.stopScreencast",
+                    "Page.startScreencast",
+                    "Page.screencastFrameAck",
+                    "Page.stopScreencast",
+                ]
             );
             assert!(!methods.iter().any(|method| method.starts_with("Input.")));
             drop(methods);
