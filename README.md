@@ -2955,6 +2955,7 @@ Guarded batches check every step before applying page actions.
 
 | Option | Description |
 |--------|-------------|
+| `--input` | Enable human keyboard and mouse input for `desktop view` |
 | `--display :N` | Select a local X display for `desktop view` (0–9999) |
 | `--xauthority <path>` | Supply the current user’s regular X authority file for `desktop view` |
 | `--ms <100..10000>` | Required duration in milliseconds for `hold` |
@@ -4045,10 +4046,22 @@ If lookup fails, the CLI prints a reason code such as `lane_absent`,
 To view a local TrueColor X display in an interactive Sixel terminal, run
 `agent-browser desktop view --display :N --xauthority PATH` with the display
 number and the path to your regular, non-symlink X authority file. The desktop
-viewer is human-only, sends no input, and keeps its frames in memory. Both
+viewer is human-only and keeps its frames in memory. Both
 viewers fit the picture to the pane and skip unchanged pixels. If desktop
 capture stops, the viewer shows `[paused: no frames]`. Use `desktop view --help`
 for frame rate, stale-frame timing, and terminal sizing.
+
+Add `--input` to send keyboard, mouse and paste input to the current desktop
+picture. The X server must support XTEST. The viewer uses
+`$XDG_RUNTIME_DIR/agent-browser-desktop-input/` to take turns with other clients
+of the same display. Human input continues to reserve the display for five
+seconds after the last activity. Ctrl+C goes to the desktop and Ctrl+] exits
+the viewer. In view-only mode Ctrl+C exits.
+
+The input viewer restores the saved terminal settings on exit and disables
+mouse modes 1003 and 1006 and bracketed paste mode 2004. A client that takes
+more than one second to read a temporary X key mapping can show the wrong
+character. A paste longer than 10,000 characters is dropped.
 
 To bind to a specific port, set `AGENT_BROWSER_STREAM_PORT`:
 

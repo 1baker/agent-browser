@@ -68,6 +68,8 @@ struct Pty {
     slave: File,
     child: Child,
     output: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    original_termios: libc::termios,
 }
 
 fn window(width: u16, height: u16) -> libc::winsize {
@@ -134,6 +136,15 @@ impl Pty {
         } else {
             command.stdin(Stdio::null());
         }
+        #[cfg(target_os = "linux")]
+        let original_termios = {
+            let mut settings = std::mem::MaybeUninit::uninit();
+            assert_eq!(
+                unsafe { libc::tcgetattr(slave.as_raw_fd(), settings.as_mut_ptr()) },
+                0
+            );
+            unsafe { settings.assume_init() }
+        };
         let child = command
             .stdout(slave.try_clone().unwrap())
             .stderr(slave.try_clone().unwrap())
@@ -144,6 +155,8 @@ impl Pty {
             slave,
             child,
             output: Vec::new(),
+            #[cfg(target_os = "linux")]
+            original_termios,
         }
     }
 
@@ -814,4 +827,422 @@ exec "$VIEWER_FIXTURE_BIN" --session "$VIEWER_FIXTURE_SESSION" stream view --cel
     let after = history_size();
     eprintln!("nested tmux history_size: {before} -> {after}");
     assert_eq!(after, before);
+}
+
+#[cfg(target_os = "linux")]
+#[path = "support/view_x11.rs"]
+mod view_x11;
+
+#[cfg(target_os = "linux")]
+mod desktop_input {
+    use super::view_x11::Desktop;
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+    use x11rb::protocol::Event;
+
+    impl Desktop {
+        fn viewer(&self, input: bool, size: libc::winsize) -> Pty {
+            let mut command = Command::new(VIEWER);
+            command
+                .env_clear()
+                .env("HOME", &self.root.0)
+                .env("XDG_RUNTIME_DIR", &self.root.0)
+                .args(["desktop", "view", "--display", &self.display]);
+            if input {
+                command.arg("--input");
+            }
+            command.arg("--xauthority").arg(&self.authority);
+            Pty::spawn_with_pty(&mut command, false, size)
+        }
+
+        fn input_directory(&self) -> std::path::PathBuf {
+            self.root.0.join("agent-browser-desktop-input")
+        }
+
+        fn input_file(&self, suffix: &str) -> std::path::PathBuf {
+            self.input_directory()
+                .join(format!("display-{}.{}", &self.display[1..], suffix))
+        }
+    }
+
+    async fn picture(tty: &mut Pty) {
+        tty.until(|output| contains(output, START) && contains(output, END))
+            .await;
+    }
+
+    fn termios(tty: &Pty) -> libc::termios {
+        let mut settings = std::mem::MaybeUninit::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(tty.slave.as_raw_fd(), settings.as_mut_ptr()) },
+            0
+        );
+        unsafe { settings.assume_init() }
+    }
+
+    fn assert_termios(tty: &Pty, saved: libc::termios) {
+        let current = termios(tty);
+        assert_eq!(current.c_iflag, saved.c_iflag);
+        assert_eq!(current.c_oflag, saved.c_oflag);
+        assert_eq!(current.c_cflag, saved.c_cflag);
+        assert_eq!(current.c_lflag, saved.c_lflag);
+        assert_eq!(current.c_cc, saved.c_cc);
+        assert_eq!(unsafe { libc::cfgetispeed(&current) }, unsafe {
+            libc::cfgetispeed(&saved)
+        });
+        assert_eq!(unsafe { libc::cfgetospeed(&current) }, unsafe {
+            libc::cfgetospeed(&saved)
+        });
+    }
+
+    async fn quit(tty: &mut Pty) {
+        tty.master.write_all(b"\x1d").unwrap();
+        assert!(tty.finish().await.success());
+    }
+
+    #[tokio::test]
+    async fn stream_view_desktop_input_reads_the_output_pty() {
+        let Some(desktop) = Desktop::start() else {
+            return;
+        };
+        let mut tty = desktop.viewer(true, window(160, 120));
+        picture(&mut tty).await;
+        tty.master.write_all(b"a").unwrap();
+        let key = desktop
+            .collect(1, |event| match event {
+                Event::KeyPress(event) => Some(event.detail),
+                _ => None,
+            })
+            .await;
+        assert_eq!(desktop.symbol(key[0], 0), u32::from(b'a'));
+        quit(&mut tty).await;
+    }
+
+    #[tokio::test]
+    async fn stream_view_desktop_input_requires_xtest() {
+        let Some(desktop) = Desktop::start_with_extensions(&["-extension", "XTEST"]) else {
+            return;
+        };
+        let mut tty = desktop.viewer(true, window(160, 120));
+        assert_eq!(tty.finish().await.code(), Some(1));
+        assert!(contains(&tty.output, b"desktop_view_input_unavailable"));
+        assert!(!contains(&tty.output, b"\x1b[?1003h"));
+        assert_termios(&tty, tty.original_termios);
+    }
+
+    #[tokio::test]
+    async fn stream_view_desktop_view_only_keeps_terminal_modes() {
+        let Some(desktop) = Desktop::start() else {
+            return;
+        };
+        let mut tty = desktop.viewer(false, window(160, 120));
+        let saved = tty.original_termios;
+        picture(&mut tty).await;
+        assert_termios(&tty, saved);
+        tty.master.write_all(b"test\n").unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        desktop.assert_no_keys();
+        tty.signal(libc::SIGTERM);
+        assert!(tty.finish().await.success());
+        assert_termios(&tty, saved);
+        for mode in [b"\x1b[?1003h".as_slice(), b"\x1b[?1006h", b"\x1b[?2004h"] {
+            assert!(!contains(&tty.output, mode));
+        }
+        assert!(!desktop.input_directory().exists());
+    }
+
+    #[tokio::test]
+    async fn stream_view_desktop_input_orders_text_and_paste_without_echo() {
+        let Some(desktop) = Desktop::start() else {
+            return;
+        };
+        let mut tty = desktop.viewer(true, window(160, 120));
+        picture(&mut tty).await;
+        let canary = "zQ7-private-input-canary";
+        let paste = format!("{canary}{}", "p".repeat(200 - canary.len()));
+        let text = format!("aZ9 é €\x0d\x01\x1b[A\x1b[D\x1b[200~{paste}\x1b[201~");
+        tty.master.write_all(text.as_bytes()).unwrap();
+        let events = desktop
+            .collect(7 + 4 + paste.len(), |event| match event {
+                Event::MappingNotify(_) => {
+                    desktop
+                        .conn
+                        .get_keyboard_mapping(desktop.conn.setup().min_keycode, 1)
+                        .unwrap()
+                        .reply()
+                        .unwrap();
+                    None
+                }
+                Event::KeyPress(event) => {
+                    let state = u16::from(event.state);
+                    let symbol = desktop.symbol(event.detail, state);
+                    (!matches!(symbol, 0xffe1..=0xffee)).then_some((symbol, state & 4 != 0))
+                }
+                _ => None,
+            })
+            .await;
+        let mut expected: Vec<_> = "aZ9 é €".chars().map(|ch| (u32::from(ch), false)).collect();
+        expected.extend([
+            (0xff0d, false),
+            (u32::from(b'a'), true),
+            (0xff52, false),
+            (0xff51, false),
+        ]);
+        expected.extend(paste.bytes().map(|byte| (u32::from(byte), false)));
+        assert_eq!(events, expected);
+        let long = format!("\x1b[200~{}\x1b[201~", "x".repeat(10_001));
+        for chunk in long.as_bytes().chunks(512) {
+            tty.master.write_all(chunk).unwrap();
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        tty.until(|output| contains(output, b"[paste too long]"))
+            .await;
+        desktop.assert_no_keys();
+        quit(&mut tty).await;
+        let mut outside_picture = Vec::new();
+        let mut in_picture = false;
+        let mut bytes = tty.output.as_slice();
+        while !bytes.is_empty() {
+            if !in_picture && bytes.starts_with(START) {
+                in_picture = true;
+                bytes = &bytes[START.len()..];
+            } else if in_picture && bytes.starts_with(END) {
+                in_picture = false;
+                bytes = &bytes[END.len()..];
+            } else {
+                if !in_picture {
+                    outside_picture.push(bytes[0]);
+                }
+                bytes = &bytes[1..];
+            }
+        }
+        assert!(!contains(&outside_picture, canary.as_bytes()));
+        for entry in std::fs::read_dir(desktop.input_directory()).unwrap() {
+            assert!(std::fs::read(entry.unwrap().path()).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_view_desktop_input_maps_cells_and_releases_in_letterbox() {
+        let Some(desktop) = Desktop::start() else {
+            return;
+        };
+        for (width, height) in [(730, 420), (1480, 860)] {
+            let size = libc::winsize {
+                ws_col: width / 10,
+                ws_row: height / 20,
+                ws_xpixel: width,
+                ws_ypixel: height,
+            };
+            let mut tty = desktop.viewer(true, size);
+            picture(&mut tty).await;
+            tty.master.write_all(format!(
+                "\x1b[<0;10;7M\x1b[<0;10;7m\x1b[<2;10;7M\x1b[<2;10;7m\x1b[<64;10;7M\x1b[<0;{};7M\x1b[<0;{};7m\x1b[<0;10;7M\x1b[<32;15;8M\x1b[<0;{};8m",
+                width / 10, width / 10, width / 10,
+            ).as_bytes()).unwrap();
+            let edges = desktop
+                .collect(8, |event| match event {
+                    Event::ButtonPress(event) => {
+                        Some((true, event.detail, event.root_x, event.root_y))
+                    }
+                    Event::ButtonRelease(event) => {
+                        Some((false, event.detail, event.root_x, event.root_y))
+                    }
+                    _ => None,
+                })
+                .await;
+            assert_eq!(
+                edges
+                    .iter()
+                    .map(|(down, button, _, _)| (*down, *button))
+                    .collect::<Vec<_>>(),
+                [
+                    (true, 1),
+                    (false, 1),
+                    (true, 3),
+                    (false, 3),
+                    (true, 4),
+                    (false, 4),
+                    (true, 1),
+                    (false, 1)
+                ]
+            );
+            for (_, _, x, y) in &edges[..7] {
+                assert!((i32::from(*x) * i32::from(height) - 95 * 120).abs() <= 10 * 120);
+                assert!((i32::from(*y) * i32::from(height) - 130 * 120).abs() <= 20 * 120);
+            }
+            let (_, _, x, y) = edges[7];
+            assert!((i32::from(x) * i32::from(height) - 145 * 120).abs() <= 10 * 120);
+            assert!((i32::from(y) * i32::from(height) - 150 * 120).abs() <= 20 * 120);
+            quit(&mut tty).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_view_desktop_input_respects_lock_and_keeps_human_turn_fresh() {
+        let Some(desktop) = Desktop::start() else {
+            return;
+        };
+        let mut tty = desktop.viewer(true, window(160, 120));
+        picture(&mut tty).await;
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .open(desktop.input_file("lock"))
+            .unwrap();
+        let flock = |operation| assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), operation) }, 0);
+        let human = desktop.input_file("human");
+        assert!(!human.exists());
+        flock(libc::LOCK_EX);
+        tty.master.write_all(b"a").unwrap();
+        tokio::time::timeout(Duration::from_millis(800), async {
+            while !human.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("human activity must precede the lock wait");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        desktop.assert_no_keys();
+        flock(libc::LOCK_UN);
+        desktop
+            .collect(1, |event| matches!(event, Event::KeyPress(_)).then_some(()))
+            .await;
+
+        flock(libc::LOCK_EX);
+        tty.master.write_all(b"b").unwrap();
+        tty.until(|output| contains(output, b"[agent busy: input dropped]"))
+            .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        flock(libc::LOCK_UN);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        desktop.assert_no_keys();
+
+        tty.master.write_all(b"\x1b[<0;15;12M").unwrap();
+        desktop
+            .collect(1, |event| {
+                matches!(event, Event::ButtonPress(_)).then_some(())
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(5150)).await;
+        let age = std::fs::metadata(&human)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap();
+        assert!(
+            age < Duration::from_secs(2),
+            "held drag stopped touching the human marker"
+        );
+        assert_ne!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        tty.master.write_all(b"\x1b[<0;15;12m").unwrap();
+        desktop
+            .collect(1, |event| {
+                matches!(event, Event::ButtonRelease(_)).then_some(())
+            })
+            .await;
+        quit(&mut tty).await;
+    }
+
+    #[tokio::test]
+    async fn stream_view_desktop_input_releases_on_resize_term_and_startup() {
+        let Some(desktop) = Desktop::start() else {
+            return;
+        };
+        let down = b"\x1b[<0;15;12M";
+        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGKILL] {
+            let mut tty = desktop.viewer(true, window(160, 120));
+            let saved = tty.original_termios;
+            picture(&mut tty).await;
+            tty.master.write_all(down).unwrap();
+            desktop
+                .collect(1, |event| {
+                    matches!(event, Event::ButtonPress(_)).then_some(())
+                })
+                .await;
+            if signal == libc::SIGTERM {
+                tty.resize(170, 140);
+                desktop
+                    .collect(1, |event| {
+                        matches!(event, Event::ButtonRelease(_)).then_some(())
+                    })
+                    .await;
+                tty.output.clear();
+                picture(&mut tty).await;
+                tty.master.write_all(down).unwrap();
+                desktop
+                    .collect(1, |event| {
+                        matches!(event, Event::ButtonPress(_)).then_some(())
+                    })
+                    .await;
+            }
+            tty.signal(signal);
+            let status = tty.finish().await;
+            if signal == libc::SIGKILL {
+                let mut replacement = desktop.viewer(true, window(160, 120));
+                picture(&mut replacement).await;
+                desktop
+                    .collect(1, |event| {
+                        matches!(event, Event::ButtonRelease(_)).then_some(())
+                    })
+                    .await;
+                quit(&mut replacement).await;
+            } else {
+                assert!(status.success());
+                desktop
+                    .collect(1, |event| {
+                        matches!(event, Event::ButtonRelease(_)).then_some(())
+                    })
+                    .await;
+                assert_termios(&tty, saved);
+                for mode in [b"\x1b[?1003l".as_slice(), b"\x1b[?1006l", b"\x1b[?2004l"] {
+                    assert!(contains(&tty.output, mode));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_view_desktop_input_unsafe_files_leave_the_picture_visible() {
+        use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+        let Some(desktop) = Desktop::start() else {
+            return;
+        };
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(desktop.input_directory())
+            .unwrap();
+        let lock = desktop.input_file("lock");
+        for symlink_case in [true, false] {
+            if symlink_case {
+                symlink(&desktop.authority, &lock).unwrap();
+            } else {
+                std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&lock)
+                    .unwrap();
+                std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let mut tty = desktop.viewer(true, window(160, 120));
+            picture(&mut tty).await;
+            tty.until(|output| {
+                contains(output, b"[desktop input unavailable: unsafe input files]")
+            })
+            .await;
+            tty.master.write_all(b"a").unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            desktop.assert_no_keys();
+            assert!(!desktop.input_file("human").exists());
+            quit(&mut tty).await;
+            std::fs::remove_file(&lock).unwrap();
+        }
+    }
 }

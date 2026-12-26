@@ -596,7 +596,13 @@ The default disposable session inactivity limit is 30 minutes.
 
 For a local X display, a human can run
 `agent-browser desktop view --display :N --xauthority PATH` in an interactive
-Sixel terminal. The viewer uses the explicit authority file and sends no input.
+Sixel terminal. The viewer uses the explicit authority file. A human can add
+`--input` for keyboard, mouse and bracketed paste while a fresh picture is
+visible. This requires XTEST and a safe input directory under
+`$XDG_RUNTIME_DIR`. Ctrl+] exits input mode and Ctrl+C goes to the desktop.
+The viewer restores its saved terminal settings and disables mouse modes
+1003 and 1006 and paste mode 2004. X clients that take over one second to read
+a temporary key mapping may show the wrong character.
 It refuses agent-marked environments just like `stream view`. Both viewers fit
 the pane and skip unchanged pictures. Desktop capture shows a pause message
 when it stops.
