@@ -48,6 +48,7 @@ const END: &[u8] = b"\x1b\\";
 const START: &[u8] = b"\x1bP";
 const CLEANUP: &[u8] = b"\x1b\\\x1b[2J\x1b[H\x1b[?25h";
 const PAUSE: &[u8] = b"[paused: no frames]";
+const RECONNECTING: &[u8] = b"[reconnecting]";
 
 fn cli(root: &Path) -> Command {
     let mut command = Command::new(VIEWER);
@@ -84,6 +85,10 @@ impl Pty {
     }
 
     fn spawn_command(command: &mut Command) -> Self {
+        Self::spawn_with_pty(command, false)
+    }
+
+    fn spawn_with_pty(command: &mut Command, controlling_terminal: bool) -> Self {
         let (mut master, mut slave) = (-1, -1);
         let size = window(160, 120);
         let result = unsafe {
@@ -108,8 +113,25 @@ impl Pty {
             unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
             0
         );
+        if controlling_terminal {
+            use std::os::unix::process::CommandExt;
+
+            command.stdin(slave.try_clone().unwrap());
+            // This affects only the fixture child. tmux needs a controlling TTY.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1
+                        || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) == -1
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        } else {
+            command.stdin(Stdio::null());
+        }
         let child = command
-            .stdin(Stdio::null())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave.try_clone().unwrap())
             .spawn()
@@ -365,19 +387,28 @@ async fn stream_view_endpoint_and_view_only_distinct_pixels() {
             .unwrap(),
         Message::Close(None)
     );
-    assert!(!pty.finish().await.success());
+    pty.until(|bytes| contains(bytes, RECONNECTING)).await;
+    assert!(contains(&pty.output, b"\x1b\\\x1b[2J\x1b[H[reconnecting]"));
+    let mut reconnected = pty.connect(&fixture).await;
+    reconnected.send(frame(3)).await.unwrap();
+    pty.until(|bytes| images(bytes).len() == 4).await;
+    pty.signal(libc::SIGTERM);
+    assert!(pty.finish().await.success());
     let rendered = images(&pty.output);
-    assert_eq!(rendered.len(), 3);
+    assert_eq!(rendered.len(), 4);
     for (index, image) in rendered.into_iter().enumerate() {
         assert_pixels(image, (160, 90), index as u8);
     }
     assert!(contains(&pty.output, CLEANUP));
-    assert!(contains(&pty.output, b"stream view: stream disconnected"));
-    let request = fixture.requests.try_recv().unwrap();
-    assert_eq!(request["action"], "stream_status");
-    assert_eq!(request["existing_only"], true);
-    assert_eq!(request["noLaunch"], true);
-    assert!(request.get("_agentBrowserRuntimeLaneConfig").is_none());
+    let initial = fixture.requests.try_recv().unwrap();
+    let resumed = fixture.requests.try_recv().unwrap();
+    assert_ne!(initial["id"], resumed["id"]);
+    for request in [initial, resumed] {
+        assert_eq!(request["action"], "stream_status");
+        assert_eq!(request["existing_only"], true);
+        assert_eq!(request["noLaunch"], true);
+        assert!(request.get("_agentBrowserRuntimeLaneConfig").is_none());
+    }
     assert!(fixture.requests.try_recv().is_err());
     assert_eq!(persisted(&fixture), before);
     assert!(
@@ -396,10 +427,9 @@ async fn stream_view_resize_and_sigterm_cleanup() {
     pty.until(|bytes| images(bytes).len() == 1).await;
     let before = pty.output.len();
     pty.resize(100, 100);
-    socket.send(frame(1)).await.unwrap();
     pty.until(|bytes| images(bytes).len() == 2).await;
     assert!(pty.output[before..].starts_with(CLEAR));
-    assert_pixels(images(&pty.output)[1], (100, 56), 1);
+    assert_pixels(images(&pty.output)[1], (100, 56), 0);
     pty.signal(libc::SIGTERM);
     assert_eq!(socket.next().await.unwrap().unwrap(), Message::Close(None));
     assert!(pty.finish().await.success());
@@ -500,59 +530,37 @@ async fn stream_view_interrupt_leaves_a_usable_terminal() {
 }
 
 #[tokio::test]
-async fn stream_view_stale_deadline_resets_and_fresh_frames_resume() {
+async fn stream_view_keeps_still_frame_past_legacy_stale_deadline() {
     let fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
-    let mut pty = Pty::spawn(&fixture, &["--stale-ms", "450"]);
+    let mut pty = Pty::spawn(&fixture, &["--stale-ms", "250"]);
     let mut socket = pty.connect(&fixture).await;
-    let first = Instant::now();
     socket.send(frame(0)).await.unwrap();
     pty.until(|bytes| images(bytes).len() == 1).await;
-    tokio::time::sleep_until(tokio::time::Instant::from_std(
-        first + Duration::from_millis(350),
-    ))
-    .await;
-    let second = Instant::now();
-    socket.send(frame(1)).await.unwrap();
-    pty.until(|bytes| images(bytes).len() == 2).await;
-    pty.until(|bytes| contains(bytes, PAUSE)).await;
-    assert!(second.elapsed() >= Duration::from_millis(430));
-    assert!(second.elapsed() <= Duration::from_millis(700));
-    assert!(contains(&pty.output, CLEAR));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let first = pty.output.len();
+    assert!(contains(&pty.output, b"] Last frame\x1b[2;1H\x1bP"));
+
+    // Wait through the old stale deadline plus its bounded clear window.
+    tokio::time::sleep(Duration::from_millis(550)).await;
     pty.read();
-    assert_eq!(images(&pty.output).len(), 2);
-    let fresh = Instant::now();
-    socket.send(frame(2)).await.unwrap();
-    pty.until(|bytes| images(bytes).len() == 3).await;
-    assert_pixels(images(&pty.output)[2], (160, 90), 2);
-    let after_render = pty.output.len();
-    pty.until(|bytes| contains(&bytes[after_render..], PAUSE))
-        .await;
-    assert!(fresh.elapsed() >= Duration::from_millis(430));
-    assert!(fresh.elapsed() <= Duration::from_millis(700));
-    assert_eq!(images(&pty.output).len(), 3);
-    drop(socket);
-    assert!(!pty.finish().await.success());
+    assert_eq!(pty.output.len(), first);
+    pty.resize(100, 100);
+    pty.until(|bytes| images(bytes).len() == 2).await;
+    assert_pixels(images(&pty.output)[1], (100, 56), 0);
+    let status_lines: Vec<_> = pty
+        .output
+        .split(|byte| *byte == b'[')
+        .filter_map(|chunk| chunk.get(..9).filter(|_| contains(chunk, b"] Last frame")))
+        .collect();
+    assert_eq!(status_lines.len(), 2);
+    assert_eq!(status_lines[0], status_lines[1]);
+    assert!(!contains(&pty.output, PAUSE));
+
+    pty.signal(libc::SIGINT);
+    assert!(pty.finish().await.success());
 }
 
 #[tokio::test]
-async fn stream_view_discards_expired_pending_frame_and_limits_burst() {
-    let fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
-    let mut pty = Pty::spawn(&fixture, &["--fps", "1", "--stale-ms", "250"]);
-    let mut socket = pty.connect(&fixture).await;
-    socket.send(frame(0)).await.unwrap();
-    pty.until(|bytes| images(bytes).len() == 1).await;
-    socket.send(frame(1)).await.unwrap();
-    pty.until(|bytes| contains(bytes, PAUSE)).await;
-    tokio::time::sleep(Duration::from_millis(850)).await;
-    pty.read();
-    assert_eq!(images(&pty.output).len(), 1);
-    socket.send(frame(2)).await.unwrap();
-    pty.until(|bytes| images(bytes).len() == 2).await;
-    assert_pixels(images(&pty.output)[1], (160, 90), 2);
-    drop(socket);
-    assert!(!pty.finish().await.success());
-
+async fn stream_view_limits_burst_to_requested_frame_rate() {
     let fixture = Fixture::new(Path::new(VIEWER)).await.unwrap();
     let mut pty = Pty::spawn(&fixture, &[]);
     let mut socket = pty.connect(&fixture).await;
@@ -564,7 +572,9 @@ async fn stream_view_discards_expired_pending_frame_and_limits_burst() {
     }
     tokio::time::sleep_until(first + Duration::from_secs(1)).await;
     drop(socket);
-    assert!(!pty.finish().await.success());
+    pty.until(|bytes| contains(bytes, RECONNECTING)).await;
+    pty.signal(libc::SIGINT);
+    assert!(pty.finish().await.success());
     assert!((2..=6).contains(&images(&pty.output).len()));
 }
 
@@ -580,8 +590,112 @@ fn stream_view_help_and_invalid_flag_exit_codes() {
     };
     let help = invoke(&["--help"]);
     assert!(help.status.success());
-    assert!(contains(&help.stdout, b"plus 250 ms"));
+    assert!(contains(&help.stdout, b"[reconnecting]"));
     let invalid = invoke(&["--fps", "0"]);
     assert_eq!(invalid.status.code(), Some(2));
     assert!(contains(&invalid.stderr, b"--fps must be"));
+}
+
+// Only the PM runs this test. Its two servers use an isolated private HOME
+// and explicitly named sockets rather than the user's tmux environment.
+#[tokio::test]
+#[ignore = "PM-only nested tmux execution on private sockets"]
+async fn stream_view_sixel_survives_two_nested_tmux_servers() {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+
+    struct Servers(PathBuf);
+
+    impl Servers {
+        fn tmux(&self, socket: &str) -> Command {
+            let mut command = Command::new("tmux");
+            command
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", &self.0)
+                .env("TERM", "xterm-256color")
+                .args(["-S"])
+                .arg(self.0.join(socket));
+            command
+        }
+    }
+
+    impl Drop for Servers {
+        fn drop(&mut self) {
+            for socket in ["inner", "outer"] {
+                if self.0.join(socket).exists() {
+                    let _ = self.tmux(socket).arg("kill-server").output();
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("ab-tmux-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
+        .unwrap();
+    let servers = Servers(path);
+    let write = |name, bytes: &[u8]| std::fs::write(servers.0.join(name), bytes).unwrap();
+    write("tmux.conf", b"set -g status off\nset -g default-terminal screen-256color\nset -as terminal-features 'xterm*:sixel'\nset -as terminal-features 'screen*:sixel'\nset -as terminal-features 'tmux*:sixel'\n");
+    write(
+        "outer.sh",
+        br#"exec tmux -S "$HOME/inner" -f "$HOME/tmux.conf" new-session /bin/sh "$HOME/inner.sh""#,
+    );
+    write(
+        "inner.sh",
+        br#"printf 'frame-ready\n'
+tmux -S "$HOME/inner" wait-for show-frame
+cat "$HOME/frame.six"
+exec sleep 20
+"#,
+    );
+    write("frame.six", include_bytes!("fixtures/stream_view_4x4.six"));
+    let mut launcher = servers.tmux("outer");
+    launcher
+        .arg("-f")
+        .arg(servers.0.join("tmux.conf"))
+        .args(["new-session", "/bin/sh"])
+        .arg(servers.0.join("outer.sh"));
+    let mut pty = Pty::spawn_with_pty(&mut launcher, true);
+    pty.until(|bytes| contains(bytes, b"frame-ready")).await;
+
+    for socket in ["outer", "inner"] {
+        let features = servers
+            .tmux(socket)
+            .args(["list-clients", "-F", "#{client_termfeatures}"])
+            .output()
+            .unwrap();
+        assert!(features.status.success(), "{socket}: {features:?}");
+        assert!(
+            !features.stdout.is_empty(),
+            "{socket} has no attached client"
+        );
+        if !String::from_utf8_lossy(&features.stdout)
+            .trim()
+            .split(',')
+            .any(|feature| feature == "sixel")
+        {
+            eprintln!("{socket} tmux client has no Sixel support");
+            return;
+        }
+    }
+    assert!(servers
+        .tmux("inner")
+        .args(["wait-for", "-S", "show-frame"])
+        .status()
+        .unwrap()
+        .success());
+    pty.until(|bytes| {
+        images(bytes)
+            .iter()
+            .filter_map(|image| icy_sixel::SixelImage::decode(image).ok())
+            .any(|image| {
+                let pixels = image.pixels.chunks_exact(4);
+                pixels.clone().any(|pixel| pixel == [255, 0, 0, 255])
+                    && pixels.clone().any(|pixel| pixel == [0, 255, 0, 255])
+            })
+    })
+    .await;
 }
