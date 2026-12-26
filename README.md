@@ -4022,14 +4022,18 @@ agent-browser --session test-s0 stream view
 ```
 
 In plain English: the pane displays the session's frames as images. Resize the
-pane to refit the next frame, or press Ctrl-C to return to the prompt.
-Use `stream view --help` for the frame rate, stale-frame limit, and fallback
-cell size. With tmux, enable Sixel for the matching outer terminal type, for
-example `set -as terminal-features 'xterm*:sixel'` on a Sixel-capable terminal.
+pane to refit the current image, or press Ctrl-C to return to the prompt.
+Use `stream view --help` for frame rate and fallback cell size. With tmux,
+enable Sixel for the client terminal type at each layer. For example, use
+`set -as terminal-features 'xterm*:sixel'` for a Sixel-capable outer terminal
+and add equivalent entries for `screen*` and `tmux*` in nested servers.
 For a retained managed session, enable streaming for that session and run
 `stream view`. The daemon authorizes the terminal connection, and the viewer
-shows the session’s active page until it closes or that page changes. Closing
-the last terminal viewer stops the screencast. Frames stay in memory.
+shows the session’s active page. On a still page it keeps the last image,
+with the local time of that frame above it. On disconnect or 30 seconds
+without a frame or pong, the viewer clears the image, shows `[reconnecting]`,
+and looks up the active page again. Closing the last terminal viewer stops
+the screencast. Frames stay in memory.
 For registered chromiumQ, run `tab list` on that session and then
 `chromiumq --check` before opening the viewer. A successful managed listing
 prepares the loopback stream when the session lane is missing.

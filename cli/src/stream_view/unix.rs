@@ -12,7 +12,9 @@ use tokio::io::unix::AsyncFd;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep_until, timeout, timeout_at, Instant};
-use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
+use tokio_tungstenite::tungstenite::{
+    handshake::client::Request, protocol::WebSocketConfig, Message,
+};
 
 use std::time::Duration;
 
@@ -26,6 +28,11 @@ const HIDE: &[u8] = b"\x1b[?25l";
 const END: &[u8] = b"\x1b\\";
 const CLEANUP: &[u8] = b"\x1b\\\x1b[2J\x1b[H\x1b[?25h";
 const PAUSED: &[u8] = b"\x1b\\\x1b[2J\x1b[H[paused: no frames]";
+const RECONNECTING: &[u8] = b"\x1b\\\x1b[2J\x1b[H[reconnecting]";
+const PING_INTERVAL: Duration = Duration::from_secs(10);
+const STREAM_IDLE: Duration = Duration::from_secs(30);
+const RETRY_INITIAL: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(5);
 const DISCONNECTED: &str = "stream view: stream disconnected";
 mod desktop;
 
@@ -37,7 +44,10 @@ struct Frame {
 }
 
 enum FramePixels {
-    Jpeg(String),
+    Jpeg {
+        data: String,
+        time: chrono::DateTime<chrono::Local>,
+    },
     Rgb(RgbImage),
 }
 
@@ -72,7 +82,7 @@ fn pixel_size(tmux: Option<Size>, pixels: Size, cells: Size, cell: Size) -> Opti
         })
 }
 
-async fn pane_pixels() -> Option<Size> {
+async fn pane_pixels(status_rows: u16) -> Option<Size> {
     std::env::var_os("TMUX").filter(|socket| !socket.is_empty())?;
     let pane = std::env::var("TMUX_PANE").ok()?;
     let mut command = tokio::process::Command::new("tmux");
@@ -101,15 +111,16 @@ async fn pane_pixels() -> Option<Size> {
         .collect::<Result<_, _>>()
         .ok()?;
     match sizes.as_slice() {
-        [cols, rows, width, height] => {
-            positive((cols.checked_mul(*width)?, rows.checked_mul(*height)?))
-        }
+        [cols, rows, width, height] => positive((
+            cols.checked_mul(*width)?,
+            rows.checked_sub(status_rows)?.checked_mul(*height)?,
+        )),
         _ => None,
     }
 }
 
-async fn terminal_size(cell: Size) -> Option<Size> {
-    let pane = pane_pixels().await;
+async fn terminal_size(fd: std::os::fd::RawFd, cell: Size, status_rows: u16) -> Option<Size> {
+    let pane = pane_pixels(status_rows).await;
     let mut size = libc::winsize {
         ws_row: 0,
         ws_col: 0,
@@ -117,11 +128,19 @@ async fn terminal_size(cell: Size) -> Option<Size> {
         ws_ypixel: 0,
     };
     // If the ioctl fails, zero dimensions naturally fall through.
-    unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+    unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) };
+    let rows = size.ws_row.saturating_sub(status_rows);
+    if status_rows != 0 {
+        if rows == 0 {
+            return pane;
+        }
+        size.ws_ypixel =
+            (u32::from(size.ws_ypixel) * u32::from(rows) / u32::from(size.ws_row)) as u16;
+    }
     pixel_size(
         pane,
         (size.ws_xpixel, size.ws_ypixel),
-        (size.ws_col, size.ws_row),
+        (size.ws_col, rows),
         cell,
     )
 }
@@ -141,8 +160,8 @@ type Raster = ((u32, u32), Vec<u8>);
 fn render(frame: &Frame, size: Size) -> Option<Raster> {
     let decoded;
     let rgb = match &frame.pixels {
-        FramePixels::Jpeg(jpeg) => {
-            decoded = decode_jpeg(jpeg)?;
+        FramePixels::Jpeg { data, .. } => {
+            decoded = decode_jpeg(data)?;
             &decoded
         }
         FramePixels::Rgb(rgb) => rgb,
@@ -180,11 +199,16 @@ fn sixel(image: &RgbImage) -> Vec<u8> {
         })
         .collect();
     let mut out = format!("\x1bP0;1;0q\"1;1;{width};{height}").into_bytes();
+    let mut registers = [0; COLORS];
+    let mut palette_len = 0;
     for (color, used) in image_colors.into_iter().enumerate() {
         if used {
+            let register = palette_len;
+            registers[color] = register;
+            palette_len += 1;
             write!(
                 &mut out,
-                "#{color};2;{};{};{}",
+                "#{register};2;{};{};{}",
                 (color / 36) * 20,
                 ((color / 6) % 6) * 20,
                 (color % 6) * 20
@@ -193,7 +217,7 @@ fn sixel(image: &RgbImage) -> Vec<u8> {
         }
     }
     let width = width as usize;
-    let mut masks = vec![vec![0_u8; width]; COLORS];
+    let mut masks = vec![vec![0_u8; width]; palette_len];
     for (band, rows) in indices.chunks(6 * width).enumerate() {
         if band != 0 {
             out.push(b'-');
@@ -201,11 +225,12 @@ fn sixel(image: &RgbImage) -> Vec<u8> {
         let mut extents = [0; COLORS];
         for (row, pixels) in rows.chunks(width).enumerate() {
             for (column, color) in pixels.iter().copied().enumerate() {
-                masks[color][column] |= 1 << row;
-                extents[color] = extents[color].max(column + 1);
+                let register = registers[color];
+                masks[register][column] |= 1 << row;
+                extents[register] = extents[register].max(column + 1);
             }
         }
-        for (color, extent) in extents.into_iter().enumerate() {
+        for (color, extent) in extents.into_iter().take(palette_len).enumerate() {
             if extent != 0 {
                 write!(&mut out, "#{color}").unwrap();
                 let pixels = &mut masks[color][..extent];
@@ -261,9 +286,7 @@ async fn write_bytes(terminal: &AsyncFd<File>, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn viewer_request(
-    status: &serde_json::Value,
-) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, LookupFailure> {
+pub(crate) fn viewer_request(status: &serde_json::Value) -> Result<Request, LookupFailure> {
     use crate::native::stream::{TERMINAL_PATH, TERMINAL_TICKET_HEADER};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -300,9 +323,7 @@ pub(crate) fn viewer_request(
     Ok(request)
 }
 
-fn response_request(
-    response: crate::connection::Response,
-) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, LookupFailure> {
+fn response_request(response: crate::connection::Response) -> Result<Request, LookupFailure> {
     if !response.success {
         return Err(response
             .error
@@ -314,29 +335,40 @@ fn response_request(
 }
 
 async fn connect_and_read(
-    endpoint: tokio_tungstenite::tungstenite::handshake::client::Request,
-    frames: watch::Sender<Option<Arc<Frame>>>,
-    mut shutdown: oneshot::Receiver<()>,
+    endpoint: Request,
+    frames: &watch::Sender<Option<Arc<Frame>>>,
+    ping_interval: Duration,
+    idle_limit: Duration,
+    shutdown: &mut oneshot::Receiver<()>,
 ) -> Result<(), &'static str> {
     let config = WebSocketConfig {
         max_message_size: Some(MESSAGE_LIMIT),
         max_frame_size: Some(MESSAGE_LIMIT),
         ..Default::default()
     };
-    let (mut socket, _) = timeout(
-        CONNECTION_LIMIT,
-        tokio_tungstenite::connect_async_with_config(endpoint, Some(config), false),
-    )
-    .await
-    .map_err(|_| DISCONNECTED)?
-    .map_err(|_| DISCONNECTED)?;
+    let (mut socket, _) = tokio::select! {
+        biased;
+        _ = &mut *shutdown => return Ok(()),
+        result = timeout(
+            CONNECTION_LIMIT,
+            tokio_tungstenite::connect_async_with_config(endpoint, Some(config), false),
+        ) => result.map_err(|_| DISCONNECTED)?.map_err(|_| DISCONNECTED)?,
+    };
 
+    let mut ping_at = Instant::now() + ping_interval;
+    let mut idle_at = Instant::now() + idle_limit;
     loop {
         tokio::select! {
             biased;
-            _ = &mut shutdown => {
-                let _ = timeout(WRITE_LIMIT, socket.send(Message::Close(None))).await;
+            _ = &mut *shutdown => {
+                let _ = timeout(CLEAR_LIMIT, socket.send(Message::Close(None))).await;
                 return Ok(());
+            }
+            _ = sleep_until(idle_at) => return Err(DISCONNECTED),
+            _ = sleep_until(ping_at) => {
+                timeout(WRITE_LIMIT, socket.send(Message::Ping(Vec::new())))
+                    .await.map_err(|_| DISCONNECTED)?.map_err(|_| DISCONNECTED)?;
+                ping_at = Instant::now() + ping_interval;
             }
             message = socket.next() => {
                 let received = Instant::now();
@@ -350,10 +382,15 @@ async fn connect_and_read(
                         }
                         if let Ok(Envelope { kind, data: Some(jpeg) }) = serde_json::from_str(&text) {
                             if kind == "frame" {
-                                frames.send_replace(Some(Arc::new(Frame { received, pixels: FramePixels::Jpeg(jpeg) })));
+                                idle_at = received + idle_limit;
+                                frames.send_replace(Some(Arc::new(Frame {
+                                    received,
+                                    pixels: FramePixels::Jpeg { data: jpeg, time: chrono::Local::now() },
+                                })));
                             }
                         }
                     }
+                    Some(Ok(Message::Pong(_))) => idle_at = received + idle_limit,
                     Some(Ok(Message::Ping(_))) => {
                         // Tungstenite queues the required Pong.
                         timeout(WRITE_LIMIT, socket.flush()).await.map_err(|_| DISCONNECTED)?
@@ -371,23 +408,92 @@ async fn connect_and_read(
     }
 }
 
+async fn lookup(session: Arc<str>) -> Result<Request, LookupFailure> {
+    let task = tokio::task::spawn_blocking(move || crate::connection::stream_view_status(&session));
+    timeout(CONNECTION_LIMIT, task)
+        .await
+        .map_err(|_| LookupFailure::Transport)?
+        .map_err(|_| LookupFailure::LookupUnavailable)?
+        .and_then(response_request)
+}
+
+fn retryable(reason: LookupFailure) -> bool {
+    matches!(
+        reason,
+        LookupFailure::RetainedTargetChanged
+            | LookupFailure::RetainedTargetUnavailable
+            | LookupFailure::LaneAbsent
+            | LookupFailure::StreamAbsent
+            | LookupFailure::StreamShuttingDown
+            | LookupFailure::LookupUnavailable
+            | LookupFailure::Transport
+    )
+}
+
+async fn follow_stream<F>(
+    mut endpoint: Request,
+    frames: watch::Sender<Option<Arc<Frame>>>,
+    mut lookup: impl FnMut() -> F,
+    mut shutdown: oneshot::Receiver<()>,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<Request, LookupFailure>>,
+{
+    let mut delay = RETRY_INITIAL;
+    loop {
+        let started = Instant::now();
+        if connect_and_read(endpoint, &frames, PING_INTERVAL, STREAM_IDLE, &mut shutdown)
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if frames.send_replace(None).is_some() || started.elapsed() >= STREAM_IDLE {
+            delay = RETRY_INITIAL;
+        }
+        loop {
+            let retry = async {
+                tokio::time::sleep(delay).await;
+                lookup().await
+            };
+            let result = tokio::select! {
+                biased;
+                _ = &mut shutdown => return Ok(()),
+                result = retry => result,
+            };
+            delay = (delay * 2).min(RETRY_MAX);
+            match result {
+                Ok(request) => {
+                    endpoint = request;
+                    break;
+                }
+                Err(reason) if retryable(reason) => continue,
+                Err(reason) => return Err(reason.to_string()),
+            }
+        }
+    }
+}
+
 pub(super) async fn view(session: String, options: Options) -> Result<(), String> {
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
     let mut terminate = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
+    let session: Arc<str> = session.into();
     let endpoint = tokio::select! {
         biased;
         _ = interrupt.recv() => return Ok(()),
         _ = terminate.recv() => return Ok(()),
-        result = timeout(CONNECTION_LIMIT, tokio::task::spawn_blocking(move || {
-            crate::connection::stream_view_status(&session)
-        })) => {
-            result.map_err(|_| LookupFailure::Transport.to_string())?
-                .map_err(|_| LookupFailure::LookupUnavailable.to_string())?
-                .and_then(response_request)
-                .map_err(|reason| reason.to_string())?
-        }
+        result = lookup(session.clone()) => result.map_err(|reason| reason.to_string())?,
     };
-    show(Source::Stream(endpoint), options, interrupt, terminate).await
+    show(
+        Source::Stream {
+            endpoint: Box::new(endpoint),
+            session,
+        },
+        options,
+        interrupt,
+        terminate,
+    )
+    .await
 }
 
 pub(super) async fn desktop_view(desktop: DesktopOptions, options: Options) -> Result<(), String> {
@@ -397,7 +503,10 @@ pub(super) async fn desktop_view(desktop: DesktopOptions, options: Options) -> R
 }
 
 enum Source {
-    Stream(tokio_tungstenite::tungstenite::handshake::client::Request),
+    Stream {
+        endpoint: Box<Request>,
+        session: Arc<str>,
+    },
     Desktop(DesktopOptions),
 }
 
@@ -407,37 +516,55 @@ async fn show(
     mut interrupt: tokio::signal::unix::Signal,
     mut terminate: tokio::signal::unix::Signal,
 ) -> Result<(), String> {
-    let terminal_error = match source {
-        Source::Stream(_) => "stream view: could not open stdout terminal",
-        Source::Desktop(_) => "desktop_view_terminal_unavailable",
+    let stream = matches!(source, Source::Stream { .. });
+    let terminal_error = if stream {
+        "stream view: could not open stdout terminal"
+    } else {
+        "desktop_view_terminal_unavailable"
     };
     let terminal = open_terminal().map_err(|_| terminal_error)?;
     let resize = signal(SignalKind::window_change()).map_err(|error| error.to_string())?;
     let (tx, rx) = watch::channel(None);
     let (stop, shutdown) = oneshot::channel();
-    // Keep the sender alive until the producer's result has been observed.
-    let (mut worker, disconnected) = match source {
-        Source::Stream(endpoint) => (
-            tokio::spawn(connect_and_read(endpoint, tx.clone(), shutdown)),
-            DISCONNECTED,
-        ),
-        Source::Desktop(desktop) => (
-            tokio::spawn(desktop::capture(desktop, options.fps, tx.clone(), shutdown)),
-            desktop::DISCONNECTED,
-        ),
-    };
 
+    // Retain the sender until the worker result is observed.
+    let (mut worker, disconnected) = match source {
+        Source::Stream { endpoint, session } => {
+            let frames = tx.clone();
+            (
+                tokio::spawn(follow_stream(
+                    *endpoint,
+                    frames,
+                    move || lookup(session.clone()),
+                    shutdown,
+                )),
+                DISCONNECTED,
+            )
+        }
+        Source::Desktop(desktop) => {
+            let frames = tx.clone();
+            let fps = options.fps;
+            (
+                tokio::spawn(async move {
+                    desktop::capture(desktop, fps, frames, shutdown)
+                        .await
+                        .map_err(str::to_string)
+                }),
+                desktop::DISCONNECTED,
+            )
+        }
+    };
     let result = tokio::select! {
         biased;
         _ = interrupt.recv() => Ok(()),
         _ = terminate.recv() => Ok(()),
-        result = &mut worker => result.unwrap_or(Err(disconnected)),
-        result = display(&terminal, resize, rx, options) => result,
+        result = &mut worker => result.unwrap_or_else(|_| Err(disconnected.into())),
+        result = display(&terminal, resize, rx, options, stream) => result.map_err(str::to_string),
     };
     let _ = stop.send(());
     let cleanup = bounded_write(WRITE_LIMIT, async {
         write_bytes(&terminal, CLEANUP).await?;
-        if result == Err(BLOCKED) {
+        if result.as_ref().is_err_and(|error| error == BLOCKED) {
             write_bytes(&terminal, b"terminal output blocked\r\n").await?;
         }
         Ok(())
@@ -446,7 +573,7 @@ async fn show(
     if !worker.is_finished() {
         let _ = timeout(WRITE_LIMIT, &mut worker).await;
     }
-    cleanup.and(result).map_err(str::to_string)
+    cleanup.map_err(str::to_string).and(result)
 }
 
 async fn display(
@@ -454,16 +581,21 @@ async fn display(
     mut resize: tokio::signal::unix::Signal,
     mut frames: watch::Receiver<Option<Arc<Frame>>>,
     options: Options,
+    stream: bool,
 ) -> Result<(), &'static str> {
+    use std::os::fd::AsRawFd;
+
+    let fd = terminal.get_ref().as_raw_fd();
     bounded_write(WRITE_LIMIT, write_bytes(terminal, HIDE)).await?;
     let interval = Duration::from_secs_f64(1.0 / options.fps as f64);
     let mut next_render = Instant::now();
     let mut pending: Option<Arc<Frame>> = None;
+    let mut last_frame = None;
     let mut deadline = None;
     let mut clear = true;
     let mut last_size = None;
     let mut resize_generation = 0_u64;
-    type Rendered = (Instant, u64, Raster);
+    type Rendered = (Option<Instant>, u64, Raster, Arc<Frame>);
     let mut jobs = tokio::task::JoinSet::<Option<Rendered>>::new();
     loop {
         let tick = (pending.is_some() && jobs.is_empty()).then_some(next_render);
@@ -489,34 +621,51 @@ async fn display(
             _ = resize.recv() => {
                 resize_generation += 1;
                 clear = true;
+                if stream {
+                    pending = last_frame.clone();
+                }
             }
             changed = frames.changed() => {
                 changed.map_err(|_| DISCONNECTED)?;
                 pending = frames.borrow_and_update().clone();
-                if let Some(frame) = &pending {
+                if stream {
+                    last_frame = pending.clone();
+                    if pending.is_none() {
+                        resize_generation += 1;
+                        jobs.abort_all();
+                        clear = true;
+                        bounded_write(CLEAR_LIMIT, write_bytes(terminal, RECONNECTING)).await?;
+                    }
+                } else if let Some(frame) = &pending {
                     deadline = Some(frame.received + options.stale);
                 }
             }
             Some(result) = jobs.join_next() => {
-                let Ok(Some((expires, generation, (size, image)))) = result else {
+                let Ok(Some((expires, generation, (size, image), frame))) = result else {
                     continue;
                 };
-                if Instant::now() >= expires || generation != resize_generation {
+                if expires.is_some_and(|at| Instant::now() >= at) || generation != resize_generation {
                     continue;
                 }
                 let prefix = if clear || last_size != Some(size) { CLEAR } else { HOME };
                 let operation = async {
                     write_bytes(terminal, prefix).await?;
+                    if let FramePixels::Jpeg { time, .. } = &frame.pixels {
+                        let status = format!("[{}] Last frame", time.format("%H:%M:%S"));
+                        write_bytes(terminal, status.as_bytes()).await?;
+                        write_bytes(terminal, b"\x1b[2;1H").await?;
+                    }
                     write_bytes(terminal, &image).await
                 };
                 // Recheck age before drawing and cancel even a partial DCS
                 // at the frame's own deadline.
                 next_render = Instant::now() + interval;
-                match timeout_at(expires, bounded_write(WRITE_LIMIT, operation)).await {
+                let output_deadline = expires.unwrap_or_else(|| Instant::now() + WRITE_LIMIT * 2);
+                match timeout_at(output_deadline, bounded_write(WRITE_LIMIT, operation)).await {
                     Ok(result) => result?,
                     Err(_) => {
                         bounded_write(CLEAR_LIMIT, write_bytes(terminal, PAUSED)).await?;
-                        if deadline.is_some_and(|deadline| deadline <= expires) {
+                        if deadline.is_some_and(|deadline| deadline <= output_deadline) {
                             deadline = None;
                         }
                         clear = true;
@@ -528,15 +677,17 @@ async fn display(
             }
             _ = timer(tick) => {
                 let frame = pending.take().expect("render timer requires a pending frame");
-                let expires = frame.received + options.stale;
-                if Instant::now() >= expires {
+                let expires = (!stream).then_some(frame.received + options.stale);
+                if expires.is_some_and(|at| Instant::now() >= at) {
                     continue;
                 }
                 let generation = resize_generation;
                 jobs.spawn(async move {
-                    let size = terminal_size(options.cell).await?;
-                    let raster = tokio::task::spawn_blocking(move || render(&frame, size)).await.ok()??;
-                    Some((expires, generation, raster))
+                    let size = terminal_size(fd, options.cell, u16::from(stream)).await?;
+                    tokio::task::spawn_blocking(move || {
+                        let raster = render(&frame, size)?;
+                        Some((expires, generation, raster, frame))
+                    }).await.ok()?
                 });
             }
         }
@@ -645,6 +796,22 @@ mod tests {
     }
 
     #[test]
+    fn stream_view_sparse_sixel_has_no_undefined_registers() {
+        let image = RgbImage::from_fn(2, 1, |x, _| image::Rgb([x as u8 * 255; 3]));
+        let encoded = sixel(&image);
+        let text = std::str::from_utf8(&encoded).unwrap();
+        let registers: Vec<_> = text
+            .split('#')
+            .skip(1)
+            .filter_map(|command| command.split_once(";2;"))
+            .map(|(index, _)| index.parse::<usize>().unwrap())
+            .collect();
+        assert_eq!(registers, [0, 1]);
+        let decoded = icy_sixel::SixelImage::decode(&encoded).unwrap();
+        assert_eq!(&decoded.pixels[..8], &[0, 0, 0, 255, 255, 255, 255, 255]);
+    }
+
+    #[test]
     fn stream_view_sixel_golden() {
         let image = RgbImage::from_fn(4, 4, |x, _| {
             image::Rgb(if x < 2 { [255, 0, 0] } else { [0, 255, 0] })
@@ -659,6 +826,119 @@ mod tests {
         assert!(decoded.pixels[4 * 4 * 4..]
             .chunks_exact(4)
             .all(|pixel| pixel[3] == 0));
+    }
+
+    #[tokio::test]
+    async fn stream_view_switch_uses_fresh_tickets_and_stops_on_auth_failure() {
+        use crate::native::stream::TERMINAL_TICKET_HEADER;
+        use serde_json::json;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let request = |ticket: &str| {
+            response_request(crate::connection::Response {
+                success: true,
+                data: Some(json!({"enabled": true, "port": port, "terminalTicket": ticket})),
+                ..Default::default()
+            })
+        };
+        let first = "1".repeat(32);
+        let second = "2".repeat(32);
+        let endpoint = request(&first).unwrap();
+        let mut responses = [
+            Err(LookupFailure::RetainedTargetUnavailable),
+            Err(LookupFailure::RetainedTargetChanged),
+            request(&second),
+            Err(LookupFailure::Auth),
+        ]
+        .into_iter();
+        let (tx, mut rx) = watch::channel::<Option<Arc<Frame>>>(None);
+        let (_stop, shutdown) = oneshot::channel();
+        let server = async {
+            for (ticket, frame) in [(first, "first"), (second, "second")] {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut socket =
+                    tokio_tungstenite::accept_hdr_async(tcp, |req: &Request, res: Response| {
+                        assert_eq!(req.headers()[TERMINAL_TICKET_HEADER], ticket);
+                        Ok(res)
+                    })
+                    .await
+                    .unwrap();
+                socket
+                    .send(Message::Text(
+                        json!({"type":"frame", "data":frame}).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                let displayed = rx.wait_for(Option::is_some).await.unwrap().clone().unwrap();
+                assert!(
+                    matches!(&displayed.pixels, FramePixels::Jpeg { data, .. } if data == frame)
+                );
+                socket.send(Message::Close(None)).await.unwrap();
+                drop(rx.wait_for(Option::is_none).await.unwrap());
+            }
+        };
+        timeout(Duration::from_secs(8), async {
+            let (result, ()) = tokio::join!(
+                follow_stream(
+                    endpoint,
+                    tx,
+                    || std::future::ready(responses.next().unwrap()),
+                    shutdown
+                ),
+                server,
+            );
+            assert_eq!(result.unwrap_err(), "stream view: auth");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_view_pongs_keep_a_quiet_socket_open_until_idle() {
+        use serde_json::json;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = viewer_request(&json!({
+            "enabled": true,
+            "port": listener.local_addr().unwrap().port(),
+        }))
+        .unwrap();
+        let (frames, _rx) = watch::channel(None);
+        let (_stop, mut shutdown) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            // Stay connected for longer than one idle window with only pongs.
+            for _ in 0..5 {
+                assert!(matches!(websocket.next().await, Some(Ok(Message::Ping(_)))));
+                websocket.flush().await.unwrap();
+            }
+            // Hold the underlying connection open without reading further pings.
+            // Dropping the TCP socket would test EOF instead of idle detection.
+            let _ = wait.await;
+        };
+        let client = async {
+            let result = connect_and_read(
+                endpoint,
+                &frames,
+                Duration::from_millis(75),
+                Duration::from_millis(300),
+                &mut shutdown,
+            )
+            .await;
+            release.send(()).unwrap();
+            assert_eq!(result, Err(DISCONNECTED));
+        };
+        timeout(Duration::from_secs(4), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

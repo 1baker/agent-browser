@@ -64,6 +64,7 @@ impl std::fmt::Display for LookupFailure {
 
 struct Options {
     fps: u64,
+    // Only desktop capture expires displayed frames. Stream accepts the flag for compatibility.
     stale: Duration,
     cell: (u16, u16),
 }

@@ -602,8 +602,10 @@ It refuses agent-marked environments just like `stream view`.
 `agent-browser stream view` is an operator command for an interactive Sixel
 terminal. Its frames are human-only. The viewer refuses agent-marked
 environments and non-TTY stdout. On an enabled retained managed session, it
-uses the authenticated daemon lookup to display the active page. Closing the
-last viewer stops the screencast. For registered chromiumQ, the operator runs managed `tab list`
+uses the authenticated daemon lookup to display the active page. It retains
+the last image on a still page and shows its local frame time. On a dropped
+connection it clears the image and looks up the active page again. Closing
+the last viewer stops the screencast. For registered chromiumQ, the operator runs managed `tab list`
 for the session, then `chromiumq --check`, before opening the viewer. For
 troubleshooting, use the reason printed by the viewer and the list in
 `stream view --help`. For agent observations, use the browser

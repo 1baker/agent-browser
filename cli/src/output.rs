@@ -7160,11 +7160,15 @@ agent-browser stream view - Human-only viewing in an interactive Sixel terminal
 Usage:
   agent-browser --session test-s0 stream view [--fps 1-15] [--stale-ms 250-5000] [--cell-px WxH]
 
-Defaults: --fps 5, --stale-ms 1500, --cell-px 10x20 (each dimension 4-64).
+Defaults: --fps 5, --cell-px 10x20 (each dimension 4-64).
+--stale-ms is accepted for compatibility and affects only desktop view.
 Use the same build as the session daemon. Press Ctrl-C to exit.
-A resize refits the next frame to the pane.
-After the last frame, the viewer clears the image and shows a pause message
-by --stale-ms plus 250 ms when terminal output is writable.
+The viewer keeps the last frame and shows its local receipt time above the
+image. Resizing refits that frame even if the page is still.
+If the stream closes or goes 30 seconds without a frame or pong, the viewer
+clears the image, shows [reconnecting], and retries with fresh authorization.
+Pings are sent every 10 seconds. Retry delays increase from 250 ms to 5 s.
+The first lookup and later permanent lookup failures print the reason code.
 Frames are human-only. The viewer requires TTY stdout and refuses environments
 with variables named CODEX_* (including CODEX_OPS_CALLER) or CLAUDE_CODE*.
 The viewer sends no input.
