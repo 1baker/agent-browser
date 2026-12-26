@@ -5585,6 +5585,29 @@ mod tests {
             }).await.expect("retained tab list succeeded but the viewer did not receive a frame with an active screencast");
         }
 
+        // Control messages can share the socket with the latest picture.
+        async fn receive_control(
+            viewer: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+            jpeg: &[u8],
+        ) -> Message {
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    match viewer.next().await.unwrap().unwrap() {
+                        Message::Text(text) => {
+                            let frame: Value = serde_json::from_str(&text).unwrap();
+                            let payload = base64::engine::general_purpose::STANDARD
+                                .decode(frame["data"].as_str().unwrap())
+                                .unwrap();
+                            assert_eq!(payload, jpeg);
+                        }
+                        control => return control,
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        }
+
         fn assert_frames_not_persisted(root: &Path, jpeg: &[u8], encoded: &[u8]) {
             for entry in fs::read_dir(root).unwrap() {
                 let entry = entry.unwrap();
@@ -5707,14 +5730,10 @@ mod tests {
         .await
         .unwrap();
         receive_frame(&mut second, &jpeg).await;
-        // The original subscription must still be active after expiry.
+        // The original subscription stays active after expiry.
         viewer.send(Message::Ping(vec![17])).await.unwrap();
         assert_eq!(
-            timeout(Duration::from_secs(3), viewer.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap(),
+            receive_control(&mut viewer, &jpeg).await,
             Message::Pong(vec![17])
         );
         viewer
@@ -5725,11 +5744,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let closed = timeout(Duration::from_secs(3), viewer.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let closed = receive_control(&mut viewer, &jpeg).await;
         let Message::Close(Some(close)) = closed else {
             panic!("input was not rejected");
         };
