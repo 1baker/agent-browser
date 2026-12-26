@@ -754,15 +754,18 @@ exec "$VIEWER_FIXTURE_BIN" --session "$VIEWER_FIXTURE_SESSION" stream view --cel
     // fixture passes the viewer the same 20 px fallback.
     assert!(matches!(cells.as_str(), "" | "0" | "20"), "{cells}");
 
-    let before: usize = servers
-        .check(&["display-message", "-p", "#{history_size}"])
-        .parse()
-        .unwrap();
+    let history_size = || {
+        servers
+            .check(&["display-message", "-p", "#{history_size}"])
+            .parse::<usize>()
+            .unwrap()
+    };
     let capture = servers.0.join("pane-output");
     servers.check(&["pipe-pane", r#"cat > "$HOME/pane-output""#]);
     servers.check(&["wait-for", "-S", "show-frame"]);
     let mut socket = pty.connect(&fixture).await;
-    for index in 0..10 {
+    let mut before = None;
+    for index in 0..=10 {
         let mut random = 1_u32 + index;
         let noise = image::RgbImage::from_fn(1000, 400, |x, _| {
             if x >= 330 {
@@ -801,12 +804,14 @@ exec "$VIEWER_FIXTURE_BIN" --session "$VIEWER_FIXTURE_SESSION" stream view --cel
             assert!(Instant::now() < deadline, "frame {index} did not arrive");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        if index == 0 {
+            // The first draw clears the prefilled pane. Measure history only
+            // after tmux has processed that complete picture.
+            before = Some(history_size());
+        }
     }
-    // Round-trip a command after tmux has received the final complete frame.
-    let after: usize = servers
-        .check(&["display-message", "-p", "#{history_size}"])
-        .parse()
-        .unwrap();
+    let before = before.expect("initial picture must establish the history baseline");
+    let after = history_size();
     eprintln!("nested tmux history_size: {before} -> {after}");
     assert_eq!(after, before);
 }
