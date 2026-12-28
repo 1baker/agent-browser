@@ -225,50 +225,69 @@ fn restricted_headless_browser_e2e() {
 
     let page = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", page.local_addr().unwrap());
+    let redirect = format!(
+        "http://localhost:{}/refused",
+        page.local_addr().unwrap().port()
+    );
     std::thread::spawn(move || {
-        let body = r#"<!doctype html><main><p>fixturequartz</p><button id="change" onclick="this.textContent='Finished'">Change</button></main>"#;
+        let body = r#"<!doctype html><main><p>fixturequartz</p><input id="field" oninput="document.querySelector('#filled').textContent=this.value"><p id="filled"></p><button id="change" onclick="this.textContent='Finished'">Change</button></main>"#;
         for mut request in page.incoming().map_while(Result::ok) {
             let _ = request.set_read_timeout(Some(Duration::from_secs(2)));
             let mut input = [0_u8; 4096];
-            if request.read(&mut input).is_ok() {
+            if let Ok(size) = request.read(&mut input) {
+                if input[..size].starts_with(b"GET /redirect ") {
+                    let _ = write!(request, "HTTP/1.1 302 Found\r\nLocation: {redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
                 let _ = write!(request, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-browser"))
-        .args(["mcp", "serve-restricted", "--allow-local-origin", &origin])
-        .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("HOME", &home)
-        .env("AGENT_BROWSER_HOME", &rules)
-        .env("AGENT_BROWSER_SOCKET_DIR", &sockets)
-        .env("AGENT_BROWSER_EXECUTABLE_PATH", chrome)
-        .env("TMPDIR", &scratch)
-        .env("XDG_CONFIG_HOME", home.join("config"))
-        .env("XDG_CACHE_HOME", home.join("cache"))
-        .env("XDG_RUNTIME_DIR", &sockets)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let stdout = child.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if sender.send(line).is_err() {
-                break;
+    let start = || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agent-browser"))
+            .args(["mcp", "serve-restricted", "--allow-local-origin", &origin])
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("AGENT_BROWSER_HOME", &rules)
+            .env("AGENT_BROWSER_SOCKET_DIR", &sockets)
+            .env("AGENT_BROWSER_EXECUTABLE_PATH", &chrome)
+            .env("AGENT_BROWSER_RUNTIME_HOST", "1")
+            .env("TMPDIR", &scratch)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env("XDG_RUNTIME_DIR", &sockets)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let stdout = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
+                }
             }
-        }
-    });
-    let mut count = 0;
-    let mut call = |name: &str, args: Value| {
-        count += 1;
+        });
+        (child, input, receiver, 0_u64)
+    };
+    let request = |server: &mut (
+        _,
+        std::process::ChildStdin,
+        std::sync::mpsc::Receiver<String>,
+        u64,
+    ),
+                   name: &str,
+                   args: Value| {
+        let (_, input, receiver, count) = server;
+        *count += 1;
         writeln!(
             input,
             "{}",
-            json!({"jsonrpc":"2.0","id":count,"method":"tools/call",
+            json!({"jsonrpc":"2.0","id":*count,"method":"tools/call",
             "params":{"name":name,"arguments":args}})
         )
         .unwrap();
@@ -276,10 +295,15 @@ fn restricted_headless_browser_e2e() {
             .recv_timeout(Duration::from_secs(90))
             .expect("bounded MCP response");
         let reply: Value = serde_json::from_str(&wire).unwrap();
-        assert_eq!(reply["id"], count);
+        assert_eq!(reply["id"], *count);
+        reply
+    };
+    let contents = |reply: Value| {
         assert!(reply.get("error").is_none(), "{reply}");
         reply["result"]["content"].clone()
     };
+    let mut first = start();
+    let mut call = |name: &str, args: Value| contents(request(&mut first, name, args));
     let opened = call(
         "browser_open",
         json!({"taskKey":"e2e","taskName":"Local page","url":origin}),
@@ -308,7 +332,90 @@ fn restricted_headless_browser_e2e() {
     assert!(call("browser_snapshot", json!({"taskId":task}))
         .to_string()
         .contains("Finished"));
-    call("browser_close", json!({"taskId":task}));
+    call(
+        "browser_fill",
+        json!({"taskId":task,"selector":"#field","value":"Filled fixture"}),
+    );
+    assert!(call("browser_snapshot", json!({"taskId":task}))
+        .to_string()
+        .contains("Filled fixture"));
+    let redirect_url = format!("{origin}/redirect");
+    let redirected = request(
+        &mut first,
+        "browser_navigate",
+        json!({"taskId":task,"url":redirect_url}),
+    );
+    assert_eq!(
+        redirected["error"]["data"]["message"],
+        "restricted_address_unavailable"
+    );
+    let refused = request(&mut first, "browser_snapshot", json!({"taskId":task}));
+    assert_eq!(
+        refused["error"]["data"]["message"],
+        "restricted_address_unavailable"
+    );
+    contents(request(
+        &mut first,
+        "browser_navigate",
+        json!({"taskId":task,"url":origin}),
+    ));
+
+    let mut second = start();
+    let foreign = request(&mut second, "browser_snapshot", json!({"taskId":task}));
+    assert_eq!(
+        foreign["error"]["data"]["message"],
+        "restricted_task_not_owned"
+    );
+    let peer = contents(request(
+        &mut second,
+        "browser_open",
+        json!({"taskKey":"e2e","taskName":"Peer","url":origin}),
+    ));
+    let peer: Value = serde_json::from_str(peer[0]["text"].as_str().unwrap()).unwrap();
+    let third = request(
+        &mut first,
+        "browser_open",
+        json!({"taskKey":"third","taskName":"Third","url":origin}),
+    );
+    assert_eq!(third["error"]["data"]["message"], "restricted_task_limit");
+
+    let owned_browser_count = || {
+        let profile = format!(
+            "--user-data-dir={}/.agent-browser/service/disposable-profiles/",
+            home.display()
+        );
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
+            .filter(|argv| {
+                argv.split(|byte| *byte == 0)
+                    .any(|arg| arg.starts_with(profile.as_bytes()))
+            })
+            .count()
+    };
+    assert!(
+        owned_browser_count() >= 2,
+        "both disposable browser processes must be observable"
+    );
+    let (mut child, input, _, _) = first;
     drop(input);
     assert!(child.wait().unwrap().success());
+    contents(request(
+        &mut second,
+        "browser_snapshot",
+        json!({"taskId":peer["taskId"]}),
+    ));
+    let (mut child, input, _, _) = second;
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while owned_browser_count() != 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        owned_browser_count(),
+        0,
+        "browser process remained after closing both inputs"
+    );
 }

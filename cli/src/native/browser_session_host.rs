@@ -7840,6 +7840,8 @@ mod tests {
         navigation_attempts: std::rc::Rc<std::cell::Cell<u32>>,
         acknowledgements: std::rc::Rc<std::cell::Cell<u32>>,
         owner_url_observations: std::rc::Rc<std::cell::Cell<u32>>,
+        restricted_commands: Option<std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>>>,
+        restricted_browser_dead: std::rc::Rc<std::cell::Cell<bool>>,
         restricted_launches: Vec<String>,
         restricted_url: std::rc::Rc<std::cell::RefCell<Option<String>>>,
         restricted_screenshot_failure: std::rc::Rc<std::cell::Cell<Option<&'static str>>>,
@@ -7899,7 +7901,9 @@ mod tests {
         }
 
         fn restricted_browser_is_headless(&mut self, browser: &ManagedBrowserInstance) -> bool {
-            browser.desktop.is_none() && self.restricted_launches.contains(&browser.id)
+            !self.restricted_browser_dead.get()
+                && browser.desktop.is_none()
+                && self.restricted_launches.contains(&browser.id)
         }
 
         fn close_browser(&mut self, _browser: &ManagedBrowserInstance) -> Result<(), String> {
@@ -7979,6 +7983,9 @@ mod tests {
         ) -> Result<serde_json::Value, String> {
             if self.attachment_required && !self.attached {
                 return Err("browser_session_runtime_browser_missing".into());
+            }
+            if let Some(commands) = &self.restricted_commands {
+                commands.borrow_mut().push(command.clone());
             }
             if command["action"] == "screenshot" {
                 let path = PathBuf::from(command["path"].as_str().unwrap());
@@ -8068,11 +8075,17 @@ mod tests {
         let observed_url =
             std::rc::Rc::new(std::cell::RefCell::new(Some("about:blank".to_owned())));
         let screenshot_failure = std::rc::Rc::new(std::cell::Cell::new(None));
+        let commands = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let browser_dead = std::rc::Rc::new(std::cell::Cell::new(false));
+        let launches = std::rc::Rc::new(std::cell::Cell::new(0));
         let fixture = FixtureRuntime {
             live: true,
             initial_tabs: true,
             owner_url_observations: observations.clone(),
             restricted_capture_paths: capture_paths.clone(),
+            restricted_commands: Some(commands.clone()),
+            restricted_browser_dead: browser_dead.clone(),
+            launch_attempts: launches.clone(),
             restricted_url: observed_url.clone(),
             restricted_screenshot_failure: screenshot_failure.clone(),
             ..Default::default()
@@ -8192,6 +8205,43 @@ mod tests {
             a["data"]["tabId"].as_str()
         );
 
+        for (action, fields) in [
+            ("snapshot", json!({"selector":"#section"})),
+            ("screenshot", json!({"fullPage":true,"annotate":true})),
+            ("click", json!({"selector":"#button"})),
+            ("fill", json!({"selector":"#input","value":"fixture"})),
+        ] {
+            let mut args = fields.clone();
+            args["taskId"] = json!(a_id);
+            let request = command(&format!("browser_{action}"), &first, args);
+            let reply = host.handle_command(&request);
+            assert_eq!(reply["success"], true, "{reply}");
+            let written = commands.borrow();
+            let sent = written.last().unwrap();
+            assert_eq!(sent["action"], action);
+            assert_eq!(
+                sent["targetId"],
+                host.state.tabs[a["data"]["tabId"].as_str().unwrap()].target_id
+            );
+            assert_eq!(sent["serviceName"], "agent-harness");
+            assert_eq!(sent["agentName"], "harness-chat");
+            assert!(
+                sent.get("noLaunch").is_none(),
+                "{action} must use the managed worker's normal page dispatch"
+            );
+            for (name, value) in fields.as_object().unwrap() {
+                assert_eq!(&sent[name], value);
+            }
+            drop(written);
+            let attempted = commands.borrow().len();
+            let launched = launches.get();
+            browser_dead.set(true);
+            let refused = host.handle_command(&request);
+            assert_eq!(refused["error"], "restricted_task_not_owned");
+            assert_eq!(commands.borrow().len(), attempted);
+            assert_eq!(launches.get(), launched);
+            browser_dead.set(false);
+        }
         let screenshot = command("browser_screenshot", &first, json!({"taskId":a_id}));
         let verified = host.handle_command(&screenshot);
         assert_eq!(verified["data"]["image"], "iVBORw0KGgo=");

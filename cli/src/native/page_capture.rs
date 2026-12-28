@@ -109,6 +109,10 @@ pub(crate) mod action_commands {
                     .and_then(|mgr| mgr.active_page_url().map(|s| s.to_string()));
                 let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
                 if recover_browser_command_channel(mgr, &err).await.is_err() {
+                    // The session owner must authorize any replacement process.
+                    if state.browser_session_manager_owned {
+                        return Err("browser_session_managed_browser_unavailable".into());
+                    }
                     relaunch_and_restore_page(state, desired_url).await?;
                 }
                 let mgr = state.browser.as_mut().ok_or("Browser not launched")?;

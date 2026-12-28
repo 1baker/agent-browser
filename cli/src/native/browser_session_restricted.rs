@@ -304,7 +304,7 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects + ManagedBrowserComm
             .strip_prefix("browser_")
             .ok_or("restricted_tool_unavailable")?;
         let mut command = json!({"id":uuid::Uuid::new_v4().to_string(),"action":action,
-            "targetId":tab.target_id,"noLaunch":true,"serviceName":"agent-harness","agentName":"harness-chat"});
+            "targetId":tab.target_id,"serviceName":"agent-harness","agentName":"harness-chat"});
         for field in ["selector", "value", "fullPage", "annotate"] {
             if let Some(value) = args.get(field) {
                 command[field] = value.clone();
