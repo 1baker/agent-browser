@@ -1842,6 +1842,7 @@ mod tests {
             active_session_ids: vec!["bound".into(), "stale".into(), "peer".into()],
         };
         let session = |id: &str, browser_id: &str| ManagedBrowserSession {
+            restricted_instance: None,
             id: id.into(),
             name: id.into(),
             profile_id: "registered".into(),
@@ -1885,6 +1886,7 @@ mod tests {
         state.sessions.insert(
             "session-a".into(),
             ManagedBrowserSession {
+                restricted_instance: None,
                 id: "session-a".into(),
                 name: "Research".into(),
                 profile_id: "profile-a".into(),
@@ -1987,6 +1989,7 @@ mod tests {
         state.sessions.insert(
             "session-a".into(),
             ManagedBrowserSession {
+                restricted_instance: None,
                 id: "session-a".into(),
                 name: "Research".into(),
                 profile_id: "stable-id".into(),
@@ -2607,6 +2610,7 @@ mod tests {
         state.sessions.insert(
             "session-a".into(),
             ManagedBrowserSession {
+                restricted_instance: None,
                 id: "session-a".into(),
                 name: "work".into(),
                 profile_id: "profile-a".into(),

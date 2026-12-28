@@ -145,6 +145,15 @@ pub(crate) trait BrowserRuntimeDriver {
         profile: &BrowserProfileCatalogEntry,
         desktop: Option<&RemoteViewFixedDesktop>,
     ) -> Result<BrowserLaunch, String>;
+    fn launch_restricted_browser(
+        &mut self,
+        _profile: &BrowserProfileCatalogEntry,
+    ) -> Result<BrowserLaunch, String> {
+        Err("restricted_headless_unavailable".into())
+    }
+    fn restricted_browser_is_headless(&mut self, _browser: &ManagedBrowserInstance) -> bool {
+        false
+    }
     fn close_browser(&mut self, browser: &ManagedBrowserInstance) -> Result<(), String>;
     fn acquire_initial_tab(
         &mut self,
@@ -351,6 +360,16 @@ impl<D: BrowserRuntimeDriver> BrowserSessionEffects for BrowserSessionEffectAdap
         desktop: Option<&RemoteViewFixedDesktop>,
     ) -> Result<BrowserLaunch, String> {
         self.runtime.launch_browser(profile, desktop)
+    }
+
+    fn launch_restricted_browser(
+        &mut self,
+        profile: &BrowserProfileCatalogEntry,
+    ) -> Result<BrowserLaunch, String> {
+        self.runtime.launch_restricted_browser(profile)
+    }
+    fn restricted_browser_is_headless(&mut self, browser: &ManagedBrowserInstance) -> bool {
+        self.runtime.restricted_browser_is_headless(browser)
     }
 
     fn permits_idle_browser_close(
@@ -775,12 +794,17 @@ enum BrowserRuntimeCommand {
         browser: ManagedBrowserInstance,
         reply: mpsc::Sender<Result<bool, String>>,
     },
+    IsRestrictedHeadless {
+        browser: ManagedBrowserInstance,
+        reply: mpsc::Sender<Result<bool, String>>,
+    },
     Launch {
         profile: BrowserProfileCatalogEntry,
         managed_runtime_profile: Option<String>,
         desktop: Option<RemoteViewFixedDesktop>,
         environment: Option<std::collections::BTreeMap<String, String>>,
         recovery_browser: Option<ManagedBrowserInstance>,
+        require_headless: bool,
         reply: mpsc::Sender<Result<BrowserLaunch, String>>,
     },
     Close {
@@ -1265,6 +1289,7 @@ impl RemoteViewBrowserProcessEffects for BrowserManagerRuntime {
                 desktop: Some(desktop),
                 environment: Some(environment),
                 recovery_browser: Some(browser.clone()),
+                require_headless: false,
                 reply,
             },
         )
@@ -1298,6 +1323,7 @@ impl RemoteViewBrowserProcessEffects for BrowserManagerRuntime {
                 desktop: Some(desktop),
                 environment: Some(environment),
                 recovery_browser: None,
+                require_headless: false,
                 reply,
             },
         )
@@ -1529,9 +1555,43 @@ impl BrowserRuntimeDriver for BrowserManagerRuntime {
                 desktop: desktop.cloned(),
                 environment: None,
                 recovery_browser: None,
+                require_headless: false,
                 reply,
             },
         )
+    }
+
+    fn launch_restricted_browser(
+        &mut self,
+        profile: &BrowserProfileCatalogEntry,
+    ) -> Result<BrowserLaunch, String> {
+        if !cfg!(target_os = "linux") || profile.kind != BrowserProfileKind::Disposable {
+            return Err("restricted_headless_unavailable".into());
+        }
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            receiver,
+            BrowserRuntimeCommand::Launch {
+                profile: profile.clone(),
+                managed_runtime_profile: None,
+                desktop: None,
+                environment: None,
+                recovery_browser: None,
+                require_headless: true,
+                reply,
+            },
+        )
+    }
+
+    fn restricted_browser_is_headless(&mut self, browser: &ManagedBrowserInstance) -> bool {
+        let (reply, receiver) = mpsc::channel();
+        self.request(
+            receiver,
+            BrowserRuntimeCommand::IsRestrictedHeadless {
+                browser: browser.clone(),
+                reply,
+            },
+        ) == Ok(true)
     }
 
     fn apply_idle_retirement_effect(
@@ -2159,16 +2219,30 @@ fn run_browser_worker(
                 let result = runtime.block_on(recorded_browser_is_live(&mut browsers, &browser));
                 let _ = reply.send(result);
             }
+            BrowserRuntimeCommand::IsRestrictedHeadless { browser, reply } => {
+                let matches = browsers
+                    .get_mut(&browser.id)
+                    .and_then(|state| state.browser.as_mut())
+                    .is_some_and(|manager| {
+                        manager.owns_launched_browser_process()
+                            && manager.browser_pid() == Some(browser.pid)
+                            && manager.poll_process_exit().is_none()
+                            && manager.get_cdp_url() == browser.cdp_endpoint
+                    });
+                let _ = reply.send(Ok(matches && recorded_restricted_headless(&browser)));
+            }
             BrowserRuntimeCommand::Launch {
                 profile,
                 managed_runtime_profile,
                 desktop,
                 environment,
                 recovery_browser,
+                require_headless,
                 reply,
             } => {
                 let result = runtime.block_on(async {
-                    if !sandbox_required
+                    if !require_headless
+                        && !sandbox_required
                         && recovery_browser.is_none()
                         && environment.is_none()
                         && desktop.is_none()
@@ -2211,7 +2285,19 @@ fn run_browser_worker(
                         config.maximum_browser_processes,
                     )?;
                     let display = remote_display.or_else(|| config.display.clone());
-                    let mut manager = BrowserManager::launch_with_sandbox_policy(
+                    let options = if require_headless {
+                        if desktop.is_some() || environment.is_some() || recovery_browser.is_some()
+                        {
+                            return Err("restricted_headless_unavailable".into());
+                        }
+                        LaunchOptions {
+                            headless: true,
+                            executable_path: config.executable_path.clone(),
+                            profile: Some(profile.user_data_dir.clone()),
+                            session_managed_disposable: true,
+                            ..LaunchOptions::default()
+                        }
+                    } else {
                         session_launch_options(
                             &config,
                             &profile,
@@ -2219,7 +2305,10 @@ fn run_browser_worker(
                             display,
                             desktop.is_some(),
                             environment,
-                        ),
+                        )
+                    };
+                    let mut manager = BrowserManager::launch_with_sandbox_policy(
+                        options,
                         Some("chrome"),
                         sandbox_required,
                     )
@@ -3738,6 +3827,21 @@ fn observed_process_presence(
             Err("browser_session_process_observation_unavailable".into())
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn recorded_restricted_headless(browser: &ManagedBrowserInstance) -> bool {
+    fs::read(format!("/proc/{}/cmdline", browser.pid)).is_ok_and(|argv| {
+        browser.desktop.is_none()
+            && argv
+                .split(|byte| *byte == 0)
+                .any(|argument| argument == b"--headless=new")
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn recorded_restricted_headless(_browser: &ManagedBrowserInstance) -> bool {
+    false
 }
 
 fn recorded_browser_process_exists(browser: &ManagedBrowserInstance) -> bool {

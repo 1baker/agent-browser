@@ -1,5 +1,8 @@
 //! Durable host for the ordinary Browser Session Manager path.
 
+#[path = "browser_session_restricted.rs"]
+mod browser_session_restricted;
+
 use crate::stream_view::LookupFailure;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -2666,6 +2669,7 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
             .and_then(serde_json::Value::as_u64)
             .unwrap_or_else(current_unix_ms);
         match action {
+            "browser_session_restricted" => self.restricted_command(command, now_ms),
             "browser_session_admit_service" => {
                 let request =
                     super::retained_owner_admission::Request::parse(command["request"].clone())?;
@@ -3169,6 +3173,14 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects> BrowserSessionHost<
         let live = self.effects.browser_is_live(&browser);
         if live == Ok(true) {
             return Ok(());
+        }
+        if browser.active_session_ids.iter().any(|id| {
+            self.state
+                .sessions
+                .get(id)
+                .is_some_and(|task| task.restricted_instance.is_some())
+        }) {
+            return Err("restricted_headless_unavailable".into());
         }
         if browser.profile_id == super::remote_view::open::chromiumq::PROFILE {
             return Err(CHROMIUMQ_ATTACHMENT_UNRESOLVED.into());
@@ -4125,7 +4137,10 @@ where
         }
         // Retain the logical target before returning an identity to a client.
         // Provider route issuance and the operator URL are separate joins.
-        let handoff = if automatic && command.get("resumeHandoffId").is_none() {
+        let handoff = if automatic
+            && session.restricted_instance.is_none()
+            && command.get("resumeHandoffId").is_none()
+        {
             let id = self
                 .state
                 .remote_view_tab_handoffs
@@ -4603,6 +4618,15 @@ where
         session_name: &str,
         command: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        self.execute_bound_tab_new(session_name, command, None)
+    }
+
+    fn execute_bound_tab_new(
+        &mut self,
+        session_name: &str,
+        command: &serde_json::Value,
+        restricted_task_id: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
         use sha2::{Digest, Sha256};
         let response_id = required_string(command, "id")?;
         let id = if command.get("tabRequestId").is_some() {
@@ -4672,10 +4696,6 @@ where
             } else {
                 // A headless task has no viewer handoff. Its retained native
                 // session/tab identity still fences replay after scoped close.
-                if self.effects.admits_ordinary_sessions() && response["data"]["recovered"] != true
-                {
-                    return Err("browser_session_tab_request_invalid".into());
-                }
                 let session_id = response
                     .pointer("/browserSession/sessionId")
                     .and_then(serde_json::Value::as_str)
@@ -4690,6 +4710,19 @@ where
                     .get(session_id)
                     .filter(|session| session.name == session_name)
                     .ok_or("browser_session_tab_request_target_closed")?;
+                if session
+                    .restricted_instance
+                    .as_deref()
+                    .is_some_and(|instance| command["restrictedInstance"] != instance)
+                {
+                    return Err("restricted_task_not_owned".into());
+                }
+                if self.effects.admits_ordinary_sessions()
+                    && response["data"]["recovered"] != true
+                    && session.restricted_instance.is_none()
+                {
+                    return Err("browser_session_tab_request_invalid".into());
+                }
                 self.state
                     .tabs
                     .get(tab_id)
@@ -4735,6 +4768,14 @@ where
             {
                 return Err("browser_session_browser_selector_conflict".into());
             }
+        }
+        if existing
+            .as_ref()
+            .and_then(|id| self.state.sessions.get(id))
+            .and_then(|task| task.restricted_instance.as_deref())
+            .is_some_and(|instance| command["restrictedInstance"] != instance)
+        {
+            return Err("restricted_task_not_owned".into());
         }
         let overlap_profile = profile.as_deref().or_else(|| {
             existing
@@ -4846,9 +4887,17 @@ where
         } else {
             "get_url"
         });
-        let mut response = self
-            .execute_managed_command(session_name, &addressed)?
-            .ok_or("browser_session_managed_route_changed")?;
+        let mut response = if restricted_task_id.is_some() {
+            let destination = required_string(command, "url")?;
+            self.navigate(&session_id, destination, now_ms)?;
+            serde_json::json!({
+                "id": response_id, "success": true, "data": {},
+                "browserSession": {"sessionId":session_id,"tabId":self.state.sessions[&session_id].current_tab_id},
+            })
+        } else {
+            self.execute_managed_command(session_name, &addressed)?
+                .ok_or("browser_session_managed_route_changed")?
+        };
         if let Some(data) = response
             .get_mut("data")
             .and_then(serde_json::Value::as_object_mut)
@@ -7686,6 +7735,7 @@ mod tests {
         state.sessions.insert(
             "fixture-session".into(),
             agent_browser_service_model::ManagedBrowserSession {
+                restricted_instance: None,
                 id: "fixture-session".into(),
                 name: "existing-fixture".into(),
                 profile_id: "fixture-profile".into(),
@@ -7776,6 +7826,10 @@ mod tests {
         navigation_attempts: std::rc::Rc<std::cell::Cell<u32>>,
         acknowledgements: std::rc::Rc<std::cell::Cell<u32>>,
         owner_url_observations: std::rc::Rc<std::cell::Cell<u32>>,
+        restricted_launches: Vec<String>,
+        restricted_url: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+        restricted_screenshot_failure: std::rc::Rc<std::cell::Cell<Option<&'static str>>>,
+        restricted_capture_paths: std::rc::Rc<std::cell::RefCell<Vec<PathBuf>>>,
     }
 
     impl BrowserRuntimeDriver for FixtureRuntime {
@@ -7786,7 +7840,11 @@ mod tests {
         ) -> Result<String, String> {
             self.owner_url_observations
                 .set(self.owner_url_observations.get() + 1);
-            Ok("https://example.test/original".into())
+            Ok(self
+                .restricted_url
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| "https://example.test/original".into()))
         }
         fn pending_launch_intent(&self) -> Option<BrowserLaunchIntent> {
             self.pending_intent.clone()
@@ -7815,6 +7873,19 @@ mod tests {
                 cdp_endpoint: "ws://127.0.0.1:9422/devtools/browser/test".to_string(),
                 desktop: desktop.cloned(),
             })
+        }
+
+        fn launch_restricted_browser(
+            &mut self,
+            profile: &BrowserProfileCatalogEntry,
+        ) -> Result<BrowserLaunch, String> {
+            let launch = self.launch_browser(profile, None)?;
+            self.restricted_launches.push(launch.browser_id.clone());
+            Ok(launch)
+        }
+
+        fn restricted_browser_is_headless(&mut self, browser: &ManagedBrowserInstance) -> bool {
+            browser.desktop.is_none() && self.restricted_launches.contains(&browser.id)
         }
 
         fn close_browser(&mut self, _browser: &ManagedBrowserInstance) -> Result<(), String> {
@@ -7895,6 +7966,17 @@ mod tests {
             if self.attachment_required && !self.attached {
                 return Err("browser_session_runtime_browser_missing".into());
             }
+            if command["action"] == "screenshot" {
+                let path = PathBuf::from(command["path"].as_str().unwrap());
+                self.restricted_capture_paths
+                    .borrow_mut()
+                    .push(path.clone());
+                if let Some(error) = self.restricted_screenshot_failure.get() {
+                    return Ok(serde_json::json!({"success":false,"error":error}));
+                }
+                fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+                return Ok(serde_json::json!({"success":true,"data":{"path":path}}));
+            }
             Ok(serde_json::json!({
                 "id": command.get("id").cloned().unwrap_or_default(),
                 "success": true,
@@ -7959,6 +8041,184 @@ mod tests {
             retained_broker_runtime: None,
         };
         (host, request)
+    }
+
+    #[test]
+    fn restricted_owner_enforces_binding_limit_paths_and_cleanup() {
+        use serde_json::json;
+        let directory = TempDirectory::new();
+        let legacy = directory.0.join("state.json");
+        fs::write(&legacy, "{}").unwrap();
+        let observations = std::rc::Rc::new(std::cell::Cell::new(0));
+        let capture_paths = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let observed_url =
+            std::rc::Rc::new(std::cell::RefCell::new(Some("about:blank".to_owned())));
+        let screenshot_failure = std::rc::Rc::new(std::cell::Cell::new(None));
+        let fixture = FixtureRuntime {
+            live: true,
+            initial_tabs: true,
+            owner_url_observations: observations.clone(),
+            restricted_capture_paths: capture_paths.clone(),
+            restricted_url: observed_url.clone(),
+            restricted_screenshot_failure: screenshot_failure.clone(),
+            ..Default::default()
+        };
+        let config = BrowserSessionHostConfig {
+            session_idle_timeout_ms: 300_000,
+            remote_view_desktops: vec![agent_browser_service_model::RemoteViewDesktopCandidate {
+                desktop: agent_browser_service_model::RemoteViewFixedDesktop {
+                    desktop_id: "fixture-desktop".into(),
+                    generation: 1,
+                    friendly_route_label: "fixture".into(),
+                },
+                ready: true,
+            }],
+            default_disposable_policy: Some(BrowserDisposableProfilePolicy {
+                id: "default".into(),
+                user_data_root: directory.0.join("profiles").to_string_lossy().into_owned(),
+                cleanup_delay_ms: 0,
+                maximum_retained_profiles: 10,
+                maximum_total_bytes: 1024 * 1024,
+            }),
+            exact_url_history_maximum_bytes: 1024 * 1024,
+        };
+        let mut host = BrowserSessionHost::load(
+            BrowserSessionJsonStore::new(&directory.0),
+            BrowserSessionEffectAdapter::new(fixture),
+            &legacy,
+            config,
+        )
+        .unwrap();
+        let rule_source = crate::mcp::restricted::rule_source().unwrap();
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        let command = |tool: &str, instance: &str, args: serde_json::Value| {
+            json!({"id":uuid::Uuid::new_v4().to_string(),"action":"browser_session_restricted",
+                "tool":tool,"instance":instance,"arguments":args,"allowedOrigins":[],
+                "sanitizerRules":rule_source,"requireHeadless":true})
+        };
+        let open = |instance: &str, key: &str| {
+            command(
+                "browser_open",
+                instance,
+                json!({"taskKey":key,"taskName":"fixture","url":"about:blank"}),
+            )
+        };
+        let a = host.handle_command(&open(&first, "shared-key"));
+        assert_eq!(a["success"], true, "{a}");
+        let a_id = a["data"]["taskId"].as_str().unwrap();
+        let replay = host.handle_command(&open(&first, "shared-key"));
+        assert_eq!(replay["data"]["taskId"], a_id);
+        let b = host.handle_command(&open(&second, "shared-key"));
+        assert_eq!(b["success"], true, "{b}");
+        let b_id = b["data"]["taskId"].as_str().unwrap();
+        assert_ne!(a_id, b_id);
+        assert_ne!(
+            host.state.sessions[a_id].profile_id,
+            host.state.sessions[b_id].profile_id
+        );
+        assert_ne!(
+            host.state.sessions[a_id].browser_id,
+            host.state.sessions[b_id].browser_id
+        );
+        assert!(host
+            .state
+            .browsers
+            .values()
+            .all(|browser| browser.desktop.is_none()));
+        let third = host.handle_command(&open(&first, "third"));
+        assert_eq!(third["error"], "restricted_task_limit");
+        let before = observations.get();
+        for (tool, extra) in [
+            ("browser_navigate", json!({"url":"about:blank"})),
+            ("browser_snapshot", json!({})),
+            ("browser_screenshot", json!({})),
+            ("browser_click", json!({"selector":"#button"})),
+            (
+                "browser_fill",
+                json!({"selector":"#input","value":"fixture"}),
+            ),
+            ("browser_tab", json!({"operation":"list"})),
+            ("browser_close", json!({})),
+        ] {
+            for id in [b_id, "missing"] {
+                let mut args = extra.clone();
+                args["taskId"] = json!(id);
+                let denied = host.handle_command(&command(tool, &first, args));
+                assert_eq!(denied["error"], "restricted_task_not_owned", "{denied}");
+            }
+        }
+        assert_eq!(observations.get(), before);
+
+        let new_tab = command(
+            "browser_tab",
+            &first,
+            json!({"taskId":a_id,"operation":"new","tabKey":"one","url":"about:blank"}),
+        );
+        let created = host.handle_command(&new_tab);
+        assert_eq!(created["success"], true, "{created}");
+        let tab_id = created["data"]["tabId"].as_str().unwrap();
+        assert_ne!(tab_id, a["data"]["tabId"]);
+        let tab_replay = host.handle_command(&new_tab);
+        assert_eq!(tab_replay["data"]["tabId"], tab_id, "{tab_replay}");
+        let selected = host.handle_command(&command(
+            "browser_tab",
+            &first,
+            json!({"taskId":a_id,"operation":"select","tabId":a["data"]["tabId"]}),
+        ));
+        assert_eq!(selected["success"], true, "{selected}");
+        let closed_tab = host.handle_command(&command(
+            "browser_tab",
+            &first,
+            json!({"taskId":a_id,"operation":"close","tabId":tab_id}),
+        ));
+        assert_eq!(closed_tab["data"]["closedTabId"], tab_id, "{closed_tab}");
+        assert_eq!(
+            host.state.sessions[a_id].current_tab_id.as_deref(),
+            a["data"]["tabId"].as_str()
+        );
+
+        let screenshot = command("browser_screenshot", &first, json!({"taskId":a_id}));
+        let verified = host.handle_command(&screenshot);
+        assert_eq!(verified["data"]["image"], "iVBORw0KGgo=");
+        assert_eq!(verified["data"]["sizeBytes"], 8);
+        assert!(verified["data"].get("path").is_none());
+        for code in [
+            "sanitize_failed:dom_redaction",
+            "sanitize_inconclusive:ocr_inconclusive",
+        ] {
+            screenshot_failure.set(Some(code));
+            let denied = host.handle_command(&screenshot);
+            assert_eq!(denied["error"], code);
+            assert!(denied.get("data").is_none());
+        }
+        assert!(capture_paths
+            .borrow()
+            .iter()
+            .all(|path| !path.parent().unwrap().exists()));
+        *observed_url.borrow_mut() = Some("file:///private".into());
+        let before = capture_paths.borrow().len();
+        let denied = host.handle_command(&screenshot);
+        assert_eq!(denied["error"], "restricted_address_unavailable");
+        assert_eq!(capture_paths.borrow().len(), before);
+        let cleaned = host.handle_command(&command("cleanup", &first, json!({})));
+        assert_eq!(cleaned["success"], true, "{cleaned}");
+        assert!(!host.state.sessions.contains_key(a_id));
+        assert!(host.state.sessions.contains_key(b_id));
+
+        // Emulate an old build reading and rewriting the ordinary v1 document.
+        let mut encoded = serde_json::to_value(&host.state).unwrap();
+        assert_eq!(encoded["sessions"][b_id]["restrictedInstance"], second);
+        encoded["sessions"][b_id]
+            .as_object_mut()
+            .unwrap()
+            .remove("restrictedInstance");
+        let ordinary: BrowserSessionState = serde_json::from_value(encoded).unwrap();
+        host.persistence.save_session_state(&ordinary).unwrap();
+        let refused =
+            host.handle_command(&command("browser_close", &second, json!({"taskId":b_id})));
+        assert_eq!(refused["error"], "restricted_task_not_owned");
+        assert!(host.state.sessions.contains_key(b_id));
     }
 
     #[test]

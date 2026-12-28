@@ -454,6 +454,7 @@ mod tests {
 
     fn native_session(id: &str, name: &str, browser: &str, profile: &str) -> ManagedBrowserSession {
         ManagedBrowserSession {
+            restricted_instance: None,
             id: id.to_owned(),
             name: name.to_owned(),
             profile_id: profile.to_owned(),

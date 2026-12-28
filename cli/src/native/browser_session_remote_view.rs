@@ -648,6 +648,27 @@ impl BrowserSessionEffects for RuntimeSessionEffects {
             Self::Remote(effects) => effects.launch_browser(profile, desktop),
         }
     }
+    fn launch_restricted_browser(
+        &mut self,
+        profile: &BrowserProfileCatalogEntry,
+    ) -> Result<BrowserLaunch, String> {
+        match self {
+            Self::Local(effects) => effects.launch_restricted_browser(profile),
+            Self::Remote(effects) => effects
+                .browser_effects_mut()
+                .launch_restricted_browser(profile),
+        }
+    }
+
+    fn restricted_browser_is_headless(&mut self, browser: &ManagedBrowserInstance) -> bool {
+        match self {
+            Self::Local(effects) => effects.restricted_browser_is_headless(browser),
+            Self::Remote(effects) => effects
+                .browser_effects_mut()
+                .restricted_browser_is_headless(browser),
+        }
+    }
+
     fn permits_idle_browser_close(
         &mut self,
         browser: &ManagedBrowserInstance,

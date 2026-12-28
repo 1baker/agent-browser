@@ -2238,6 +2238,36 @@ fn run_attachment_recovery(session: &str, handoff: Option<&str>) {
 fn main() {
     let mut local_args = env::args_os().skip(1);
     let first = local_args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("mcp")) {
+        match local_args
+            .next()
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+        {
+            Some("serve-restricted") => {
+                let args = env::args().skip(1).collect::<Vec<_>>();
+                exit(mcp::run_mcp_command(
+                    &args,
+                    false,
+                    "default",
+                    false,
+                    &native::service_model::ServiceState::default(),
+                ));
+            }
+            Some("serve") => {
+                let options = local_args.collect::<Vec<_>>();
+                if !options.is_empty()
+                    && options.as_slice() != ["--help"]
+                    && options.as_slice() != ["-h"]
+                {
+                    eprintln!("Unknown mcp serve argument");
+                    exit(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut local_args = env::args_os().skip(2);
     // Keep the local viewer out of daemon, install, and global flag handling.
     if first.as_deref() == Some(std::ffi::OsStr::new("desktop"))
         && local_args.next().as_deref() == Some(std::ffi::OsStr::new("view"))
@@ -2401,6 +2431,12 @@ fn main() {
         }
     }
     let (clean, no_launch) = flags::clean_args_with_no_launch(&args);
+    if matches!(clean.as_slice(), [command, subcommand, ..]
+        if command == "mcp" && subcommand == "serve-restricted")
+    {
+        eprintln!("Use mcp serve-restricted with optional --allow-local-origin arguments");
+        exit(1);
+    }
     if let [command, subcommand, options @ ..] = clean.as_slice() {
         if command == "stream" && subcommand == "view" {
             stream_view::run(&args, options);
@@ -2878,8 +2914,16 @@ fn main() {
     }
 
     if clean.first().map(|s| s.as_str()) == Some("mcp") {
+        // Keep server subcommand arguments intact. The global CLI parser
+        // otherwise strips flags such as --profile or --headed before dispatch.
+        let server_args = args
+            .windows(2)
+            .position(|pair| {
+                pair[0] == "mcp" && matches!(pair[1].as_str(), "serve" | "serve-restricted")
+            })
+            .map(|index| &args[index..]);
         exit(mcp::run_mcp_command(
-            &clean,
+            server_args.unwrap_or(&clean),
             flags.json,
             &flags.session,
             flags.session_is_explicit,
@@ -5539,6 +5583,7 @@ mod tests {
         inventory.sessions.insert(
             "fixture-session".into(),
             ManagedBrowserSession {
+                restricted_instance: None,
                 id: "fixture-session".into(),
                 name: name.into(),
                 profile_id: native::remote_view::open::chromiumq::PROFILE.into(),

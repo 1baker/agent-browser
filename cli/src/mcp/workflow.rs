@@ -103,6 +103,31 @@ fn ensure_transport(session: &str) -> Result<(), JsonRpcError> {
     Ok(())
 }
 
+fn ensure_restricted_transport(session: &str) -> Result<(), JsonRpcError> {
+    let flags = crate::flags::parse_flags(&["--session".to_owned(), session.to_owned()]);
+    let options = DaemonOptions {
+        headed: false,
+        leave_open: false,
+        extensions: &[],
+        args: None,
+        runtime_profile: None,
+        profile: None,
+        state: None,
+        provider: None,
+        device: None,
+        engine: None,
+        cdp: None,
+        auto_connect: false,
+        proxy: None,
+        proxy_bypass: None,
+        allow_file_access: false,
+        download_path: None,
+        ..DaemonOptions::from_flags(&flags)
+    };
+    ensure_daemon(session, &options).map_err(|error| transport_start_issue(&error))?;
+    Ok(())
+}
+
 pub(super) fn execute(command: Value, session: &str) -> Result<Value, JsonRpcError> {
     // Runtime-host dispatch selects the managed lane before action execution.
     // Keep that transport lane bound to the addressed task, as page tools do.
@@ -111,7 +136,11 @@ pub(super) fn execute(command: Value, session: &str) -> Result<Value, JsonRpcErr
         .and_then(Value::as_str)
         .unwrap_or(session)
         .to_string();
-    ensure_transport(&session)?;
+    if command["action"] == "browser_session_restricted" {
+        ensure_restricted_transport(&session)?;
+    } else {
+        ensure_transport(&session)?;
+    }
     let response = send_command(command, &session)
         .map_err(|error| issue(format!("workflow_transport_failed:{error}")))?;
     if !response.success {

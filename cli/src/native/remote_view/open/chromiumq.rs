@@ -1199,6 +1199,7 @@ mod tests {
             active_session_ids: vec!["session".into()],
         };
         let session = ManagedBrowserSession {
+            restricted_instance: None,
             id: "session".into(),
             name: "chromiumq-fixture".into(),
             profile_id: PROFILE.into(),
@@ -1223,6 +1224,7 @@ mod tests {
         let mut state = BrowserSessionState::default();
         if with_stale_session {
             let stale = ManagedBrowserSession {
+                restricted_instance: None,
                 id: "stale".into(),
                 name: "chromiumq-old-fixture".into(),
                 current_tab_id: Some("stale-tab".into()),

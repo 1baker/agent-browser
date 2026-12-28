@@ -29,6 +29,7 @@ fn fixture_state() -> BrowserSessionState {
         sessions: BTreeMap::from([(
             "session-a".into(),
             ManagedBrowserSession {
+                restricted_instance: None,
                 id: "session-a".into(),
                 name: "work".into(),
                 profile_id: "profile-a".into(),
@@ -82,6 +83,7 @@ fn add_peer_browser(state: &mut BrowserSessionState) {
     state.sessions.insert(
         "session-b".into(),
         ManagedBrowserSession {
+            restricted_instance: None,
             id: "session-b".into(),
             name: "personal".into(),
             profile_id: "profile-b".into(),

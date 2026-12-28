@@ -273,6 +273,19 @@ fn config_directory() -> Option<PathBuf> {
         .or_else(|| dirs::home_dir().map(|home| home.join(".agent-browser")))
 }
 
+/// Use the same rule source as normal observations and reject a broken file link.
+pub(crate) fn restricted_rule_input() -> Result<std::borrow::Cow<'static, str>, String> {
+    let directory = config_directory().ok_or(FAILED)?;
+    let input = Sanitizer::read_config(&directory)?;
+    if matches!(input, std::borrow::Cow::Borrowed(_)) {
+        match std::fs::symlink_metadata(directory.join("sanitizer.json")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(FAILED.into()),
+        }
+    }
+    Ok(input)
+}
+
 pub(crate) fn load() -> Result<Arc<Sanitizer>, String> {
     let directory = config_directory().ok_or(FAILED)?;
     Sanitizer::load(&directory).map_err(str::to_owned)

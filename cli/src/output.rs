@@ -8150,6 +8150,8 @@ Service:
 
 MCP:
   mcp serve                  Run the MCP stdio server
+  mcp serve-restricted       Run the disposable headless MCP server
+    --allow-local-origin <origin>  Allow an exact local page origin (repeatable)
   Workflow catalog: open, navigate, snapshot, click, fill, screenshot, tab, handoff, continue, close.
   browser_command runs task page actions; browser_discover loads advanced metadata on demand.
   Every page action uses taskId; browser_tab preserves peers and replays a stable tabKey.

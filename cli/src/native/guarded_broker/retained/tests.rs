@@ -27,6 +27,7 @@ fn fixture() -> (BrowserSessionState, BrowserProfileCatalog, Value) {
     state.sessions.insert(
         "native-session:fixture".into(),
         ManagedBrowserSession {
+            restricted_instance: None,
             id: "native-session:fixture".into(),
             name: "owned-pro".into(),
             profile_id: "profile".into(),
