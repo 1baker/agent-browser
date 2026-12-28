@@ -4664,6 +4664,21 @@ where
             if retained.session_name != session_name || retained.command_digest != digest {
                 return Err("browser_session_tab_request_conflict".into());
             }
+            let creating = self
+                .state
+                .managed_tab_reconciliation
+                .get(id)
+                .and_then(|record| record.creation.as_ref())
+                .and_then(|record| record.session_id.as_deref());
+            if creating
+                .and_then(|id| self.state.sessions.get(id))
+                .is_some_and(|task| {
+                    task.restricted_instance.is_some()
+                        && restricted_task_id != Some(task.id.as_str())
+                })
+            {
+                return Err("restricted_task_not_owned".into());
+            }
             if retained.response.is_none() && !self.tab_request_abandoned(id) {
                 self.reconcile_pending_tab(id, current_unix_ms())?;
             }
@@ -4710,11 +4725,7 @@ where
                     .get(session_id)
                     .filter(|session| session.name == session_name)
                     .ok_or("browser_session_tab_request_target_closed")?;
-                if session
-                    .restricted_instance
-                    .as_deref()
-                    .is_some_and(|instance| command["restrictedInstance"] != instance)
-                {
+                if session.restricted_instance.is_some() && restricted_task_id != Some(session_id) {
                     return Err("restricted_task_not_owned".into());
                 }
                 if self.effects.admits_ordinary_sessions()
@@ -4769,11 +4780,14 @@ where
                 return Err("browser_session_browser_selector_conflict".into());
             }
         }
-        if existing
-            .as_ref()
-            .and_then(|id| self.state.sessions.get(id))
-            .and_then(|task| task.restricted_instance.as_deref())
-            .is_some_and(|instance| command["restrictedInstance"] != instance)
+        if (restricted_task_id.is_some() && existing.as_deref() != restricted_task_id)
+            || existing
+                .as_ref()
+                .and_then(|id| self.state.sessions.get(id))
+                .is_some_and(|task| {
+                    task.restricted_instance.is_some()
+                        && restricted_task_id != Some(task.id.as_str())
+                })
         {
             return Err("restricted_task_not_owned".into());
         }

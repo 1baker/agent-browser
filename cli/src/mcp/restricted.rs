@@ -208,7 +208,7 @@ struct Server<'a> {
     instance: String,
     origins: Vec<String>,
     rule_source: String,
-    transport: &'a str,
+    dispatch: &'a dyn Fn(Value) -> Result<Value, JsonRpcError>,
     may_have_tasks: bool,
 }
 
@@ -224,7 +224,7 @@ pub(crate) fn rule_source() -> Result<String, String> {
 pub(super) fn run<R: BufRead, W: Write>(
     args: &[String],
     reader: R,
-    mut writer: W,
+    writer: W,
     transport: &str,
 ) -> Result<(), String> {
     let mut origins = Vec::new();
@@ -243,27 +243,32 @@ pub(super) fn run<R: BufRead, W: Write>(
         origins.push(url.origin().ascii_serialization());
     }
     let rule_source = rule_source()?;
-    let mut server = Server {
+    let dispatch = |command| workflow::execute(command, transport);
+    Server {
         instance: uuid::Uuid::new_v4().to_string(),
         origins,
         rule_source,
-        transport,
+        dispatch: &dispatch,
         may_have_tasks: false,
-    };
-    for line in reader.lines() {
-        if let Some(response) = server.handle(&line.map_err(|_| "restricted_input_failed")?) {
-            writeln!(writer, "{response}").map_err(|_| "restricted_output_failed")?;
-            writer.flush().map_err(|_| "restricted_output_failed")?;
-        }
     }
-    if server.may_have_tasks {
-        server.may_have_tasks = false;
-        server.cleanup().map_err(|_| "restricted_cleanup_failed")?;
-    }
-    Ok(())
+    .serve(reader, writer)
 }
 
 impl Server<'_> {
+    fn serve<R: BufRead, W: Write>(mut self, reader: R, mut writer: W) -> Result<(), String> {
+        for line in reader.lines() {
+            if let Some(response) = self.handle(&line.map_err(|_| "restricted_input_failed")?) {
+                writeln!(writer, "{response}").map_err(|_| "restricted_output_failed")?;
+                writer.flush().map_err(|_| "restricted_output_failed")?;
+            }
+        }
+        if self.may_have_tasks {
+            self.may_have_tasks = false;
+            self.cleanup().map_err(|_| "restricted_cleanup_failed")?;
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, line: &str) -> Option<Value> {
         if line.trim().is_empty() {
             return None;
@@ -306,8 +311,7 @@ impl Server<'_> {
         if name == "browser_open" {
             self.may_have_tasks = true;
         }
-        let payload =
-            workflow::execute(self.command(name, args), self.transport).map_err(safe_error)?;
+        let payload = (self.dispatch)(self.command(name, args)).map_err(safe_error)?;
         if name == "browser_screenshot" {
             let image = payload["image"]
                 .as_str()
@@ -334,7 +338,7 @@ impl Server<'_> {
     }
 
     fn cleanup(&self) -> Result<Value, JsonRpcError> {
-        workflow::execute(self.command("cleanup", &json!({})), self.transport)
+        (self.dispatch)(self.command("cleanup", &json!({})))
     }
 }
 
@@ -386,6 +390,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restricted_stdio_emits_verified_images_and_ends_its_instance_at_eof() {
+        use std::cell::RefCell;
+        let calls = RefCell::new(Vec::new());
+        let dispatch = |request: Value| {
+            calls.borrow_mut().push(request.clone());
+            match request["tool"].as_str().unwrap() {
+                "browser_open" => Ok(json!({"taskId":"fixture-task"})),
+                "browser_screenshot" if request["arguments"]["annotate"] == true => Err(
+                    JsonRpcError::invalid_params("sanitize_inconclusive:ocr_inconclusive:fixture"),
+                ),
+                "browser_screenshot" => {
+                    Ok(json!({"image":"iVBORw0KGgo=","sizeBytes":8,"path":"unused"}))
+                }
+                "cleanup" => Ok(json!({})),
+                _ => panic!("unexpected owner request"),
+            }
+        };
+        let instance = uuid::Uuid::new_v4().to_string();
+        let server = Server {
+            instance: instance.clone(),
+            origins: Vec::new(),
+            rule_source: "built-in".into(),
+            dispatch: &dispatch,
+            may_have_tasks: false,
+        };
+        let args = [
+            (
+                "browser_open",
+                json!({"taskKey":"fixture","taskName":"fixture","url":"about:blank"}),
+            ),
+            ("browser_screenshot", json!({"taskId":"fixture-task"})),
+            (
+                "browser_screenshot",
+                json!({"taskId":"fixture-task","annotate":true}),
+            ),
+        ];
+        let mut input = String::new();
+        for (id, (tool, args)) in args.into_iter().enumerate() {
+            input.push_str(
+                &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":tool,"arguments":args}})
+                .to_string(),
+            );
+            input.push('\n');
+        }
+        let mut output = Vec::new();
+        server.serve(input.as_bytes(), &mut output).unwrap();
+        let replies: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let image = &replies[1]["result"]["content"][0];
+        assert_eq!(
+            image,
+            &json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="})
+        );
+        assert!(!replies[1].to_string().contains("unused"));
+        assert_eq!(
+            replies[2]["error"]["data"]["message"],
+            "sanitize_inconclusive"
+        );
+        assert_eq!(replies[2]["error"]["data"]["reason"], "ocr_inconclusive");
+        assert!(replies[2].get("result").is_none());
+        let calls = calls.into_inner();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0]["requireHeadless"], true);
+        assert!(calls.iter().all(|call| call["instance"] == instance));
+        assert_eq!(calls[3]["tool"], "cleanup");
+    }
+
+    #[test]
     fn restricted_address_rejects_local_and_unsupported_hosts() {
         let origins = vec!["http://127.0.0.1:8123".to_owned()];
         for denied in [
@@ -431,7 +507,7 @@ mod tests {
             instance: uuid::Uuid::new_v4().to_string(),
             origins: Vec::new(),
             rule_source: "built-in".into(),
-            transport: "must-not-connect",
+            dispatch: &|_| panic!("invalid requests must not reach the owner"),
             may_have_tasks: false,
         };
         let mut call = |name: &str, arguments: Value| {

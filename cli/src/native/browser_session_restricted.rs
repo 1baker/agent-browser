@@ -156,6 +156,15 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects + ManagedBrowserComm
                 return Err(error);
             }
         };
+        let browser = match self.restricted_target(&opened.session_id, instance) {
+            Ok((_, browser)) => browser,
+            Err(_) => {
+                // This task has not been published. Retire the exact launch
+                // through the owner even though its headless readback failed.
+                self.close_session(&opened.session_id, SessionEndReason::ExplicitClose, now)?;
+                return Err("restricted_headless_unavailable".into());
+            }
+        };
         if let Err(error) = self.commit_state() {
             if let Some(browser) = self.state.browsers.get(&opened.browser_id).cloned() {
                 self.effects.close_browser(&browser)?;
@@ -165,7 +174,6 @@ impl<P: BrowserSessionPersistence, E: BrowserSessionEffects + ManagedBrowserComm
         }
         let task_id = &opened.session_id;
         let result = (|| {
-            let (_, browser) = self.restricted_target(task_id, instance)?;
             let navigation = self.navigate(task_id, required_string(args, "url")?, now)?;
             let tab = self.state.tabs.get(&navigation.tab_id).ok_or(NOT_OWNED)?;
             let attribution = json!({
