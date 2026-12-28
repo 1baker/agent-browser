@@ -6032,6 +6032,11 @@ example against a real isolated daemon and browser session.
 
 For MCP clients, run `agent-browser mcp serve`. The default catalog exposes standalone capability preflight and the twelve task workflow tools described above, including `browser_open`, `browser_tab`, `browser_handoff`, `browser_continue` and task-scoped page actions. Resource discovery and reads remain available without launching a browser. Read `agent-browser://operating-guide` for the current workflow and `agent-browser://contracts` for retained service contracts.
 
+Use `agent-browser mcp serve-restricted` for an isolated harness chat. It exposes open, navigate, snapshot, click, fill, screenshot, tab and close. Each chat owns only the tasks it opens. On Linux, tasks launch fresh headless browsers with disposable profiles. The owner allows up to two restricted tasks across its servers and closes each server's tasks when its input closes. Screenshots return sanitizer-verified PNG image content with a byte count. Compare `serverInfo.sanitizerRules` with the effective rules hash, or expect `built-in` when the default rules are active.
+
+Page addresses must use HTTP(S) or `about:blank`. To permit a specific local test service, add `--allow-local-origin http://127.0.0.1:PORT` when starting the server. Repeat the option for additional origins. Background requests made by a public page are not filtered. An older build rejects `serve-restricted`. If that build reads and rewrites the store, it may see a previously restricted task as an ordinary disposable task. Restricted servers refuse tasks whose binding is absent after a later upgrade.
+
+
 The equivalent MCP `tools/call` payload uses the same intent fields:
 
 ```json

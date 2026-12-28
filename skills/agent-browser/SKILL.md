@@ -304,6 +304,13 @@ stdio command in that client and reconnect to refresh its cached catalog. Use
 the installed CLI to continue the task while integration is corrected; server
 `tools/list` alone does not prove client exposure.
 
+For harness chats that need disposable headless browser tasks, register
+`agent-browser mcp serve-restricted`. Use the returned task ID with
+`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_fill`,
+`browser_screenshot`, `browser_tab` and `browser_close`. Screenshots arrive
+as sanitized PNG image content. A local test page requires its exact
+HTTP(S) origin in the server's startup arguments.
+
 Command help, including `service --help` and `service -h`, runs locally without browser launch or Service State writes. Unknown command help returns a typed error. `runtime create --help` describes profiles; creation returns `created` and `userDataDir`. MCP payloads use `success`, `data`, `error`; CLI failures add `type`.
 
 Inspect `agent-browser.runtime-health.v1` for proactive runtime drift and

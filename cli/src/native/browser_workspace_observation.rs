@@ -335,6 +335,7 @@ mod tests {
         state.sessions.insert(
             "session".into(),
             ManagedBrowserSession {
+                restricted_instance: None,
                 id: "session".into(),
                 name: "task".into(),
                 profile_id: "profile".into(),
@@ -481,6 +482,7 @@ mod tests {
         state.sessions.insert(
             "session".into(),
             ManagedBrowserSession {
+                restricted_instance: None,
                 id: "session".into(),
                 name: "task".into(),
                 profile_id: "profile".into(),

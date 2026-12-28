@@ -95,6 +95,7 @@ fn state() -> BrowserSessionState {
     state.sessions.insert(
         "session-a".into(),
         ManagedBrowserSession {
+            restricted_instance: None,
             id: "session-a".into(),
             name: "Alice".into(),
             profile_id: "profile-a".into(),

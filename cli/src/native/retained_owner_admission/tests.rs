@@ -16,6 +16,7 @@ pub(crate) fn fixture() -> (Request, BrowserSessionState, BrowserProfileCatalog)
     native.sessions.insert(
         request.session_id.clone(),
         ManagedBrowserSession {
+            restricted_instance: None,
             id: request.session_id.clone(),
             name: request.session_name.clone(),
             profile_id: request.profile_id.clone(),

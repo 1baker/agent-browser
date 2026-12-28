@@ -4,6 +4,7 @@ use serde_json::{json, Map, Value};
 
 mod catalog;
 mod playbooks;
+pub(crate) mod restricted;
 mod workflow;
 
 use crate::connection::{send_command, Response};
@@ -149,7 +150,20 @@ pub fn run_mcp_command(
     session_is_explicit: bool,
     configured_service_state: &ServiceState,
 ) -> i32 {
+    if args.get(1).is_some_and(|value| value == "serve-restricted") {
+        return match restricted::run(&args[2..], io::stdin().lock(), io::stdout().lock(), session) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("{error}");
+                1
+            }
+        };
+    }
     if args.get(1).map(|value| value.as_str()) == Some("serve") {
+        if args.len() != 2 {
+            eprintln!("Unknown mcp serve argument");
+            return 1;
+        }
         return match run_stdio_server(
             io::stdin().lock(),
             io::stdout().lock(),
@@ -225,7 +239,7 @@ fn mcp_command_response_with_config(
             }))
         }
         Some(subcommand) => Err(format!(
-            "Unknown mcp subcommand: {}. Valid options: serve, resources, read",
+            "Unknown mcp subcommand: {}. Valid options: serve, serve-restricted, resources, read",
             subcommand
         )),
         None => Err(

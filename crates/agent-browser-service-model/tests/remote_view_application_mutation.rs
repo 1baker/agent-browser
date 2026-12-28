@@ -515,6 +515,7 @@ fn cleanup_counts_live_browser_affinity_without_retained_presentation() {
     state.sessions.insert(
         "session-1".into(),
         ManagedBrowserSession {
+            restricted_instance: None,
             id: "session-1".into(),
             name: "synthetic".into(),
             profile_id: "profile-1".into(),

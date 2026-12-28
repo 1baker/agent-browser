@@ -216,6 +216,18 @@ pub trait BrowserSessionEffects {
         desktop: Option<&RemoteViewFixedDesktop>,
     ) -> Result<BrowserLaunch, String>;
 
+    /// A distinct effect that must never attach or allocate a desktop.
+    fn launch_restricted_browser(
+        &mut self,
+        _profile: &BrowserProfileCatalogEntry,
+    ) -> Result<BrowserLaunch, String> {
+        Err("restricted_headless_unavailable".into())
+    }
+
+    fn restricted_browser_is_headless(&mut self, _browser: &ManagedBrowserInstance) -> bool {
+        false
+    }
+
     /// Automatic expiry must preserve a browser while its desktop is being
     /// viewed. Explicit session close follows its separate user intent.
     fn permits_idle_browser_close(
@@ -510,6 +522,8 @@ pub struct ManagedBrowserSession {
     pub last_activity_at_ms: u64,
     pub expires_at_ms: u64,
     pub current_tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restricted_instance: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1142,7 +1156,7 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
         &mut self,
         request: OpenBrowserSession,
     ) -> Result<OpenBrowserSessionResult, String> {
-        self.open_with_relaunch(request, false)
+        self.open_with_relaunch(request, false, None)
     }
 
     /// Open a fresh native task and end prior logical sessions on its browser.
@@ -1151,19 +1165,46 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
         &mut self,
         request: OpenBrowserSession,
     ) -> Result<OpenBrowserSessionResult, String> {
-        self.open_with_relaunch(request, true)
+        self.open_with_relaunch(request, true, None)
+    }
+
+    /// Only a new disposable profile may enter the restricted launch path.
+    /// The owner serializes the count and session publication.
+    pub fn open_restricted(
+        &mut self,
+        request: OpenBrowserSession,
+        instance: String,
+    ) -> Result<OpenBrowserSessionResult, String> {
+        if !matches!(
+            request.profile_intent,
+            BrowserProfileIntent::Disposable { .. }
+        ) {
+            return Err("restricted_headless_unavailable".into());
+        }
+        if self
+            .state
+            .sessions
+            .values()
+            .filter(|session| session.restricted_instance.is_some())
+            .count()
+            >= 2
+        {
+            return Err("restricted_task_limit".into());
+        }
+        self.open_with_relaunch(request, true, Some(instance))
     }
 
     fn open_with_relaunch(
         &mut self,
         request: OpenBrowserSession,
         fresh: bool,
+        restricted_instance: Option<String>,
     ) -> Result<OpenBrowserSessionResult, String> {
         let expires_at_ms = request
             .activity_at_ms
             .checked_add(self.config.session_idle_timeout_ms)
             .ok_or_else(|| "browser_session_expiry_exhausted".to_string())?;
-        let profile = self.resolve_profile_for_open(&request)?;
+        let profile = self.resolve_profile_for_open(&request, restricted_instance.is_none())?;
         let expired_matching_sessions = self
             .state
             .sessions
@@ -1275,7 +1316,7 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
             .state
             .browsers
             .values()
-            .find(|browser| browser.profile_id == profile.id)
+            .find(|browser| restricted_instance.is_none() && browser.profile_id == profile.id)
             .cloned();
         let (browser_id, disposition, launched) = if let Some(browser) = reusable_browser {
             let live = self.effects.browser_is_live(&browser)?
@@ -1324,7 +1365,16 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
                 )
             }
         } else {
-            let launch = self.launch_browser(&profile)?;
+            let launch = if restricted_instance.is_some() {
+                self.require_disposable_capacity(Some(&profile.id))?;
+                let launch = self.effects.launch_restricted_browser(&profile)?;
+                if launch.desktop.is_some() {
+                    return Err("restricted_headless_unavailable".into());
+                }
+                launch
+            } else {
+                self.launch_browser(&profile)?
+            };
             (
                 launch.browser_id.clone(),
                 SessionBrowserDisposition::Launched,
@@ -1368,6 +1418,7 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
                 last_activity_at_ms: request.activity_at_ms,
                 expires_at_ms,
                 current_tab_id: None,
+                restricted_instance,
             },
         );
         if let Some(allocation) = self.state.disposable_profiles.get_mut(&profile.id) {
@@ -1644,6 +1695,7 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
     fn resolve_profile_for_open(
         &mut self,
         request: &OpenBrowserSession,
+        reuse_disposable: bool,
     ) -> Result<BrowserProfileCatalogEntry, String> {
         match &request.profile_intent {
             BrowserProfileIntent::ExistingDisposable { profile_id } => self
@@ -1675,7 +1727,8 @@ impl<'a, E: BrowserSessionEffects> BrowserSessionManager<'a, E> {
                     .ok_or_else(|| format!("browser_disposable_policy_not_found:{policy_id}"))?;
                 if let Some(allocation) =
                     self.state.disposable_profiles.values().find(|allocation| {
-                        allocation.policy_id == policy.id
+                        reuse_disposable
+                            && allocation.policy_id == policy.id
                             && allocation.session_name == request.session_name
                     })
                 {

@@ -163,6 +163,7 @@ fn populate_managed_store(
     managed.sessions.insert(
         SESSION.into(),
         ManagedBrowserSession {
+            restricted_instance: None,
             id: SESSION.into(),
             name: LANE.into(),
             profile_id: profile_id.into(),
