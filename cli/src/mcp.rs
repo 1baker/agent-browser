@@ -239,7 +239,7 @@ fn mcp_command_response_with_config(
             }))
         }
         Some(subcommand) => Err(format!(
-            "Unknown mcp subcommand: {}. Valid options: serve, resources, read",
+            "Unknown mcp subcommand: {}. Valid options: serve, serve-restricted, resources, read",
             subcommand
         )),
         None => Err(

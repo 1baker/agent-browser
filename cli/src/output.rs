@@ -7609,17 +7609,24 @@ agent-browser mcp - Browser task workflow over stdio
 
 Usage:
   agent-browser mcp serve
+  agent-browser mcp serve-restricted [--allow-local-origin <origin>]
   agent-browser mcp resources
   agent-browser mcp read <uri>
 
 Commands:
   serve                 Run the MCP stdio server
+  serve-restricted      Run the disposable headless MCP server on Linux
   resources             List explicit read-only diagnostic resources
   read                  Read one diagnostic resource as JSON
 
   service_browser_capability_preflight is a typed no-launch MCP diagnostic.
   On Linux an implicit default may use the qualified dashboard worker when
   per-session sockets are in use and the default socket is absent.
+
+Restricted server:
+  Exposes open, navigate, snapshot, click, fill, screenshot, tab and close.
+  Use --allow-local-origin <origin> for an exact HTTP(S) local page origin.
+  The option is repeatable. Screenshots return sanitized PNG image content.
 
 Default workflow tools:
   browser_open          Open or reuse a task with profile, profileMode, taskKey and url

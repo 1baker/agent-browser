@@ -98,6 +98,11 @@ fn restricted_startup_checks_rule_source_and_server_arguments() {
         );
         child.wait_with_output().unwrap()
     };
+    let help = run(&["mcp", "--help"]);
+    assert!(help.status.success());
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("mcp serve-restricted"));
+    assert!(help.contains("--allow-local-origin"));
     let args = ["mcp", "serve-restricted"];
     let built_in = run(&args);
     assert!(built_in.status.success());
