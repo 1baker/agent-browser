@@ -2220,16 +2220,18 @@ fn run_browser_worker(
                 let _ = reply.send(result);
             }
             BrowserRuntimeCommand::IsRestrictedHeadless { browser, reply } => {
-                let matches = browsers
-                    .get_mut(&browser.id)
-                    .and_then(|state| state.browser.as_mut())
-                    .is_some_and(|manager| {
+                let matches = browsers.get_mut(&browser.id).is_some_and(|state| {
+                    state.browser.as_mut().is_some_and(|manager| {
                         manager.owns_launched_browser_process()
                             && manager.browser_pid() == Some(browser.pid)
                             && manager.poll_process_exit().is_none()
                             && manager.get_cdp_url() == browser.cdp_endpoint
-                    });
-                let _ = reply.send(Ok(matches && recorded_restricted_headless(&browser)));
+                    }) && recorded_restricted_headless(
+                        &browser,
+                        state.restricted_headless_launch.as_ref(),
+                    )
+                });
+                let _ = reply.send(Ok(matches));
             }
             BrowserRuntimeCommand::Launch {
                 profile,
@@ -2343,6 +2345,9 @@ fn run_browser_worker(
                     let mut state = DaemonState::new();
                     state.browser = Some(manager);
                     state.browser_session_manager_owned = true;
+                    if require_headless {
+                        state.restricted_headless_launch = launch.process_identity.clone();
+                    }
                     shared_browser_tabs.remove(&browser_id);
                     reconciled_targets.retain(|(id, _), _| id != &browser_id);
                     browsers.insert(browser_id, state);
@@ -3829,19 +3834,23 @@ fn observed_process_presence(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn recorded_restricted_headless(browser: &ManagedBrowserInstance) -> bool {
-    fs::read(format!("/proc/{}/cmdline", browser.pid)).is_ok_and(|argv| {
+fn recorded_restricted_headless(
+    browser: &ManagedBrowserInstance,
+    launch: Option<&agent_browser_service_model::RecordedProcessIdentity>,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
         browser.desktop.is_none()
-            && argv
-                .split(|byte| *byte == 0)
-                .any(|argument| argument == b"--headless=new")
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn recorded_restricted_headless(_browser: &ManagedBrowserInstance) -> bool {
-    false
+            && launch.is_some_and(|identity| {
+                identity.pid == browser.pid
+                    && crate::process_identity::linux_same_live_process_birth(identity)
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (browser, launch);
+        false
+    }
 }
 
 fn recorded_browser_process_exists(browser: &ManagedBrowserInstance) -> bool {
@@ -4816,6 +4825,54 @@ mod tests {
                 Some("lost close reply".into()),
             ))
             .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restricted_headless_proof_survives_rewritten_process_title() {
+        use std::os::unix::process::CommandExt;
+
+        // A plain fixture process whose argv already has the shape of Chrome's
+        // rewritten title. The shell waits for input from its parent.
+        let title = "chrome --headless=new --remote-debugging-port=0";
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg0(title)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let browser = ManagedBrowserInstance {
+            id: "restricted-fixture".into(),
+            profile_id: "fixture".into(),
+            pid: child.id(),
+            cdp_endpoint: "ws://127.0.0.1:1/devtools/browser/test".into(),
+            desktop: None,
+            active_session_ids: Vec::new(),
+        };
+        let cmdline = fs::read(format!("/proc/{}/cmdline", browser.pid)).unwrap();
+        let launch = crate::process_identity::capture_process_identity(browser.pid, None, None);
+        let proven = recorded_restricted_headless(&browser, launch.as_ref());
+        let without_launch = recorded_restricted_headless(&browser, None);
+        let mut reused_pid = launch.clone().unwrap();
+        reused_pid.start_token.push_str("-different-birth");
+        let reused = recorded_restricted_headless(&browser, Some(&reused_pid));
+        let desktop_browser = ManagedBrowserInstance {
+            desktop: Some(RemoteViewFixedDesktop {
+                desktop_id: "fixture-desktop".into(),
+                friendly_route_label: "fixture".into(),
+                generation: 1,
+            }),
+            ..browser.clone()
+        };
+        let with_desktop = recorded_restricted_headless(&desktop_browser, launch.as_ref());
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert_eq!(cmdline, format!("{title}\0").as_bytes());
+        assert!(proven);
+        assert!(!without_launch);
+        assert!(!reused);
+        assert!(!with_desktop);
+        assert!(!recorded_restricted_headless(&browser, launch.as_ref()));
     }
 
     #[test]
