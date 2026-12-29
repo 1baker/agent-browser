@@ -294,9 +294,10 @@ impl Server<'_> {
             Some("resources/templates/list") => Ok(json!({"resourceTemplates":[]})),
             Some("prompts/list") => Ok(json!({"prompts":[]})),
             Some("tools/call") => self.call(&message["params"]),
-            _ => Err(JsonRpcError::method_not_found(
-                "restricted_method_unavailable",
-            )),
+            _ => Err(JsonRpcError {
+                message: "restricted_method_unavailable",
+                ..JsonRpcError::method_not_found("restricted_method_unavailable")
+            }),
         };
         Some(match result {
             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
@@ -307,7 +308,7 @@ impl Server<'_> {
     fn call(&mut self, params: &Value) -> Result<Value, JsonRpcError> {
         let name = params["name"].as_str().unwrap_or_default();
         let args = &params["arguments"];
-        validate_arguments(name, args).map_err(JsonRpcError::invalid_params)?;
+        validate_arguments(name, args).map_err(restricted_invalid_params)?;
         if name == "browser_open" {
             self.may_have_tasks = true;
         }
@@ -315,10 +316,10 @@ impl Server<'_> {
         if name == "browser_screenshot" {
             let image = payload["image"]
                 .as_str()
-                .ok_or_else(|| JsonRpcError::invalid_params("restricted_capture_unavailable"))?;
+                .ok_or_else(|| restricted_invalid_params("restricted_capture_unavailable"))?;
             let size = payload["sizeBytes"]
                 .as_u64()
-                .ok_or_else(|| JsonRpcError::invalid_params("restricted_capture_unavailable"))?;
+                .ok_or_else(|| restricted_invalid_params("restricted_capture_unavailable"))?;
             return Ok(json!({"content":[
                 {"type":"image","mimeType":"image/png","data":image},
                 {"type":"text","text":json!({"sizeBytes":size}).to_string()}
@@ -350,6 +351,13 @@ impl Drop for Server<'_> {
     }
 }
 
+fn restricted_invalid_params(code: &'static str) -> JsonRpcError {
+    JsonRpcError {
+        message: code,
+        ..JsonRpcError::invalid_params(code)
+    }
+}
+
 fn safe_error(error: JsonRpcError) -> JsonRpcError {
     let message = error
         .data
@@ -376,13 +384,13 @@ fn safe_error(error: JsonRpcError) -> JsonRpcError {
             Some("dom_redaction" | "verify_error" | "ocr_inconclusive" | "ocr_match")
         )
     {
-        let mut error = JsonRpcError::invalid_params(code);
+        let mut error = restricted_invalid_params(code);
         if let Some(data) = error.data.as_mut() {
             data["reason"] = json!(reason);
         }
         return error;
     }
-    JsonRpcError::invalid_params(code)
+    restricted_invalid_params(code)
 }
 
 #[cfg(test)]
@@ -396,6 +404,9 @@ mod tests {
         let dispatch = |request: Value| {
             calls.borrow_mut().push(request.clone());
             match request["tool"].as_str().unwrap() {
+                "browser_open" if request["arguments"]["taskKey"] == "refused" => Err(
+                    JsonRpcError::invalid_params("restricted_headless_unavailable"),
+                ),
                 "browser_open" => Ok(json!({"taskId":"fixture-task"})),
                 "browser_screenshot" if request["arguments"]["annotate"] == true => Err(
                     JsonRpcError::invalid_params("sanitize_inconclusive:ocr_inconclusive:fixture"),
@@ -425,6 +436,10 @@ mod tests {
                 "browser_screenshot",
                 json!({"taskId":"fixture-task","annotate":true}),
             ),
+            (
+                "browser_open",
+                json!({"taskKey":"refused","taskName":"fixture","url":"about:blank"}),
+            ),
         ];
         let mut input = String::new();
         for (id, (tool, args)) in args.into_iter().enumerate() {
@@ -453,12 +468,21 @@ mod tests {
             "sanitize_inconclusive"
         );
         assert_eq!(replies[2]["error"]["data"]["reason"], "ocr_inconclusive");
+        assert_eq!(replies[2]["error"]["message"], "sanitize_inconclusive");
         assert!(replies[2].get("result").is_none());
+        assert_eq!(
+            replies[3]["error"],
+            json!({
+                "code": -32602,
+                "message": "restricted_headless_unavailable",
+                "data": {"message": "restricted_headless_unavailable"}
+            })
+        );
         let calls = calls.into_inner();
-        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.len(), 5);
         assert_eq!(calls[0]["requireHeadless"], true);
         assert!(calls.iter().all(|call| call["instance"] == instance));
-        assert_eq!(calls[3]["tool"], "cleanup");
+        assert_eq!(calls[4]["tool"], "cleanup");
     }
 
     #[test]

@@ -65,9 +65,14 @@ fn restricted_stdio_exposes_only_workflow_tools_and_refuses_profile_selection() 
             "browser_tab",
         ]
     );
-    assert!(responses[1]
-        .to_string()
-        .contains("restricted_argument_unavailable"));
+    assert_eq!(
+        responses[1]["error"],
+        json!({
+            "code": -32602,
+            "message": "restricted_argument_unavailable",
+            "data": {"message": "restricted_argument_unavailable"}
+        })
+    );
     assert!(!home.join("sockets").exists());
     assert!(!home.join(".agent-browser/service/runtime.sqlite3").exists());
     std::fs::remove_dir_all(home).unwrap();
@@ -379,19 +384,15 @@ fn restricted_headless_browser_e2e() {
     );
     assert_eq!(third["error"]["data"]["message"], "restricted_task_limit");
 
+    // Every Chrome in this PID namespace belongs to the fixture. Count the
+    // executable so Chrome's rewritten argv cannot hide a surviving process.
+    let chrome_executable = chrome.canonicalize().unwrap();
     let owned_browser_count = || {
-        let profile = format!(
-            "--user-data-dir={}/.agent-browser/service/disposable-profiles/",
-            home.display()
-        );
         std::fs::read_dir("/proc")
             .unwrap()
             .filter_map(Result::ok)
-            .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
-            .filter(|argv| {
-                argv.split(|byte| *byte == 0)
-                    .any(|arg| arg.starts_with(profile.as_bytes()))
-            })
+            .filter_map(|entry| std::fs::read_link(entry.path().join("exe")).ok())
+            .filter(|executable| executable == &chrome_executable)
             .count()
     };
     assert!(
@@ -406,9 +407,22 @@ fn restricted_headless_browser_e2e() {
         "browser_snapshot",
         json!({"taskId":peer["taskId"]}),
     ));
-    let (mut child, input, _, _) = second;
-    drop(input);
-    assert!(child.wait().unwrap().success());
+    let second_page = format!("{origin}/second");
+    let opened_tab = contents(request(
+        &mut second,
+        "browser_tab",
+        json!({"taskId":peer["taskId"],"operation":"new","tabKey":"second","url":second_page}),
+    ));
+    let opened_tab: Value = serde_json::from_str(opened_tab[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(opened_tab["url"], second_page);
+    assert_ne!(opened_tab["tabId"], peer["tabId"]);
+    let closed = contents(request(
+        &mut second,
+        "browser_close",
+        json!({"taskId":peer["taskId"]}),
+    ));
+    let closed: Value = serde_json::from_str(closed[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(closed["closed"], true);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while owned_browser_count() != 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
@@ -416,6 +430,9 @@ fn restricted_headless_browser_e2e() {
     assert_eq!(
         owned_browser_count(),
         0,
-        "browser process remained after closing both inputs"
+        "browser process remained after ending the first server and explicitly closing the second task"
     );
+    let (mut child, input, _, _) = second;
+    drop(input);
+    assert!(child.wait().unwrap().success());
 }

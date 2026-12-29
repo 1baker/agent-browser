@@ -11819,6 +11819,7 @@ mod tests {
 
         assert_eq!(response["id"], 2);
         assert_eq!(response["error"]["code"], -32602);
+        assert_eq!(response["error"]["message"], "Invalid params");
     }
 
     #[cfg(target_os = "linux")]

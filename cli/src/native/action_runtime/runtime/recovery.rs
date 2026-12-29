@@ -210,6 +210,9 @@ pub(crate) struct DaemonState {
     /// commands bypass the legacy runtime-owner registry and must never fall
     /// back to the legacy auto-launch path.
     pub(crate) browser_session_manager_owned: bool,
+    /// Owner-local proof captured when this state launches a restricted headless child.
+    pub(crate) restricted_headless_launch:
+        Option<agent_browser_service_model::RecordedProcessIdentity>,
     /// Selected by the managed session owner for the duration of one guarded command.
     pub(crate) guarded_managed_tab: Option<agent_browser_service_model::ManagedBrowserTab>,
     pub(crate) managed_session_host:
@@ -293,6 +296,7 @@ impl DaemonState {
             registered_adoption_nonce: None,
             runtime_owner_binding: None,
             browser_session_manager_owned: false,
+            restricted_headless_launch: None,
             guarded_managed_tab: None,
             managed_session_host: None,
             #[cfg(target_os = "linux")]
